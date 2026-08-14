@@ -8,6 +8,7 @@ builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRe
 builder.Services.AddHttpClient("llama.cpp");
 builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
+builder.Services.AddSingleton<RunCancellationCoordinator>();
 builder.Services.AddHostedService<RunWorker>();
 
 var app = builder.Build();

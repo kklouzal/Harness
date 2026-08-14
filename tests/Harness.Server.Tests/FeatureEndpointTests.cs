@@ -148,10 +148,46 @@ public sealed class FeatureEndpointTests
                 $"/api/conversations/{conversation.Id}/runs", new { });
             var run = await runResult.Content.ReadFromJsonAsync<RunResponse>();
             await AssertNotFound(secondClient.GetAsync($"/api/runs/{run!.Id}/tool-executions"));
+            await AssertNotFound(secondClient.PostAsync($"/api/runs/{run.Id}/cancel", null));
         }
         finally
         {
             await DeleteUsersAsync(connectionString, firstUser.Id, secondUser.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CancelRun_CancelsQueuedExactlyOnceAndReleasesConversation()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            Configuration(connectionString, $"cancel-{Guid.NewGuid():N}", "Cancel User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await CreateConversation(client);
+            using var create = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/runs", new { });
+            var run = (await create.Content.ReadFromJsonAsync<RunResponse>())!;
+
+            using var cancel = await client.PostAsync($"/api/runs/{run.Id}/cancel", null);
+            Assert.Equal(HttpStatusCode.OK, cancel.StatusCode);
+            var cancelled = (await cancel.Content.ReadFromJsonAsync<RunResponse>())!;
+            Assert.Equal("cancelled", cancelled.Status);
+            Assert.Null(cancelled.StartedAt);
+            Assert.NotNull(cancelled.CompletedAt);
+            Assert.Null(cancelled.Error);
+            Assert.Null(await RunWorker.ClaimAsync(connectionString));
+
+            using var again = await client.PostAsync($"/api/runs/{run.Id}/cancel", null);
+            Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
+            using var replacement = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/runs", new { });
+            Assert.Equal(HttpStatusCode.Accepted, replacement.StatusCode);
+            await AssertNotFound(client.PostAsync($"/api/runs/{Guid.NewGuid()}/cancel", null));
+        }
+        finally
+        {
+            await DeleteUsersAsync(connectionString, user.Id);
         }
     }
 

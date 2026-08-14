@@ -89,6 +89,29 @@ internal sealed class DatabaseInitializer(
                 REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE
         );
 
+        DO $migration$
+        DECLARE status_constraint record;
+        DECLARE status_attnum smallint;
+        BEGIN
+            SELECT attnum INTO status_attnum
+            FROM pg_attribute
+            WHERE attrelid = 'runs'::regclass AND attname = 'status';
+
+            FOR status_constraint IN
+                SELECT conname
+                FROM pg_constraint
+                WHERE conrelid = 'runs'::regclass
+                  AND contype = 'c'
+                  AND conkey = ARRAY[status_attnum]::smallint[]
+            LOOP
+                EXECUTE format('ALTER TABLE runs DROP CONSTRAINT %I', status_constraint.conname);
+            END LOOP;
+        END
+        $migration$;
+
+        ALTER TABLE runs ADD CONSTRAINT runs_status_check
+            CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled'));
+
         CREATE INDEX IF NOT EXISTS runs_owner_conversation_order_idx
             ON runs (owner_user_id, conversation_id, created_at, id);
 

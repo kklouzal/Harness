@@ -137,6 +137,7 @@ form button:hover { background: #80e4d2; }
 .run-status.queued, .run-status.running { color: #fde68a; }
 .run-status.succeeded { color: #86efac; }
 .run-status.failed { color: #fda4af; }
+.run-status.cancelled { color: #cbd5e1; }
 .tool-activity { padding: 0.75rem 1rem; border-bottom: 1px solid #263a36; background: #0a1412; }
 .tool-activity h3 { margin-bottom: 0.5rem; }
 .tool-activity details { margin-top: 0.4rem; padding: 0.5rem 0.65rem; border: 1px solid #28423c; border-radius: 0.45rem; background: #101b19; }

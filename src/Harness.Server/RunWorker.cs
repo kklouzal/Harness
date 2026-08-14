@@ -9,6 +9,7 @@ internal sealed class RunWorker(
     WorkspaceSettings workspaceSettings,
     IHttpClientFactory httpClientFactory,
     AssistantDeltaBroadcaster deltaBroadcaster,
+    RunCancellationCoordinator cancellationCoordinator,
     ILogger<RunWorker> logger) : BackgroundService
 {
     internal const int MaxAssistantContentLength = 20_000;
@@ -39,6 +40,7 @@ internal sealed class RunWorker(
 
                 try
                 {
+                    using var cancellation = cancellationCoordinator.Register(claim.Id, stoppingToken);
                     using var client = httpClientFactory.CreateClient("llama.cpp");
                     client.Timeout = settings.RequestTimeout;
                     if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
@@ -55,12 +57,18 @@ internal sealed class RunWorker(
                             client,
                             claim,
                             deltaBroadcaster,
-                            stoppingToken);
+                            cancellation.Token);
                     }
                     finally
                     {
                         deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
                     }
+                }
+                catch (OperationCanceledException exception) when (!stoppingToken.IsCancellationRequested)
+                {
+                    // This is either owner cancellation (already terminal, so the guarded update is a no-op)
+                    // or a provider timeout, which must still become failed.
+                    await MarkFailedAsync(_connectionString, claim.Id, FailureText(exception), stoppingToken);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {

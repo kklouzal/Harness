@@ -11,7 +11,7 @@ type Run = {
   id: string
   ownerUserId: string
   conversationId: string
-  status: 'queued' | 'running' | 'succeeded' | 'failed'
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
   createdAt: string
   startedAt: string | null
   completedAt: string | null
@@ -81,6 +81,7 @@ export function App() {
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [startingRun, setStartingRun] = useState(false)
+  const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
   const [conversationTitle, setConversationTitle] = useState('')
@@ -207,7 +208,7 @@ export function App() {
       const latest = snapshot.runs.length > 0 ? snapshot.runs[snapshot.runs.length - 1] : null
       setPartialAssistant((partial) => {
         if (!partial) return null
-        if (!latest || latest.id !== partial.runId || latest.status === 'succeeded' || latest.status === 'failed') return null
+        if (!latest || latest.id !== partial.runId || !['queued', 'running'].includes(latest.status)) return null
         return partial
       })
       window.clearTimeout(setupFailureTimer)
@@ -356,6 +357,27 @@ export function App() {
     }
   }
 
+  async function cancelRun() {
+    if (!activeRun || cancellingRunId) return
+    const runId = activeRun.id
+    const conversationId = activeRun.conversationId
+    setCancellingRunId(runId)
+    setError(null)
+    try {
+      const cancelled = await api<Run>(`/api/runs/${runId}/cancel`, { method: 'POST' })
+      if (selectedConversationIdRef.current === conversationId) {
+        setPartialAssistant(null)
+        setRuns((current) => mergeOrdered(current, [cancelled]))
+      }
+    } catch (reason) {
+      if (selectedConversationIdRef.current === conversationId) {
+        setError(reason instanceof Error ? reason.message : 'Could not cancel assistant run.')
+      }
+    } finally {
+      setCancellingRunId(null)
+    }
+  }
+
   return (
     <main>
       <header className="topbar">
@@ -442,14 +464,15 @@ export function App() {
               <h2 id="messages-title">{selectedConversation?.title ?? 'No conversation selected'}</h2>
             </div>
             {selectedConversation && (
-              <button
-                className="run-button"
-                disabled={Boolean(activeRun) || startingRun}
-                onClick={runAssistant}
-                type="button"
-              >
-                {startingRun ? 'Starting…' : activeRun ? 'Assistant active' : 'Run assistant'}
-              </button>
+              activeRun ? (
+                <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
+                  {cancellingRunId === activeRun.id ? 'Cancelling…' : 'Cancel run'}
+                </button>
+              ) : (
+                <button className="run-button" disabled={startingRun} onClick={runAssistant} type="button">
+                  {startingRun ? 'Starting…' : 'Run assistant'}
+                </button>
+              )
             )}
           </div>
           {selectedConversation && latestRun && (

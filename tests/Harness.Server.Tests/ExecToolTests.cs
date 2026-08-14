@@ -125,6 +125,25 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
+    public async Task ExecuteExternalCancellationKillsProcessGroupAndBackgroundChild()
+    {
+        var marker = Path.Combine(_workspace, "cancelled-leak-marker");
+        using var cancellation = new CancellationTokenSource();
+        var execution = ExecTool.ExecuteAsync(
+            "(sleep 1; printf leaked > cancelled-leak-marker) & wait",
+            _workspace,
+            TimeSpan.FromSeconds(5),
+            cancellation.Token);
+
+        await Task.Delay(TimeSpan.FromMilliseconds(100));
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution);
+        await Task.Delay(TimeSpan.FromMilliseconds(1_300));
+        Assert.False(File.Exists(marker));
+    }
+
+    [Fact]
     public async Task ExecuteFailsAndKillsRedirectedBackgroundChildAfterShellExit()
     {
         var marker = Path.Combine(_workspace, "redirected-leak-marker");

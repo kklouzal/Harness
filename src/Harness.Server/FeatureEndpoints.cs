@@ -19,6 +19,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/runs", CreateRunAsync);
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);
+        app.MapPost("/api/runs/{runId:guid}/cancel", CancelRunAsync);
         app.MapGet("/api/runs/{runId:guid}/tool-executions", ListToolExecutionsAsync);
     }
 
@@ -476,6 +477,72 @@ internal static class FeatureEndpoints
         }
 
         return Results.Ok(executions);
+    }
+
+    private static async Task<IResult> CancelRunAsync(
+        Guid runId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        RunCancellationCoordinator cancellationCoordinator,
+        AssistantDeltaBroadcaster deltaBroadcaster,
+        CancellationToken cancellationToken)
+    {
+        const string cancelToolsSql = """
+            UPDATE tool_executions
+            SET status = 'execution_failed',
+                completed_at = GREATEST(clock_timestamp(), started_at),
+                error = 'Run was cancelled while this tool was executing.'
+            WHERE run_id = @id AND owner_user_id = @owner_user_id AND status = 'running';
+            """;
+        const string cancelRunSql = """
+            UPDATE runs
+            SET status = 'cancelled', completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)), error = NULL
+            WHERE id = @id AND owner_user_id = @owner_user_id AND status IN ('queued', 'running')
+            RETURNING id, owner_user_id, conversation_id, status,
+                      created_at, started_at, completed_at, error;
+            """;
+        const string existingSql = """
+            SELECT id, owner_user_id, conversation_id, status,
+                   created_at, started_at, completed_at, error
+            FROM runs
+            WHERE id = @id AND owner_user_id = @owner_user_id;
+            """;
+
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        RunResponse? response = null;
+        await using (var cancelRun = new NpgsqlCommand(cancelRunSql, connection, transaction))
+        {
+            cancelRun.Parameters.AddWithValue("id", runId);
+            cancelRun.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            await using var reader = await cancelRun.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken)) response = ReadRun(reader);
+        }
+
+        if (response is null)
+        {
+            await using var existing = new NpgsqlCommand(existingSql, connection, transaction);
+            existing.Parameters.AddWithValue("id", runId);
+            existing.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            await using var reader = await existing.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            return Results.Conflict(new { error = "This run is already terminal and cannot be cancelled." });
+        }
+
+        await using (var cancelTools = new NpgsqlCommand(cancelToolsSql, connection, transaction))
+        {
+            cancelTools.Parameters.AddWithValue("id", runId);
+            cancelTools.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            await cancelTools.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+
+        // A non-null start time means claim won before cancellation. Cancel also records a
+        // short-lived tombstone so registration immediately observes a claim/register race.
+        if (response.StartedAt is not null) cancellationCoordinator.Cancel(runId);
+        deltaBroadcaster.Complete(response.OwnerUserId, response.ConversationId, response.Id);
+        return Results.Ok(response);
     }
 
     private static RunResponse ReadRun(NpgsqlDataReader reader) => new(
