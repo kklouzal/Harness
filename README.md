@@ -126,12 +126,15 @@ docker compose config --quiet
 git diff --check
 ```
 
-Without `HARNESS_TEST_POSTGRES`, the deterministic .NET suite runs and PostgreSQL/provider integration tests are reported as skipped. Run the full suite only against a disposable PostgreSQL database:
+Without `HARNESS_TEST_POSTGRES`, the deterministic .NET suite runs and PostgreSQL/provider integration tests are reported as skipped. Run the full suite only against the isolated, disposable `harness_test` database. Tests must never target the application `harness` database or use its `harness-postgres-client` Secret.
+
+With current `kubectl` access to the `data-services/harness-postgres-test-client` Secret, use the tracked helper so the connection string is decoded without being printed and `HARNESS_TEST_POSTGRES` exists only in the test process:
 
 ```bash
-HARNESS_TEST_POSTGRES='Host=localhost;Port=5432;Database=harness_test;Username=harness;Password=secret' \
-  dotnet test Harness.slnx --no-build
+scripts/with-kubernetes-test-postgres dotnet test Harness.slnx --no-build
 ```
+
+The helper fail-closes unless the Secret has all expected keys and both its `database` value and connection string select `harness_test`; it explicitly refuses `harness-postgres-client`. To use a differently named test Secret or namespace, set the non-secret `HARNESS_TEST_POSTGRES_SECRET` or `HARNESS_TEST_POSTGRES_NAMESPACE` override only for the helper invocation. Do not store the connection string in `.env`, shell startup files, shell history, or Git.
 
 The deterministic suite covers exact-byte aggregate context-limit accounting, including multibyte UTF-8. The database-backed suite covers fresh bootstrap, stable identity, ownership isolation, API validation/order/conflicts, conversation-turn serialization (including a database-lock-barrier race), exact ordered provider request context and endpoint, aggregate-context rejection with zero provider calls and no assistant insertion, atomic success/failure persistence, interruption recovery, and an explicit isolated-schema v2-to-v3 upgrade that proves the old auto-named role check is replaced without losing an existing user message. Tests create unique users/schemas and delete only those records, but the configured database should still be disposable.
 

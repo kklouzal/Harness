@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+readonly DEFAULT_NAMESPACE='data-services'
+readonly DEFAULT_SECRET='harness-postgres-test-client'
+readonly FORBIDDEN_SECRET='harness-postgres-client'
+readonly REQUIRED_DATABASE='harness_test'
+readonly -a REQUIRED_KEYS=(
+  external-host
+  port
+  database
+  username
+  password
+  connection-string
+)
+
+die() {
+  printf 'error: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: scripts/with-kubernetes-test-postgres COMMAND [ARG ...]
+
+Runs COMMAND with HARNESS_TEST_POSTGRES set from the Kubernetes test-client
+Secret for that child process only. The connection string is never printed.
+
+Safe non-secret overrides:
+  HARNESS_TEST_POSTGRES_NAMESPACE  (default: data-services)
+  HARNESS_TEST_POSTGRES_SECRET     (default: harness-postgres-test-client)
+USAGE
+}
+
+(( $# > 0 )) || { usage; exit 64; }
+
+# Never pass a pre-existing value to kubectl or jq subprocesses.
+unset HARNESS_TEST_POSTGRES
+
+namespace="${HARNESS_TEST_POSTGRES_NAMESPACE:-$DEFAULT_NAMESPACE}"
+secret="${HARNESS_TEST_POSTGRES_SECRET:-$DEFAULT_SECRET}"
+unset HARNESS_TEST_POSTGRES_NAMESPACE HARNESS_TEST_POSTGRES_SECRET
+
+[[ "$namespace" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || \
+  die 'invalid Kubernetes namespace override'
+[[ "$secret" != "$FORBIDDEN_SECRET" ]] || \
+  die "refusing production application Secret $FORBIDDEN_SECRET"
+[[ "$secret" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] || \
+  die 'invalid Kubernetes Secret override'
+
+command -v kubectl >/dev/null 2>&1 || die 'kubectl is required'
+command -v jq >/dev/null 2>&1 || die 'jq is required'
+
+if ! kubectl auth can-i get "secret/$secret" --namespace "$namespace" --quiet \
+  >/dev/null 2>&1; then
+  die "current kubectl context cannot read Secret $namespace/$secret"
+fi
+
+if ! secret_json="$(
+  kubectl get secret "$secret" --namespace "$namespace" --output=json
+)"; then
+  die "failed to read Secret $namespace/$secret"
+fi
+
+required_keys_json="$(printf '%s\n' "${REQUIRED_KEYS[@]}" | jq -Rsc 'split("\n")[:-1]')"
+if ! jq -e \
+  --arg namespace "$namespace" \
+  --arg secret "$secret" \
+  --argjson requiredKeys "$required_keys_json" \
+  '. as $root
+   | ($root.metadata.namespace == $namespace)
+     and ($root.metadata.name == $secret)
+     and ($requiredKeys | all(. as $key
+       | ($root.data[$key] | type == "string" and length > 0)))' \
+  <<<"$secret_json" >/dev/null; then
+  unset secret_json
+  die "Secret $namespace/$secret is missing required non-empty keys or has unexpected metadata"
+fi
+unset required_keys_json
+
+# Decode every required value to catch malformed data, but retain only the two
+# values needed for the database safety check and child-process environment.
+for key in "${REQUIRED_KEYS[@]}"; do
+  if ! decoded="$(jq -er --arg key "$key" \
+    '.data[$key] | @base64d | select(length > 0)' <<<"$secret_json")"; then
+    unset decoded secret_json
+    die "Secret $namespace/$secret contains an invalid or empty encoded value"
+  fi
+
+  case "$key" in
+    database) database="$decoded" ;;
+    connection-string) connection_string="$decoded" ;;
+  esac
+  unset decoded
+done
+unset secret_json key
+
+[[ "$database" == "$REQUIRED_DATABASE" ]] || {
+  unset database connection_string
+  die "refusing test Secret whose database is not $REQUIRED_DATABASE"
+}
+unset database
+
+# Require exactly one Npgsql database selector and require it to select the
+# disposable test database. Counting only selector names avoids printing data.
+lower_connection_string="${connection_string,,}"
+database_key_count="$(
+  printf '%s' "$lower_connection_string" \
+    | { grep -Eio '(^|;)[[:space:]]*(database|initial[[:space:]]+catalog)[[:space:]]*=' || true; } \
+    | wc -l
+)"
+database_key_count="${database_key_count//[[:space:]]/}"
+if [[ "$database_key_count" != '1' ]] || \
+   [[ ! "$lower_connection_string" =~ (^|\;)[[:space:]]*(database|initial[[:space:]]+catalog)[[:space:]]*=[[:space:]]*[\"\']?harness_test[\"\']?[[:space:]]*(\;|$) ]]; then
+  unset lower_connection_string database_key_count connection_string
+  die "refusing connection string that does not select exactly one $REQUIRED_DATABASE database"
+fi
+unset lower_connection_string database_key_count
+
+export HARNESS_TEST_POSTGRES="$connection_string"
+unset connection_string
+exec "$@"
