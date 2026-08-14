@@ -4,6 +4,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<CurrentIdentity>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton(sp => LlamaCppSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddHttpClient("llama.cpp");
 builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddHostedService<RunWorker>();

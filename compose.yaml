@@ -21,6 +21,9 @@ services:
       LlamaCpp__BaseUrl: ${HARNESS_LLAMACPP_BASE_URL:-http://host.docker.internal:8081/}
       LlamaCpp__Model: ${HARNESS_LLAMACPP_MODEL:-local-model}
       LlamaCpp__RequestTimeoutSeconds: ${HARNESS_LLAMACPP_TIMEOUT_SECONDS:-120}
+      Workspaces__RootPath: /var/lib/harness/workspaces
+    volumes:
+      - workspace-data:/var/lib/harness/workspaces
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -43,3 +46,4 @@ services:
 
 volumes:
   postgres-data:
+  workspace-data:

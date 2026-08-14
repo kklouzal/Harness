@@ -143,10 +143,56 @@ public sealed class FeatureEndpointTests
             await AssertNotFound(secondClient.GetAsync($"/api/conversations/{conversation.Id}/runs"));
             await AssertNotFound(secondClient.PostAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/runs", new { ownerUserId = secondUser.Id }));
+
+            using var runResult = await firstClient.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/runs", new { });
+            var run = await runResult.Content.ReadFromJsonAsync<RunResponse>();
+            await AssertNotFound(secondClient.GetAsync($"/api/runs/{run!.Id}/tool-executions"));
         }
         finally
         {
             await DeleteUsersAsync(connectionString, firstUser.Id, secondUser.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ToolExecutions_AreOrderedVisibleToOwnerAndHiddenForMissingRun()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            Configuration(connectionString, $"tools-{Guid.NewGuid():N}", "Tool User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await CreateConversation(client);
+            using var runResponse = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/runs", new { });
+            var run = (await runResponse.Content.ReadFromJsonAsync<RunResponse>())!;
+            await InsertToolExecutions(connectionString, user.Id, conversation, run.Id);
+
+            var rows = await client.GetFromJsonAsync<ToolExecutionResponse[]>(
+                $"/api/runs/{run.Id}/tool-executions");
+            Assert.Collection(rows!,
+                first =>
+                {
+                    Assert.Equal(1, first.Sequence);
+                    Assert.Equal("printf hello", first.Command);
+                    Assert.Equal("succeeded", first.Status);
+                    Assert.Equal("hello", first.Stdout);
+                    Assert.Equal(0, first.ExitCode);
+                },
+                second =>
+                {
+                    Assert.Equal(2, second.Sequence);
+                    Assert.Equal("failed", second.Status);
+                    Assert.Equal(7, second.ExitCode);
+                });
+            await AssertNotFound(client.GetAsync($"/api/runs/{Guid.NewGuid()}/tool-executions"));
+        }
+        finally
+        {
+            await DeleteUsersAsync(connectionString, user.Id);
         }
     }
 
@@ -350,6 +396,33 @@ public sealed class FeatureEndpointTests
         Assert.Equal(1, await command.ExecuteNonQueryAsync());
     }
 
+    private static async Task InsertToolExecutions(
+        string connectionString,
+        Guid ownerId,
+        ConversationResponse conversation,
+        Guid runId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id, sequence,
+                provider_call_id, command, status, stdout, stderr, exit_code, completed_at)
+            VALUES
+                (@first, @owner, @agent, @conversation, @run, 1,
+                 'call_a', 'printf hello', 'succeeded', 'hello', '', 0, clock_timestamp() + interval '1 millisecond'),
+                (@second, @owner, @agent, @conversation, @run, 2,
+                 'call_b', 'exit 7', 'failed', '', '', 7, clock_timestamp() + interval '1 millisecond');
+            """, connection);
+        command.Parameters.AddWithValue("first", Guid.NewGuid());
+        command.Parameters.AddWithValue("second", Guid.NewGuid());
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("agent", conversation.AgentId);
+        command.Parameters.AddWithValue("conversation", conversation.Id);
+        command.Parameters.AddWithValue("run", runId);
+        await command.ExecuteNonQueryAsync();
+    }
+
     private static async Task WaitForLockWaiters(
         string connectionString,
         string applicationName,
@@ -421,6 +494,22 @@ public sealed class FeatureEndpointTests
         DateTime? StartedAt,
         DateTime? CompletedAt,
         string? Error);
+    internal sealed record ToolExecutionResponse(
+        Guid Id,
+        Guid OwnerUserId,
+        Guid AgentId,
+        Guid ConversationId,
+        Guid RunId,
+        int Sequence,
+        string ProviderCallId,
+        string? Command,
+        string Status,
+        string Stdout,
+        string Stderr,
+        string? Error,
+        int? ExitCode,
+        DateTime StartedAt,
+        DateTime? CompletedAt);
 }
 
 internal sealed class DatabaseApplicationFactory(string connectionString, CurrentUser user)

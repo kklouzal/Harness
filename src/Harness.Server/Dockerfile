@@ -8,6 +8,8 @@ RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app -
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
 COPY --from=build /app .
+USER root
+RUN mkdir -p /var/lib/harness/workspaces && chown -R $APP_UID:0 /var/lib/harness
 USER $APP_UID
 EXPOSE 8080
 ENTRYPOINT ["dotnet", "Harness.Server.dll"]

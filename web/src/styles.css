@@ -137,6 +137,13 @@ form button:hover { background: #80e4d2; }
 .run-status.queued, .run-status.running { color: #fde68a; }
 .run-status.succeeded { color: #86efac; }
 .run-status.failed { color: #fda4af; }
+.tool-activity { padding: 0.75rem 1rem; border-bottom: 1px solid #263a36; background: #0a1412; }
+.tool-activity h3 { margin-bottom: 0.5rem; }
+.tool-activity details { margin-top: 0.4rem; padding: 0.5rem 0.65rem; border: 1px solid #28423c; border-radius: 0.45rem; background: #101b19; }
+.tool-activity summary { cursor: pointer; overflow-wrap: anywhere; color: #b8c9c5; font-size: 0.78rem; }
+.tool-activity summary code { color: #68dac5; }
+.tool-activity pre { max-height: 10rem; margin: 0.6rem 0 0; padding: 0.6rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #c7d5d1; background: #07100e; font-size: 0.72rem; }
+.tool-error { margin: 0.55rem 0 0; color: #fda4af; font-size: 0.75rem; }
 .messages { flex: 1; padding: 1rem; overflow-y: auto; }
 .messages article { max-width: 46rem; margin: 0 0 0.85rem; padding: 0.9rem 1rem; border: 1px solid #28423c; border-radius: 0.7rem; background: #142521; }
 .messages article div { display: flex; justify-content: space-between; gap: 1rem; margin-bottom: 0.5rem; color: #68dac5; font-size: 0.72rem; text-transform: uppercase; }

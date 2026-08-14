@@ -16,6 +16,20 @@ type Run = {
   completedAt: string | null
   error: string | null
 }
+type ToolExecution = {
+  id: string
+  runId: string
+  sequence: number
+  providerCallId: string
+  command: string | null
+  status: 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
+  stdout: string
+  stderr: string
+  error: string | null
+  exitCode: number | null
+  startedAt: string
+  completedAt: string | null
+}
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init)
@@ -52,6 +66,7 @@ export function App() {
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
   const [runs, setRuns] = useState<Run[]>([])
+  const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const [startingRun, setStartingRun] = useState(false)
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
@@ -112,6 +127,7 @@ export function App() {
     setSelectedConversationId(null)
     setMessages([])
     setRuns([])
+    setToolExecutions([])
     if (!selectedAgentId) return
 
     const controller = new AbortController()
@@ -133,6 +149,7 @@ export function App() {
   useEffect(() => {
     setMessages([])
     setRuns([])
+    setToolExecutions([])
     if (!selectedConversationId) return
 
     const controller = new AbortController()
@@ -157,6 +174,18 @@ export function App() {
   }, [selectedConversationId])
 
   useEffect(() => {
+    setToolExecutions([])
+    if (!latestRun) return
+    const controller = new AbortController()
+    api<ToolExecution[]>(`/api/runs/${latestRun.id}/tool-executions`, {
+      signal: controller.signal,
+    })
+      .then(setToolExecutions)
+      .catch((reason: Error) => !controller.signal.aborted && setError(reason.message))
+    return () => controller.abort()
+  }, [latestRun?.id])
+
+  useEffect(() => {
     if (!activeRun || !selectedConversationId) return
 
     const controller = new AbortController()
@@ -169,6 +198,13 @@ export function App() {
           signal: controller.signal,
         })
         if (controller.signal.aborted) return
+
+        const loadedTools = await api<ToolExecution[]>(
+          `/api/runs/${activeRun.id}/tool-executions`,
+          { signal: controller.signal },
+        )
+        if (controller.signal.aborted) return
+        setToolExecutions(loadedTools)
 
         if (updated.status === 'succeeded') {
           const loadedMessages = await api<Message[]>(
@@ -372,6 +408,23 @@ export function App() {
             <p className={`run-status ${latestRun.status}`} role="status">
               Run {latestRun.status}{latestRun.error ? `: ${latestRun.error}` : ''}
             </p>
+          )}
+          {selectedConversation && latestRun && toolExecutions.length > 0 && (
+            <section className="tool-activity" aria-label="Latest run tool activity">
+              <h3>Tool activity</h3>
+              {toolExecutions.map((tool) => (
+                <details key={tool.id} open={tool.status !== 'succeeded'}>
+                  <summary>
+                    <code>exec</code> · {tool.status}
+                    {tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}
+                    {tool.command ? ` · ${tool.command}` : ''}
+                  </summary>
+                  {tool.stdout && <pre><strong>stdout</strong>{'\n'}{tool.stdout}</pre>}
+                  {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
+                  {tool.error && <p className="tool-error">{tool.error}</p>}
+                </details>
+              ))}
+            </section>
           )}
           <div className="messages" aria-live="polite">
             {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}

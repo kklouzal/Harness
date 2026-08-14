@@ -11,16 +11,22 @@ This vertical slice provides:
 - durable conversations owned by that user and attached to one owned agent (`title`);
 - durable ordered `user` and `assistant` messages;
 - durable per-conversation runs with `queued`, `running`, `succeeded`, and `failed` status;
-- one concrete, non-streaming llama.cpp OpenAI-compatible chat-completions call;
-- a single-screen React command center for creating/selecting agents and conversations, posting messages, starting runs, and showing run/message results with bounded polling;
+- one concrete, non-streaming llama.cpp OpenAI-compatible provider/tool/provider loop with one native `exec` function tool;
+- stable UUID-derived per-agent workspaces in a Compose-persisted volume;
+- durable, ownership-scoped tool execution audit rows;
+- a single-screen React command center for creating/selecting agents and conversations, posting messages, starting runs, and showing run/message/tool results with bounded polling;
 - liveness, PostgreSQL readiness, current-user status, and configured llama.cpp model/reachability visibility; and
 - NGINX static hosting/API proxying plus a three-service Docker Compose stack.
 
-PostgreSQL is authoritative. Startup transactionally and idempotently creates or upgrades the `users`, `agents`, `conversations`, `messages`, and `runs` schema, then resolves the configured user before requests are accepted. The v2-to-v3 upgrade preserves existing messages while widening the message-role constraint from `user` to `user`/`assistant`. Every feature query filters with the cached user's internal ID. Owner IDs are never accepted from clients, and an absent or another user's resource is uniformly `404`.
+PostgreSQL is authoritative. Startup transactionally and idempotently creates or upgrades the `users`, `agents`, `conversations`, `messages`, `runs`, and `tool_executions` schema, then resolves the configured user before requests are accepted. The prior v2-to-v3 upgrade still preserves existing messages while widening the message-role constraint from `user` to `user`/`assistant`; this upgrade adds ownership-safe composite keys and the tool audit table without replacing existing rows. Every feature query filters with the cached user's internal ID. Owner IDs are never accepted from clients, and an absent or another user's resource is uniformly `404`.
 
-A background worker claims the oldest queued run through PostgreSQL. It sends the selected agent's system prompt followed by all conversation messages in creation/ID order to exactly `${LlamaCpp:BaseUrl}/v1/chat/completions`, with the configured model and `stream: false`. The aggregate UTF-8 bytes of the system-prompt content plus every durable message content are capped at exactly 1 MiB (1,048,576 bytes); roles and JSON framing are not counted. The bound is enforced while PostgreSQL rows are read. Context at or below it is preserved exactly, without truncation, dropping, summarization, or token counting; an over-limit run fails without calling llama.cpp or inserting an assistant message. Provider responses are separately capped at 1 MiB and assistant text at 20,000 characters. Successful assistant-message insertion and run completion commit atomically. Provider/parse/validation failures store a bounded error and no new assistant message. A run left `running` across server interruption is failed on startup, and a partial unique index permits only one queued/running run per conversation. User-message and run creation transactions lock the owned conversation row, so they are serialized; a user message is rejected while a run is queued or running.
+A background worker claims the oldest queued run through PostgreSQL. It sends the selected agent's system prompt followed by all conversation messages in creation/ID order to exactly `${LlamaCpp:BaseUrl}/v1/chat/completions`, with the configured model, `stream: false`, and one strict function tool named `exec`. The tool schema accepts exactly one required, nonblank `command` string (maximum 8,192 characters). When llama.cpp returns valid assistant tool calls, Harness appends the provider-compatible assistant message (`content: null`, exact `tool_calls`) and one `role: "tool"` message per call, then calls the provider again. The loop permits at most six provider calls and eight executions. Unknown tools, malformed/duplicate/missing IDs, invalid JSON or arguments, mixed terminal content/tool calls, inconsistent finish reasons, empty terminal responses, and limit violations fail the run without inserting a final assistant message.
 
-This slice deliberately has **no** tools, tool calls, SSE, streaming/partial output, provider retries, run cancellation API, generalized provider/plugin abstraction, sharing/RBAC, deletion, pagination, metadata, or external origins. The UI polls one active run every two seconds for at most ten minutes and stops immediately when the conversation changes or the run completes.
+`exec` invokes `/bin/sh -c` in `<Workspaces:RootPath>/<agent UUID>`, creating that stable directory before execution. Commands have a fixed 30-second timeout, process-tree termination on timeout/cancellation, and independent 65,536-byte stdout/stderr capture bounds (a truncation marker is appended). Audit rows preserve provider call ID, command, status (`succeeded`, nonzero `failed`, `timed_out`, `malformed_arguments`, or `execution_failed`), output/error, exit code, and timestamps. Tool terminal state is persisted before provider continuation. **This is not a filesystem or process sandbox:** commands run with the backend process's environment, user, network access, mounted files, and permissions. Compose limits the normal backend user and gives it a dedicated persistent workspace volume, but operators must still treat model-requested commands as trusted local code execution.
+
+The aggregate UTF-8 bytes of the initial system prompt plus durable message content are capped at exactly 1 MiB (1,048,576 bytes); roles and JSON framing are not counted. The bound is enforced while PostgreSQL rows are read. Context at or below it is preserved exactly; an over-limit run fails without calling llama.cpp or inserting an assistant message. Serialized provider requests are capped at 4 MiB, every provider response and tool follow-up payload at 1 MiB, assistant text at 20,000 characters, command text at 8,192 characters, stdout/stderr at 65,536 captured bytes each, and persisted errors at 1,000 characters. Successful final assistant insertion and run completion commit atomically. Provider/protocol failures store a bounded error and no new assistant message. A run or tool row left `running` across server interruption is failed on startup, and a partial unique index permits only one queued/running run per conversation. User-message and run creation transactions lock the owned conversation row, so they are serialized; a user message is rejected while a run is queued or running.
+
+This slice deliberately has no tools beyond `exec`, SSH subsystem, approval flow, PTY, background-process API, filesystem/process sandbox, arbitrary tool registry, SSE, streaming/partial output, provider retries, run cancellation API, generalized provider/plugin abstraction, sharing/RBAC, deletion, pagination, metadata, or external origins. The UI polls one active run and its tool audit every two seconds for at most ten minutes and stops immediately when the conversation changes or the run completes.
 
 ## API
 
@@ -39,6 +45,7 @@ JSON properties use camel case. Agent/conversation/message creates return `201`;
 | `GET /api/conversations/{conversationId}/runs` | — | ordered owned run records |
 | `POST /api/conversations/{conversationId}/runs` | `{}` | queued run, or `409` while that conversation already has queued/running work |
 | `GET /api/runs/{runId}` | — | owned run record with timestamps and bounded failure text |
+| `GET /api/runs/{runId}/tool-executions` | — | ordered owned tool audit rows, including command, status, bounded stdout/stderr/error, exit code, and timestamps |
 
 Health endpoints are `GET /api/health/live` and `GET /api/health/ready`. Provider status performs one short, cancellation-aware, non-generative `GET` to the llama.cpp `/health` path beneath the configured base URL. Only a 2xx response is `reachable`; timeout, network failure, and non-2xx responses are reported as `unavailable` without exposing the provider URL or response. This is informational and does not affect application/PostgreSQL readiness or create a run. Reachability is not proof that the configured model can successfully generate.
 
@@ -54,8 +61,9 @@ Required server settings use normal ASP.NET Core configuration keys:
 | `LlamaCpp:BaseUrl` | `HARNESS_LLAMACPP_BASE_URL` | absolute HTTP(S) base URL; a trailing slash is normalized; no query/fragment |
 | `LlamaCpp:Model` | `HARNESS_LLAMACPP_MODEL` | model string sent to llama.cpp |
 | `LlamaCpp:RequestTimeoutSeconds` | `HARNESS_LLAMACPP_TIMEOUT_SECONDS` | request timeout, integer 1–600 |
+| `Workspaces:RootPath` | fixed to `/var/lib/harness/workspaces` in Compose | required absolute, non-filesystem-root directory; root/agent paths may not be symlinks/reparse points |
 
-The concrete endpoint must accept OpenAI-compatible `POST /v1/chat/completions` and return textual `choices[0].message.content` JSON. In Compose, a provider on the Docker host can use `http://host.docker.internal:8081/` (the default).
+The concrete endpoint must accept OpenAI-compatible `POST /v1/chat/completions`, strict function-tool definitions, assistant `tool_calls`, and follow-up `tool` messages, and eventually return textual `choices[0].message.content` JSON. In Compose, a provider on the Docker host can use `http://host.docker.internal:8081/` (the default).
 
 ## Run with Docker Compose
 
@@ -72,7 +80,7 @@ curl --fail http://localhost:8080/api/me
 curl --fail http://localhost:8080/api/provider/status
 ```
 
-Open <http://localhost:8080>. Compose defaults to port `8080`, identity key `local-user`, display name `Local User`, model `local-model`, and a 120-second provider timeout. Override all user-facing defaults through the host environment:
+Open <http://localhost:8080>. Compose defaults to port `8080`, identity key `local-user`, display name `Local User`, model `local-model`, and a 120-second provider timeout. PostgreSQL and per-agent workspaces use separate named volumes (`postgres-data`, `workspace-data`). Override user-facing defaults through the host environment:
 
 ```bash
 HARNESS_PORT=8081 \
@@ -127,6 +135,7 @@ TrustedLan__DisplayName='Local User' \
 LlamaCpp__BaseUrl='http://localhost:8081/' \
 LlamaCpp__Model='local-model' \
 LlamaCpp__RequestTimeoutSeconds=120 \
+Workspaces__RootPath='/tmp/harness-workspaces' \
   dotnet run --project src/Harness.Server --urls http://localhost:5080
 
 cd web && npm run dev
@@ -140,4 +149,4 @@ cd web && npm run dev
 - Keep PostgreSQL authoritative.
 - Defer abstractions and future mechanisms until a bounded slice requires them.
 
-See [docs/architecture.md](docs/architecture.md) for the architecture baseline. Its future-facing provider/tool/plugin/SSE descriptions are not implemented by this slice; the concrete boundary above is authoritative for current behavior.
+See [docs/architecture.md](docs/architecture.md) for the architecture baseline. Its future-facing plugin/SSE descriptions are not implemented by this slice; the concrete boundary above is authoritative for current behavior.

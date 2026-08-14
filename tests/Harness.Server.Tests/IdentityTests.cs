@@ -192,6 +192,16 @@ public sealed class DatabaseInitializerTests
             Assert.Equal("assistant", reader.GetString(1));
             Assert.Equal("Assistant works", reader.GetString(2));
             Assert.False(await reader.ReadAsync());
+            await reader.DisposeAsync();
+
+            await using var schemaVerify = new NpgsqlCommand("""
+                SELECT EXISTS (
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'tool_executions'
+                );
+                """, upgradedConnection);
+            Assert.True((bool)(await schemaVerify.ExecuteScalarAsync())!);
         }
         finally
         {

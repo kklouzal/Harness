@@ -18,6 +18,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/runs", CreateRunAsync);
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);
+        app.MapGet("/api/runs/{runId:guid}/tool-executions", ListToolExecutionsAsync);
     }
 
     private static async Task<IResult> ListAgentsAsync(
@@ -419,6 +420,63 @@ internal static class FeatureEndpoints
         return await reader.ReadAsync(cancellationToken) ? Results.Ok(ReadRun(reader)) : Results.NotFound();
     }
 
+    private static async Task<IResult> ListToolExecutionsAsync(
+        Guid runId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT EXISTS (
+                SELECT 1 FROM runs
+                WHERE id = @run_id AND owner_user_id = @owner_user_id
+            );
+
+            SELECT id, owner_user_id, agent_id, conversation_id, run_id,
+                   sequence, provider_call_id, command, status, stdout, stderr,
+                   error, exit_code, started_at, completed_at
+            FROM tool_executions
+            WHERE run_id = @run_id AND owner_user_id = @owner_user_id
+            ORDER BY sequence, id;
+            """;
+
+        var executions = new List<ToolExecutionResponse>();
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("run_id", runId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0))
+        {
+            return Results.NotFound();
+        }
+
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            executions.Add(new ToolExecutionResponse(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                reader.GetGuid(2),
+                reader.GetGuid(3),
+                reader.GetGuid(4),
+                reader.GetInt32(5),
+                reader.GetString(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7),
+                reader.GetString(8),
+                reader.GetString(9),
+                reader.GetString(10),
+                reader.IsDBNull(11) ? null : reader.GetString(11),
+                reader.IsDBNull(12) ? null : reader.GetInt32(12),
+                reader.GetDateTime(13),
+                reader.IsDBNull(14) ? null : reader.GetDateTime(14)));
+        }
+
+        return Results.Ok(executions);
+    }
+
     private static RunResponse ReadRun(NpgsqlDataReader reader) => new(
         reader.GetGuid(0),
         reader.GetGuid(1),
@@ -446,4 +504,20 @@ internal static class FeatureEndpoints
         DateTime? StartedAt,
         DateTime? CompletedAt,
         string? Error);
+    private sealed record ToolExecutionResponse(
+        Guid Id,
+        Guid OwnerUserId,
+        Guid AgentId,
+        Guid ConversationId,
+        Guid RunId,
+        int Sequence,
+        string ProviderCallId,
+        string? Command,
+        string Status,
+        string Stdout,
+        string Stderr,
+        string? Error,
+        int? ExitCode,
+        DateTime StartedAt,
+        DateTime? CompletedAt);
 }

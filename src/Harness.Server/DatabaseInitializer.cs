@@ -96,6 +96,118 @@ internal sealed class DatabaseInitializer(
             ON runs (conversation_id)
             WHERE status IN ('queued', 'running');
 
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'conversations'::regclass
+                  AND conname = 'conversations_id_owner_agent_key'
+            ) THEN
+                ALTER TABLE conversations
+                    ADD CONSTRAINT conversations_id_owner_agent_key
+                    UNIQUE (id, owner_user_id, agent_id);
+            END IF;
+
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'runs'::regclass
+                  AND conname = 'runs_id_owner_conversation_key'
+            ) THEN
+                ALTER TABLE runs
+                    ADD CONSTRAINT runs_id_owner_conversation_key
+                    UNIQUE (id, owner_user_id, conversation_id);
+            END IF;
+        END
+        $migration$;
+
+        CREATE TABLE IF NOT EXISTS tool_executions (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            run_id uuid NOT NULL,
+            sequence integer NOT NULL CHECK (sequence > 0),
+            provider_call_id text NOT NULL
+                CHECK (provider_call_id = btrim(provider_call_id)
+                       AND char_length(provider_call_id) BETWEEN 1 AND 200),
+            command text CHECK (
+                command IS NULL OR
+                (btrim(command) <> '' AND char_length(command) <= 8192)),
+            status text NOT NULL CHECK (status IN (
+                'running', 'succeeded', 'failed', 'timed_out',
+                'malformed_arguments', 'execution_failed')),
+            stdout text NOT NULL DEFAULT '' CHECK (char_length(stdout) <= 70000),
+            stderr text NOT NULL DEFAULT '' CHECK (char_length(stderr) <= 70000),
+            error text CHECK (error IS NULL OR char_length(error) <= 1000),
+            exit_code integer,
+            started_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            completed_at timestamp with time zone,
+            FOREIGN KEY (conversation_id, owner_user_id, agent_id)
+                REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
+            FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            CHECK ((status = 'running') = (completed_at IS NULL)),
+            CHECK ((status = 'malformed_arguments') = (command IS NULL)),
+            CHECK (status = 'running' OR completed_at >= started_at),
+            CONSTRAINT tool_executions_exit_code_terminal_status_check
+                CHECK ((status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL)),
+            CONSTRAINT tool_executions_succeeded_exit_zero_check
+                CHECK (status <> 'succeeded' OR exit_code = 0),
+            CONSTRAINT tool_executions_failed_exit_nonzero_check
+                CHECK (status <> 'failed' OR exit_code <> 0),
+            CONSTRAINT tool_executions_error_terminal_status_check
+                CHECK ((status IN ('malformed_arguments', 'execution_failed')) = (error IS NOT NULL)),
+            UNIQUE (run_id, sequence),
+            UNIQUE (run_id, provider_call_id)
+        );
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'tool_executions'::regclass
+                  AND conname = 'tool_executions_exit_code_terminal_status_check'
+            ) THEN
+                ALTER TABLE tool_executions
+                    ADD CONSTRAINT tool_executions_exit_code_terminal_status_check
+                    CHECK ((status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL));
+            END IF;
+
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'tool_executions'::regclass
+                  AND conname = 'tool_executions_succeeded_exit_zero_check'
+            ) THEN
+                ALTER TABLE tool_executions
+                    ADD CONSTRAINT tool_executions_succeeded_exit_zero_check
+                    CHECK (status <> 'succeeded' OR exit_code = 0);
+            END IF;
+
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'tool_executions'::regclass
+                  AND conname = 'tool_executions_failed_exit_nonzero_check'
+            ) THEN
+                ALTER TABLE tool_executions
+                    ADD CONSTRAINT tool_executions_failed_exit_nonzero_check
+                    CHECK (status <> 'failed' OR exit_code <> 0);
+            END IF;
+
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'tool_executions'::regclass
+                  AND conname = 'tool_executions_error_terminal_status_check'
+            ) THEN
+                ALTER TABLE tool_executions
+                    ADD CONSTRAINT tool_executions_error_terminal_status_check
+                    CHECK ((status IN ('malformed_arguments', 'execution_failed')) = (error IS NOT NULL));
+            END IF;
+        END
+        $migration$;
+
+        CREATE INDEX IF NOT EXISTS tool_executions_owner_run_order_idx
+            ON tool_executions (owner_user_id, run_id, sequence);
+
         INSERT INTO users (id, trusted_lan_identity_key, display_name)
         VALUES (@id, @identity_key, @display_name)
         ON CONFLICT (trusted_lan_identity_key) DO UPDATE

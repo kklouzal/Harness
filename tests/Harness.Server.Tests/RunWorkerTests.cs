@@ -89,6 +89,7 @@ public sealed class RunWorkerPostgreSqlTests
             await RunWorker.ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/prefix/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
                 client,
                 claim!);
 
@@ -96,6 +97,15 @@ public sealed class RunWorkerPostgreSqlTests
             using var body = JsonDocument.Parse(requests[0]);
             Assert.Equal("test-model", body.RootElement.GetProperty("model").GetString());
             Assert.False(body.RootElement.GetProperty("stream").GetBoolean());
+            Assert.Equal("auto", body.RootElement.GetProperty("tool_choice").GetString());
+            var tool = Assert.Single(body.RootElement.GetProperty("tools").EnumerateArray());
+            Assert.Equal("function", tool.GetProperty("type").GetString());
+            var function = tool.GetProperty("function");
+            Assert.Equal("exec", function.GetProperty("name").GetString());
+            Assert.True(function.GetProperty("strict").GetBoolean());
+            var schema = function.GetProperty("parameters");
+            Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
+            Assert.Equal(new[] { "command" }, schema.GetProperty("required").EnumerateArray().Select(x => x.GetString()).ToArray());
             Assert.Equal(
                 new[]
                 {
@@ -120,6 +130,139 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ExecToolLoopUsesExactFollowupShapeWorkspacePersistenceAndDurableRecord()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Json(HttpStatusCode.OK, """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"exec","arguments":"{\"command\":\"printf persistent > state.txt; pwd\"}"}}]}}]}""")
+                    : Json(HttpStatusCode.OK, """{"choices":[{"message":{"role":"assistant","content":"Workspace ready"}}]}""");
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var workspaceSettings = Workspace(fixture);
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings,
+                client,
+                claim);
+
+            Assert.Equal(2, requests.Count);
+            var followup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            var assistantToolCall = followup[^2];
+            Assert.Equal("assistant", assistantToolCall.GetProperty("role").GetString());
+            Assert.Equal(JsonValueKind.Null, assistantToolCall.GetProperty("content").ValueKind);
+            var call = Assert.Single(assistantToolCall.GetProperty("tool_calls").EnumerateArray());
+            Assert.Equal("call_1", call.GetProperty("id").GetString());
+            Assert.Equal("exec", call.GetProperty("function").GetProperty("name").GetString());
+            Assert.Equal("{\"command\":\"printf persistent > state.txt; pwd\"}", call.GetProperty("function").GetProperty("arguments").GetString());
+
+            var toolResult = followup[^1];
+            Assert.Equal("tool", toolResult.GetProperty("role").GetString());
+            Assert.Equal("call_1", toolResult.GetProperty("tool_call_id").GetString());
+            using var payload = JsonDocument.Parse(toolResult.GetProperty("content").GetString()!);
+            Assert.Equal("succeeded", payload.RootElement.GetProperty("status").GetString());
+            Assert.Equal(0, payload.RootElement.GetProperty("exit_code").GetInt32());
+            Assert.Equal(
+                workspaceSettings.EnsureAgentWorkspace(fixture.AgentId),
+                payload.RootElement.GetProperty("stdout").GetString()!.Trim());
+            Assert.Equal("persistent", await File.ReadAllTextAsync(
+                Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.AgentId), "state.txt")));
+
+            var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal(fixture.AgentId, execution.AgentId);
+            Assert.Equal("call_1", execution.ProviderCallId);
+            Assert.Equal("succeeded", execution.Status);
+            Assert.Equal(0, execution.ExitCode);
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Contains("Workspace ready", state.Messages);
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task MalformedToolArgumentsPersistAuditAndFailWithoutAssistant()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(Json(HttpStatusCode.OK,
+                """{"choices":[{"message":{"content":null,"tool_calls":[{"id":"bad_1","type":"function","function":{"name":"exec","arguments":"{\"command\":\"   \"}"}}]}}]}"""))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture),
+                    client,
+                    claim));
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+
+            var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("malformed_arguments", execution.Status);
+            Assert.Null(execution.Command);
+            Assert.Contains("nonblank", execution.Error, StringComparison.Ordinal);
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+            Assert.Equal(1, state.AssistantCount);
+        }
+        finally
+        {
+            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ProviderToolLoopLimitFailsWithoutTerminalAssistant()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ =>
+            {
+                providerCalls++;
+                return Task.FromResult(Json(HttpStatusCode.OK,
+                    "{\"choices\":[{\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"loop_"
+                    + providerCalls
+                    + "\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]}}]}"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture),
+                    client,
+                    claim));
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+
+            Assert.Equal(RunWorker.MaxProviderCalls, providerCalls);
+            Assert.Contains("provider/tool loop limit", exception.Message, StringComparison.Ordinal);
+            Assert.Equal(RunWorker.MaxProviderCalls - 1,
+                (await ReadToolExecutions(fixture.ConnectionString, fixture.RunId)).Length);
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+            Assert.Equal(1, state.AssistantCount);
+        }
+        finally
+        {
+            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderFailurePersistsFailureWithoutAssistantMessage()
     {
         var fixture = await CreateFixture();
@@ -133,6 +276,7 @@ public sealed class RunWorkerPostgreSqlTests
                 RunWorker.ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture),
                     client,
                     claim));
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
@@ -167,6 +311,7 @@ public sealed class RunWorkerPostgreSqlTests
                 RunWorker.ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture),
                     client,
                     claim));
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
@@ -200,6 +345,110 @@ public sealed class RunWorkerPostgreSqlTests
         finally
         {
             await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task FailureTransitionsUseDatabaseOrderedTerminalTimestamps()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await RunWorker.ClaimAsync(fixture.ConnectionString);
+            var toolId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    UPDATE runs
+                    SET started_at = clock_timestamp() + interval '1 hour'
+                    WHERE id = @run;
+
+                    INSERT INTO tool_executions (
+                        id, owner_user_id, agent_id, conversation_id, run_id,
+                        sequence, provider_call_id, command, status, started_at)
+                    VALUES (
+                        @tool, @owner, @agent, @conversation, @run,
+                        1, 'future_started', 'sleep 30', 'running',
+                        clock_timestamp() + interval '1 hour');
+                    """, connection);
+                command.Parameters.AddWithValue("tool", toolId);
+                command.Parameters.AddWithValue("owner", fixture.UserId);
+                command.Parameters.AddWithValue("agent", fixture.AgentId);
+                command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                command.Parameters.AddWithValue("run", fixture.RunId);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.RunId, "synthetic failure");
+
+            await using var verifyConnection = new NpgsqlConnection(fixture.ConnectionString);
+            await verifyConnection.OpenAsync();
+            await using var verify = new NpgsqlCommand("""
+                SELECT status, completed_at >= started_at
+                FROM runs
+                WHERE id = @run;
+
+                SELECT status, completed_at >= started_at
+                FROM tool_executions
+                WHERE id = @tool;
+                """, verifyConnection);
+            verify.Parameters.AddWithValue("run", fixture.RunId);
+            verify.Parameters.AddWithValue("tool", toolId);
+            await using var reader = await verify.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("failed", reader.GetString(0));
+            Assert.True(reader.GetBoolean(1));
+            await reader.NextResultAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("execution_failed", reader.GetString(0));
+            Assert.True(reader.GetBoolean(1));
+        }
+        finally
+        {
+            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ToolExecutionConstraintsMatchTerminalStatusFacts()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = connectionString,
+                ["TrustedLan:IdentityKey"] = $"constraints-{Guid.NewGuid():N}",
+                ["TrustedLan:DisplayName"] = "Constraint User"
+            }).Build());
+        try
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT pg_get_constraintdef(oid)
+                FROM pg_constraint
+                WHERE conrelid = 'tool_executions'::regclass
+                  AND contype = 'c';
+                """, connection);
+            await using var reader = await command.ExecuteReaderAsync();
+            var definitions = new List<string>();
+            while (await reader.ReadAsync()) definitions.Add(reader.GetString(0));
+
+            Assert.Contains(definitions, item => item.Contains("completed_at >= started_at", StringComparison.Ordinal));
+            Assert.Contains(definitions, item => item.Contains("(status = ANY (ARRAY['succeeded'", StringComparison.Ordinal)
+                                               && item.Contains("exit_code IS NOT NULL", StringComparison.Ordinal));
+            Assert.Contains(definitions, item => item.Contains("status <> 'succeeded'", StringComparison.Ordinal)
+                                               && item.Contains("exit_code = 0", StringComparison.Ordinal));
+            Assert.Contains(definitions, item => item.Contains("status <> 'failed'", StringComparison.Ordinal)
+                                               && item.Contains("exit_code <> 0", StringComparison.Ordinal));
+            Assert.Contains(definitions, item => item.Contains("'malformed_arguments'", StringComparison.Ordinal)
+                                               && item.Contains("'execution_failed'", StringComparison.Ordinal)
+                                               && item.Contains("error IS NOT NULL", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await FeatureEndpointTests.DeleteUsersForTests(connectionString, user.Id);
         }
     }
 
@@ -239,7 +488,14 @@ public sealed class RunWorkerPostgreSqlTests
         command.Parameters.AddWithValue("message_c", Guid.NewGuid());
         command.Parameters.AddWithValue("run_id", runId);
         await command.ExecuteNonQueryAsync();
-        return new Fixture(connectionString, user.Id, conversationId, runId);
+        return new Fixture(connectionString, user.Id, agentId, conversationId, runId);
+    }
+
+    private static WorkspaceSettings Workspace(Fixture fixture)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "harness-tests", fixture.RunId.ToString("N"));
+        Directory.CreateDirectory(root);
+        return new WorkspaceSettings(root);
     }
 
     private static async Task<State> ReadState(string connectionString, Guid runId, Guid conversationId)
@@ -293,6 +549,28 @@ public sealed class RunWorkerPostgreSqlTests
         return (string?)await command.ExecuteScalarAsync();
     }
 
+    private static async Task<ToolState[]> ReadToolExecutions(string connectionString, Guid runId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT agent_id, provider_call_id, command, status, error, exit_code
+            FROM tool_executions WHERE run_id = @run_id ORDER BY sequence
+            """, connection);
+        command.Parameters.AddWithValue("run_id", runId);
+        await using var reader = await command.ExecuteReaderAsync();
+        var rows = new List<ToolState>();
+        while (await reader.ReadAsync())
+        {
+            rows.Add(new ToolState(
+                reader.GetGuid(0), reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetInt32(5)));
+        }
+        return rows.ToArray();
+    }
+
     private sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
@@ -304,6 +582,7 @@ public sealed class RunWorkerPostgreSqlTests
         Content = new StringContent(body, Encoding.UTF8, "application/json")
     };
 
-    private sealed record Fixture(string ConnectionString, Guid UserId, Guid ConversationId, Guid RunId);
+    private sealed record Fixture(string ConnectionString, Guid UserId, Guid AgentId, Guid ConversationId, Guid RunId);
     private sealed record State(string Status, string[] Messages, int AssistantCount);
+    private sealed record ToolState(Guid AgentId, string ProviderCallId, string? Command, string Status, string? Error, int? ExitCode);
 }

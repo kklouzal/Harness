@@ -54,13 +54,17 @@ Threads are deferred. If introduced later, each separate thread begins as a fres
 
 ## Tools and workspaces
 
-The native `exec` tool runs commands in an agent's persistent workspace. Harness does not define an SSH subsystem or SSH-specific architecture; SSH is simply a command that may be used through `exec` when available.
+Implemented now: the concrete llama.cpp run path advertises only the native `exec` function tool. It accepts one strict nonblank command, runs `/bin/sh -c` under `/usr/bin/setsid` with a fixed overall timeout in a UUID-derived persistent per-agent workspace, captures bounded output, persists ownership-scoped audit rows, and feeds exact assistant/tool messages back to llama.cpp until final text. Provider calls and executions are bounded. Compose persists workspaces in their own named volume.
+
+This implementation is command execution, not sandboxing. Harness gives each invocation a dedicated Linux process/session group, terminates that group on timeout/cancellation, and reports failure if non-escaped background members remain after shell exit. A command that deliberately escapes into another session is outside this containment. The backend process user/environment, container mounts, network, and operating-system permissions are the actual boundary. There is no SSH subsystem, approval framework, PTY/background API, arbitrary tool registry, or generalized sandbox framework in the current slice.
 
 ## State and streaming
 
-PostgreSQL is authoritative and persists meaningful state. Partial assistant content may be updated periodically when needed. SSE supplies live browser updates, while snapshots and refetching recover current state after interruption. The initial design does not require WebSockets or a permanent token-event journal.
+PostgreSQL is authoritative and persists meaningful state. The current implementation is non-streaming: the browser polls run state and ordered tool audits, then refetches durable messages when a run succeeds. Successful final assistant insertion and run success are atomic; tool terminal state is durable before provider continuation. Running runs/tools are failed during startup recovery.
 
-Minimal database-backed claiming may be added only if a concrete need arises. The baseline does not prescribe elaborate queues or stored procedures.
+SSE and partial assistant updates remain future-facing options; they are not implemented. The design does not require WebSockets or a permanent token-event journal.
+
+Minimal PostgreSQL-backed claiming is implemented for queued runs. The baseline does not prescribe elaborate queues or stored procedures.
 
 ## Observability
 
@@ -89,4 +93,6 @@ The foundation intentionally excludes:
 
 ## Implementation boundary
 
-No unresolved foundation questions remain. Implementation details stay deferred until bounded implementation slices justify them.
+Implemented: trusted-LAN identity, private agents/conversations/messages, PostgreSQL run claiming and concurrency rules, bounded non-streaming llama.cpp chat completions, the concrete `exec` provider/tool/provider loop, persistent agent workspaces, durable tool auditing, ownership-safe read APIs, and command-center polling/refetch visibility.
+
+Not implemented: generalized provider/plugin loading, additional tools, streaming/SSE, cancellation API, approvals, PTY/background work, SSH architecture, authentication plugins, sharing/RBAC, messaging adapters, retries, clustering, or production deployment mechanisms. Future-facing sections above are architecture direction, not claims of current behavior.
