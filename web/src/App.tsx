@@ -17,6 +17,7 @@ type Run = {
   completedAt: string | null
   error: string | null
 }
+type Turn = { message: Message; run: Run }
 type ToolExecution = {
   id: string
   runId: string
@@ -82,6 +83,7 @@ export function App() {
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [startingRun, setStartingRun] = useState(false)
+  const [submittingTurn, setSubmittingTurn] = useState(false)
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
@@ -460,20 +462,26 @@ export function App() {
 
   async function postMessage(event: FormEvent) {
     event.preventDefault()
-    if (!selectedConversationId || activeRun || startingRun) return
+    if (!selectedConversationId || activeRun || startingRun || submittingTurn) return
     const conversationId = selectedConversationId
+    setSubmittingTurn(true)
     setError(null)
     try {
-      const created = await api<Message>(
-        `/api/conversations/${conversationId}/messages`,
+      const created = await api<Turn>(
+        `/api/conversations/${conversationId}/turns`,
         jsonRequest({ content: messageContent }),
       )
       if (selectedConversationIdRef.current === conversationId) {
-        setMessages((current) => mergeOrdered(current, [created]))
+        setPartialAssistant(null)
+        setMessages((current) => mergeOrdered(current, [created.message]))
+        setRuns((current) => mergeOrdered(current, [created.run]))
         setMessageContent('')
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not post message.')
+      if (selectedConversationIdRef.current === conversationId)
+        setError(reason instanceof Error ? reason.message : 'Could not send message and start assistant.')
+    } finally {
+      setSubmittingTurn(false)
     }
   }
 
@@ -691,7 +699,7 @@ export function App() {
               <label htmlFor="message">New user message</label>
               <textarea
                 aria-describedby={activeRun ? 'message-active-run' : undefined}
-                disabled={Boolean(activeRun) || startingRun}
+                disabled={Boolean(activeRun) || startingRun || submittingTurn}
                 id="message"
                 maxLength={20000}
                 required
@@ -704,8 +712,8 @@ export function App() {
                   Wait for the active assistant run to finish before posting another message.
                 </p>
               )}
-              <button disabled={Boolean(activeRun) || startingRun} type="submit">
-                {activeRun ? 'Assistant active' : startingRun ? 'Starting assistant…' : 'Post message'}
+              <button disabled={Boolean(activeRun) || startingRun || submittingTurn} type="submit">
+                {activeRun ? 'Assistant active' : submittingTurn ? 'Sending and starting…' : 'Send and run'}
               </button>
             </form>
           )}

@@ -14,6 +14,54 @@ namespace Harness.Server.Tests;
 public sealed class FeatureEndpointTests
 {
     [PostgreSqlFact]
+    public async Task CreateTurn_IsAtomicOwnershipSafeAndSerializesConcurrentSubmissions()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"turn-a-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"turn-b-{Guid.NewGuid():N}", "Other"));
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var conversation = await CreateConversation(client);
+
+            using var invalid = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns", new { content = " \n " });
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            using var hidden = await otherClient.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns", new { content = "hidden" });
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+
+            var submissions = new[] { "first", "second" }.Select(content =>
+                client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns", new { content })).ToArray();
+            var responses = await Task.WhenAll(submissions);
+            try
+            {
+                Assert.Single(responses, response => response.StatusCode == HttpStatusCode.Accepted);
+                Assert.Single(responses, response => response.StatusCode == HttpStatusCode.Conflict);
+                var accepted = responses.Single(response => response.StatusCode == HttpStatusCode.Accepted);
+                var turn = await accepted.Content.ReadFromJsonAsync<TurnResponse>();
+                Assert.NotNull(turn);
+                Assert.Equal("user", turn.Message.Role);
+                Assert.Equal("queued", turn.Run.Status);
+                Assert.Equal(conversation.Id, turn.Message.ConversationId);
+                Assert.Equal(conversation.Id, turn.Run.ConversationId);
+            }
+            finally { foreach (var response in responses) response.Dispose(); }
+
+            var messages = await client.GetFromJsonAsync<MessageResponse[]>($"/api/conversations/{conversation.Id}/messages");
+            var runs = await client.GetFromJsonAsync<RunResponse[]>($"/api/conversations/{conversation.Id}/runs");
+            Assert.Single(messages!);
+            Assert.Single(runs!);
+
+            using var conflict = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns", new { content = "orphan" });
+            Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+            Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>($"/api/conversations/{conversation.Id}/messages"))!);
+        }
+        finally { await DeleteUsersAsync(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task CreateAndList_ValidatesParentsAndPreservesMessageOrder()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -671,6 +719,7 @@ public sealed class FeatureEndpointTests
     internal sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     internal sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
     internal sealed record MessageResponse(Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt);
+    private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
     private sealed record ErrorResponse(string Error);
     internal sealed record RunResponse(
         Guid Id,

@@ -19,6 +19,7 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/turns", CreateTurnAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/runs", CreateRunAsync);
@@ -493,6 +494,71 @@ internal static class FeatureEndpoints
         return Results.Ok(runs);
     }
 
+    private static async Task<IResult> CreateTurnAsync(
+        Guid conversationId,
+        CreateMessageRequest request,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > MaxMessageLength)
+        {
+            return Invalid($"Content must contain 1 to {MaxMessageLength} characters.");
+        }
+
+        const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
+        const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
+        const string messageSql = "INSERT INTO messages (id, conversation_id, role, content) VALUES (@id, @conversation_id, 'user', @content) RETURNING id, conversation_id, role, content, created_at";
+        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@id, @owner_user_id, @conversation_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error";
+
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            if (await command.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+        }
+        await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
+                return Results.Conflict(new { error = "This conversation already has a queued or running run." });
+        }
+
+        try
+        {
+            MessageResponse message;
+            await using (var command = new NpgsqlCommand(messageSql, connection, transaction))
+            {
+                command.Parameters.AddWithValue("id", Guid.NewGuid());
+                command.Parameters.AddWithValue("conversation_id", conversationId);
+                command.Parameters.AddWithValue("content", request.Content!);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                await reader.ReadAsync(cancellationToken);
+                message = new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetDateTime(4));
+            }
+            RunResponse run;
+            await using (var command = new NpgsqlCommand(runSql, connection, transaction))
+            {
+                command.Parameters.AddWithValue("id", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+                command.Parameters.AddWithValue("conversation_id", conversationId);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                await reader.ReadAsync(cancellationToken);
+                run = ReadRun(reader);
+            }
+            await transaction.CommitAsync(cancellationToken);
+            return Results.Json(new TurnResponse(message, run), statusCode: StatusCodes.Status202Accepted);
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation
+            && exception.ConstraintName == "runs_one_active_per_conversation_idx")
+        {
+            return Results.Conflict(new { error = "This conversation already has a queued or running run." });
+        }
+    }
+
     private static async Task<IResult> CreateRunAsync(
         Guid conversationId,
         IConfiguration configuration,
@@ -713,6 +779,7 @@ internal static class FeatureEndpoints
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt);
+    private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
     private sealed record RunResponse(
         Guid Id,
         Guid OwnerUserId,
