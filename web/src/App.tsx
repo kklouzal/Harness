@@ -30,6 +30,13 @@ type ToolExecution = {
   startedAt: string
   completedAt: string | null
 }
+type ConversationState = {
+  conversationId: string
+  messages: Message[]
+  runs: Run[]
+  latestRunId: string | null
+  toolExecutions: ToolExecution[]
+}
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init)
@@ -46,14 +53,19 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>
 }
 
-const runPollIntervalMs = 2000
-const maxRunPolls = 300
-
 const jsonRequest = (body: unknown): RequestInit => ({
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body),
 })
+
+function mergeOrdered<T extends { id: string; createdAt: string }>(current: T[], updates: T[]): T[] {
+  const merged = new Map(current.map((item) => [item.id, item]))
+  for (const item of updates) merged.set(item.id, item)
+  return [...merged.values()].sort(
+    (left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id),
+  )
+}
 
 export function App() {
   const [apiStatus, setApiStatus] = useState<Health>('checking')
@@ -152,89 +164,97 @@ export function App() {
     setToolExecutions([])
     if (!selectedConversationId) return
 
+    const conversationId = selectedConversationId
     const controller = new AbortController()
+    const events = new EventSource(`/api/conversations/${conversationId}/events`)
+    let receivedSnapshot = false
+    let initialLoaded = false
+    let pendingSnapshot: ConversationState | null = null
+    let reportedSetupFailure = false
+    const setupFailureTimer = window.setTimeout(() => {
+      if (!receivedSnapshot && selectedConversationIdRef.current === conversationId) {
+        reportedSetupFailure = true
+        setError('Live updates are unavailable; reconnecting in the background.')
+      }
+    }, 10_000)
+
     setLoadingMessages(true)
     setError(null)
-    Promise.all([
-      api<Message[]>(`/api/conversations/${selectedConversationId}/messages`, {
-        signal: controller.signal,
-      }),
-      api<Run[]>(`/api/conversations/${selectedConversationId}/runs`, {
-        signal: controller.signal,
-      }),
-    ])
-      .then(([loadedMessages, loadedRuns]) => {
-        setMessages(loadedMessages)
-        setRuns(loadedRuns)
-      })
-      .catch((reason: Error) => !controller.signal.aborted && setError(reason.message))
-      .finally(() => !controller.signal.aborted && setLoadingMessages(false))
 
-    return () => controller.abort()
-  }, [selectedConversationId])
-
-  useEffect(() => {
-    setToolExecutions([])
-    if (!latestRun) return
-    const controller = new AbortController()
-    api<ToolExecution[]>(`/api/runs/${latestRun.id}/tool-executions`, {
-      signal: controller.signal,
-    })
-      .then(setToolExecutions)
-      .catch((reason: Error) => !controller.signal.aborted && setError(reason.message))
-    return () => controller.abort()
-  }, [latestRun?.id])
-
-  useEffect(() => {
-    if (!activeRun || !selectedConversationId) return
-
-    const controller = new AbortController()
-    let timer: number | undefined
-    let polls = 0
-
-    const poll = async () => {
+    events.addEventListener('conversation-state', (event) => {
+      let snapshot: ConversationState
       try {
-        const updated = await api<Run>(`/api/runs/${activeRun.id}`, {
-          signal: controller.signal,
-        })
-        if (controller.signal.aborted) return
-
-        const loadedTools = await api<ToolExecution[]>(
-          `/api/runs/${activeRun.id}/tool-executions`,
-          { signal: controller.signal },
-        )
-        if (controller.signal.aborted) return
-        setToolExecutions(loadedTools)
-
-        if (updated.status === 'succeeded') {
-          const loadedMessages = await api<Message[]>(
-            `/api/conversations/${selectedConversationId}/messages`,
-            { signal: controller.signal },
-          )
-          if (controller.signal.aborted) return
-          setMessages(loadedMessages)
+        snapshot = JSON.parse(event.data) as ConversationState
+      } catch {
+        if (!reportedSetupFailure && selectedConversationIdRef.current === conversationId) {
+          reportedSetupFailure = true
+          setError('Live updates returned an invalid response.')
         }
+        events.close()
+        return
+      }
 
-        setRuns((current) => current.map((run) => (run.id === updated.id ? updated : run)))
-        if ((updated.status === 'queued' || updated.status === 'running') && ++polls < maxRunPolls) {
-          timer = window.setTimeout(poll, runPollIntervalMs)
-        } else if (updated.status === 'queued' || updated.status === 'running') {
-          setError('Run is still active; automatic polling stopped after 10 minutes. Refresh to check it.')
+      if (
+        snapshot.conversationId !== conversationId ||
+        selectedConversationIdRef.current !== conversationId
+      ) return
+
+      receivedSnapshot = true
+      pendingSnapshot = snapshot
+      window.clearTimeout(setupFailureTimer)
+      if (initialLoaded) {
+        setMessages((current) => mergeOrdered(current, snapshot.messages))
+        setRuns((current) => mergeOrdered(current, snapshot.runs))
+        setToolExecutions(snapshot.toolExecutions)
+        pendingSnapshot = null
+      }
+      if (reportedSetupFailure) setError(null)
+    })
+
+    events.onerror = () => {
+      // EventSource reconnects natively. The timer above reports only persistent setup failure.
+    }
+
+    const loadInitialState = async () => {
+      try {
+        const [loadedMessages, loadedRuns] = await Promise.all([
+          api<Message[]>(`/api/conversations/${conversationId}/messages`, {
+            signal: controller.signal,
+          }),
+          api<Run[]>(`/api/conversations/${conversationId}/runs`, {
+            signal: controller.signal,
+          }),
+        ])
+        const loadedTools = loadedRuns.length === 0
+          ? []
+          : await api<ToolExecution[]>(
+              `/api/runs/${loadedRuns[loadedRuns.length - 1].id}/tool-executions`,
+              { signal: controller.signal },
+            )
+        if (selectedConversationIdRef.current === conversationId) {
+          const snapshot = pendingSnapshot
+          setMessages(snapshot ? mergeOrdered(loadedMessages, snapshot.messages) : loadedMessages)
+          setRuns(snapshot ? mergeOrdered(loadedRuns, snapshot.runs) : loadedRuns)
+          setToolExecutions(snapshot ? snapshot.toolExecutions : loadedTools)
+          pendingSnapshot = null
+          initialLoaded = true
         }
       } catch (reason) {
         if (!controller.signal.aborted) {
-          setError(reason instanceof Error ? reason.message : 'Could not refresh run.')
+          setError(reason instanceof Error ? reason.message : 'Could not load conversation.')
         }
+      } finally {
+        if (!controller.signal.aborted) setLoadingMessages(false)
       }
     }
-
-    timer = window.setTimeout(poll, runPollIntervalMs)
+    void loadInitialState()
 
     return () => {
+      window.clearTimeout(setupFailureTimer)
       controller.abort()
-      if (timer !== undefined) window.clearTimeout(timer)
+      events.close()
     }
-  }, [activeRun?.id, selectedConversationId])
+  }, [selectedConversationId])
 
   async function createAgent(event: FormEvent) {
     event.preventDefault()
@@ -280,7 +300,7 @@ export function App() {
         jsonRequest({ content: messageContent }),
       )
       if (selectedConversationIdRef.current === conversationId) {
-        setMessages((current) => [...current, created])
+        setMessages((current) => mergeOrdered(current, [created]))
         setMessageContent('')
       }
     } catch (reason) {
@@ -299,7 +319,7 @@ export function App() {
         jsonRequest({}),
       )
       if (selectedConversationIdRef.current === conversationId) {
-        setRuns((current) => [...current, created])
+        setRuns((current) => mergeOrdered(current, [created]))
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not start assistant run.')

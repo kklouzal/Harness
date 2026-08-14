@@ -1,0 +1,272 @@
+using System.Text.Json;
+using Npgsql;
+
+internal static class ConversationEvents
+{
+    internal const int ReconciliationIntervalMilliseconds = 1_000;
+    internal const int HeartbeatIntervalSeconds = 15;
+    internal const int MaxSnapshotBytes = 16 * 1024 * 1024;
+    private const int MaxMessages = 50;
+    private const int MaxRuns = 100;
+    private const int MaxLatestRunToolExecutions = 8;
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    internal static async Task StreamAsync(
+        Guid conversationId,
+        HttpContext context,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        IHostApplicationLifetime applicationLifetime)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            context.RequestAborted,
+            applicationLifetime.ApplicationStopping);
+        var cancellationToken = cancellation.Token;
+
+        var snapshot = await ReadSnapshotAsync(
+            configuration.GetConnectionString("Postgres"),
+            conversationId,
+            currentIdentity.User.Id,
+            cancellationToken);
+        if (snapshot is null)
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+
+        var serialized = SerializeBounded(snapshot);
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "text/event-stream";
+        context.Response.Headers.CacheControl = "no-cache, no-store";
+        context.Response.Headers.Append("X-Accel-Buffering", "no");
+        await context.Response.StartAsync(cancellationToken);
+
+        try
+        {
+            await context.Response.WriteAsync("retry: 2000\n", cancellationToken);
+            await WriteEventAsync(context.Response, serialized, cancellationToken);
+
+            var lastHeartbeat = DateTime.UtcNow;
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(ReconciliationIntervalMilliseconds, cancellationToken);
+                var current = await ReadSnapshotAsync(
+                    configuration.GetConnectionString("Postgres"),
+                    conversationId,
+                    currentIdentity.User.Id,
+                    cancellationToken);
+                if (current is null)
+                {
+                    break;
+                }
+
+                var currentSerialized = SerializeBounded(current);
+                if (!currentSerialized.AsSpan().SequenceEqual(serialized))
+                {
+                    await WriteEventAsync(context.Response, currentSerialized, cancellationToken);
+                    serialized = currentSerialized;
+                    lastHeartbeat = DateTime.UtcNow;
+                }
+                else if (DateTime.UtcNow - lastHeartbeat >= TimeSpan.FromSeconds(HeartbeatIntervalSeconds))
+                {
+                    await context.Response.WriteAsync(": heartbeat\n\n", cancellationToken);
+                    await context.Response.Body.FlushAsync(cancellationToken);
+                    lastHeartbeat = DateTime.UtcNow;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Expected when the browser disconnects or the application stops.
+        }
+        catch (IOException)
+        {
+            // The client disconnected while a frame was being written.
+        }
+    }
+
+    private static byte[] SerializeBounded(ConversationStateSnapshot snapshot)
+    {
+        var serialized = JsonSerializer.SerializeToUtf8Bytes(snapshot, JsonOptions);
+        if (serialized.Length > MaxSnapshotBytes)
+        {
+            throw new InvalidOperationException(
+                $"Conversation event snapshot exceeded the {MaxSnapshotBytes}-byte transport limit.");
+        }
+
+        return serialized;
+    }
+
+    private static async Task WriteEventAsync(
+        HttpResponse response,
+        byte[] serialized,
+        CancellationToken cancellationToken)
+    {
+        await response.WriteAsync("event: conversation-state\ndata: ", cancellationToken);
+        await response.Body.WriteAsync(serialized, cancellationToken);
+        await response.WriteAsync("\n\n", cancellationToken);
+        var flush = await response.BodyWriter.FlushAsync(cancellationToken);
+        if (flush.IsCanceled || flush.IsCompleted)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+    }
+
+    private static async Task<ConversationStateSnapshot?> ReadSnapshotAsync(
+        string? connectionString,
+        Guid conversationId,
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT EXISTS (
+                SELECT 1 FROM conversations
+                WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            );
+
+            SELECT id, conversation_id, role, content, created_at
+            FROM (
+                SELECT m.id, m.conversation_id, m.role, m.content, m.created_at
+                FROM messages m
+                WHERE m.conversation_id = @conversation_id
+                  AND EXISTS (
+                      SELECT 1 FROM conversations c
+                      WHERE c.id = m.conversation_id AND c.owner_user_id = @owner_user_id)
+                ORDER BY m.created_at DESC, m.id DESC
+                LIMIT 50
+            ) recent_messages
+            ORDER BY created_at, id;
+
+            SELECT id, owner_user_id, conversation_id, status,
+                   created_at, started_at, completed_at, error
+            FROM (
+                SELECT id, owner_user_id, conversation_id, status,
+                       created_at, started_at, completed_at, error
+                FROM runs
+                WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+                ORDER BY created_at DESC, id DESC
+                LIMIT 100
+            ) recent_runs
+            ORDER BY created_at, id;
+
+            SELECT id, owner_user_id, agent_id, conversation_id, run_id,
+                   sequence, provider_call_id, command, status, stdout, stderr,
+                   error, exit_code, started_at, completed_at
+            FROM tool_executions
+            WHERE owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id
+              AND run_id = (
+                  SELECT id FROM runs
+                  WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT 1)
+            ORDER BY sequence, id
+            LIMIT 8;
+            """;
+
+        var messages = new List<MessageState>(MaxMessages);
+        var runs = new List<RunState>(MaxRuns);
+        var tools = new List<ToolExecutionState>(MaxLatestRunToolExecutions);
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0))
+        {
+            return null;
+        }
+
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            messages.Add(new MessageState(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetDateTime(4)));
+        }
+
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            runs.Add(new RunState(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                reader.GetGuid(2),
+                reader.GetString(3),
+                reader.GetDateTime(4),
+                reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+                reader.IsDBNull(6) ? null : reader.GetDateTime(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7)));
+        }
+
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            tools.Add(new ToolExecutionState(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                reader.GetGuid(2),
+                reader.GetGuid(3),
+                reader.GetGuid(4),
+                reader.GetInt32(5),
+                reader.GetString(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7),
+                reader.GetString(8),
+                reader.GetString(9),
+                reader.GetString(10),
+                reader.IsDBNull(11) ? null : reader.GetString(11),
+                reader.IsDBNull(12) ? null : reader.GetInt32(12),
+                reader.GetDateTime(13),
+                reader.IsDBNull(14) ? null : reader.GetDateTime(14)));
+        }
+
+        var latestRunId = runs.Count == 0 ? (Guid?)null : runs[^1].Id;
+        return new ConversationStateSnapshot(conversationId, messages, runs, latestRunId, tools);
+    }
+
+    private sealed record ConversationStateSnapshot(
+        Guid ConversationId,
+        IReadOnlyList<MessageState> Messages,
+        IReadOnlyList<RunState> Runs,
+        Guid? LatestRunId,
+        IReadOnlyList<ToolExecutionState> ToolExecutions);
+
+    private sealed record MessageState(
+        Guid Id,
+        Guid ConversationId,
+        string Role,
+        string Content,
+        DateTime CreatedAt);
+
+    private sealed record RunState(
+        Guid Id,
+        Guid OwnerUserId,
+        Guid ConversationId,
+        string Status,
+        DateTime CreatedAt,
+        DateTime? StartedAt,
+        DateTime? CompletedAt,
+        string? Error);
+
+    private sealed record ToolExecutionState(
+        Guid Id,
+        Guid OwnerUserId,
+        Guid AgentId,
+        Guid ConversationId,
+        Guid RunId,
+        int Sequence,
+        string ProviderCallId,
+        string? Command,
+        string Status,
+        string Stdout,
+        string Stderr,
+        string? Error,
+        int? ExitCode,
+        DateTime StartedAt,
+        DateTime? CompletedAt);
+}

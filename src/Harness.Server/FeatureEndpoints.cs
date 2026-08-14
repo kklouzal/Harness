@@ -15,6 +15,7 @@ internal static class FeatureEndpoints
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/runs", CreateRunAsync);
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);

@@ -60,9 +60,11 @@ This implementation is command execution, not sandboxing. Harness gives each inv
 
 ## State and streaming
 
-PostgreSQL is authoritative and persists meaningful state. The current implementation is non-streaming: the browser polls run state and ordered tool audits, then refetches durable messages when a run succeeds. Successful final assistant insertion and run success are atomic; tool terminal state is durable before provider continuation. Running runs/tools are failed during startup recovery.
+PostgreSQL is authoritative and persists meaningful state. The selected conversation has one ownership-scoped SSE endpoint. It emits an immediate deterministic `conversation-state` snapshot and emits another only when the durable messages, runs, or latest-run tool executions change. Message and run ordering is creation timestamp then ID; tool ordering is sequence then ID. The first snapshot resolves the race with the UI's preserved initial REST reads.
 
-SSE and partial assistant updates remain future-facing options; they are not implemented. The design does not require WebSockets or a permanent token-event journal.
+Each open server stream reconciles authoritative PostgreSQL once per second, opening and releasing a connection per bounded read rather than holding database resources for the stream lifetime. Snapshots include at most the latest 50 messages, latest 100 runs, and latest run's 8 tool rows, with a 16 MiB serialized-frame limit. Fifteen-second comment heartbeats keep quiet connections alive. NGINX proxy buffering/cache are disabled. This is server-side bounded reconciliation, not browser polling, LISTEN/NOTIFY, Redis, a transient-event schema, or a permanent event journal.
+
+Provider generation remains deliberately non-streaming (`stream: false`). SSE carries only durable state snapshots; token deltas and partial assistant updates remain future work. Successful final assistant insertion and run success are atomic, tool terminal state is durable before provider continuation, and running runs/tools are failed during startup recovery. The design does not require WebSockets or a permanent token-event journal.
 
 Minimal PostgreSQL-backed claiming is implemented for queued runs. The baseline does not prescribe elaborate queues or stored procedures.
 
@@ -93,6 +95,6 @@ The foundation intentionally excludes:
 
 ## Implementation boundary
 
-Implemented: trusted-LAN identity, private agents/conversations/messages, PostgreSQL run claiming and concurrency rules, bounded non-streaming llama.cpp chat completions, the concrete `exec` provider/tool/provider loop, persistent agent workspaces, durable tool auditing, ownership-safe read APIs, and command-center polling/refetch visibility.
+Implemented: trusted-LAN identity, private agents/conversations/messages, PostgreSQL run claiming and concurrency rules, bounded non-streaming llama.cpp chat completions, the concrete `exec` provider/tool/provider loop, persistent agent workspaces, durable tool auditing, ownership-safe read APIs, and ownership-scoped SSE snapshots for command-center durable-state visibility.
 
-Not implemented: generalized provider/plugin loading, additional tools, streaming/SSE, cancellation API, approvals, PTY/background work, SSH architecture, authentication plugins, sharing/RBAC, messaging adapters, retries, clustering, or production deployment mechanisms. Future-facing sections above are architecture direction, not claims of current behavior.
+Not implemented: generalized provider/plugin loading, additional tools, provider/token streaming or partial assistant output, cancellation API, approvals, PTY/background work, SSH architecture, authentication plugins, sharing/RBAC, messaging adapters, retries, clustering, or production deployment mechanisms. Future-facing sections above are architecture direction, not claims of current behavior.

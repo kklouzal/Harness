@@ -14,7 +14,7 @@ This vertical slice provides:
 - one concrete, non-streaming llama.cpp OpenAI-compatible provider/tool/provider loop with one native `exec` function tool;
 - stable UUID-derived per-agent workspaces in a Compose-persisted volume;
 - durable, ownership-scoped tool execution audit rows;
-- a single-screen React command center for creating/selecting agents and conversations, posting messages, starting runs, and showing run/message/tool results with bounded polling;
+- a single-screen React command center for creating/selecting agents and conversations, posting messages, starting runs, and showing durable run/message/tool results through ownership-scoped Server-Sent Events (SSE);
 - liveness, PostgreSQL readiness, current-user status, and configured llama.cpp model/reachability visibility; and
 - NGINX static hosting/API proxying plus a three-service Docker Compose stack.
 
@@ -26,7 +26,7 @@ A background worker claims the oldest queued run through PostgreSQL. It sends th
 
 The aggregate UTF-8 bytes of the initial system prompt plus durable message content are capped at exactly 1 MiB (1,048,576 bytes); roles and JSON framing are not counted. The bound is enforced while PostgreSQL rows are read. Context at or below it is preserved exactly; an over-limit run fails without calling llama.cpp or inserting an assistant message. Serialized provider requests are capped at 4 MiB, every provider response and tool follow-up payload at 1 MiB, assistant text at 20,000 characters, command text at 8,192 characters, stdout/stderr at 65,536 captured bytes each, and persisted errors at 1,000 characters. Successful final assistant insertion and run completion commit atomically. Provider/protocol failures store a bounded error and no new assistant message. A run or tool row left `running` across server interruption is failed on startup, and a partial unique index permits only one queued/running run per conversation. User-message and run creation transactions lock the owned conversation row, so they are serialized; a user message is rejected while a run is queued or running.
 
-This slice deliberately has no tools beyond `exec`, SSH subsystem, approval flow, PTY, background-process API, filesystem/process sandbox, arbitrary tool registry, SSE, streaming/partial output, provider retries, run cancellation API, generalized provider/plugin abstraction, sharing/RBAC, deletion, pagination, metadata, or external origins. The UI polls one active run and its tool audit every two seconds for at most ten minutes and stops immediately when the conversation changes or the run completes.
+This slice deliberately has no tools beyond `exec`, SSH subsystem, approval flow, PTY, background-process API, filesystem/process sandbox, arbitrary tool registry, token/provider streaming or partial assistant output, provider retries, run cancellation API, generalized provider/plugin abstraction, sharing/RBAC, deletion, pagination, metadata, or external origins. The UI keeps its initial REST reads, then opens one native `EventSource` for the selected conversation and closes it immediately on selection change or unmount. The browser no longer polls active run or tool REST endpoints.
 
 ## API
 
@@ -42,10 +42,13 @@ JSON properties use camel case. Agent/conversation/message creates return `201`;
 | `POST /api/agents/{agentId}/conversations` | `{ title }` | created conversation; title is trimmed, 1–200 chars |
 | `GET /api/conversations/{conversationId}/messages` | — | ordered `[{ id, conversationId, role, content, createdAt }]` |
 | `POST /api/conversations/{conversationId}/messages` | `{ content }` | created `user` message; non-whitespace, at most 20,000 chars; `409` while a run is queued/running |
+| `GET /api/conversations/{conversationId}/events` | — | owned `text/event-stream`; `conversation-state` snapshots described below; missing/not-owned is `404` before streaming |
 | `GET /api/conversations/{conversationId}/runs` | — | ordered owned run records |
 | `POST /api/conversations/{conversationId}/runs` | `{}` | queued run, or `409` while that conversation already has queued/running work |
 | `GET /api/runs/{runId}` | — | owned run record with timestamps and bounded failure text |
 | `GET /api/runs/{runId}/tool-executions` | — | ordered owned tool audit rows, including command, status, bounded stdout/stderr/error, exit code, and timestamps |
+
+The SSE endpoint emits `event: conversation-state` frames containing `{ conversationId, messages, runs, latestRunId, toolExecutions }`. Frames are durable PostgreSQL snapshots ordered by message/run creation timestamp then ID and tool sequence then ID. The first frame closes the REST/subscription race; later frames are emitted only when serialized durable state changes. Each open stream reconciles PostgreSQL once per second with no long-held database connection, includes at most the latest 50 messages, latest 100 runs, and latest run's 8 tool executions, rejects a serialized snapshot above 16 MiB, and sends a comment heartbeat after 15 unchanged seconds. This is bounded server-side reconciliation, not browser polling, LISTEN/NOTIFY, an event journal, or token streaming. NGINX buffering and caching are disabled for `/api/` so frames are flushed promptly.
 
 Health endpoints are `GET /api/health/live` and `GET /api/health/ready`. Provider status performs one short, cancellation-aware, non-generative `GET` to the llama.cpp `/health` path beneath the configured base URL. Only a 2xx response is `reachable`; timeout, network failure, and non-2xx responses are reported as `unavailable` without exposing the provider URL or response. This is informational and does not affect application/PostgreSQL readiness or create a run. Reachability is not proof that the configured model can successfully generate.
 
@@ -149,4 +152,4 @@ cd web && npm run dev
 - Keep PostgreSQL authoritative.
 - Defer abstractions and future mechanisms until a bounded slice requires them.
 
-See [docs/architecture.md](docs/architecture.md) for the architecture baseline. Its future-facing plugin/SSE descriptions are not implemented by this slice; the concrete boundary above is authoritative for current behavior.
+See [docs/architecture.md](docs/architecture.md) for the architecture baseline. Its future-facing plugin/token-streaming descriptions are not implemented by this slice; the concrete boundary above is authoritative for current behavior.
