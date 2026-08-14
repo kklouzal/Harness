@@ -1,0 +1,46 @@
+export type AssistantDelta = {
+  conversationId: string
+  runId: string
+  sequence: number
+  text: string | null
+  reset: boolean
+  complete: boolean
+}
+
+export type PartialAssistant = {
+  runId: string
+  sequence: number
+  content: string
+  suppressed: boolean
+}
+
+export function applyAssistantDelta(
+  current: PartialAssistant | null,
+  delta: AssistantDelta,
+  forceReset = false,
+): PartialAssistant | null {
+  if (forceReset || delta.reset) {
+    if (delta.complete) return null
+    return {
+      runId: delta.runId,
+      sequence: delta.sequence,
+      content: '',
+      suppressed: delta.sequence !== 0,
+    }
+  }
+
+  if (typeof delta.text !== 'string') return null
+  if (!current || current.runId !== delta.runId) {
+    return { runId: delta.runId, sequence: delta.sequence, content: '', suppressed: true }
+  }
+  if (delta.sequence <= current.sequence) return current
+  if (current.suppressed) return { ...current, sequence: delta.sequence }
+  if (delta.sequence !== current.sequence + 1) {
+    return { runId: delta.runId, sequence: delta.sequence, content: '', suppressed: true }
+  }
+  return {
+    ...current,
+    sequence: delta.sequence,
+    content: current.content + delta.text,
+  }
+}

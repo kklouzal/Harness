@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
 
@@ -114,6 +115,50 @@ public sealed class ConversationEventsTests
     }
 
     [PostgreSqlFact]
+    public async Task Stream_EmitsOwnedTransientDeltaAndResetBeforeDurableReconciliation()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            Configuration(connectionString, $"sse-delta-{Guid.NewGuid():N}", "SSE Delta User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await FeatureEndpointTests.CreateConversation(client);
+            var runId = Guid.NewGuid();
+            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+            Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var response = await client.GetAsync(
+                $"/api/conversations/{conversation.Id}/events",
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellation.Token);
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+            using var reader = new StreamReader(stream);
+            await ReadStateEvent(reader, cancellation.Token);
+            var reset = await ReadNamedEvent(reader, "assistant-reset", cancellation.Token);
+            Assert.Equal(runId, reset.GetProperty("runId").GetGuid());
+            Assert.True(reset.GetProperty("reset").GetBoolean());
+
+            broadcaster.Publish(user.Id, conversation.Id, runId, "partial");
+            var delta = await ReadNamedEvent(reader, "assistant-delta", cancellation.Token);
+            Assert.Equal(conversation.Id, delta.GetProperty("conversationId").GetGuid());
+            Assert.Equal(runId, delta.GetProperty("runId").GetGuid());
+            Assert.Equal(1, delta.GetProperty("sequence").GetInt64());
+            Assert.Equal("partial", delta.GetProperty("text").GetString());
+
+            broadcaster.Complete(user.Id, conversation.Id, runId);
+            var completion = await ReadNamedEvent(reader, "assistant-reset", cancellation.Token);
+            Assert.True(completion.GetProperty("complete").GetBoolean());
+        }
+        finally
+        {
+            await FeatureEndpointTests.DeleteUsersForTests(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task Stream_ClientCancellationDoesNotKeepDatabaseConnectionOpen()
     {
         var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -157,7 +202,13 @@ public sealed class ConversationEventsTests
         }
     }
 
-    private static async Task<JsonElement> ReadStateEvent(StreamReader reader, CancellationToken cancellationToken)
+    private static Task<JsonElement> ReadStateEvent(StreamReader reader, CancellationToken cancellationToken) =>
+        ReadNamedEvent(reader, "conversation-state", cancellationToken);
+
+    private static async Task<JsonElement> ReadNamedEvent(
+        StreamReader reader,
+        string expectedEvent,
+        CancellationToken cancellationToken)
     {
         string? eventName = null;
         string? data = null;
@@ -167,7 +218,7 @@ public sealed class ConversationEventsTests
             Assert.NotNull(line);
             if (line.Length == 0)
             {
-                if (eventName == "conversation-state" && data is not null)
+                if (eventName == expectedEvent && data is not null)
                 {
                     using var document = JsonDocument.Parse(data);
                     return document.RootElement.Clone();

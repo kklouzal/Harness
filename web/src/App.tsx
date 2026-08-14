@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
+import { applyAssistantDelta, type AssistantDelta, type PartialAssistant } from './assistantDelta.ts'
 
 type Health = 'checking' | 'ready' | 'unavailable'
 type ProviderStatus = { provider: string; model: string; status: 'reachable' | 'unavailable' }
@@ -37,7 +38,6 @@ type ConversationState = {
   latestRunId: string | null
   toolExecutions: ToolExecution[]
 }
-
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init)
   if (!response.ok) {
@@ -79,6 +79,7 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
+  const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [startingRun, setStartingRun] = useState(false)
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
@@ -140,6 +141,7 @@ export function App() {
     setMessages([])
     setRuns([])
     setToolExecutions([])
+    setPartialAssistant(null)
     if (!selectedAgentId) return
 
     const controller = new AbortController()
@@ -162,6 +164,7 @@ export function App() {
     setMessages([])
     setRuns([])
     setToolExecutions([])
+    setPartialAssistant(null)
     if (!selectedConversationId) return
 
     const conversationId = selectedConversationId
@@ -201,6 +204,12 @@ export function App() {
 
       receivedSnapshot = true
       pendingSnapshot = snapshot
+      const latest = snapshot.runs.length > 0 ? snapshot.runs[snapshot.runs.length - 1] : null
+      setPartialAssistant((partial) => {
+        if (!partial) return null
+        if (!latest || latest.id !== partial.runId || latest.status === 'succeeded' || latest.status === 'failed') return null
+        return partial
+      })
       window.clearTimeout(setupFailureTimer)
       if (initialLoaded) {
         setMessages((current) => mergeOrdered(current, snapshot.messages))
@@ -211,8 +220,26 @@ export function App() {
       if (reportedSetupFailure) setError(null)
     })
 
+    const resetPartial = () => setPartialAssistant(null)
+    const consumeDelta = (event: MessageEvent, reset: boolean) => {
+      let delta: AssistantDelta
+      try {
+        delta = JSON.parse(event.data) as AssistantDelta
+      } catch {
+        resetPartial()
+        return
+      }
+      if (delta.conversationId !== conversationId || selectedConversationIdRef.current !== conversationId
+          || !Number.isSafeInteger(delta.sequence) || delta.sequence < 0) return
+      setPartialAssistant((partial) => applyAssistantDelta(partial, delta, reset))
+    }
+    events.addEventListener('assistant-delta', (event) => consumeDelta(event as MessageEvent, false))
+    events.addEventListener('assistant-reset', (event) => consumeDelta(event as MessageEvent, true))
+
+    events.onopen = () => resetPartial()
     events.onerror = () => {
-      // EventSource reconnects natively. The timer above reports only persistent setup failure.
+      // EventSource reconnects natively. Clear non-durable text and report only persistent setup failure.
+      resetPartial()
     }
 
     const loadInitialState = async () => {
@@ -319,6 +346,7 @@ export function App() {
         jsonRequest({}),
       )
       if (selectedConversationIdRef.current === conversationId) {
+        setPartialAssistant(null)
         setRuns((current) => mergeOrdered(current, [created]))
       }
     } catch (reason) {
@@ -456,6 +484,12 @@ export function App() {
                 <p>{message.content}</p>
               </article>
             ))}
+            {partialAssistant && !partialAssistant.suppressed && partialAssistant.content && (
+              <article className="partial-assistant" aria-label="Assistant response in progress">
+                <div><strong>assistant</strong><span>responding…</span></div>
+                <p>{partialAssistant.content}</p>
+              </article>
+            )}
           </div>
           {selectedConversation && (
             <form className="message-form" onSubmit={postMessage}>

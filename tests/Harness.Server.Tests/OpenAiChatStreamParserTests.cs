@@ -1,0 +1,218 @@
+using System.Text;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class OpenAiChatStreamParserTests
+{
+    [Fact]
+    public async Task AssemblesTextAndPublishesExactDeltasAcrossUtf8ReadBoundaries()
+    {
+        var bytes = Encoding.UTF8.GetBytes(
+            Chunk("{\"role\":\"assistant\",\"content\":\"A€\"}")
+            + Chunk("{\"content\":\"😀Z\"}", "stop") + Done);
+        var deltas = new List<string>();
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new OneByteStream(bytes),
+            (delta, _) => { deltas.Add(delta); return ValueTask.CompletedTask; });
+
+        Assert.Equal("A€😀Z", turn.Content);
+        Assert.Equal(["A€", "😀Z"], deltas);
+        Assert.Empty(turn.ToolCalls);
+    }
+
+    [Fact]
+    public async Task AssemblesFragmentedAndMultipleToolCallsByOrderedIndex()
+    {
+        var stream =
+            Chunk("{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"command\\\":\"}}]}")
+            + Chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"one\\\"}\"}},{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"command\\\":\\\"two\\\"}\"}}]}", "tool_calls")
+            + Done;
+        var turn = await Parse(stream);
+
+        Assert.Null(turn.Content);
+        Assert.Collection(turn.ToolCalls,
+            first => { Assert.Equal("c1", first.Id); Assert.Equal("{\"command\":\"one\"}", first.ArgumentsJson); },
+            second => { Assert.Equal("c2", second.Id); Assert.Equal("{\"command\":\"two\"}", second.ArgumentsJson); });
+    }
+
+    [Theory]
+    [InlineData("data: nope\n\ndata: [DONE]\n\n", "invalid JSON")]
+    [InlineData("data: {\"choices\":[]}\n\ndata: [DONE]\n\n", "choices shape")]
+    [InlineData("data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", "choice index")]
+    [InlineData("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n", "without [DONE]")]
+    [InlineData("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n", "without a finish reason")]
+    public async Task RejectsMalformedOrUnterminatedStreams(string stream, string expected)
+    {
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Parse(stream));
+        Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RejectsCompletedToolCallWithoutFunctionType()
+    {
+        await Reject(
+            Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"exec\",\"arguments\":\"{}\"}}]}", "tool_calls") + Done,
+            "incomplete function tool call");
+    }
+
+    [Fact]
+    public async Task AcceptsFinishAndDoneInOneReadWithoutTrailingBytes()
+    {
+        var turn = await Parse(Chunk("{\"content\":\"complete\"}", "stop") + Done);
+        Assert.Equal("complete", turn.Content);
+    }
+
+    [Fact]
+    public async Task RejectsBytesAfterDoneInSameRead()
+    {
+        await Reject(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\ndata: trailing\n\n",
+            "after [DONE]");
+    }
+
+    [Fact]
+    public async Task RejectsBytesAfterDoneInLaterRead()
+    {
+        var prefix = Encoding.UTF8.GetBytes(Chunk("{\"content\":\"complete\"}", "stop") + Done);
+        var trailing = Encoding.UTF8.GetBytes("data: trailing\n\n");
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            OpenAiChatStreamParser.ParseAsync(new SegmentedStream(prefix, trailing)));
+
+        Assert.Contains("after [DONE]", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AllowsOnlyCrLfInLaterReadAfterDone()
+    {
+        var prefix = Encoding.UTF8.GetBytes(Chunk("{\"content\":\"complete\"}", "stop") + Done);
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new SegmentedStream(prefix, Encoding.UTF8.GetBytes("\r\n\n")));
+
+        Assert.Equal("complete", turn.Content);
+    }
+
+    [Fact]
+    public async Task PostDoneDrainStillEnforcesTotalStreamLimitAcrossReads()
+    {
+        var prefix = Encoding.UTF8.GetBytes(Chunk("{\"content\":\"complete\"}", "stop") + Done);
+        var remaining = OpenAiChatStreamParser.MaxStreamBytes - prefix.Length + 1;
+        var padding = Enumerable.Range(0, (remaining + 8_191) / 8_192)
+            .Select(index => Enumerable.Repeat((byte)'\n', Math.Min(8_192, remaining - index * 8_192)).ToArray())
+            .ToArray();
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            OpenAiChatStreamParser.ParseAsync(new SegmentedStream([prefix, .. padding])));
+
+        Assert.Contains("stream limit", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RejectsInconsistentIdsNamesIndexesFinishAndMixedOutput()
+    {
+        await Reject(
+            Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{}\"}}]}")
+            + Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"b\"}]}", "tool_calls") + Done, "changed");
+        await Reject(
+            Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{}\"}}]}")
+            + Chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"other\"}}]}", "tool_calls") + Done, "changed");
+        await Reject(Chunk("{\"tool_calls\":[{\"index\":1}]}", "tool_calls") + Done, "out-of-order");
+        await Reject(Chunk("{\"content\":\"x\"}", "tool_calls") + Done, "finish reason");
+        await Reject(Chunk("{\"content\":\"x\",\"tool_calls\":[{\"index\":0}]}", "tool_calls") + Done, "mixed");
+    }
+
+    [Fact]
+    public async Task EnforcesLineFrameStreamContentAndArgumentLimits()
+    {
+        await Reject("data: " + new string('x', OpenAiChatStreamParser.MaxLineBytes) + "\n\n", "line exceeded");
+        var content = new string('x', RunWorker.MaxAssistantContentLength + 1);
+        await Reject(Chunk("{\"content\":" + System.Text.Json.JsonSerializer.Serialize(content) + "}", "stop") + Done, "assistant content exceeded");
+        var arguments = new string('x', OpenAiChatStreamParser.MaxToolArgumentsBytes + 1);
+        await Reject(Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":" + System.Text.Json.JsonSerializer.Serialize(arguments) + "}}]}", "tool_calls") + Done, "tool arguments exceeded");
+        await Reject(new string('\n', OpenAiChatStreamParser.MaxStreamBytes + 1), "stream limit");
+    }
+
+    [Fact]
+    public async Task CancellationStopsBlockedRead()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            OpenAiChatStreamParser.ParseAsync(new BlockingStream(), cancellationToken: cancellation.Token));
+    }
+
+    private static Task<OpenAiChatStreamParser.ProviderTurn> Parse(string value) =>
+        OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(value)));
+
+    private static async Task Reject(string stream, string expected)
+    {
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Parse(stream));
+        Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
+    }
+
+    private static string Chunk(string delta, string? finish = null) =>
+        "data: {\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":"
+        + (finish is null ? "null" : $"\"{finish}\"") + "}]}\n\n";
+    private const string Done = "data: [DONE]\n\n";
+
+    private sealed class OneByteStream(byte[] bytes) : Stream
+    {
+        private int _position;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => bytes.Length;
+        public override long Position { get => _position; set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_position == bytes.Length) return ValueTask.FromResult(0);
+            buffer.Span[0] = bytes[_position++];
+            return ValueTask.FromResult(1);
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class SegmentedStream(params byte[][] segments) : Stream
+    {
+        private int _index;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => segments.Sum(segment => segment.Length);
+        public override long Position { get; set; }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_index == segments.Length) return ValueTask.FromResult(0);
+            var segment = segments[_index++];
+            segment.CopyTo(buffer);
+            Position += segment.Length;
+            return ValueTask.FromResult(segment.Length);
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class BlockingStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        { await Task.Delay(Timeout.Infinite, cancellationToken); return 0; }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}

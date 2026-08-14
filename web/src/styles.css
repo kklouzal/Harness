@@ -147,7 +147,8 @@ form button:hover { background: #80e4d2; }
 .messages { flex: 1; padding: 1rem; overflow-y: auto; }
 .messages article { max-width: 46rem; margin: 0 0 0.85rem; padding: 0.9rem 1rem; border: 1px solid #28423c; border-radius: 0.7rem; background: #142521; }
 .messages article div { display: flex; justify-content: space-between; gap: 1rem; margin-bottom: 0.5rem; color: #68dac5; font-size: 0.72rem; text-transform: uppercase; }
-.messages article time { color: #80938e; text-transform: none; }
+.messages article time, .messages article span { color: #80938e; text-transform: none; }
+.messages article.partial-assistant { border-style: dashed; border-color: #46cdb3; background: #102d27; }
 .messages article p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 .message-form { display: grid; grid-template-columns: 1fr auto; gap: 0.75rem; align-items: end; }
 .message-form label { grid-column: 1 / -1; margin-bottom: -0.35rem; }

@@ -81,7 +81,7 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 Assert.Equal(new Uri("http://stub/prefix/v1/chat/completions"), request.RequestUri);
                 requests.Add(await request.Content!.ReadAsStringAsync());
-                return Json(HttpStatusCode.OK, """{"choices":[{"message":{"content":"Assistant answer"}}]}""");
+                return Sse(HttpStatusCode.OK, TextStream("Assistant answer"));
             }));
             var claim = await RunWorker.ClaimAsync(fixture.ConnectionString);
             Assert.NotNull(claim);
@@ -96,7 +96,7 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Single(requests);
             using var body = JsonDocument.Parse(requests[0]);
             Assert.Equal("test-model", body.RootElement.GetProperty("model").GetString());
-            Assert.False(body.RootElement.GetProperty("stream").GetBoolean());
+            Assert.True(body.RootElement.GetProperty("stream").GetBoolean());
             Assert.Equal("auto", body.RootElement.GetProperty("tool_choice").GetString());
             var tool = Assert.Single(body.RootElement.GetProperty("tools").EnumerateArray());
             Assert.Equal("function", tool.GetProperty("type").GetString());
@@ -140,8 +140,8 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
                 return requests.Count == 1
-                    ? Json(HttpStatusCode.OK, """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"exec","arguments":"{\"command\":\"printf persistent > state.txt; pwd\"}"}}]}}]}""")
-                    : Json(HttpStatusCode.OK, """{"choices":[{"message":{"role":"assistant","content":"Workspace ready"}}]}""");
+                    ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"printf persistent > state.txt; pwd\"}"))
+                    : Sse(HttpStatusCode.OK, TextStream("Workspace ready"));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var workspaceSettings = Workspace(fixture);
@@ -197,8 +197,7 @@ public sealed class RunWorkerPostgreSqlTests
         var fixture = await CreateFixture();
         try
         {
-            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(Json(HttpStatusCode.OK,
-                """{"choices":[{"message":{"content":null,"tool_calls":[{"id":"bad_1","type":"function","function":{"name":"exec","arguments":"{\"command\":\"   \"}"}}]}}]}"""))));
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(Sse(HttpStatusCode.OK, ToolStream("bad_1", "exec", "{\"command\":\"   \"}")))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 RunWorker.ExecuteClaimedRunAsync(
@@ -233,10 +232,8 @@ public sealed class RunWorkerPostgreSqlTests
             using var client = new HttpClient(new StubHandler(_ =>
             {
                 providerCalls++;
-                return Task.FromResult(Json(HttpStatusCode.OK,
-                    "{\"choices\":[{\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"loop_"
-                    + providerCalls
-                    + "\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]}}]}"));
+                return Task.FromResult(Sse(HttpStatusCode.OK,
+                    ToolStream($"loop_{providerCalls}", "exec", "{\"command\":\"true\"}")));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -269,7 +266,7 @@ public sealed class RunWorkerPostgreSqlTests
         try
         {
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
-                Json(HttpStatusCode.OK, """{"choices":[{"message":{"content":null}}]}"""))));
+                Sse(HttpStatusCode.OK, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -303,7 +300,7 @@ public sealed class RunWorkerPostgreSqlTests
             using var client = new HttpClient(new StubHandler(_ =>
             {
                 providerCalls++;
-                return Task.FromResult(Json(HttpStatusCode.OK, """{"choices":[{"message":{"content":"unexpected"}}]}"""));
+                return Task.FromResult(Sse(HttpStatusCode.OK, TextStream("unexpected")));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
@@ -576,6 +573,27 @@ public sealed class RunWorkerPostgreSqlTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             handler(request);
     }
+
+    private static string TextStream(string content) =>
+        "data: " + JsonSerializer.Serialize(new
+        {
+            choices = new[] { new { index = 0, delta = new { role = "assistant", content }, finish_reason = (string?)null } }
+        }) + "\n\n"
+        + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        + "data: [DONE]\n\n";
+
+    private static string ToolStream(string id, string name, string arguments) =>
+        "data: " + JsonSerializer.Serialize(new
+        {
+            choices = new[] { new { index = 0, delta = new { role = "assistant", tool_calls = new[] { new { index = 0, id, type = "function", function = new { name, arguments } } } }, finish_reason = (string?)null } }
+        }) + "\n\n"
+        + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        + "data: [DONE]\n\n";
+
+    private static HttpResponseMessage Sse(HttpStatusCode statusCode, string body) => new(statusCode)
+    {
+        Content = new StringContent(body, Encoding.UTF8, "text/event-stream")
+    };
 
     private static HttpResponseMessage Json(HttpStatusCode statusCode, string body) => new(statusCode)
     {

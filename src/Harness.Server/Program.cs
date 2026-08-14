@@ -7,6 +7,7 @@ builder.Services.AddSingleton(sp => LlamaCppSettings.FromConfiguration(sp.GetReq
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddHttpClient("llama.cpp");
 builder.Services.AddSingleton<ProviderStatusProbe>();
+builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
 builder.Services.AddHostedService<RunWorker>();
 
 var app = builder.Build();

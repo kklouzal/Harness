@@ -8,9 +8,10 @@ internal sealed class RunWorker(
     LlamaCppSettings settings,
     WorkspaceSettings workspaceSettings,
     IHttpClientFactory httpClientFactory,
+    AssistantDeltaBroadcaster deltaBroadcaster,
     ILogger<RunWorker> logger) : BackgroundService
 {
-    private const int MaxAssistantContentLength = 20_000;
+    internal const int MaxAssistantContentLength = 20_000;
     internal const int MaxAggregateContextContentBytes = 1_048_576;
     internal const int MaxProviderResponseBytes = 1_048_576;
     internal const int MaxProviderRequestBytes = 4_194_304;
@@ -40,13 +41,26 @@ internal sealed class RunWorker(
                 {
                     using var client = httpClientFactory.CreateClient("llama.cpp");
                     client.Timeout = settings.RequestTimeout;
-                    await ExecuteClaimedRunAsync(
-                        _connectionString,
-                        settings,
-                        workspaceSettings,
-                        client,
-                        claim,
-                        stoppingToken);
+                    if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
+                    {
+                        throw new InvalidOperationException("Assistant delta stream could not start for the active run.");
+                    }
+
+                    try
+                    {
+                        await ExecuteClaimedRunAsync(
+                            _connectionString,
+                            settings,
+                            workspaceSettings,
+                            client,
+                            claim,
+                            deltaBroadcaster,
+                            stoppingToken);
+                    }
+                    finally
+                    {
+                        deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                    }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
@@ -125,6 +139,7 @@ internal sealed class RunWorker(
         WorkspaceSettings workspaceSettings,
         HttpClient client,
         RunClaim claim,
+        AssistantDeltaBroadcaster? deltaBroadcaster = null,
         CancellationToken cancellationToken = default)
     {
         var context = await LoadContextAsync(connectionString, claim, cancellationToken);
@@ -136,13 +151,19 @@ internal sealed class RunWorker(
 
         for (var providerCall = 1; providerCall <= MaxProviderCalls; providerCall++)
         {
-            using var document = await CallProviderAsync(
+            using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            providerTimeout.CancelAfter(settings.RequestTimeout);
+            var turn = await CallProviderAsync(
                 client,
                 endpoint,
                 settings.Model,
                 messages,
-                cancellationToken);
-            var turn = ParseProviderTurn(document.RootElement);
+                delta =>
+                {
+                    deltaBroadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
+                    return ValueTask.CompletedTask;
+                },
+                providerTimeout.Token);
             if (turn.ToolCalls.Count == 0)
             {
                 if (string.IsNullOrWhiteSpace(turn.Content))
@@ -181,7 +202,7 @@ internal sealed class RunWorker(
                 }
             }
 
-            var parsedCalls = new List<(ProviderToolCall Call, string Command)>();
+            var parsedCalls = new List<(OpenAiChatStreamParser.ProviderToolCall Call, string Command)>();
             for (var index = 0; index < turn.ToolCalls.Count; index++)
             {
                 var toolCall = turn.ToolCalls[index];
@@ -259,17 +280,18 @@ internal sealed class RunWorker(
             $"llama.cpp exceeded the {MaxProviderCalls}-call provider/tool loop limit.");
     }
 
-    private static async Task<JsonDocument> CallProviderAsync(
+    private static async Task<OpenAiChatStreamParser.ProviderTurn> CallProviderAsync(
         HttpClient client,
         Uri endpoint,
         string model,
         IReadOnlyList<object> messages,
+        Func<string, ValueTask> onContentDelta,
         CancellationToken cancellationToken)
     {
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
             model,
-            stream = false,
+            stream = true,
             messages,
             tools = new[] { ExecTool.Definition },
             tool_choice = "auto"
@@ -292,34 +314,20 @@ internal sealed class RunWorker(
                 $"llama.cpp returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
         }
 
-        if (response.Content.Headers.ContentLength > MaxProviderResponseBytes)
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (!string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("llama.cpp response exceeded the 1 MiB limit.");
+            throw new InvalidOperationException("llama.cpp returned a non-SSE streaming response.");
+        }
+        if (response.Content.Headers.ContentLength > OpenAiChatStreamParser.MaxStreamBytes)
+        {
+            throw new InvalidOperationException("llama.cpp response exceeded the 1 MiB stream limit.");
         }
 
         await using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        await using var boundedResponse = new MemoryStream();
-        var buffer = new byte[16_384];
-        while (true)
-        {
-            var read = await responseStream.ReadAsync(buffer, cancellationToken);
-            if (read == 0)
-            {
-                break;
-            }
-
-            if (boundedResponse.Length + read > MaxProviderResponseBytes)
-            {
-                throw new InvalidOperationException("llama.cpp response exceeded the 1 MiB limit.");
-            }
-
-            await boundedResponse.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-        }
-
-        boundedResponse.Position = 0;
-        return await JsonDocument.ParseAsync(
-            boundedResponse,
-            new JsonDocumentOptions { MaxDepth = 32 },
+        return await OpenAiChatStreamParser.ParseAsync(
+            responseStream,
+            (delta, _) => onContentDelta(delta),
             cancellationToken);
     }
 
@@ -431,117 +439,6 @@ internal sealed class RunWorker(
         }
 
         return new RunContext(agentId, messages);
-    }
-
-    private static ProviderTurn ParseProviderTurn(JsonElement root)
-    {
-        if (!root.TryGetProperty("choices", out var choices)
-            || choices.ValueKind != JsonValueKind.Array
-            || choices.GetArrayLength() != 1
-            || choices[0].ValueKind != JsonValueKind.Object
-            || !choices[0].TryGetProperty("message", out var message)
-            || message.ValueKind != JsonValueKind.Object)
-        {
-            throw new InvalidOperationException("llama.cpp returned an invalid chat-completions response shape.");
-        }
-
-        var choice = choices[0];
-
-        if (message.TryGetProperty("role", out var role)
-            && (role.ValueKind != JsonValueKind.String || role.GetString() != "assistant"))
-        {
-            throw new InvalidOperationException("llama.cpp returned a non-assistant response message.");
-        }
-
-        string? content = null;
-        if (message.TryGetProperty("content", out var contentValue))
-        {
-            if (contentValue.ValueKind == JsonValueKind.String)
-            {
-                content = contentValue.GetString();
-            }
-            else if (contentValue.ValueKind != JsonValueKind.Null)
-            {
-                throw new InvalidOperationException("llama.cpp returned invalid assistant content.");
-            }
-        }
-
-        if (!message.TryGetProperty("tool_calls", out var toolCallsValue))
-        {
-            ValidateFinishReason(choice, expectsToolCalls: false);
-            return new ProviderTurn(content, []);
-        }
-
-        if (toolCallsValue.ValueKind != JsonValueKind.Array || toolCallsValue.GetArrayLength() == 0)
-        {
-            throw new InvalidOperationException("llama.cpp returned an invalid empty tool_calls array.");
-        }
-
-        if (!string.IsNullOrWhiteSpace(content))
-        {
-            throw new InvalidOperationException("llama.cpp mixed terminal assistant content with tool calls.");
-        }
-
-
-        ValidateFinishReason(choice, expectsToolCalls: true);
-
-        var calls = new List<ProviderToolCall>();
-        var responseIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var call in toolCallsValue.EnumerateArray())
-        {
-            if (call.ValueKind != JsonValueKind.Object
-                || !call.TryGetProperty("id", out var idValue)
-                || idValue.ValueKind != JsonValueKind.String
-                || string.IsNullOrWhiteSpace(idValue.GetString())
-                || idValue.GetString()!.Length > 200)
-            {
-                throw new InvalidOperationException("llama.cpp returned a missing or invalid tool-call ID.");
-            }
-
-            var id = idValue.GetString()!;
-            if (!responseIds.Add(id))
-            {
-                throw new InvalidOperationException(
-                    $"llama.cpp returned duplicate tool-call ID '{Bound(id, 200)}'.");
-            }
-
-            if (!call.TryGetProperty("type", out var typeValue)
-                || typeValue.ValueKind != JsonValueKind.String
-                || typeValue.GetString() != "function"
-                || !call.TryGetProperty("function", out var function)
-                || function.ValueKind != JsonValueKind.Object
-                || !function.TryGetProperty("name", out var nameValue)
-                || nameValue.ValueKind != JsonValueKind.String
-                || string.IsNullOrWhiteSpace(nameValue.GetString())
-                || !function.TryGetProperty("arguments", out var argumentsValue)
-                || argumentsValue.ValueKind != JsonValueKind.String)
-            {
-                throw new InvalidOperationException("llama.cpp returned an invalid function tool call.");
-            }
-
-            calls.Add(new ProviderToolCall(
-                id,
-                nameValue.GetString()!,
-                argumentsValue.GetString()!));
-        }
-
-        return new ProviderTurn(null, calls);
-    }
-
-    private static void ValidateFinishReason(JsonElement choice, bool expectsToolCalls)
-    {
-        if (!choice.TryGetProperty("finish_reason", out var finishReason)
-            || finishReason.ValueKind == JsonValueKind.Null)
-        {
-            return;
-        }
-
-        if (finishReason.ValueKind != JsonValueKind.String
-            || (expectsToolCalls && finishReason.GetString() != "tool_calls")
-            || (!expectsToolCalls && finishReason.GetString() != "stop"))
-        {
-            throw new InvalidOperationException("llama.cpp returned a finish reason inconsistent with its message.");
-        }
     }
 
     private static async Task<Guid> PersistToolStartedAsync(
@@ -720,7 +617,7 @@ internal sealed class RunWorker(
     {
         JsonException => "llama.cpp returned invalid JSON.",
         HttpRequestException => Bound($"llama.cpp request failed: {exception.Message}", MaxErrorLength),
-        TaskCanceledException => "llama.cpp request timed out.",
+        OperationCanceledException => "llama.cpp request timed out.",
         InvalidOperationException => Bound(exception.Message, MaxErrorLength),
         _ => "Run failed unexpectedly."
     };
@@ -742,6 +639,4 @@ internal sealed class RunWorker(
 
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId);
     private sealed record RunContext(Guid AgentId, List<object> Messages);
-    private sealed record ProviderTurn(string? Content, IReadOnlyList<ProviderToolCall> ToolCalls);
-    private sealed record ProviderToolCall(string Id, string Name, string ArgumentsJson);
 }
