@@ -96,7 +96,7 @@ h3 { margin-bottom: 0.75rem; color: #c7d5d1; font-size: 0.8rem; text-transform: 
 .muted { color: #80938e; line-height: 1.5; }
 .item-list .muted, .padded { padding: 1rem; }
 
-.create-form, .message-form { padding: 1rem; border-top: 1px solid #263a36; background: #0d1715; }
+.create-form, .edit-form, .message-form { padding: 1rem; border-top: 1px solid #263a36; background: #0d1715; }
 label { display: block; margin-bottom: 0.7rem; color: #9fb0ac; font-size: 0.78rem; font-weight: 700; }
 input, textarea {
   display: block;
@@ -120,6 +120,9 @@ form button {
   background: #5dd7c1;
 }
 form button:hover { background: #80e4d2; }
+form button:disabled { cursor: not-allowed; opacity: 0.55; }
+.form-actions { display: flex; align-items: center; gap: 0.75rem; }
+.form-actions span { color: #86efac; font-size: 0.78rem; }
 
 .messages-panel .panel-heading { justify-content: space-between; }
 .messages-panel .panel-heading h2 { font-size: 1.25rem; }

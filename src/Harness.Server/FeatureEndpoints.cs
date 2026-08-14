@@ -11,6 +11,7 @@ internal static class FeatureEndpoints
     {
         app.MapGet("/api/agents", ListAgentsAsync);
         app.MapPost("/api/agents", CreateAgentAsync);
+        app.MapPut("/api/agents/{agentId:guid}", UpdateAgentAsync);
         app.MapGet("/api/agents/{agentId:guid}/conversations", ListConversationsAsync);
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
@@ -91,6 +92,48 @@ internal static class FeatureEndpoints
             reader.GetGuid(1),
             reader.GetString(2),
             reader.GetString(3)), statusCode: StatusCodes.Status201Created);
+    }
+
+    private static async Task<IResult> UpdateAgentAsync(
+        Guid agentId,
+        CreateAgentRequest request,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var name = request.Name?.Trim();
+        if (string.IsNullOrEmpty(name) || name.Length > MaxAgentNameLength)
+        {
+            return Invalid($"Name must contain 1 to {MaxAgentNameLength} characters after trimming.");
+        }
+
+        if (request.SystemPrompt is null || request.SystemPrompt.Length > MaxSystemPromptLength)
+        {
+            return Invalid($"System prompt is required and must not exceed {MaxSystemPromptLength} characters.");
+        }
+
+        const string sql = """
+            UPDATE agents
+            SET name = @name, system_prompt = @system_prompt
+            WHERE id = @id AND owner_user_id = @owner_user_id
+            RETURNING id, owner_user_id, name, system_prompt;
+            """;
+
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", agentId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        command.Parameters.AddWithValue("name", name);
+        command.Parameters.AddWithValue("system_prompt", request.SystemPrompt);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return Results.NotFound();
+        }
+
+        return Results.Ok(new AgentResponse(
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3)));
     }
 
     private static async Task<IResult> ListConversationsAsync(

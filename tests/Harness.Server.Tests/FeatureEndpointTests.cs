@@ -42,6 +42,28 @@ public sealed class FeatureEndpointTests
             Assert.Equal("Researcher", agent.Name);
             Assert.Equal("Be exact.", agent.SystemPrompt);
 
+            using var invalidUpdate = await client.PutAsJsonAsync(
+                $"/api/agents/{agent.Id}", new { name = "  ", systemPrompt = "Prompt" });
+            Assert.Equal(HttpStatusCode.BadRequest, invalidUpdate.StatusCode);
+            Assert.Equal(await invalidAgent.Content.ReadAsStringAsync(), await invalidUpdate.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
+                $"/api/agents/{agent.Id}", new { name = new string('a', 101), systemPrompt = "" })).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
+                $"/api/agents/{agent.Id}", new { name = "Valid", systemPrompt = (string?)null })).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
+                $"/api/agents/{agent.Id}", new { name = "Valid", systemPrompt = new string('p', 10_001) })).StatusCode);
+            await AssertNotFound(client.PutAsJsonAsync(
+                $"/api/agents/{Guid.NewGuid()}", new { name = "Missing", systemPrompt = "" }));
+
+            using var updateResponse = await client.PutAsJsonAsync(
+                $"/api/agents/{agent.Id}", new { name = "  Analyst  ", systemPrompt = "" });
+            Assert.Equal(HttpStatusCode.OK, updateResponse.StatusCode);
+            agent = await updateResponse.Content.ReadFromJsonAsync<AgentResponse>();
+            Assert.NotNull(agent);
+            Assert.Equal(user.Id, agent.OwnerUserId);
+            Assert.Equal("Analyst", agent.Name);
+            Assert.Equal("", agent.SystemPrompt);
+
             var agents = await client.GetFromJsonAsync<AgentResponse[]>("/api/agents");
             Assert.Collection(agents!, item => Assert.Equal(agent, item));
 
@@ -134,6 +156,9 @@ public sealed class FeatureEndpointTests
             await PostMessage(firstClient, conversation!.Id, "Private message");
 
             Assert.Empty((await secondClient.GetFromJsonAsync<AgentResponse[]>("/api/agents"))!);
+            await AssertNotFound(secondClient.PutAsJsonAsync(
+                $"/api/agents/{agent.Id}", new { name = "Intrusion", systemPrompt = "Intrusion" }));
+            Assert.Equal("Private agent", (await firstClient.GetFromJsonAsync<AgentResponse[]>("/api/agents"))!.Single().Name);
             await AssertNotFound(secondClient.GetAsync($"/api/agents/{agent.Id}/conversations"));
             await AssertNotFound(secondClient.PostAsJsonAsync(
                 $"/api/agents/{agent.Id}/conversations", new { title = "Intrusion" }));

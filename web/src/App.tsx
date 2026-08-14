@@ -53,8 +53,8 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>
 }
 
-const jsonRequest = (body: unknown): RequestInit => ({
-  method: 'POST',
+const jsonRequest = (body: unknown, method = 'POST'): RequestInit => ({
+  method,
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body),
 })
@@ -84,6 +84,10 @@ export function App() {
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
+  const [editAgentName, setEditAgentName] = useState('')
+  const [editSystemPrompt, setEditSystemPrompt] = useState('')
+  const [savingAgentId, setSavingAgentId] = useState<string | null>(null)
+  const [agentEditStatus, setAgentEditStatus] = useState<string | null>(null)
   const [conversationTitle, setConversationTitle] = useState('')
   const [messageContent, setMessageContent] = useState('')
   const [loadingAgents, setLoadingAgents] = useState(true)
@@ -92,12 +96,21 @@ export function App() {
   const [error, setError] = useState<string | null>(null)
   const selectedConversationIdRef = useRef(selectedConversationId)
   selectedConversationIdRef.current = selectedConversationId
+  const selectedAgentIdRef = useRef(selectedAgentId)
+  selectedAgentIdRef.current = selectedAgentId
 
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+
+  useEffect(() => {
+    const agent = agents.find((item) => item.id === selectedAgentId)
+    setEditAgentName(agent?.name ?? '')
+    setEditSystemPrompt(agent?.systemPrompt ?? '')
+    setAgentEditStatus(null)
+  }, [selectedAgentId])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -317,6 +330,36 @@ export function App() {
     }
   }
 
+  async function updateAgent(event: FormEvent) {
+    event.preventDefault()
+    if (!selectedAgentId || savingAgentId) return
+    const agentId = selectedAgentId
+    setSavingAgentId(agentId)
+    setAgentEditStatus(null)
+    setError(null)
+    try {
+      const updated = await api<Agent>(
+        `/api/agents/${agentId}`,
+        jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt }, 'PUT'),
+      )
+      setAgents((current) =>
+        current.map((agent) => agent.id === updated.id ? updated : agent)
+          .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+      )
+      if (selectedAgentIdRef.current === agentId) {
+        setEditAgentName(updated.name)
+        setEditSystemPrompt(updated.systemPrompt)
+        setAgentEditStatus('Saved.')
+      }
+    } catch (reason) {
+      if (selectedAgentIdRef.current === agentId) {
+        setError(reason instanceof Error ? reason.message : 'Could not update agent.')
+      }
+    } finally {
+      setSavingAgentId((current) => current === agentId ? null : current)
+    }
+  }
+
   async function postMessage(event: FormEvent) {
     event.preventDefault()
     if (!selectedConversationId || activeRun || startingRun) return
@@ -417,6 +460,19 @@ export function App() {
               </button>
             ))}
           </div>
+          {selectedAgent && (
+            <form className="edit-form" onSubmit={updateAgent}>
+              <h3>Edit selected agent</h3>
+              <label>Name<input maxLength={100} required value={editAgentName} onChange={(e) => setEditAgentName(e.target.value)} /></label>
+              <label>System prompt<textarea maxLength={10000} rows={3} value={editSystemPrompt} onChange={(e) => setEditSystemPrompt(e.target.value)} /></label>
+              <div className="form-actions">
+                <button disabled={savingAgentId !== null} type="submit">
+                  {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
+                </button>
+                {agentEditStatus && <span role="status">{agentEditStatus}</span>}
+              </div>
+            </form>
+          )}
           <form className="create-form" onSubmit={createAgent}>
             <h3>New agent</h3>
             <label>Name<input maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} /></label>
