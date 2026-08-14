@@ -156,6 +156,51 @@ public sealed class FeatureEndpointTests
     }
 
     [PostgreSqlFact]
+    public async Task DeleteAgent_IsOwnershipSafeRejectsActiveRunsAndCascadesAllHistory()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"agent-delete-a-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"agent-delete-b-{Guid.NewGuid():N}", "Other"));
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient(); using var otherClient = otherFactory.CreateClient();
+            using var agentResult = await client.PostAsJsonAsync("/api/agents", new { name = "Disposable", systemPrompt = "Prompt" });
+            var agent = (await agentResult.Content.ReadFromJsonAsync<AgentResponse>())!;
+            var conversations = new List<ConversationResponse>();
+            foreach (var title in new[] { "One", "Two" })
+            {
+                using var result = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/conversations", new { title });
+                var conversation = (await result.Content.ReadFromJsonAsync<ConversationResponse>())!;
+                conversations.Add(conversation); await PostMessage(client, conversation.Id, $"history-{title}");
+            }
+            using var runResult = await client.PostAsJsonAsync($"/api/conversations/{conversations[0].Id}/runs", new { });
+            var activeRun = (await runResult.Content.ReadFromJsonAsync<RunResponse>())!;
+            using var hidden = await otherClient.DeleteAsync($"/api/agents/{agent.Id}");
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode); Assert.Empty(await hidden.Content.ReadAsStringAsync());
+            using var conflict = await client.DeleteAsync($"/api/agents/{agent.Id}");
+            Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+            Assert.Equal("Cannot delete an agent while one of its conversations has a queued or running run.", (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
+            Assert.Equal(2, (await client.GetFromJsonAsync<ConversationResponse[]>($"/api/agents/{agent.Id}/conversations"))!.Length);
+            await SetRunStatus(connectionString, activeRun.Id, "succeeded");
+            await InsertToolExecutions(connectionString, owner.Id, conversations[0], activeRun.Id);
+            using var terminalRunResult = await client.PostAsJsonAsync($"/api/conversations/{conversations[1].Id}/runs", new { });
+            var terminalRun = (await terminalRunResult.Content.ReadFromJsonAsync<RunResponse>())!;
+            await SetRunStatus(connectionString, terminalRun.Id, "failed");
+            using var deleted = await client.DeleteAsync($"/api/agents/{agent.Id}");
+            Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode); Assert.Empty(await deleted.Content.ReadAsStringAsync());
+            await using var connection = new NpgsqlConnection(connectionString); await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("SELECT (SELECT count(*) FROM agents WHERE id=@id), (SELECT count(*) FROM conversations WHERE agent_id=@id), (SELECT count(*) FROM messages WHERE conversation_id=ANY(@conversations)), (SELECT count(*) FROM runs WHERE conversation_id=ANY(@conversations)), (SELECT count(*) FROM tool_executions WHERE agent_id=@id)", connection);
+            command.Parameters.AddWithValue("id", agent.Id); command.Parameters.AddWithValue("conversations", conversations.Select(item => item.Id).ToArray());
+            await using var reader = await command.ExecuteReaderAsync(); Assert.True(await reader.ReadAsync());
+            for (var index = 0; index < 5; index++) Assert.Equal(0L, reader.GetInt64(index));
+            Assert.Equal(HttpStatusCode.NotFound, (await client.DeleteAsync($"/api/agents/{agent.Id}")).StatusCode);
+        }
+        finally { await DeleteUsersAsync(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task DeleteConversation_IsOwnershipSafeRejectsActiveRunsAndCascadesHistory()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

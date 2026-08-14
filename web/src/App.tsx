@@ -88,6 +88,7 @@ export function App() {
   const [editAgentName, setEditAgentName] = useState('')
   const [editSystemPrompt, setEditSystemPrompt] = useState('')
   const [savingAgentId, setSavingAgentId] = useState<string | null>(null)
+  const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
   const [agentEditStatus, setAgentEditStatus] = useState<string | null>(null)
   const [conversationTitle, setConversationTitle] = useState('')
   const [editConversationTitle, setEditConversationTitle] = useState('')
@@ -408,6 +409,31 @@ export function App() {
     }
   }
 
+  async function deleteAgent() {
+    if (!selectedAgent || deletingAgentId) return
+    const agentId = selectedAgent.id
+    if (!window.confirm(`Permanently delete agent “${selectedAgent.name}” and all of its conversations and history? This cannot be undone.`)) return
+    setDeletingAgentId(agentId)
+    setError(null)
+    try {
+      await api<void>(`/api/agents/${agentId}`, { method: 'DELETE' })
+      setAgents((current) => {
+        const remaining = current.filter((agent) => agent.id !== agentId)
+        if (selectedAgentIdRef.current === agentId) setSelectedAgentId(remaining[0]?.id ?? null)
+        return remaining
+      })
+      if (selectedAgentIdRef.current === agentId) {
+        setConversations([]); setSelectedConversationId(null); setMessages([]); setRuns([])
+        setToolExecutions([]); setPartialAssistant(null)
+      }
+    } catch (reason) {
+      if (selectedAgentIdRef.current === agentId)
+        setError(reason instanceof Error ? reason.message : 'Could not delete agent.')
+    } finally {
+      setDeletingAgentId((current) => current === agentId ? null : current)
+    }
+  }
+
   async function deleteConversation() {
     if (!selectedAgentId || !selectedConversationId || activeRun || deletingConversationId) return
     const agentId = selectedAgentId
@@ -538,18 +564,21 @@ export function App() {
               <label>Name<input maxLength={100} required value={editAgentName} onChange={(e) => setEditAgentName(e.target.value)} /></label>
               <label>System prompt<textarea maxLength={10000} rows={3} value={editSystemPrompt} onChange={(e) => setEditSystemPrompt(e.target.value)} /></label>
               <div className="form-actions">
-                <button disabled={savingAgentId !== null} type="submit">
+                <button disabled={savingAgentId !== null || deletingAgentId !== null} type="submit">
                   {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
                 </button>
                 {agentEditStatus && <span role="status">{agentEditStatus}</span>}
               </div>
+              <button disabled={deletingAgentId !== null} onClick={deleteAgent} type="button">
+                {deletingAgentId === selectedAgent.id ? 'Deleting…' : 'Delete agent'}
+              </button>
             </form>
           )}
           <form className="create-form" onSubmit={createAgent}>
             <h3>New agent</h3>
             <label>Name<input maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} /></label>
             <label>System prompt<textarea maxLength={10000} rows={3} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} /></label>
-            <button type="submit">Create agent</button>
+            <button disabled={deletingAgentId !== null} type="submit">Create agent</button>
           </form>
         </aside>
 
@@ -581,12 +610,12 @@ export function App() {
                   <h3>Rename selected conversation</h3>
                   <label>Title<input maxLength={200} required value={editConversationTitle} onChange={(e) => setEditConversationTitle(e.target.value)} /></label>
                   <div className="form-actions">
-                    <button disabled={savingConversationId !== null} type="submit">
+                    <button disabled={savingConversationId !== null || deletingAgentId !== null} type="submit">
                       {savingConversationId === selectedConversation.id ? 'Saving…' : 'Save title'}
                     </button>
                     {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
                   </div>
-                  <button disabled={Boolean(activeRun) || deletingConversationId !== null} onClick={deleteConversation} type="button">
+                  <button disabled={Boolean(activeRun) || deletingConversationId !== null || deletingAgentId !== null} onClick={deleteConversation} type="button">
                     {deletingConversationId === selectedConversation.id ? 'Deleting…' : 'Delete conversation'}
                   </button>
                 </form>
@@ -594,7 +623,7 @@ export function App() {
               <form className="create-form" onSubmit={createConversation}>
                 <h3>New conversation</h3>
                 <label>Title<input maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
-                <button type="submit">Create conversation</button>
+                <button disabled={deletingAgentId !== null} type="submit">Create conversation</button>
               </form>
             </>
           )}

@@ -12,6 +12,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/agents", ListAgentsAsync);
         app.MapPost("/api/agents", CreateAgentAsync);
         app.MapPut("/api/agents/{agentId:guid}", UpdateAgentAsync);
+        app.MapDelete("/api/agents/{agentId:guid}", DeleteAgentAsync);
         app.MapGet("/api/agents/{agentId:guid}/conversations", ListConversationsAsync);
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
         app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
@@ -180,6 +181,44 @@ internal static class FeatureEndpoints
         }
 
         return Results.Ok(conversations);
+    }
+
+    private static async Task<IResult> DeleteAgentAsync(
+        Guid agentId, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        const string lockAgentSql = "SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id FOR UPDATE";
+        const string lockConversationsSql = "SELECT id FROM conversations WHERE agent_id = @agent_id AND owner_user_id = @owner_user_id ORDER BY id FOR UPDATE";
+        const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs r JOIN conversations c ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id AND r.status IN ('queued', 'running'))";
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var command = new NpgsqlCommand(lockAgentSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("agent_id", agentId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            if (await command.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+        }
+        await using (var command = new NpgsqlCommand(lockConversationsSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("agent_id", agentId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("agent_id", agentId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
+                return Results.Conflict(new { error = "Cannot delete an agent while one of its conversations has a queued or running run." });
+        }
+        await using (var command = new NpgsqlCommand("DELETE FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id", connection, transaction))
+        {
+            command.Parameters.AddWithValue("agent_id", agentId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return Results.NoContent();
     }
 
     private static async Task<IResult> CreateConversationAsync(
