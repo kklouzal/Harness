@@ -1,0 +1,13 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+COPY src/Harness.Server/Harness.Server.csproj src/Harness.Server/
+RUN dotnet restore src/Harness.Server/Harness.Server.csproj
+COPY src/Harness.Server/ src/Harness.Server/
+RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
+WORKDIR /app
+COPY --from=build /app .
+USER $APP_UID
+EXPOSE 8080
+ENTRYPOINT ["dotnet", "Harness.Server.dll"]

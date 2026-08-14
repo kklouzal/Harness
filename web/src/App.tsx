@@ -1,0 +1,414 @@
+import { FormEvent, useEffect, useRef, useState } from 'react'
+
+type Health = 'checking' | 'ready' | 'unavailable'
+type ProviderStatus = { provider: string; model: string; status: 'reachable' | 'unavailable' }
+type CurrentUser = { id: string; displayName: string }
+type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
+type Conversation = { id: string; ownerUserId: string; agentId: string; title: string }
+type Message = { id: string; conversationId: string; role: 'user' | 'assistant'; content: string; createdAt: string }
+type Run = {
+  id: string
+  ownerUserId: string
+  conversationId: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed'
+  createdAt: string
+  startedAt: string | null
+  completedAt: string | null
+  error: string | null
+}
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, init)
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`
+    try {
+      const body = (await response.json()) as { error?: unknown }
+      if (typeof body.error === 'string') detail = body.error
+    } catch {
+      // Keep the HTTP status when the response has no JSON body.
+    }
+    throw new Error(detail)
+  }
+  return response.json() as Promise<T>
+}
+
+const runPollIntervalMs = 2000
+const maxRunPolls = 300
+
+const jsonRequest = (body: unknown): RequestInit => ({
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+export function App() {
+  const [apiStatus, setApiStatus] = useState<Health>('checking')
+  const [databaseStatus, setDatabaseStatus] = useState<Health>('checking')
+  const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
+  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
+  const [agents, setAgents] = useState<Agent[]>([])
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
+  const [conversations, setConversations] = useState<Conversation[]>([])
+  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null)
+  const [messages, setMessages] = useState<Message[]>([])
+  const [runs, setRuns] = useState<Run[]>([])
+  const [startingRun, setStartingRun] = useState(false)
+  const [agentName, setAgentName] = useState('')
+  const [systemPrompt, setSystemPrompt] = useState('')
+  const [conversationTitle, setConversationTitle] = useState('')
+  const [messageContent, setMessageContent] = useState('')
+  const [loadingAgents, setLoadingAgents] = useState(true)
+  const [loadingConversations, setLoadingConversations] = useState(false)
+  const [loadingMessages, setLoadingMessages] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const selectedConversationIdRef = useRef(selectedConversationId)
+  selectedConversationIdRef.current = selectedConversationId
+
+  const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
+  const selectedConversation =
+    conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
+  const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
+  const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+
+  useEffect(() => {
+    const controller = new AbortController()
+
+    api<{ status: string }>('/api/health/live', { signal: controller.signal })
+      .then((result) => setApiStatus(result.status === 'live' ? 'ready' : 'unavailable'))
+      .catch(() => !controller.signal.aborted && setApiStatus('unavailable'))
+
+    api<{ status: string; database: string }>('/api/health/ready', { signal: controller.signal })
+      .then((result) =>
+        setDatabaseStatus(
+          result.status === 'ready' && result.database === 'ready' ? 'ready' : 'unavailable',
+        ),
+      )
+      .catch(() => !controller.signal.aborted && setDatabaseStatus('unavailable'))
+
+    api<ProviderStatus>('/api/provider/status', { signal: controller.signal })
+      .then(setProviderStatus)
+      .catch(() =>
+        !controller.signal.aborted &&
+        setProviderStatus({ provider: 'llama.cpp', model: 'unavailable', status: 'unavailable' }),
+      )
+
+    api<CurrentUser>('/api/me', { signal: controller.signal })
+      .then(setCurrentUser)
+      .catch(() => !controller.signal.aborted && setError('Current user is unavailable.'))
+
+    api<Agent[]>('/api/agents', { signal: controller.signal })
+      .then((items) => {
+        setAgents(items)
+        if (items.length > 0) setSelectedAgentId(items[0].id)
+      })
+      .catch((reason: Error) => !controller.signal.aborted && setError(reason.message))
+      .finally(() => !controller.signal.aborted && setLoadingAgents(false))
+
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    setConversations([])
+    setSelectedConversationId(null)
+    setMessages([])
+    setRuns([])
+    if (!selectedAgentId) return
+
+    const controller = new AbortController()
+    setLoadingConversations(true)
+    setError(null)
+    api<Conversation[]>(`/api/agents/${selectedAgentId}/conversations`, {
+      signal: controller.signal,
+    })
+      .then((items) => {
+        setConversations(items)
+        if (items.length > 0) setSelectedConversationId(items[0].id)
+      })
+      .catch((reason: Error) => !controller.signal.aborted && setError(reason.message))
+      .finally(() => !controller.signal.aborted && setLoadingConversations(false))
+
+    return () => controller.abort()
+  }, [selectedAgentId])
+
+  useEffect(() => {
+    setMessages([])
+    setRuns([])
+    if (!selectedConversationId) return
+
+    const controller = new AbortController()
+    setLoadingMessages(true)
+    setError(null)
+    Promise.all([
+      api<Message[]>(`/api/conversations/${selectedConversationId}/messages`, {
+        signal: controller.signal,
+      }),
+      api<Run[]>(`/api/conversations/${selectedConversationId}/runs`, {
+        signal: controller.signal,
+      }),
+    ])
+      .then(([loadedMessages, loadedRuns]) => {
+        setMessages(loadedMessages)
+        setRuns(loadedRuns)
+      })
+      .catch((reason: Error) => !controller.signal.aborted && setError(reason.message))
+      .finally(() => !controller.signal.aborted && setLoadingMessages(false))
+
+    return () => controller.abort()
+  }, [selectedConversationId])
+
+  useEffect(() => {
+    if (!activeRun || !selectedConversationId) return
+
+    const controller = new AbortController()
+    let timer: number | undefined
+    let polls = 0
+
+    const poll = async () => {
+      try {
+        const updated = await api<Run>(`/api/runs/${activeRun.id}`, {
+          signal: controller.signal,
+        })
+        if (controller.signal.aborted) return
+
+        if (updated.status === 'succeeded') {
+          const loadedMessages = await api<Message[]>(
+            `/api/conversations/${selectedConversationId}/messages`,
+            { signal: controller.signal },
+          )
+          if (controller.signal.aborted) return
+          setMessages(loadedMessages)
+        }
+
+        setRuns((current) => current.map((run) => (run.id === updated.id ? updated : run)))
+        if ((updated.status === 'queued' || updated.status === 'running') && ++polls < maxRunPolls) {
+          timer = window.setTimeout(poll, runPollIntervalMs)
+        } else if (updated.status === 'queued' || updated.status === 'running') {
+          setError('Run is still active; automatic polling stopped after 10 minutes. Refresh to check it.')
+        }
+      } catch (reason) {
+        if (!controller.signal.aborted) {
+          setError(reason instanceof Error ? reason.message : 'Could not refresh run.')
+        }
+      }
+    }
+
+    timer = window.setTimeout(poll, runPollIntervalMs)
+
+    return () => {
+      controller.abort()
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [activeRun?.id, selectedConversationId])
+
+  async function createAgent(event: FormEvent) {
+    event.preventDefault()
+    setError(null)
+    try {
+      const created = await api<Agent>('/api/agents', jsonRequest({ name: agentName, systemPrompt }))
+      setAgents((current) => [...current, created].sort((a, b) => a.name.localeCompare(b.name)))
+      setAgentName('')
+      setSystemPrompt('')
+      setSelectedAgentId(created.id)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not create agent.')
+    }
+  }
+
+  async function createConversation(event: FormEvent) {
+    event.preventDefault()
+    if (!selectedAgentId) return
+    setError(null)
+    try {
+      const created = await api<Conversation>(
+        `/api/agents/${selectedAgentId}/conversations`,
+        jsonRequest({ title: conversationTitle }),
+      )
+      setConversations((current) =>
+        [...current, created].sort((a, b) => a.title.localeCompare(b.title)),
+      )
+      setConversationTitle('')
+      setSelectedConversationId(created.id)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not create conversation.')
+    }
+  }
+
+  async function postMessage(event: FormEvent) {
+    event.preventDefault()
+    if (!selectedConversationId || activeRun || startingRun) return
+    const conversationId = selectedConversationId
+    setError(null)
+    try {
+      const created = await api<Message>(
+        `/api/conversations/${conversationId}/messages`,
+        jsonRequest({ content: messageContent }),
+      )
+      if (selectedConversationIdRef.current === conversationId) {
+        setMessages((current) => [...current, created])
+        setMessageContent('')
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not post message.')
+    }
+  }
+
+  async function runAssistant() {
+    if (!selectedConversationId || activeRun) return
+    const conversationId = selectedConversationId
+    setStartingRun(true)
+    setError(null)
+    try {
+      const created = await api<Run>(
+        `/api/conversations/${conversationId}/runs`,
+        jsonRequest({}),
+      )
+      if (selectedConversationIdRef.current === conversationId) {
+        setRuns((current) => [...current, created])
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not start assistant run.')
+    } finally {
+      setStartingRun(false)
+    }
+  }
+
+  return (
+    <main>
+      <header className="topbar">
+        <div>
+          <p className="eyebrow">Local command center</p>
+          <h1>Harness</h1>
+        </div>
+        <dl className="status-list" aria-label="System status">
+          <div><dt>API</dt><dd className={apiStatus}>{apiStatus}</dd></div>
+          <div><dt>Database</dt><dd className={databaseStatus}>{databaseStatus}</dd></div>
+          <div><dt>Provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatus.provider} · ${providerStatus.status}` : 'checking'}</dd></div>
+          <div><dt>Model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
+          <div><dt>User</dt><dd>{currentUser?.displayName ?? 'checking'}</dd></div>
+        </dl>
+      </header>
+
+      {error && <p className="error" role="alert">{error}</p>}
+
+      <section className="command-center">
+        <aside className="panel agents-panel" aria-labelledby="agents-title">
+          <div className="panel-heading">
+            <h2 id="agents-title">Agents</h2>
+            <span>{agents.length}</span>
+          </div>
+          <div className="item-list">
+            {loadingAgents && <p className="muted">Loading agents…</p>}
+            {!loadingAgents && agents.length === 0 && <p className="muted">No agents yet.</p>}
+            {agents.map((agent) => (
+              <button
+                className={agent.id === selectedAgentId ? 'selected' : ''}
+                key={agent.id}
+                onClick={() => setSelectedAgentId(agent.id)}
+                type="button"
+              >
+                <strong>{agent.name}</strong>
+                <small>{agent.systemPrompt || 'No system prompt'}</small>
+              </button>
+            ))}
+          </div>
+          <form className="create-form" onSubmit={createAgent}>
+            <h3>New agent</h3>
+            <label>Name<input maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} /></label>
+            <label>System prompt<textarea maxLength={10000} rows={3} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} /></label>
+            <button type="submit">Create agent</button>
+          </form>
+        </aside>
+
+        <aside className="panel conversations-panel" aria-labelledby="conversations-title">
+          <div className="panel-heading">
+            <h2 id="conversations-title">Conversations</h2>
+            <span>{conversations.length}</span>
+          </div>
+          {!selectedAgent && <p className="muted padded">Select or create an agent.</p>}
+          {selectedAgent && (
+            <>
+              <p className="context-label">For {selectedAgent.name}</p>
+              <div className="item-list">
+                {loadingConversations && <p className="muted">Loading conversations…</p>}
+                {!loadingConversations && conversations.length === 0 && <p className="muted">No conversations yet.</p>}
+                {conversations.map((conversation) => (
+                  <button
+                    className={conversation.id === selectedConversationId ? 'selected' : ''}
+                    key={conversation.id}
+                    onClick={() => setSelectedConversationId(conversation.id)}
+                    type="button"
+                  >
+                    <strong>{conversation.title}</strong>
+                  </button>
+                ))}
+              </div>
+              <form className="create-form" onSubmit={createConversation}>
+                <h3>New conversation</h3>
+                <label>Title<input maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
+                <button type="submit">Create conversation</button>
+              </form>
+            </>
+          )}
+        </aside>
+
+        <section className="panel messages-panel" aria-labelledby="messages-title">
+          <div className="panel-heading">
+            <div>
+              <p className="eyebrow">Messages</p>
+              <h2 id="messages-title">{selectedConversation?.title ?? 'No conversation selected'}</h2>
+            </div>
+            {selectedConversation && (
+              <button
+                className="run-button"
+                disabled={Boolean(activeRun) || startingRun}
+                onClick={runAssistant}
+                type="button"
+              >
+                {startingRun ? 'Starting…' : activeRun ? 'Assistant active' : 'Run assistant'}
+              </button>
+            )}
+          </div>
+          {selectedConversation && latestRun && (
+            <p className={`run-status ${latestRun.status}`} role="status">
+              Run {latestRun.status}{latestRun.error ? `: ${latestRun.error}` : ''}
+            </p>
+          )}
+          <div className="messages" aria-live="polite">
+            {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
+            {selectedConversation && loadingMessages && <p className="muted">Loading messages…</p>}
+            {selectedConversation && !loadingMessages && messages.length === 0 && <p className="muted">No messages yet.</p>}
+            {messages.map((message) => (
+              <article key={message.id}>
+                <div><strong>{message.role}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time></div>
+                <p>{message.content}</p>
+              </article>
+            ))}
+          </div>
+          {selectedConversation && (
+            <form className="message-form" onSubmit={postMessage}>
+              <label htmlFor="message">New user message</label>
+              <textarea
+                aria-describedby={activeRun ? 'message-active-run' : undefined}
+                disabled={Boolean(activeRun) || startingRun}
+                id="message"
+                maxLength={20000}
+                required
+                rows={4}
+                value={messageContent}
+                onChange={(e) => setMessageContent(e.target.value)}
+              />
+              {activeRun && (
+                <p className="muted" id="message-active-run" role="status">
+                  Wait for the active assistant run to finish before posting another message.
+                </p>
+              )}
+              <button disabled={Boolean(activeRun) || startingRun} type="submit">
+                {activeRun ? 'Assistant active' : startingRun ? 'Starting assistant…' : 'Post message'}
+              </button>
+            </form>
+          )}
+        </section>
+      </section>
+    </main>
+  )
+}

@@ -1,0 +1,8 @@
+.git
+.gitignore
+**/bin
+**/obj
+web/node_modules
+web/dist
+README.md
+docs

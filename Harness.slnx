@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/Harness.Server/Harness.Server.csproj" />
+  <Project Path="tests/Harness.Server.Tests/Harness.Server.Tests.csproj" />
+</Solution>

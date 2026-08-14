@@ -1,0 +1,15 @@
+# .NET
+**/bin/
+**/obj/
+
+# Frontend
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+
+# Local environment and editor files
+.env
+.idea/
+.vscode/
+*.user
+*.suo

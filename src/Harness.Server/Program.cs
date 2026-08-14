@@ -1,0 +1,61 @@
+using Npgsql;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSingleton<CurrentIdentity>();
+builder.Services.AddHostedService<DatabaseInitializer>();
+builder.Services.AddSingleton(sp => LlamaCppSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddHttpClient("llama.cpp");
+builder.Services.AddSingleton<ProviderStatusProbe>();
+builder.Services.AddHostedService<RunWorker>();
+
+var app = builder.Build();
+
+app.MapGet("/api/health/live", () => Results.Ok(new { status = "live" }));
+
+app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Program> logger, CancellationToken cancellationToken) =>
+{
+    var connectionString = configuration.GetConnectionString("Postgres");
+
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        logger.LogWarning("PostgreSQL connection string is not configured");
+        return Results.Json(
+            new { status = "not_ready", database = "unavailable" },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    try
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT 1", connection);
+        await command.ExecuteScalarAsync(cancellationToken);
+
+        return Results.Ok(new { status = "ready", database = "ready" });
+    }
+    catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+    {
+        logger.LogWarning(exception, "PostgreSQL readiness check failed");
+        return Results.Json(
+            new { status = "not_ready", database = "unavailable" },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+});
+
+app.MapGet("/api/provider/status", async (
+    ProviderStatusProbe probe,
+    LlamaCppSettings settings,
+    CancellationToken cancellationToken) => Results.Ok(new
+    {
+        provider = "llama.cpp",
+        model = settings.Model,
+        status = await probe.GetStatusAsync(cancellationToken)
+    }));
+
+app.MapGet("/api/me", (CurrentIdentity currentIdentity) => Results.Ok(currentIdentity.User));
+
+app.MapHarnessFeatures();
+
+app.Run();
+
+public partial class Program;

@@ -1,0 +1,453 @@
+using System.Net;
+using System.Net.Http.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class FeatureEndpointTests
+{
+    [PostgreSqlFact]
+    public async Task CreateAndList_ValidatesParentsAndPreservesMessageOrder()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var identityKey = $"features-{Guid.NewGuid():N}";
+        var user = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, identityKey, "Feature User"));
+
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+
+            Assert.Empty((await client.GetFromJsonAsync<AgentResponse[]>("/api/agents"))!);
+
+            using var invalidAgent = await client.PostAsJsonAsync("/api/agents", new { name = "  ", systemPrompt = "Prompt" });
+            Assert.Equal(HttpStatusCode.BadRequest, invalidAgent.StatusCode);
+
+            using var agentResponse = await client.PostAsJsonAsync("/api/agents", new
+            {
+                name = "  Researcher  ",
+                systemPrompt = "Be exact."
+            });
+            Assert.Equal(HttpStatusCode.Created, agentResponse.StatusCode);
+            var agent = await agentResponse.Content.ReadFromJsonAsync<AgentResponse>();
+            Assert.NotNull(agent);
+            Assert.Equal(user.Id, agent.OwnerUserId);
+            Assert.Equal("Researcher", agent.Name);
+            Assert.Equal("Be exact.", agent.SystemPrompt);
+
+            var agents = await client.GetFromJsonAsync<AgentResponse[]>("/api/agents");
+            Assert.Collection(agents!, item => Assert.Equal(agent, item));
+
+            using var missingAgentList = await client.GetAsync($"/api/agents/{Guid.NewGuid()}/conversations");
+            Assert.Equal(HttpStatusCode.NotFound, missingAgentList.StatusCode);
+            using var missingAgentCreate = await client.PostAsJsonAsync(
+                $"/api/agents/{Guid.NewGuid()}/conversations",
+                new { title = "Missing" });
+            Assert.Equal(HttpStatusCode.NotFound, missingAgentCreate.StatusCode);
+
+            using var invalidConversation = await client.PostAsJsonAsync(
+                $"/api/agents/{agent.Id}/conversations",
+                new { title = "" });
+            Assert.Equal(HttpStatusCode.BadRequest, invalidConversation.StatusCode);
+
+            using var conversationResponse = await client.PostAsJsonAsync(
+                $"/api/agents/{agent.Id}/conversations",
+                new { title = "  First conversation  " });
+            Assert.Equal(HttpStatusCode.Created, conversationResponse.StatusCode);
+            var conversation = await conversationResponse.Content.ReadFromJsonAsync<ConversationResponse>();
+            Assert.NotNull(conversation);
+            Assert.Equal(user.Id, conversation.OwnerUserId);
+            Assert.Equal(agent.Id, conversation.AgentId);
+            Assert.Equal("First conversation", conversation.Title);
+
+            var conversations = await client.GetFromJsonAsync<ConversationResponse[]>(
+                $"/api/agents/{agent.Id}/conversations");
+            Assert.Collection(conversations!, item => Assert.Equal(conversation, item));
+
+            using var invalidMessage = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/messages",
+                new { content = " \n " });
+            Assert.Equal(HttpStatusCode.BadRequest, invalidMessage.StatusCode);
+            using var missingMessageList = await client.GetAsync($"/api/conversations/{Guid.NewGuid()}/messages");
+            Assert.Equal(HttpStatusCode.NotFound, missingMessageList.StatusCode);
+            using var missingMessageCreate = await client.PostAsJsonAsync(
+                $"/api/conversations/{Guid.NewGuid()}/messages",
+                new { content = "Hello" });
+            Assert.Equal(HttpStatusCode.NotFound, missingMessageCreate.StatusCode);
+
+            var first = await PostMessage(client, conversation.Id, "First message");
+            var second = await PostMessage(client, conversation.Id, "Second message");
+            Assert.Equal("user", first.Role);
+            Assert.Equal("user", second.Role);
+            Assert.True(first.CreatedAt <= second.CreatedAt);
+
+            var messages = await client.GetFromJsonAsync<MessageResponse[]>(
+                $"/api/conversations/{conversation.Id}/messages");
+            Assert.Collection(
+                messages!,
+                message => Assert.Equal("First message", message.Content),
+                message => Assert.Equal("Second message", message.Content));
+            Assert.All(messages!, message => Assert.Equal(conversation.Id, message.ConversationId));
+        }
+        finally
+        {
+            await DeleteUsersAsync(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task EveryOperationHidesAnotherUsersResources()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var firstUser = await DatabaseInitializer.InitializeAsync(
+            Configuration(connectionString, $"owner-a-{Guid.NewGuid():N}", "Owner A"));
+        var secondUser = await DatabaseInitializer.InitializeAsync(
+            Configuration(connectionString, $"owner-b-{Guid.NewGuid():N}", "Owner B"));
+
+        try
+        {
+            await using var firstFactory = new DatabaseApplicationFactory(connectionString, firstUser);
+            await using var secondFactory = new DatabaseApplicationFactory(connectionString, secondUser);
+            using var firstClient = firstFactory.CreateClient();
+            using var secondClient = secondFactory.CreateClient();
+
+            using var agentResult = await firstClient.PostAsJsonAsync("/api/agents", new
+            {
+                name = "Private agent",
+                systemPrompt = "Private prompt",
+                ownerUserId = secondUser.Id
+            });
+            var agent = await agentResult.Content.ReadFromJsonAsync<AgentResponse>();
+            Assert.Equal(firstUser.Id, agent!.OwnerUserId);
+
+            using var conversationResult = await firstClient.PostAsJsonAsync(
+                $"/api/agents/{agent.Id}/conversations",
+                new { title = "Private conversation", ownerUserId = secondUser.Id });
+            var conversation = await conversationResult.Content.ReadFromJsonAsync<ConversationResponse>();
+            await PostMessage(firstClient, conversation!.Id, "Private message");
+
+            Assert.Empty((await secondClient.GetFromJsonAsync<AgentResponse[]>("/api/agents"))!);
+            await AssertNotFound(secondClient.GetAsync($"/api/agents/{agent.Id}/conversations"));
+            await AssertNotFound(secondClient.PostAsJsonAsync(
+                $"/api/agents/{agent.Id}/conversations", new { title = "Intrusion" }));
+            await AssertNotFound(secondClient.GetAsync($"/api/conversations/{conversation.Id}/messages"));
+            await AssertNotFound(secondClient.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/messages", new { content = "Intrusion" }));
+            await AssertNotFound(secondClient.GetAsync($"/api/conversations/{conversation.Id}/runs"));
+            await AssertNotFound(secondClient.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/runs", new { ownerUserId = secondUser.Id }));
+        }
+        finally
+        {
+            await DeleteUsersAsync(connectionString, firstUser.Id, secondUser.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Runs_CreateListGetAndRejectDuplicateActiveWork()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            Configuration(connectionString, $"runs-{Guid.NewGuid():N}", "Run User"));
+
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await CreateConversation(client);
+
+            using var missingList = await client.GetAsync($"/api/conversations/{Guid.NewGuid()}/runs");
+            Assert.Equal(HttpStatusCode.NotFound, missingList.StatusCode);
+
+            using var createdResponse = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/runs",
+                new { ownerUserId = Guid.NewGuid(), model = "ignored" });
+            Assert.Equal(HttpStatusCode.Accepted, createdResponse.StatusCode);
+            var created = (await createdResponse.Content.ReadFromJsonAsync<RunResponse>())!;
+            Assert.Equal(user.Id, created.OwnerUserId);
+            Assert.Equal(conversation.Id, created.ConversationId);
+            Assert.Equal("queued", created.Status);
+            Assert.Null(created.StartedAt);
+            Assert.Null(created.CompletedAt);
+            Assert.Null(created.Error);
+
+            using var duplicate = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/runs", new { });
+            Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
+
+            var listed = await client.GetFromJsonAsync<RunResponse[]>(
+                $"/api/conversations/{conversation.Id}/runs");
+            Assert.Collection(listed!, run => Assert.Equal(created, run));
+            Assert.Equal(created, await client.GetFromJsonAsync<RunResponse>($"/api/runs/{created.Id}"));
+        }
+        finally
+        {
+            await DeleteUsersAsync(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Messages_RejectQueuedAndRunningRuns_AndAcceptAfterTerminalRun()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            Configuration(connectionString, $"message-run-{Guid.NewGuid():N}", "Message Run User"));
+
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await CreateConversation(client);
+
+            using var runResponse = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/runs", new { });
+            Assert.Equal(HttpStatusCode.Accepted, runResponse.StatusCode);
+            var run = (await runResponse.Content.ReadFromJsonAsync<RunResponse>())!;
+
+            await AssertActiveRunMessageConflict(client, conversation.Id, "Rejected while queued");
+
+            await SetRunStatus(connectionString, run.Id, "running");
+            await AssertActiveRunMessageConflict(client, conversation.Id, "Rejected while running");
+
+            await SetRunStatus(connectionString, run.Id, "succeeded");
+            var accepted = await PostMessage(client, conversation.Id, "Accepted after terminal run");
+            Assert.Equal("Accepted after terminal run", accepted.Content);
+        }
+        finally
+        {
+            await DeleteUsersAsync(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ConcurrentMessageAndRun_AreSerializedWithoutAcceptingMessageAfterRunWins()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var applicationName = $"harness-race-{Guid.NewGuid():N}";
+        var endpointConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            ApplicationName = applicationName,
+            MaxPoolSize = 10
+        }.ConnectionString;
+        var user = await DatabaseInitializer.InitializeAsync(
+            Configuration(endpointConnectionString, $"race-{Guid.NewGuid():N}", "Race User"));
+
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(endpointConnectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await CreateConversation(client);
+
+            await using var blockerConnection = new NpgsqlConnection(administrativeConnectionString);
+            await blockerConnection.OpenAsync();
+            await using var blockerTransaction = await blockerConnection.BeginTransactionAsync();
+            await using (var blocker = new NpgsqlCommand(
+                "SELECT 1 FROM conversations WHERE id = @conversation_id FOR UPDATE",
+                blockerConnection,
+                blockerTransaction))
+            {
+                blocker.Parameters.AddWithValue("conversation_id", conversation.Id);
+                await blocker.ExecuteScalarAsync();
+            }
+
+            var runRequest = client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/runs", new { });
+            await WaitForLockWaiters(administrativeConnectionString, applicationName, 1);
+
+            var messageRequest = client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/messages", new { content = "Racing message" });
+            await WaitForLockWaiters(administrativeConnectionString, applicationName, 2);
+
+            await blockerTransaction.CommitAsync();
+
+            using var runResponse = await runRequest.WaitAsync(TimeSpan.FromSeconds(10));
+            using var messageResponse = await messageRequest.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(HttpStatusCode.Accepted, runResponse.StatusCode);
+            Assert.Equal(HttpStatusCode.Conflict, messageResponse.StatusCode);
+
+            await using var verifyConnection = new NpgsqlConnection(administrativeConnectionString);
+            await verifyConnection.OpenAsync();
+            await using var verify = new NpgsqlCommand("""
+                SELECT count(*)
+                FROM messages
+                WHERE conversation_id = @conversation_id AND content = 'Racing message';
+
+                SELECT count(*)
+                FROM runs
+                WHERE conversation_id = @conversation_id
+                  AND status IN ('queued', 'running');
+                """, verifyConnection);
+            verify.Parameters.AddWithValue("conversation_id", conversation.Id);
+            await using var reader = await verify.ExecuteReaderAsync();
+            await reader.ReadAsync();
+            Assert.Equal(0, reader.GetInt64(0));
+            await reader.NextResultAsync();
+            await reader.ReadAsync();
+            Assert.Equal(1, reader.GetInt64(0));
+        }
+        finally
+        {
+            NpgsqlConnection.ClearAllPools();
+            await DeleteUsersAsync(administrativeConnectionString, user.Id);
+        }
+    }
+
+    internal static async Task<ConversationResponse> CreateConversation(HttpClient client)
+    {
+        using var agentResponse = await client.PostAsJsonAsync("/api/agents", new
+        {
+            name = "Runner",
+            systemPrompt = "Answer carefully."
+        });
+        var agent = (await agentResponse.Content.ReadFromJsonAsync<AgentResponse>())!;
+        using var conversationResponse = await client.PostAsJsonAsync(
+            $"/api/agents/{agent.Id}/conversations", new { title = "Run conversation" });
+        return (await conversationResponse.Content.ReadFromJsonAsync<ConversationResponse>())!;
+    }
+
+    private static async Task<MessageResponse> PostMessage(HttpClient client, Guid conversationId, string content)
+    {
+        using var response = await client.PostAsJsonAsync(
+            $"/api/conversations/{conversationId}/messages", new { content });
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
+    }
+
+    private static async Task AssertActiveRunMessageConflict(
+        HttpClient client,
+        Guid conversationId,
+        string content)
+    {
+        using var response = await client.PostAsJsonAsync(
+            $"/api/conversations/{conversationId}/messages", new { content });
+        var body = await response.Content.ReadFromJsonAsync<ErrorResponse>();
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Equal(
+            "Cannot post a message while this conversation has a queued or running run.",
+            body?.Error);
+    }
+
+    private static async Task SetRunStatus(string connectionString, Guid runId, string status)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            UPDATE runs
+            SET status = @status,
+                started_at = CASE WHEN @status = 'running' THEN clock_timestamp() ELSE started_at END,
+                completed_at = CASE WHEN @status IN ('succeeded', 'failed') THEN clock_timestamp() ELSE NULL END
+            WHERE id = @run_id;
+            """, connection);
+        command.Parameters.AddWithValue("run_id", runId);
+        command.Parameters.AddWithValue("status", status);
+        Assert.Equal(1, await command.ExecuteNonQueryAsync());
+    }
+
+    private static async Task WaitForLockWaiters(
+        string connectionString,
+        string applicationName,
+        long expectedCount)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT count(*)
+            FROM pg_stat_activity
+            WHERE application_name = @application_name
+              AND wait_event_type = 'Lock'
+              AND query LIKE '%FOR UPDATE%';
+            """, connection);
+        command.Parameters.AddWithValue("application_name", applicationName);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!timeout.IsCancellationRequested)
+        {
+            if ((long)(await command.ExecuteScalarAsync(timeout.Token))! >= expectedCount)
+            {
+                return;
+            }
+
+            await Task.Delay(10, timeout.Token);
+        }
+
+        throw new TimeoutException($"Expected {expectedCount} endpoint transaction(s) waiting on the conversation lock.");
+    }
+
+    private static async Task AssertNotFound(Task<HttpResponseMessage> responseTask)
+    {
+        using var response = await responseTask;
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    private static IConfiguration Configuration(string connectionString, string identityKey, string displayName) =>
+        new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = connectionString,
+                ["TrustedLan:IdentityKey"] = identityKey,
+                ["TrustedLan:DisplayName"] = displayName
+            })
+            .Build();
+
+    internal static async Task DeleteUsersForTests(string connectionString, params Guid[] userIds) =>
+        await DeleteUsersAsync(connectionString, userIds);
+
+    private static async Task DeleteUsersAsync(string connectionString, params Guid[] userIds)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("DELETE FROM users WHERE id = ANY(@ids)", connection);
+        command.Parameters.AddWithValue("ids", userIds);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    internal sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
+    internal sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
+    internal sealed record MessageResponse(Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt);
+    private sealed record ErrorResponse(string Error);
+    internal sealed record RunResponse(
+        Guid Id,
+        Guid OwnerUserId,
+        Guid ConversationId,
+        string Status,
+        DateTime CreatedAt,
+        DateTime? StartedAt,
+        DateTime? CompletedAt,
+        string? Error);
+}
+
+internal sealed class DatabaseApplicationFactory(string connectionString, CurrentUser user)
+    : WebApplicationFactory<Program>
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.ConfigureAppConfiguration(configuration => configuration.AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }));
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IHostedService>();
+            services.RemoveAll<CurrentIdentity>();
+            services.AddSingleton(new CurrentIdentity(user));
+        });
+    }
+}
+
+internal sealed class PostgreSqlFactAttribute : FactAttribute
+{
+    internal static string? ConnectionString => Environment.GetEnvironmentVariable("HARNESS_TEST_POSTGRES");
+
+    public PostgreSqlFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(ConnectionString))
+        {
+            Skip = "Set HARNESS_TEST_POSTGRES to run this PostgreSQL-backed integration test.";
+        }
+    }
+}
