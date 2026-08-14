@@ -89,6 +89,9 @@ export function App() {
   const [savingAgentId, setSavingAgentId] = useState<string | null>(null)
   const [agentEditStatus, setAgentEditStatus] = useState<string | null>(null)
   const [conversationTitle, setConversationTitle] = useState('')
+  const [editConversationTitle, setEditConversationTitle] = useState('')
+  const [savingConversationId, setSavingConversationId] = useState<string | null>(null)
+  const [conversationEditStatus, setConversationEditStatus] = useState<string | null>(null)
   const [messageContent, setMessageContent] = useState('')
   const [loadingAgents, setLoadingAgents] = useState(true)
   const [loadingConversations, setLoadingConversations] = useState(false)
@@ -98,6 +101,7 @@ export function App() {
   selectedConversationIdRef.current = selectedConversationId
   const selectedAgentIdRef = useRef(selectedAgentId)
   selectedAgentIdRef.current = selectedAgentId
+  const conversationSelectionVersionRef = useRef(0)
 
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
   const selectedConversation =
@@ -111,6 +115,13 @@ export function App() {
     setEditSystemPrompt(agent?.systemPrompt ?? '')
     setAgentEditStatus(null)
   }, [selectedAgentId])
+
+  useEffect(() => {
+    conversationSelectionVersionRef.current += 1
+    const conversation = conversations.find((item) => item.id === selectedConversationId)
+    setEditConversationTitle(conversation?.title ?? '')
+    setConversationEditStatus(null)
+  }, [selectedAgentId, selectedConversationId])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -360,6 +371,41 @@ export function App() {
     }
   }
 
+  async function updateConversation(event: FormEvent) {
+    event.preventDefault()
+    if (!selectedAgentId || !selectedConversationId || savingConversationId) return
+    const agentId = selectedAgentId
+    const conversationId = selectedConversationId
+    const selectionVersion = conversationSelectionVersionRef.current
+    setSavingConversationId(conversationId)
+    setConversationEditStatus(null)
+    setError(null)
+    try {
+      const updated = await api<Conversation>(
+        `/api/conversations/${conversationId}`,
+        jsonRequest({ title: editConversationTitle }, 'PUT'),
+      )
+      if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId) {
+        setConversations((current) =>
+          current.map((conversation) => conversation.id === updated.id ? updated : conversation)
+            .sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id)),
+        )
+      }
+      if (conversationSelectionVersionRef.current === selectionVersion &&
+          selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
+        setEditConversationTitle(updated.title)
+        setConversationEditStatus('Saved.')
+      }
+    } catch (reason) {
+      if (conversationSelectionVersionRef.current === selectionVersion &&
+          selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
+        setError(reason instanceof Error ? reason.message : 'Could not rename conversation.')
+      }
+    } finally {
+      setSavingConversationId((current) => current === conversationId ? null : current)
+    }
+  }
+
   async function postMessage(event: FormEvent) {
     event.preventDefault()
     if (!selectedConversationId || activeRun || startingRun) return
@@ -504,6 +550,18 @@ export function App() {
                   </button>
                 ))}
               </div>
+              {selectedConversation && (
+                <form className="edit-form" onSubmit={updateConversation}>
+                  <h3>Rename selected conversation</h3>
+                  <label>Title<input maxLength={200} required value={editConversationTitle} onChange={(e) => setEditConversationTitle(e.target.value)} /></label>
+                  <div className="form-actions">
+                    <button disabled={savingConversationId !== null} type="submit">
+                      {savingConversationId === selectedConversation.id ? 'Saving…' : 'Save title'}
+                    </button>
+                    {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
+                  </div>
+                </form>
+              )}
               <form className="create-form" onSubmit={createConversation}>
                 <h3>New conversation</h3>
                 <label>Title<input maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>

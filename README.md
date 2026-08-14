@@ -14,7 +14,7 @@ This vertical slice provides:
 - one concrete, streaming llama.cpp OpenAI-compatible provider/tool/provider loop with one native `exec` function tool;
 - stable UUID-derived per-agent workspaces in a Compose-persisted volume;
 - durable, ownership-scoped tool execution audit rows;
-- a single-screen React command center for creating, selecting, and editing agents, creating/selecting conversations, posting messages, starting runs, and showing durable run/message/tool results through ownership-scoped Server-Sent Events (SSE);
+- a single-screen React command center for creating, selecting, and editing agents, creating/selecting/renaming conversations, posting messages, starting runs, and showing durable run/message/tool results through ownership-scoped Server-Sent Events (SSE);
 - liveness, PostgreSQL readiness, current-user status, and configured llama.cpp model/reachability visibility; and
 - NGINX static hosting/API proxying plus a three-service Docker Compose stack.
 
@@ -34,7 +34,7 @@ This slice deliberately has no tools beyond `exec`, SSH subsystem, approval flow
 
 ## API
 
-JSON properties use camel case. Agent/conversation/message creates return `201`; run creation returns `202`; lists/reads and agent updates return `200`; invalid bodies return `400 {"error":"..."}`; duplicate active runs and messages attempted during active runs return `409 {"error":"..."}`; missing or not-owned resources return `404` without ownership detail.
+JSON properties use camel case. Agent/conversation/message creates return `201`; run creation returns `202`; lists/reads and agent/conversation updates return `200`; invalid bodies return `400 {"error":"..."}`; duplicate active runs and messages attempted during active runs return `409 {"error":"..."}`; missing or not-owned resources return `404` without ownership detail.
 
 | Method and path | Request | Response |
 | --- | --- | --- |
@@ -45,6 +45,7 @@ JSON properties use camel case. Agent/conversation/message creates return `201`;
 | `PUT /api/agents/{agentId}` | `{ name, systemPrompt }` | fully replaces the owned agent's editable fields using the same validation as create |
 | `GET /api/agents/{agentId}/conversations` | — | owned conversations, ordered by title then ID |
 | `POST /api/agents/{agentId}/conversations` | `{ title }` | created conversation; title is trimmed, 1–200 chars |
+| `PUT /api/conversations/{conversationId}` | `{ title }` | replaces the owned conversation title using create validation; identity, agent, and history are unchanged |
 | `GET /api/conversations/{conversationId}/messages` | — | ordered `[{ id, conversationId, role, content, createdAt }]` |
 | `POST /api/conversations/{conversationId}/messages` | `{ content }` | created `user` message; non-whitespace, at most 20,000 chars; `409` while a run is queued/running |
 | `GET /api/conversations/{conversationId}/events` | — | owned `text/event-stream`; `conversation-state` snapshots described below; missing/not-owned is `404` before streaming |

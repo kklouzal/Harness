@@ -14,6 +14,7 @@ internal static class FeatureEndpoints
         app.MapPut("/api/agents/{agentId:guid}", UpdateAgentAsync);
         app.MapGet("/api/agents/{agentId:guid}/conversations", ListConversationsAsync);
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
+        app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
@@ -265,6 +266,42 @@ internal static class FeatureEndpoints
         }
 
         return Results.Ok(messages);
+    }
+
+    private static async Task<IResult> UpdateConversationAsync(
+        Guid conversationId,
+        CreateConversationRequest request,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var title = request.Title?.Trim();
+        if (string.IsNullOrEmpty(title) || title.Length > MaxConversationTitleLength)
+        {
+            return Invalid($"Title must contain 1 to {MaxConversationTitleLength} characters after trimming.");
+        }
+
+        const string sql = """
+            UPDATE conversations
+            SET title = @title
+            WHERE id = @id AND owner_user_id = @owner_user_id
+            RETURNING id, owner_user_id, agent_id, title;
+            """;
+
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        command.Parameters.AddWithValue("title", title);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return Results.NotFound();
+        }
+
+        return Results.Ok(new ConversationResponse(
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3)));
     }
 
     private static async Task<IResult> CreateMessageAsync(

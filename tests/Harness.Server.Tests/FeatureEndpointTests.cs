@@ -89,6 +89,19 @@ public sealed class FeatureEndpointTests
             Assert.Equal(agent.Id, conversation.AgentId);
             Assert.Equal("First conversation", conversation.Title);
 
+            using var invalidConversationUpdate = await client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}", new { title = "  " });
+            Assert.Equal(HttpStatusCode.BadRequest, invalidConversationUpdate.StatusCode);
+            Assert.Equal(
+                await invalidConversation.Content.ReadAsStringAsync(),
+                await invalidConversationUpdate.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}", new { title = new string('t', 201) })).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}", new { title = (string?)null })).StatusCode);
+            await AssertNotFound(client.PutAsJsonAsync(
+                $"/api/conversations/{Guid.NewGuid()}", new { title = "Missing" }));
+
             var conversations = await client.GetFromJsonAsync<ConversationResponse[]>(
                 $"/api/agents/{agent.Id}/conversations");
             Assert.Collection(conversations!, item => Assert.Equal(conversation, item));
@@ -117,6 +130,24 @@ public sealed class FeatureEndpointTests
                 message => Assert.Equal("First message", message.Content),
                 message => Assert.Equal("Second message", message.Content));
             Assert.All(messages!, message => Assert.Equal(conversation.Id, message.ConversationId));
+
+            using var renameResponse = await client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}",
+                new { title = "  Renamed conversation  ", ownerUserId = Guid.NewGuid(), agentId = Guid.NewGuid() });
+            Assert.Equal(HttpStatusCode.OK, renameResponse.StatusCode);
+            var renamed = await renameResponse.Content.ReadFromJsonAsync<ConversationResponse>();
+            Assert.NotNull(renamed);
+            Assert.Equal(conversation.Id, renamed.Id);
+            Assert.Equal(user.Id, renamed.OwnerUserId);
+            Assert.Equal(agent.Id, renamed.AgentId);
+            Assert.Equal("Renamed conversation", renamed.Title);
+
+            conversations = await client.GetFromJsonAsync<ConversationResponse[]>(
+                $"/api/agents/{agent.Id}/conversations");
+            Assert.Collection(conversations!, item => Assert.Equal(renamed, item));
+            var persistedMessages = await client.GetFromJsonAsync<MessageResponse[]>(
+                $"/api/conversations/{conversation.Id}/messages");
+            Assert.Equal(messages, persistedMessages);
         }
         finally
         {
@@ -162,6 +193,10 @@ public sealed class FeatureEndpointTests
             await AssertNotFound(secondClient.GetAsync($"/api/agents/{agent.Id}/conversations"));
             await AssertNotFound(secondClient.PostAsJsonAsync(
                 $"/api/agents/{agent.Id}/conversations", new { title = "Intrusion" }));
+            await AssertNotFound(secondClient.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}", new { title = "Intrusion" }));
+            Assert.Equal("Private conversation", (await firstClient.GetFromJsonAsync<ConversationResponse[]>(
+                $"/api/agents/{agent.Id}/conversations"))!.Single().Title);
             await AssertNotFound(secondClient.GetAsync($"/api/conversations/{conversation.Id}/messages"));
             await AssertNotFound(secondClient.PostAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/messages", new { content = "Intrusion" }));
