@@ -156,6 +156,52 @@ public sealed class FeatureEndpointTests
     }
 
     [PostgreSqlFact]
+    public async Task DeleteConversation_IsOwnershipSafeRejectsActiveRunsAndCascadesHistory()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"delete-a-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"delete-b-{Guid.NewGuid():N}", "Other"));
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var conversation = await CreateConversation(client);
+            await PostMessage(client, conversation.Id, "history");
+            using var createRun = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/runs", new { });
+            var run = (await createRun.Content.ReadFromJsonAsync<RunResponse>())!;
+
+            using var hidden = await otherClient.DeleteAsync($"/api/conversations/{conversation.Id}");
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+            Assert.Empty(await hidden.Content.ReadAsStringAsync());
+            Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>($"/api/conversations/{conversation.Id}/messages"))!);
+
+            using var conflict = await client.DeleteAsync($"/api/conversations/{conversation.Id}");
+            Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+            Assert.Equal("Cannot delete a conversation while it has a queued or running run.",
+                (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
+            await SetRunStatus(connectionString, run.Id, "succeeded");
+            await InsertToolExecutions(connectionString, owner.Id, conversation, run.Id);
+
+            using var deleted = await client.DeleteAsync($"/api/conversations/{conversation.Id}");
+            Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+            Assert.Empty(await deleted.Content.ReadAsStringAsync());
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("SELECT (SELECT count(*) FROM conversations WHERE id=@id), (SELECT count(*) FROM messages WHERE conversation_id=@id), (SELECT count(*) FROM runs WHERE conversation_id=@id), (SELECT count(*) FROM tool_executions WHERE conversation_id=@id)", connection);
+            command.Parameters.AddWithValue("id", conversation.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(0L, reader.GetInt64(0)); Assert.Equal(0L, reader.GetInt64(1));
+            Assert.Equal(0L, reader.GetInt64(2)); Assert.Equal(0L, reader.GetInt64(3));
+            using var missing = await client.DeleteAsync($"/api/conversations/{conversation.Id}");
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        }
+        finally { await DeleteUsersAsync(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task EveryOperationHidesAnotherUsersResources()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

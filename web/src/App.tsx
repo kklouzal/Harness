@@ -50,6 +50,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(detail)
   }
+  if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }
 
@@ -91,6 +92,7 @@ export function App() {
   const [conversationTitle, setConversationTitle] = useState('')
   const [editConversationTitle, setEditConversationTitle] = useState('')
   const [savingConversationId, setSavingConversationId] = useState<string | null>(null)
+  const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null)
   const [conversationEditStatus, setConversationEditStatus] = useState<string | null>(null)
   const [messageContent, setMessageContent] = useState('')
   const [loadingAgents, setLoadingAgents] = useState(true)
@@ -406,6 +408,30 @@ export function App() {
     }
   }
 
+  async function deleteConversation() {
+    if (!selectedAgentId || !selectedConversationId || activeRun || deletingConversationId) return
+    const agentId = selectedAgentId
+    const conversationId = selectedConversationId
+    const selectionVersion = conversationSelectionVersionRef.current
+    if (!window.confirm('Delete this conversation and all of its history? This cannot be undone.')) return
+    setDeletingConversationId(conversationId)
+    setError(null)
+    try {
+      await api<void>(`/api/conversations/${conversationId}`, { method: 'DELETE' })
+      if (selectedAgentIdRef.current === agentId)
+        setConversations((current) => current.filter((item) => item.id !== conversationId))
+      if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
+        setSelectedConversationId(null)
+        setMessages([]); setRuns([]); setToolExecutions([]); setPartialAssistant(null)
+      }
+    } catch (reason) {
+      if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId)
+        setError(reason instanceof Error ? reason.message : 'Could not delete conversation.')
+    } finally {
+      setDeletingConversationId((current) => current === conversationId ? null : current)
+    }
+  }
+
   async function postMessage(event: FormEvent) {
     event.preventDefault()
     if (!selectedConversationId || activeRun || startingRun) return
@@ -560,6 +586,9 @@ export function App() {
                     </button>
                     {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
                   </div>
+                  <button disabled={Boolean(activeRun) || deletingConversationId !== null} onClick={deleteConversation} type="button">
+                    {deletingConversationId === selectedConversation.id ? 'Deleting…' : 'Delete conversation'}
+                  </button>
                 </form>
               )}
               <form className="create-form" onSubmit={createConversation}>

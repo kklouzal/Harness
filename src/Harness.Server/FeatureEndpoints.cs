@@ -15,6 +15,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/agents/{agentId:guid}/conversations", ListConversationsAsync);
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
         app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
+        app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
@@ -302,6 +303,36 @@ internal static class FeatureEndpoints
 
         return Results.Ok(new ConversationResponse(
             reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3)));
+    }
+
+    private static async Task<IResult> DeleteConversationAsync(
+        Guid conversationId, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
+        const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            if (await command.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+        }
+        await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
+                return Results.Conflict(new { error = "Cannot delete a conversation while it has a queued or running run." });
+        }
+        await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return Results.NoContent();
     }
 
     private static async Task<IResult> CreateMessageAsync(

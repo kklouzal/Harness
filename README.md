@@ -14,7 +14,7 @@ This vertical slice provides:
 - one concrete, streaming llama.cpp OpenAI-compatible provider/tool/provider loop with one native `exec` function tool;
 - stable UUID-derived per-agent workspaces in a Compose-persisted volume;
 - durable, ownership-scoped tool execution audit rows;
-- a single-screen React command center for creating, selecting, and editing agents, creating/selecting/renaming conversations, posting messages, starting runs, and showing durable run/message/tool results through ownership-scoped Server-Sent Events (SSE);
+- a single-screen React command center for creating, selecting, and editing agents, creating/selecting/renaming/deleting conversations, posting messages, starting runs, and showing durable run/message/tool results through ownership-scoped Server-Sent Events (SSE);
 - liveness, PostgreSQL readiness, current-user status, and configured llama.cpp model/reachability visibility; and
 - NGINX static hosting/API proxying plus a three-service Docker Compose stack.
 
@@ -30,7 +30,7 @@ Run cancellation is ownership-safe and process-local. `POST /api/runs/{runId}/ca
 
 Transient fan-out is process-local: at most eight subscribers attach to an active conversation run, each receives a bounded 32-event channel, and each text delta is at most 65,536 UTF-8 bytes. New/reconnecting subscribers and overflowed slow subscribers receive `assistant-reset`; completion also resets and closes the run channel. The browser discards partial text on reset, sequence gaps, reconnect, run/conversation change, malformed events, or a terminal durable snapshot. A reconnect may therefore lose partial text, while the next PostgreSQL snapshot reconciles the authoritative final message. Multi-instance transient fan-out is unsupported: clients must connect to the worker process producing that run or rely on durable reconciliation. A run or tool row left `running` across server interruption is failed on startup, and a partial unique index permits only one queued/running run per conversation. User-message and run creation transactions lock the owned conversation row, so they are serialized; a user message is rejected while a run is queued or running.
 
-This slice deliberately has no tools beyond `exec`, SSH subsystem, approval flow, PTY, background-process API, filesystem/process sandbox, arbitrary tool registry, provider retries, generalized provider/plugin abstraction, sharing/RBAC, deletion, pagination, metadata, or external origins. The UI keeps its initial REST reads, then opens one native `EventSource` for the selected conversation and closes it immediately on selection change or unmount. The browser no longer polls active run or tool REST endpoints.
+This slice deliberately has no tools beyond `exec`, SSH subsystem, approval flow, PTY, background-process API, filesystem/process sandbox, arbitrary tool registry, provider retries, generalized provider/plugin abstraction, sharing/RBAC, agent deletion, generalized deletion, pagination, metadata, or external origins. The UI keeps its initial REST reads, then opens one native `EventSource` for the selected conversation and closes it immediately on selection change or unmount. The browser no longer polls active run or tool REST endpoints.
 
 ## API
 
@@ -46,6 +46,7 @@ JSON properties use camel case. Agent/conversation/message creates return `201`;
 | `GET /api/agents/{agentId}/conversations` | — | owned conversations, ordered by title then ID |
 | `POST /api/agents/{agentId}/conversations` | `{ title }` | created conversation; title is trimmed, 1–200 chars |
 | `PUT /api/conversations/{conversationId}` | `{ title }` | replaces the owned conversation title using create validation; identity, agent, and history are unchanged |
+| `DELETE /api/conversations/{conversationId}` | — | deletes an owned conversation and cascaded history; `204`, or `409` while a run is queued/running |
 | `GET /api/conversations/{conversationId}/messages` | — | ordered `[{ id, conversationId, role, content, createdAt }]` |
 | `POST /api/conversations/{conversationId}/messages` | `{ content }` | created `user` message; non-whitespace, at most 20,000 chars; `409` while a run is queued/running |
 | `GET /api/conversations/{conversationId}/events` | — | owned `text/event-stream`; `conversation-state` snapshots described below; missing/not-owned is `404` before streaming |
