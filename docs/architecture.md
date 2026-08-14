@@ -2,11 +2,11 @@
 
 ## Purpose and trust model
 
-Harness is a self-hosted AI harness whose web UI is the centralized command center. It is intended for trusted environments, and the web UI has no public exposure outside the LAN. Configured external LLM providers and messaging platforms are trusted integrations; the architecture does not add security mechanisms for their use without a concrete need.
+Harness is a self-hosted AI harness whose web UI is the centralized command center. It is intended for trusted environments, and the web UI has no public exposure outside the LAN. Once a person or LLM has access to Harness, it is fully trusted. This is intentionally a YOLO, get-work-done harness; configured external LLM providers and messaging platforms are trusted integrations, and Harness is not a security boundary around model actions.
 
 ## Principles
 
-KISS governs the design: be deliberate, exact, and minimal. Add complexity only to meet a concrete current need, and avoid premature mechanisms, abstractions, and distributed-system patterns.
+KISS governs the design: be deliberate, exact, and minimal. Add complexity only to meet a concrete current need, avoid premature mechanisms, abstractions, and distributed-system patterns, and do not add a specialized mechanism when trusted `exec` or the deployment environment already supplies the capability. Genuinely ambiguous mechanisms remain explicit product decisions rather than becoming invented requirements.
 
 ## Stack
 
@@ -56,7 +56,7 @@ Threads are deferred. If introduced later, each separate thread begins as a fres
 
 Implemented now: the concrete llama.cpp run path advertises only the native `exec` function tool. It accepts one strict nonblank command, runs `/bin/sh -c` under `/usr/bin/setsid` with a fixed overall timeout in a UUID-derived persistent per-agent workspace, captures bounded output, persists ownership-scoped audit rows, and feeds exact assistant/tool messages back to llama.cpp until final text. Provider calls and executions are bounded. Compose persists workspaces in their own named volume.
 
-This implementation is command execution, not sandboxing. Harness gives each invocation a dedicated Linux process/session group, terminates that group on timeout/cancellation, and reports failure if non-escaped background members remain after shell exit. A command that deliberately escapes into another session is outside this containment. The backend process user/environment, container mounts, network, and operating-system permissions are the actual boundary. There is no SSH subsystem, approval framework, PTY/background API, arbitrary tool registry, or generalized sandbox framework in the current slice.
+This implementation is command execution, not sandboxing. Harness gives each invocation a dedicated Linux process/session group, terminates that group on timeout/cancellation, and reports failure if non-escaped background members remain after shell exit. A command that deliberately escapes into another session is outside this containment. The backend process user/environment, container mounts, network, and operating-system permissions are the actual boundary. Native `exec` is the remote-operation primitive too: when the host or container provides SSH tools, the trusted LLM may use them through `exec`. Harness intentionally will not add an approval framework, an SSH subsystem or host agent, or a stronger execution sandbox. Operators who require isolation must sandbox the Harness deployment, container, or host. PTY/background APIs and an arbitrary tool registry are not implemented in the current slice.
 
 ## State and streaming
 
@@ -80,11 +80,16 @@ The backend uses structured .NET logging. OpenTelemetry-compatible export is opt
 
 Docker Compose runs the ASP.NET Core backend, the NGINX-hosted frontend/reverse proxy, and PostgreSQL. The web UI remains LAN-only.
 
-## Deferred and non-goals
+## Permanent non-goals and other exclusions
 
-The foundation intentionally excludes:
+The following are intentional permanent product non-goals, not deferred roadmap gaps:
 
-- an SSH subsystem or host agent;
+- an approval framework;
+- an SSH subsystem or host agent; and
+- a stronger execution sandbox inside Harness; isolation belongs at the deployment, container, or host boundary.
+
+The foundation also intentionally excludes:
+
 - WebSockets;
 - Redis or another broker;
 - clustering and Kubernetes;
@@ -101,4 +106,4 @@ The foundation intentionally excludes:
 
 Implemented: trusted-LAN identity, private agents/conversations/messages, PostgreSQL run claiming and concurrency rules, bounded streaming llama.cpp chat completions, the concrete `exec` provider/tool/provider loop, persistent agent workspaces, durable tool auditing, ownership-safe read APIs, and ownership-scoped SSE durable snapshots plus transient assistant deltas.
 
-Not implemented: generalized provider/plugin loading, additional tools, approvals, PTY/background work, SSH architecture, authentication plugins, sharing/RBAC, messaging adapters, retries, cross-instance cancellation or transient fan-out, clustering, or production deployment mechanisms. Future-facing sections above are architecture direction, not claims of current behavior.
+Not implemented: generalized provider/plugin loading, additional tools, PTY/background work, authentication plugins, sharing/RBAC, messaging adapters, retries, cross-instance cancellation or transient fan-out, clustering, or production deployment mechanisms. Future-facing sections above are architecture direction, not claims of current behavior; the permanent non-goals are not roadmap items.
