@@ -20,7 +20,14 @@ export function applyAssistantDelta(
   forceReset = false,
 ): PartialAssistant | null {
   if (forceReset || delta.reset) {
-    if (delta.complete) return null
+    if (delta.complete) {
+      if (!current || current.runId !== delta.runId) return null
+      if (current.suppressed) return current
+      if (delta.sequence !== current.sequence + 1) {
+        return { runId: delta.runId, sequence: delta.sequence, content: '', suppressed: true }
+      }
+      return current
+    }
     return {
       runId: delta.runId,
       sequence: delta.sequence,

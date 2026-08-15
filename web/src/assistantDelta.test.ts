@@ -29,6 +29,41 @@ test('a sequence-zero reset permits complete ordered accumulation', () => {
   })
 })
 
+test('completion retains the final delta until durable state replaces it', () => {
+  let partial = applyAssistantDelta(null, event(0, null, true), true)
+  partial = applyAssistantDelta(partial, event(1, 'final response'))
+  const streamed = partial
+
+  partial = applyAssistantDelta(partial, event(2, null, true, true), true)
+  assert.strictEqual(partial, streamed)
+  assert.deepEqual(partial, {
+    runId: 'run', sequence: 1, content: 'final response', suppressed: false,
+  })
+
+  // App's terminal conversation-state handler removes the partial in the same
+  // React update that applies the durable messages.
+  partial = null
+  assert.strictEqual(partial, null)
+})
+
+test('a gapped completion suppresses an incomplete streamed response', () => {
+  let partial = applyAssistantDelta(null, event(0, null, true), true)
+  partial = applyAssistantDelta(partial, event(1, 'incomplete'))
+  partial = applyAssistantDelta(partial, event(3, null, true, true), true)
+  assert.deepEqual(partial, { runId: 'run', sequence: 3, content: '', suppressed: true })
+})
+
+test('completion cannot revive a suppressed or unrelated stream', () => {
+  const suppressed = { runId: 'run', sequence: 7, content: '', suppressed: true }
+  assert.strictEqual(applyAssistantDelta(suppressed, event(8, null, true, true), true), suppressed)
+  assert.strictEqual(applyAssistantDelta(null, event(8, null, true, true), true), null)
+  assert.strictEqual(applyAssistantDelta(
+    { runId: 'other-run', sequence: 7, content: 'stale', suppressed: false },
+    event(8, null, true, true),
+    true,
+  ), null)
+})
+
 test('a sequence gap discards the partial and suppresses later suffixes', () => {
   let partial = applyAssistantDelta(
     { runId: 'run', sequence: 0, content: '', suppressed: false },
