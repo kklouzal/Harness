@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
 import { applyAssistantDelta, type AssistantDelta, type PartialAssistant } from './assistantDelta.ts'
+import { MessageBody } from './messageBody.ts'
 import {
   acquireRequest,
   conversationSelectionMatches,
@@ -849,14 +850,14 @@ export function App() {
             {selectedConversation && !loadingMessages && messages.length === 0 && <p className="muted">No messages yet.</p>}
             {messages.map((message) => (
               <article key={message.id}>
-                <div><strong>{message.role}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time></div>
-                <p>{message.content}</p>
+                <div className="message-header"><strong>{message.role}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time></div>
+                <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
               </article>
             ))}
             {partialAssistant && !partialAssistant.suppressed && partialAssistant.content && (
               <article className="partial-assistant" aria-label="Assistant response in progress">
-                <div><strong>assistant</strong><span>responding…</span></div>
-                <p>{partialAssistant.content}</p>
+                <div className="message-header"><strong>assistant</strong><span>responding…</span></div>
+                <MessageBody content={partialAssistant.content} kind="plain" />
               </article>
             )}
           </div>

@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { MessageBody } from './messageBody.ts'
+
+test('assistant content renders representative CommonMark semantics', () => {
+  const html = renderToStaticMarkup(MessageBody({
+    kind: 'assistant',
+    content: '# Heading\n\n- **bold** item with `code`\n\n```js\nalert(1)\n```',
+  }))
+  assert.match(html, /<h1>Heading<\/h1>/)
+  assert.match(html, /<ul>/)
+  assert.match(html, /<strong>bold<\/strong>/)
+  assert.match(html, /<code>code<\/code>/)
+  assert.match(html, /<pre><code class="language-js">alert\(1\)\n<\/code><\/pre>/)
+})
+
+test('assistant HTML is not executed and unsafe links have no href', () => {
+  const html = renderToStaticMarkup(MessageBody({
+    kind: 'assistant',
+    content: '<script>alert(1)</script>\n\n[unsafe](javascript:alert(1))\n\n[safe](https://example.com)',
+  }))
+  assert.doesNotMatch(html, /<script>/)
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
+  assert.match(html, /<a target="_blank" rel="noopener noreferrer">unsafe<\/a>/)
+  assert.doesNotMatch(html, /javascript:|data:/)
+  assert.match(html, /href="https:\/\/example.com"/)
+})
+
+test('assistant images render as inert fallback text without image resources', () => {
+  for (const { markdown, forbidden } of [
+    {
+      markdown: 'Before ![tracking](https://attacker.example/pixel) after',
+      forbidden: ['https://attacker.example/pixel'],
+    },
+    {
+      markdown: 'Before ![embedded](data:image/svg+xml;base64,PHN2Zy8+) after',
+      forbidden: ['data:image/svg+xml', 'PHN2Zy8+'],
+    },
+  ]) {
+    const html = renderToStaticMarkup(MessageBody({ kind: 'assistant', content: markdown }))
+    assert.doesNotMatch(html, /<img\b/i)
+    assert.doesNotMatch(html, /<link\b[^>]*\bas="image"/i)
+    for (const value of forbidden) assert.doesNotMatch(html, new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'))
+    assert.match(html, /Before (tracking|embedded) after/)
+  }
+})
+
+test('plain user and partial content remains literal and whitespace-preserving', () => {
+  for (const content of ['# User\n- literal', '**streaming** `partial`']) {
+    const html = renderToStaticMarkup(MessageBody({ kind: 'plain', content }))
+    assert.match(html, /^<p class="plain-message-body">/)
+    assert.doesNotMatch(html, /<h1>|<strong>|<code>/)
+    if (content.includes('\n')) assert.match(html, /\n/)
+  }
+})
