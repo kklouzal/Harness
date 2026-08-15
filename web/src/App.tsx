@@ -58,6 +58,8 @@ import { createdConversationNavigation } from './conversationCreation.ts'
 import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
 import { conciseTerminalRunStatus } from './runStatus.ts'
+import { compactModelName, shellHealthLabel } from './shellStatus.ts'
+import { agentPromptPreview } from './agentView.ts'
 import {
   acquireRequest,
   conversationSelectionMatches,
@@ -1221,41 +1223,36 @@ export function App() {
   return (
     <main>
       <header className="topbar">
-        <div>
-          <p className="eyebrow">Local command center</p>
+        <div className="brand">
           <h1>Harness</h1>
+          <span>Local command center</span>
         </div>
-        <dl className="status-list" aria-label="System status">
-          <div><dt>API</dt><dd className={apiStatus}>{apiStatus}</dd></div>
-          <div><dt>Database</dt><dd className={databaseStatus}>{databaseStatus}</dd></div>
-          <div><dt>Provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatus.provider} · ${providerStatus.status}` : 'checking'}</dd></div>
-          <div><dt>Model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
-          <div><dt>Context</dt><dd>{providerStatus
-            ? providerStatus.contextMaximum === null
-              ? providerStatus.contextCapabilityStatus
-              : `${providerStatus.contextMaximum.toLocaleString()} · ${providerStatus.contextCapabilityStatus}`
-            : 'checking'}</dd></div>
-          <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
-          <div><dt>User</dt><dd>{currentUser?.displayName ?? 'checking'}</dd></div>
-        </dl>
+        <nav className="primary-navigation" aria-label="Primary navigation">
+          <button aria-current={activeView === 'chat' ? 'page' : undefined} onClick={() => selectView('chat')} type="button">Chat</button>
+          <button aria-current={activeView === 'agents' ? 'page' : undefined} onClick={() => selectView('agents')} type="button">Agents</button>
+        </nav>
+        <details className="system-status">
+          <summary>
+            <span className={`health-dot ${apiStatus === 'unavailable' || databaseStatus === 'unavailable' ? 'unavailable' : apiStatus === 'checking' || databaseStatus === 'checking' ? 'checking' : 'ready'}`} aria-hidden="true" />
+            <span>{shellHealthLabel(apiStatus, databaseStatus)}</span>
+            <span className="status-provider">{providerStatus?.provider ?? 'Provider checking'}</span>
+            <strong title={providerStatus?.model}>{compactModelName(providerStatus?.model)}</strong>
+          </summary>
+          <dl className="status-list" aria-label="System status">
+            <div><dt>API</dt><dd className={apiStatus}>{apiStatus}</dd></div>
+            <div><dt>Database</dt><dd className={databaseStatus}>{databaseStatus}</dd></div>
+            <div><dt>Provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatus.provider} · ${providerStatus.status}` : 'checking'}</dd></div>
+            <div><dt>Model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
+            <div><dt>Context</dt><dd>{providerStatus
+              ? providerStatus.contextMaximum === null
+                ? providerStatus.contextCapabilityStatus
+                : `${providerStatus.contextMaximum.toLocaleString()} · ${providerStatus.contextCapabilityStatus}`
+              : 'checking'}</dd></div>
+            <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
+            <div><dt>User</dt><dd>{currentUser?.displayName ?? 'checking'}</dd></div>
+          </dl>
+        </details>
       </header>
-
-      <nav className="primary-navigation" aria-label="Primary navigation">
-        <button
-          aria-current={activeView === 'chat' ? 'page' : undefined}
-          onClick={() => selectView('chat')}
-          type="button"
-        >
-          Chat
-        </button>
-        <button
-          aria-current={activeView === 'agents' ? 'page' : undefined}
-          onClick={() => selectView('agents')}
-          type="button"
-        >
-          Agents
-        </button>
-      </nav>
 
       <div className="error-list">
         {bootstrapError && <p className="error" role="alert">{bootstrapError}</p>}
@@ -1295,50 +1292,78 @@ export function App() {
 
       {activeView === 'agents' ? (
         <section className="agents-view" aria-labelledby="agents-title">
-          <div className="panel agents-panel">
-          <div className="panel-heading">
-            <h2 id="agents-title">Agents</h2>
-            <span>{agents.length}</span>
-          </div>
-          <div className="item-list">
-            {loadingAgents && <p className="muted">Loading agents…</p>}
-            {!loadingAgents && agents.length === 0 && <p className="muted">No agents yet.</p>}
-            {agents.map((agent) => (
-              <button
-                className={agent.id === selectedAgentId ? 'selected' : ''}
-                key={agent.id}
-                onClick={() => selectAgent(agent.id)}
-                type="button"
-              >
-                <strong>{agent.name}</strong>
-                <small>{agent.systemPrompt || 'No system prompt'}</small>
-              </button>
-            ))}
-          </div>
-          {selectedAgent && (
-            <form className="edit-form" onSubmit={updateAgent}>
-              <h3>Edit selected agent</h3>
-              <label>Name<input maxLength={100} required value={editAgentName} onChange={(e) => setEditAgentName(e.target.value)} /></label>
-              <label>System prompt<textarea maxLength={10000} rows={3} value={editSystemPrompt} onChange={(e) => setEditSystemPrompt(e.target.value)} /></label>
-              <div className="form-actions">
-                <button disabled={selectedAgentMutating} type="submit">
-                  {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
-                </button>
-                {agentEditStatus && <span role="status">{agentEditStatus}</span>}
+          <aside className="agent-directory" aria-label="Agent directory">
+            <div className="agent-directory-heading">
+              <div>
+                <h2 id="agents-title">Agents</h2>
+                <p>Choose an agent to manage.</p>
               </div>
-              <button disabled={selectedAgentMutating} onClick={deleteAgent} type="button">
-                {deletingAgentId === selectedAgent.id ? 'Deleting…' : 'Delete agent'}
-              </button>
-            </form>
-          )}
-          <form className="create-form" onSubmit={createAgent}>
-            <h3>New agent</h3>
-            <label>Name<input maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} /></label>
-            <label>System prompt<textarea maxLength={10000} rows={3} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} /></label>
-            <button disabled={creatingAgent || deletingAgentId !== null} type="submit">
-              {creatingAgent ? 'Creating…' : 'Create agent'}
-            </button>
-          </form>
+              <span aria-label={`${agents.length} agents`}>{agents.length}</span>
+            </div>
+            <div className="agent-list" aria-busy={loadingAgents}>
+              {loadingAgents && <p className="muted" role="status">Loading agents…</p>}
+              {!loadingAgents && agents.length === 0 && <p className="muted">No agents yet. Create one below.</p>}
+              {agents.map((agent) => (
+                <button
+                  aria-current={agent.id === selectedAgentId ? 'true' : undefined}
+                  key={agent.id}
+                  onClick={() => selectAgent(agent.id)}
+                  type="button"
+                >
+                  <strong>{agent.name}</strong>
+                  <small>{agentPromptPreview(agent.systemPrompt)}</small>
+                </button>
+              ))}
+            </div>
+            <details className="agent-create-disclosure" open={!loadingAgents && agents.length === 0 ? true : undefined}>
+              <summary>New agent</summary>
+              <form aria-label="Create agent" onSubmit={createAgent}>
+                <label>Name<input maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} /></label>
+                <label>System prompt <span className="agent-field-hint">optional</span><textarea maxLength={10000} rows={4} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} /></label>
+                <button disabled={creatingAgent || deletingAgentId !== null} type="submit">
+                  {creatingAgent ? 'Creating…' : 'Create agent'}
+                </button>
+              </form>
+            </details>
+          </aside>
+
+          <div className="agent-editor">
+            {selectedAgent ? (
+              <>
+                <form aria-labelledby="agent-editor-title" className="agent-edit-form" onSubmit={updateAgent}>
+                  <div className="agent-editor-heading">
+                    <div>
+                      <p>Selected agent</p>
+                      <h2 id="agent-editor-title">Edit {selectedAgent.name}</h2>
+                    </div>
+                    {agentEditStatus && <span aria-live="polite" role="status">{agentEditStatus}</span>}
+                  </div>
+                  <div className="agent-edit-fields">
+                    <label>Name<input maxLength={100} required value={editAgentName} onChange={(e) => setEditAgentName(e.target.value)} /></label>
+                    <label>System prompt <span className="agent-field-hint">instructions used for every conversation</span><textarea maxLength={10000} rows={6} value={editSystemPrompt} onChange={(e) => setEditSystemPrompt(e.target.value)} /></label>
+                  </div>
+                  <div className="agent-form-actions">
+                    <button disabled={selectedAgentMutating} type="submit">
+                      {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
+                    </button>
+                  </div>
+                </form>
+                <details className="agent-danger-zone">
+                  <summary>Delete agent…</summary>
+                  <div>
+                    <p>Deletes this agent and all of its conversations and history. You will be asked to confirm before anything is removed.</p>
+                    <button className="danger-button" disabled={selectedAgentMutating} onClick={deleteAgent} type="button">
+                      {deletingAgentId === selectedAgent.id ? 'Deleting…' : `Delete ${selectedAgent.name}`}
+                    </button>
+                  </div>
+                </details>
+              </>
+            ) : (
+              <div className="agent-editor-empty">
+                <h2>{loadingAgents ? 'Loading agents…' : 'No agent selected'}</h2>
+                <p className="muted">{loadingAgents ? 'The editor will be ready shortly.' : 'Select an agent or create a new one.'}</p>
+              </div>
+            )}
           </div>
         </section>
       ) : (
@@ -1372,38 +1397,37 @@ export function App() {
                 ))}
               </div>
               {selectedConversation && (
-                <form className="edit-form" onSubmit={updateConversation}>
-                  <h3>Rename selected conversation</h3>
-                  <label>Title<input maxLength={200} required value={editConversationTitle} onChange={(e) => setEditConversationTitle(e.target.value)} /></label>
-                  <div className="form-actions">
-                    <button disabled={selectedConversationMutating || selectedAgentMutating} type="submit">
-                      {savingConversationId === selectedConversation.id ? 'Saving…' : 'Save title'}
+                <details className="conversation-controls">
+                  <summary>Manage selected</summary>
+                  <form className="edit-form" onSubmit={updateConversation}>
+                    <label>Title<input maxLength={200} required value={editConversationTitle} onChange={(e) => setEditConversationTitle(e.target.value)} /></label>
+                    <div className="form-actions">
+                      <button disabled={selectedConversationMutating || selectedAgentMutating} type="submit">
+                        {savingConversationId === selectedConversation.id ? 'Saving…' : 'Save title'}
+                      </button>
+                      {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
+                    </div>
+                    <button className="danger-button" disabled={!conversationDeletionAllowed} onClick={deleteConversation} type="button">
+                      {deletingConversationId === selectedConversation.id ? 'Deleting…' : 'Delete conversation'}
                     </button>
-                    {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
-                  </div>
-                  <button disabled={!conversationDeletionAllowed} onClick={deleteConversation} type="button">
-                    {deletingConversationId === selectedConversation.id ? 'Deleting…' : 'Delete conversation'}
+                  </form>
+                </details>
+              )}
+              <details className="conversation-controls create-controls">
+                <summary>New conversation</summary>
+                <form className="create-form" onSubmit={createConversation}>
+                  <label>
+                    Agent
+                    <select disabled={creatingConversation} required value={newConversationAgentId} onChange={(event) => setNewConversationAgentId(event.target.value)}>
+                      {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+                    </select>
+                  </label>
+                  <label>Title<input disabled={creatingConversation} maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
+                  <button disabled={creatingConversation || newConversationAgentMutating} type="submit">
+                    {creatingConversation ? 'Creating…' : 'Create conversation'}
                   </button>
                 </form>
-              )}
-              <form className="create-form" onSubmit={createConversation}>
-                <h3>New conversation</h3>
-                <label>
-                  Agent
-                  <select
-                    disabled={creatingConversation}
-                    required
-                    value={newConversationAgentId}
-                    onChange={(event) => setNewConversationAgentId(event.target.value)}
-                  >
-                    {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-                  </select>
-                </label>
-                <label>Title<input disabled={creatingConversation} maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
-                <button disabled={creatingConversation || newConversationAgentMutating} type="submit">
-                  {creatingConversation ? 'Creating…' : 'Create conversation'}
-                </button>
-              </form>
+              </details>
             </>
           )}
         </aside>
@@ -1434,10 +1458,9 @@ export function App() {
               {conciseLatestRunStatus}
             </p>
           )}
-          {selectedConversation && latestRun && (
+          {selectedConversation && latestRun && toolExecutions.length > 0 && (
             <section className="tool-activity" aria-label="Latest run tool activity">
-              <h3>Tool activity</h3>
-              {toolExecutions.length === 0 && <p className="muted">No tool activity for this run.</p>}
+              <h3>Tool activity <span>{toolExecutions.length}</span></h3>
               {toolExecutions.map((tool) => (
                 <details key={tool.id} open={tool.status !== 'succeeded'}>
                   <summary>
@@ -1496,7 +1519,7 @@ export function App() {
                 id="message"
                 maxLength={20000}
                 required
-                rows={4}
+                rows={2}
                 value={messageContent}
                 onChange={(event) => {
                   const conversationId = selectedConversationId
