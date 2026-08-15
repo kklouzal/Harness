@@ -262,6 +262,30 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
   background: #310f1d;
 }
 .message-form .queue-retry:hover, .message-form .queue-discard:hover { background: #501329; }
+.queued-turn-list {
+  grid-column: 1 / -1;
+  max-height: 8rem;
+  margin: -0.35rem 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.queued-turn-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.3rem 0;
+  border-top: 1px solid #263a36;
+}
+.queued-turn-preview {
+  overflow: hidden;
+  color: #c8d5d1;
+  font-size: 0.78rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queued-turn-phase { color: #94a8a3; font-size: 0.72rem; }
 .message-submit { width: 5.5rem; white-space: nowrap; }
 
 @media (max-width: 900px) {

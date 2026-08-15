@@ -10,7 +10,8 @@ import {
   composerActionLabel,
   dispatchableHead,
   removeDispatchedHead,
-  removeFailedHead,
+  removeLocalQueuedTurn,
+  queuedTurnPreview,
   shouldWaitForTerminalAfterConflict,
   updateQueuedTurn,
   type QueuedTurn,
@@ -1023,14 +1024,12 @@ export function App() {
     setChannelError('mutation', null)
   }
 
-  function discardFailedQueuedTurn() {
-    if (!selectedConversationId || !failedQueuedTurn) return
+  function discardQueuedTurn(turnId: string) {
+    if (!selectedConversationId) return
     const conversationId = selectedConversationId
-    const turnId = failedQueuedTurn.id
-    if (!window.confirm('Permanently discard this unsent turn?')) return
     setQueuedTurnsByConversation((current) => {
       const queue = current[conversationId] ?? []
-      const remaining = removeFailedHead(queue, turnId)
+      const remaining = removeLocalQueuedTurn(queue, turnId)
       if (remaining === queue) return current
       if (remaining.length === 0) {
         const { [conversationId]: _removed, ...rest } = current
@@ -1386,12 +1385,33 @@ export function App() {
                     <button className="queue-retry" onClick={retryFailedQueuedTurn} type="button">
                       Retry
                     </button>
-                    <button className="queue-discard" onClick={discardFailedQueuedTurn} type="button">
-                      Discard
-                    </button>
                   </span>
                 )}
               </div>
+              {queuedTurns.length > 0 && (
+                <ol aria-label="Locally queued turns" className="queued-turn-list">
+                  {queuedTurns.map((turn, index) => (
+                    <li key={turn.id}>
+                      <span className="queued-turn-preview">
+                        {index + 1}. {queuedTurnPreview(turn.content)}
+                      </span>
+                      <span className="queued-turn-phase">
+                        {turn.phase === 'dispatching' ? 'Sending' : turn.phase === 'failed' ? 'Failed' : 'Waiting'}
+                      </span>
+                      {turn.phase !== 'dispatching' && (
+                        <button
+                          aria-label={`Discard queued turn ${index + 1}`}
+                          className="queue-discard"
+                          onClick={() => discardQueuedTurn(turn.id)}
+                          type="button"
+                        >
+                          Discard
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ol>
+              )}
               <button className="message-submit" type="submit">
                 {composerActionLabel(Boolean(activeRun), startingRun, queuedTurns.length)}
               </button>

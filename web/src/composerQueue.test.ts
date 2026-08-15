@@ -7,6 +7,8 @@ import {
   hasActiveRun,
   removeDispatchedHead,
   removeFailedHead,
+  removeLocalQueuedTurn,
+  queuedTurnPreview,
   shouldWaitForTerminalAfterConflict,
   updateQueuedTurn,
   type QueuedTurn,
@@ -147,6 +149,47 @@ test('discard leaves the queue unchanged for a wrong id, non-head, or non-failed
 
   const pendingHead = [queued('first'), queued('second', 'failed')]
   assert.strictEqual(removeFailedHead(pendingHead, 'first'), pendingHead)
+})
+
+test('local discard removes waiting head and exposes the next turn for FIFO dispatch', () => {
+  const queue = [queued('first'), queued('second'), queued('third')]
+  const remaining = removeLocalQueuedTurn(queue, 'first')
+  assert.deepEqual(remaining.map((turn) => turn.id), ['second', 'third'])
+  assert.equal(dispatchableHead(remaining, {
+    activeRun: false,
+    startingRun: false,
+    latestRun: terminalRun,
+  })?.id, 'second')
+})
+
+test('local discard removes a non-head waiting turn without perturbing the head', () => {
+  const head = queued('first', 'dispatching')
+  const queue = [head, queued('second'), queued('third')]
+  const remaining = removeLocalQueuedTurn(queue, 'second')
+  assert.strictEqual(remaining[0], head)
+  assert.deepEqual(remaining.map((turn) => turn.id), ['first', 'third'])
+})
+
+test('local discard protects dispatching turns and ignores stale item identities', () => {
+  const queue = [queued('first', 'dispatching'), queued('second')]
+  assert.strictEqual(removeLocalQueuedTurn(queue, 'first'), queue)
+  assert.strictEqual(removeLocalQueuedTurn(queue, 'turn-from-another-conversation'), queue)
+})
+
+test('failed head remains retryable and locally discardable without overtaking', () => {
+  const queue = [queued('first', 'failed'), queued('second')]
+  const retried = updateQueuedTurn(queue, 'first', (turn) => ({ ...turn, phase: 'pending', error: undefined }))
+  assert.equal(dispatchableHead(retried, {
+    activeRun: false,
+    startingRun: false,
+    latestRun: terminalRun,
+  })?.id, 'first')
+  assert.deepEqual(removeLocalQueuedTurn(queue, 'first').map((turn) => turn.id), ['second'])
+})
+
+test('queue preview normalizes whitespace and bounds rendered content', () => {
+  assert.equal(queuedTurnPreview('  first\n\nsecond  '), 'first second')
+  assert.equal(queuedTurnPreview('abcdefgh', 5), 'abcd…')
 })
 
 test('composer action is stable Send or Queue based on dispatch state', () => {

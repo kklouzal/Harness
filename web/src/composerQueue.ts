@@ -42,6 +42,17 @@ export function removeFailedHead(queue: QueuedTurn[], turnId: string): QueuedTur
   return head?.id === turnId && head.phase === 'failed' ? queue.slice(1) : queue
 }
 
+export function removeLocalQueuedTurn(queue: QueuedTurn[], turnId: string): QueuedTurn[] {
+  const index = queue.findIndex((turn) => turn.id === turnId)
+  if (index < 0 || queue[index].phase === 'dispatching') return queue
+  return [...queue.slice(0, index), ...queue.slice(index + 1)]
+}
+
+export function queuedTurnPreview(content: string, maxLength = 120): string {
+  const normalized = content.replace(/\s+/g, ' ').trim()
+  return normalized.length <= maxLength ? normalized : `${normalized.slice(0, maxLength - 1)}…`
+}
+
 export function dispatchableHead(
   queue: QueuedTurn[],
   observation: DispatchObservation,
