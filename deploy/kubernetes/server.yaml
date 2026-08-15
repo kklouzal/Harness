@@ -1,0 +1,191 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harness-server
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+    app.kubernetes.io/version: e6a7537
+  annotations:
+    harness.openclaw.dev/source-commit: e6a75373dde541d657650325a2be317ebb6b4120
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: harness
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: harness
+        app.kubernetes.io/component: server
+        app.kubernetes.io/part-of: harness
+        app.kubernetes.io/version: e6a7537
+      annotations:
+        harness.openclaw.dev/source-commit: e6a75373dde541d657650325a2be317ebb6b4120
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      initContainers:
+        - name: initialize-workspace-permissions
+          image: harness-server:e6a7537
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              chown 1654:1654 /var/lib/harness/workspaces
+              chmod 0750 /var/lib/harness/workspaces
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - CHOWN
+                - FOWNER
+            readOnlyRootFilesystem: true
+            runAsGroup: 0
+            runAsNonRoot: false
+            runAsUser: 0
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: workspaces
+              mountPath: /var/lib/harness/workspaces
+      containers:
+        - name: server
+          image: harness-server:e6a7537
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ASPNETCORE_URLS
+              value: http://+:8080
+            - name: TrustedLan__IdentityKey
+              valueFrom:
+                secretKeyRef:
+                  name: harness-identity
+                  key: identity-key
+            - name: TrustedLan__DisplayName
+              valueFrom:
+                secretKeyRef:
+                  name: harness-identity
+                  key: display-name
+            - name: POSTGRES_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-client
+                  key: host
+            - name: POSTGRES_PORT
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-client
+                  key: port
+            - name: POSTGRES_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-client
+                  key: database
+            - name: POSTGRES_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-client
+                  key: username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-client
+                  key: password
+            - name: ConnectionStrings__Postgres
+              value: Host=$(POSTGRES_HOST);Port=$(POSTGRES_PORT);Database=$(POSTGRES_DATABASE);Username=$(POSTGRES_USERNAME);Password=$(POSTGRES_PASSWORD)
+            - name: LlamaCpp__BaseUrl
+              value: http://192.168.1.250:18080/
+            - name: LlamaCpp__Model
+              value: /models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
+            - name: LlamaCpp__RequestTimeoutSeconds
+              value: "120"
+            - name: Workspaces__RootPath
+              value: /var/lib/harness/workspaces
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /api/health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/health/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsGroup: 1654
+            runAsNonRoot: true
+            runAsUser: 1654
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: workspaces
+              mountPath: /var/lib/harness/workspaces
+      securityContext:
+        fsGroup: 1654
+        fsGroupChangePolicy: OnRootMismatch
+      terminationGracePeriodSeconds: 40
+      volumes:
+        - name: workspaces
+          persistentVolumeClaim:
+            claimName: harness-workspaces
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: server
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+    app.kubernetes.io/version: e6a7537
+  annotations:
+    harness.openclaw.dev/source-commit: e6a75373dde541d657650325a2be317ebb6b4120
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+  publishNotReadyAddresses: true

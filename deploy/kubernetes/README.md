@@ -1,0 +1,62 @@
+# Kubernetes deployment
+
+These manifests deploy source commit `e6a75373dde541d657650325a2be317ebb6b4120` as one Harness server and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
+
+## Assumptions
+
+- `harness-server:e6a7537` and `harness-web:e6a7537` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
+- PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value.
+- llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
+- Node `k8s-cp-01` has at least 10 GiB available beneath `/srv/harness/workspaces`. The static hostPath PV pins the server there and retains data after PVC deletion.
+- `172.16.8.18` remains free in the Cilium LB pool immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
+- The web image's NGINX config resolves the Compose hostname `server:8080`; the internal Service intentionally keeps that name. `publishNotReadyAddresses` lets NGINX start before the database readiness check succeeds.
+
+## Prepare operational secrets
+
+Create the namespace, then copy only the existing project database Secret. Do not write decoded values to disk or source control:
+
+```bash
+kubectl apply -f deploy/kubernetes/namespace.yaml
+kubectl -n data-services get secret harness-postgres-client -o json \
+  | jq 'del(.metadata.namespace,.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.metadata.managedFields,.metadata.ownerReferences) | .metadata.namespace="harness"' \
+  | kubectl apply -f -
+```
+
+Generate an opaque stable identity key and choose a display name. Save the key in an approved secret store before running this command; changing it later creates a different Harness user identity:
+
+```bash
+read -rsp 'Harness identity key: ' HARNESS_IDENTITY_KEY && printf '\n'
+read -rp 'Harness display name: ' HARNESS_DISPLAY_NAME
+kubectl -n harness create secret generic harness-identity \
+  --from-literal=identity-key="$HARNESS_IDENTITY_KEY" \
+  --from-literal=display-name="$HARNESS_DISPLAY_NAME" \
+  --dry-run=client -o yaml | kubectl apply -f -
+unset HARNESS_IDENTITY_KEY HARNESS_DISPLAY_NAME
+```
+
+## Build, distribute, and deploy
+
+Build from the repository root at the pinned commit. Save each image, copy the archives to each control-plane node, and import with `ctr -n k8s.io images import`; this cluster does not use a registry for local Harness images. Exact transfer commands depend on operator access and are intentionally not automated here.
+
+Before apply, recheck that the requested LAN IP is unused:
+
+```bash
+kubectl get svc -A -o json \
+  | jq -e '.items[] | select((.spec.loadBalancerIP == "172.16.8.18") or any(.status.loadBalancer.ingress[]?; .ip == "172.16.8.18"))' \
+  && echo '172.16.8.18 is already allocated; stop and choose another IP' \
+  || echo '172.16.8.18 is currently free'
+```
+
+Create the host directory on `k8s-cp-01` as root (`install -d -m 0750 /srv/harness/workspaces`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image. Then deploy and verify:
+
+```bash
+kubectl apply -k deploy/kubernetes
+kubectl -n harness rollout status deployment/harness-server --timeout=5m
+kubectl -n harness rollout status deployment/harness-web --timeout=5m
+kubectl -n harness get pods,pvc,svc
+curl --fail http://172.16.8.18/api/health/live
+curl --fail http://172.16.8.18/api/health/ready
+curl --fail http://172.16.8.18/api/provider/status
+```
+
+Open <http://172.16.8.18/> from a LAN workstation. The server uses `Recreate`, so an update never runs two database run workers concurrently and causes a brief outage.

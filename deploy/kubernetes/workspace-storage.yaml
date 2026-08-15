@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: harness-workspaces
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+    app.kubernetes.io/version: e6a7537
+  annotations:
+    harness.openclaw.dev/source-commit: e6a75373dde541d657650325a2be317ebb6b4120
+spec:
+  capacity:
+    storage: 10Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Filesystem
+  hostPath:
+    path: /srv/harness/workspaces
+    type: DirectoryOrCreate
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - k8s-cp-01
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: harness-workspaces
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+    app.kubernetes.io/version: e6a7537
+  annotations:
+    harness.openclaw.dev/source-commit: e6a75373dde541d657650325a2be317ebb6b4120
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: ""
+  volumeMode: Filesystem
+  volumeName: harness-workspaces

@@ -107,6 +107,8 @@ HARNESS_LLAMACPP_TIMEOUT_SECONDS=60 \
 
 Keep the identity key unchanged to retain the same user UUID. Changing only the display name updates that user. The identity key and owner UUID are server-controlled, never request fields.
 
+For the current local Kubernetes deployment, see [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md).
+
 ```bash
 docker compose down                 # preserve PostgreSQL data
 docker compose down --volumes       # intentionally discard this project's data
