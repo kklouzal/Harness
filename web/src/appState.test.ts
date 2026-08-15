@@ -116,6 +116,9 @@ const representativeConversationState = () => ({
     startedAt: '2026-01-01T00:00:01Z',
     completedAt: '2026-01-01T00:00:02Z',
     error: null,
+    promptTokens: 10,
+    completionTokens: 2,
+    totalTokens: 12,
   }],
   toolExecutions: [{
     id: 'tool-a',

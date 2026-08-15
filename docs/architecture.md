@@ -14,7 +14,7 @@ The configured trusted-LAN identity resolves to one stable internal user. That u
 
 The only provider path is one concrete OpenAI-compatible streaming llama.cpp integration. It sends an agent system prompt and durable conversation history, supports one strict native `exec` tool, and iterates through bounded provider/tool calls until terminal assistant text. A concrete context service concurrently fetches and corroborates live runtime `n_ctx` from `/props` and the exact configured `/v1/models` entry (with explicit inconsistency and one-source fallback), and counts exact prompt tokens through `/apply-template` then `/tokenize` with `add_special: true`. It never falls back to training context. Status reads do not probe exact counting; an estimate's one current count or two current/candidate counts are the availability test. Generation and counting share one message/tool request builder to keep the strict `exec` advertisement identical. There is no generalized provider or plugin-loading system.
 
-Ownership-scoped conversation estimates load the selected agent prompt plus durable messages in creation/ID order and optionally append one validated candidate user message. They report current and candidate-inclusive prompt counts, their template-aware delta, and raw remaining runtime context. They do not reserve output tokens or perform compaction. Compaction/output-reserve policy and streamed provider-usage persistence remain later slices.
+Ownership-scoped conversation estimates load the selected agent prompt plus durable messages in creation/ID order and optionally append one validated candidate user message. They report current and candidate-inclusive prompt counts, their template-aware delta, and raw remaining runtime context. They do not reserve output tokens or perform compaction. Separately, strict terminal llama.cpp usage chunks are accumulated across completed provider calls and persisted as nullable run totals. Missing usage makes totals unknown; prior complete totals survive a later-call failure. This is provider work, not context occupancy or cost.
 
 The web composer consumes that endpoint with a debounced, abortable request keyed to conversation, draft, and durable message/run state. It displays exact current or draft-inclusive prompt use and labels remaining capacity as raw availability. Provider failures are non-blocking, and exact figures are suppressed with an explicit caveat while local unsent turns are queued, then refreshed after the queue drains.
 
@@ -54,7 +54,7 @@ Current source intentionally has no:
 - external messaging adapters or external conversation origins;
 - sharing, complex tenancy, or RBAC;
 - provider retry or non-streaming fallback;
-- context compaction, output-reserve policy, or streamed usage persistence;
+- context compaction, output-reserve policy, pricing, usage backfill, or per-tool token allocation;
 - cross-instance cancellation delivery or transient fan-out;
 - PTY/background process API;
 - generalized deletion, pagination, or metadata framework; or

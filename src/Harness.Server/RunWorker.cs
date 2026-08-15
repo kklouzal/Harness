@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using Npgsql;
+using NpgsqlTypes;
 
 internal sealed class RunWorker(
     IConfiguration configuration,
@@ -155,6 +156,9 @@ internal sealed class RunWorker(
         var messages = context.Messages;
         var seenProviderCallIds = new HashSet<string>(StringComparer.Ordinal);
         var toolSequence = 0;
+        long promptTokens = 0;
+        long completionTokens = 0;
+        var usageKnown = true;
 
         for (var providerCall = 1; providerCall <= MaxProviderCalls; providerCall++)
         {
@@ -171,6 +175,25 @@ internal sealed class RunWorker(
                     return ValueTask.CompletedTask;
                 },
                 providerTimeout.Token);
+            if (usageKnown && turn.Usage is not null)
+            {
+                try
+                {
+                    promptTokens = checked(promptTokens + turn.Usage.PromptTokens);
+                    completionTokens = checked(completionTokens + turn.Usage.CompletionTokens);
+                    _ = checked(promptTokens + completionTokens);
+                }
+                catch (OverflowException exception)
+                {
+                    throw new InvalidOperationException("llama.cpp cumulative token usage overflowed.", exception);
+                }
+                await PersistUsageAsync(connectionString, claim, promptTokens, completionTokens, cancellationToken);
+            }
+            else if (usageKnown)
+            {
+                usageKnown = false;
+                await PersistUsageAsync(connectionString, claim, null, null, cancellationToken);
+            }
             if (turn.ToolCalls.Count == 0)
             {
                 if (string.IsNullOrWhiteSpace(turn.Content))
@@ -598,6 +621,32 @@ internal sealed class RunWorker(
         }
 
         await transaction.CommitAsync(cancellationToken);
+    }
+
+    private static async Task PersistUsageAsync(
+        string connectionString,
+        RunClaim claim,
+        long? promptTokens,
+        long? completionTokens,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE runs SET prompt_tokens = @prompt_tokens,
+                completion_tokens = @completion_tokens,
+                total_tokens = CASE WHEN @prompt_tokens IS NULL THEN NULL ELSE @prompt_tokens + @completion_tokens END
+            WHERE id = @id AND owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id AND status = 'running';
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", claim.Id);
+        command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
+        command.Parameters.AddWithValue("prompt_tokens", NpgsqlDbType.Bigint, (object?)promptTokens ?? DBNull.Value);
+        command.Parameters.AddWithValue("completion_tokens", NpgsqlDbType.Bigint, (object?)completionTokens ?? DBNull.Value);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Run was no longer active while saving token usage.");
     }
 
     private static string FailureText(Exception exception) => exception switch

@@ -36,6 +36,7 @@ internal static class LlamaCppRequestBuilder
         {
             model,
             stream,
+            stream_options = stream ? new { include_usage = true } : null,
             messages,
             tools = new[] { ExecTool.Definition },
             tool_choice = "auto"

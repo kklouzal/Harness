@@ -75,7 +75,7 @@ internal static class OpenAiChatStreamParser
         if (!hasCalls && state.FinishReason != "stop")
             throw Protocol("returned a finish reason inconsistent with terminal content.");
 
-        if (!hasCalls) return new ProviderTurn(content.ToString(), []);
+        if (!hasCalls) return new ProviderTurn(content.ToString(), [], state.Usage);
 
         var result = new List<ProviderToolCall>(calls.Count);
         var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -86,7 +86,7 @@ internal static class OpenAiChatStreamParser
             if (!ids.Add(call.Id)) throw Protocol($"returned duplicate tool-call ID '{Bound(call.Id)}'.");
             result.Add(new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
         }
-        return new ProviderTurn(null, result);
+        return new ProviderTurn(null, result, state.Usage);
     }
 
     private static string DecodeLine(List<byte> bytes)
@@ -122,7 +122,6 @@ internal static class OpenAiChatStreamParser
                 state.SawDone = true;
                 return;
             }
-            if (state.SawFinish) throw Protocol("returned a chunk after its finish reason.");
             await ParseChunk(data, state, content, calls, onContentDelta, cancellationToken);
             return;
         }
@@ -160,8 +159,20 @@ internal static class OpenAiChatStreamParser
         {
             var root = document.RootElement;
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array
-                || choices.GetArrayLength() != 1 || choices[0].ValueKind != JsonValueKind.Object)
+                || choices.GetArrayLength() > 1)
                 throw Protocol("returned an invalid streaming choices shape.");
+            if (choices.GetArrayLength() == 0)
+            {
+                if (!state.SawFinish || state.Usage is not null || !root.TryGetProperty("usage", out var usage))
+                    throw Protocol("returned an invalid streaming choices shape or usage-only chunk.");
+                state.Usage = ParseUsage(usage);
+                return;
+            }
+            if (state.SawFinish) throw Protocol("returned a choice chunk after its finish reason.");
+            if (choices[0].ValueKind != JsonValueKind.Object)
+                throw Protocol("returned an invalid streaming choices shape.");
+            if (root.TryGetProperty("usage", out _))
+                throw Protocol("returned usage on a choice streaming chunk.");
             var choice = choices[0];
             if (!choice.TryGetProperty("index", out var choiceIndex) || choiceIndex.ValueKind != JsonValueKind.Number
                 || !choiceIndex.TryGetInt32(out var index) || index != 0)
@@ -204,6 +215,28 @@ internal static class OpenAiChatStreamParser
             if (state.FinishReason is not ("stop" or "tool_calls")) throw Protocol("returned an unsupported finish reason.");
             state.SawFinish = true;
         }
+    }
+
+    private static ProviderUsage ParseUsage(JsonElement usage)
+    {
+        if (usage.ValueKind != JsonValueKind.Object
+            || usage.EnumerateObject().Any(property => property.Name is not ("prompt_tokens" or "completion_tokens" or "total_tokens"))
+            || !TryReadTokenCount(usage, "prompt_tokens", out var prompt)
+            || !TryReadTokenCount(usage, "completion_tokens", out var completion)
+            || !TryReadTokenCount(usage, "total_tokens", out var total))
+            throw Protocol("returned invalid token usage.");
+        long expected;
+        try { expected = checked(prompt + completion); }
+        catch (OverflowException exception) { throw Protocol("returned overflowing token usage.", exception); }
+        if (total != expected) throw Protocol("returned inconsistent token usage.");
+        return new ProviderUsage(prompt, completion, total);
+    }
+
+    private static bool TryReadTokenCount(JsonElement usage, string name, out long value)
+    {
+        value = 0;
+        return usage.TryGetProperty(name, out var token) && token.ValueKind == JsonValueKind.Number
+            && token.TryGetInt64(out value) && value >= 0;
     }
 
     private static void ParseToolCallDelta(JsonElement item, List<ToolCallBuilder> calls)
@@ -260,6 +293,7 @@ internal static class OpenAiChatStreamParser
         internal bool SawFinish;
         internal bool SawRole;
         internal string? FinishReason;
+        internal ProviderUsage? Usage;
     }
 
     private sealed class ToolCallBuilder
@@ -270,6 +304,7 @@ internal static class OpenAiChatStreamParser
         internal StringBuilder Arguments { get; } = new();
     }
 
-    internal sealed record ProviderTurn(string? Content, IReadOnlyList<ProviderToolCall> ToolCalls);
+    internal sealed record ProviderTurn(string? Content, IReadOnlyList<ProviderToolCall> ToolCalls, ProviderUsage? Usage);
+    internal sealed record ProviderUsage(long PromptTokens, long CompletionTokens, long TotalTokens);
     internal sealed record ProviderToolCall(string Id, string Name, string ArgumentsJson);
 }

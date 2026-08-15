@@ -154,6 +154,9 @@ export type SnapshotRun = {
   startedAt: string | null
   completedAt: string | null
   error: string | null
+  promptTokens: number | null
+  completionTokens: number | null
+  totalTokens: number | null
 }
 export type SnapshotToolExecution = {
   id: string
@@ -207,7 +210,13 @@ export function isConversationState(
     isId(run.ownerUserId) && run.conversationId === conversationId &&
     typeof run.status === 'string' && runStatuses.has(run.status) &&
     typeof run.createdAt === 'string' && isNullableString(run.startedAt) &&
-    isNullableString(run.completedAt) && isNullableString(run.error))
+    isNullableString(run.completedAt) && isNullableString(run.error) &&
+    isNullableInteger(run.promptTokens) && isNullableInteger(run.completionTokens) &&
+    isNullableInteger(run.totalTokens) &&
+    ((run.promptTokens === null && run.completionTokens === null && run.totalTokens === null) ||
+      (typeof run.promptTokens === 'number' && run.promptTokens >= 0 &&
+       typeof run.completionTokens === 'number' && run.completionTokens >= 0 &&
+       run.totalTokens === run.promptTokens + run.completionTokens)))
   if (!messagesValid || !runsValid) return false
 
   const runs = value.runs as SnapshotRun[]

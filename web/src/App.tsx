@@ -66,6 +66,9 @@ type Run = {
   startedAt: string | null
   completedAt: string | null
   error: string | null
+  promptTokens: number | null
+  completionTokens: number | null
+  totalTokens: number | null
 }
 type Turn = { message: Message; run: Run }
 type ToolExecution = {
@@ -1132,7 +1135,10 @@ export function App() {
           </div>
           {selectedConversation && latestRun && (
             <p className={`run-status ${latestRun.status}`} role="status">
-              Run {latestRun.status}{latestRun.error ? `: ${latestRun.error}` : ''}
+              Run {latestRun.status}
+              {['succeeded', 'failed', 'cancelled'].includes(latestRun.status) &&
+                ` · usage ${latestRun.totalTokens === null ? 'unknown' : `${latestRun.promptTokens} in + ${latestRun.completionTokens} out = ${latestRun.totalTokens} tokens`}`}
+              {latestRun.error ? `: ${latestRun.error}` : ''}
             </p>
           )}
           {selectedConversation && latestRun && toolExecutions.length > 0 && (

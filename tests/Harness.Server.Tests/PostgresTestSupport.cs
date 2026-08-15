@@ -88,7 +88,10 @@ internal sealed record RunResponse(
     DateTime CreatedAt,
     DateTime? StartedAt,
     DateTime? CompletedAt,
-    string? Error);
+    string? Error,
+    long? PromptTokens,
+    long? CompletionTokens,
+    long? TotalTokens);
 internal sealed record ToolExecutionResponse(
     Guid Id,
     Guid OwnerUserId,

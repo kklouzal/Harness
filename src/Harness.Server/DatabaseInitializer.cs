@@ -164,6 +164,19 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS runs_owner_conversation_order_idx
             ON runs (owner_user_id, conversation_id, created_at, id);
 
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS prompt_tokens bigint;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS completion_tokens bigint;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS total_tokens bigint;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_token_usage_check') THEN
+                ALTER TABLE runs ADD CONSTRAINT runs_token_usage_check CHECK (
+                    (prompt_tokens IS NULL AND completion_tokens IS NULL AND total_tokens IS NULL) OR
+                    (prompt_tokens >= 0 AND completion_tokens >= 0 AND total_tokens = prompt_tokens + completion_tokens));
+            END IF;
+        END
+        $migration$;
+
         CREATE UNIQUE INDEX IF NOT EXISTS runs_one_active_per_conversation_idx
             ON runs (conversation_id)
             WHERE status IN ('queued', 'running');

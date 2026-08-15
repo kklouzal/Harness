@@ -130,6 +130,9 @@ public sealed class RunWorkerPostgreSqlTests
             using var body = JsonDocument.Parse(requests[0]);
             Assert.Equal("test-model", body.RootElement.GetProperty("model").GetString());
             Assert.True(body.RootElement.GetProperty("stream").GetBoolean());
+            var streamOptions = body.RootElement.GetProperty("stream_options");
+            Assert.Equal(new[] { "include_usage" }, streamOptions.EnumerateObject().Select(property => property.Name));
+            Assert.True(streamOptions.GetProperty("include_usage").GetBoolean());
             Assert.Equal("auto", body.RootElement.GetProperty("tool_choice").GetString());
             var tool = Assert.Single(body.RootElement.GetProperty("tools").EnumerateArray());
             Assert.Equal("function", tool.GetProperty("type").GetString());
@@ -173,8 +176,8 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
                 return requests.Count == 1
-                    ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"printf persistent > state.txt; pwd\"}"))
-                    : Sse(HttpStatusCode.OK, TextStream("Workspace ready"));
+                    ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"printf persistent > state.txt; pwd\"}", 10, 2))
+                    : Sse(HttpStatusCode.OK, TextStream("Workspace ready", 7, 3));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var workspaceSettings = Workspace(fixture);
@@ -216,12 +219,62 @@ public sealed class RunWorkerPostgreSqlTests
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("succeeded", state.Status);
             Assert.Contains("Workspace ready", state.Messages);
+            Assert.Equal((17L, 5L, 22L), (state.PromptTokens, state.CompletionTokens, state.TotalTokens));
             foreach (var request in requests) request.Dispose();
         }
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
+    }
+
+    [PostgreSqlFact]
+    public async Task MissingUsageOnAnyCompletedProviderCallLeavesTotalsUnknown()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\"}", 10, 2))
+                : Sse(HttpStatusCode.OK, TextStream("done")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim);
+
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Null(state.PromptTokens);
+            Assert.Null(state.CompletionTokens);
+            Assert.Null(state.TotalTokens);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task LaterProviderFailurePreservesPriorCompletedCallUsage()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\"}", 10, 2))
+                : Sse(HttpStatusCode.InternalServerError, "provider failed"))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture), client, claim));
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+            Assert.Equal((10L, 2L, 12L), (state.PromptTokens, state.CompletionTokens, state.TotalTokens));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
     }
 
     [PostgreSqlFact]
@@ -533,7 +586,7 @@ public sealed class RunWorkerPostgreSqlTests
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
-            SELECT status FROM runs WHERE id = @run_id;
+            SELECT status, prompt_tokens, completion_tokens, total_tokens FROM runs WHERE id = @run_id;
             SELECT role, content FROM messages WHERE conversation_id = @conversation_id ORDER BY created_at, id;
             """, connection);
         command.Parameters.AddWithValue("run_id", runId);
@@ -541,6 +594,9 @@ public sealed class RunWorkerPostgreSqlTests
         await using var reader = await command.ExecuteReaderAsync();
         await reader.ReadAsync();
         var status = reader.GetString(0);
+        long? promptTokens = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+        long? completionTokens = reader.IsDBNull(2) ? null : reader.GetInt64(2);
+        long? totalTokens = reader.IsDBNull(3) ? null : reader.GetInt64(3);
         await reader.NextResultAsync();
         var messages = new List<string>();
         var assistants = 0;
@@ -549,7 +605,7 @@ public sealed class RunWorkerPostgreSqlTests
             if (reader.GetString(0) == "assistant") assistants++;
             messages.Add(reader.GetString(1));
         }
-        return new State(status, messages.ToArray(), assistants);
+        return new State(status, messages.ToArray(), assistants, promptTokens, completionTokens, totalTokens);
     }
 
     private static async Task AddOversizeContext(string connectionString, Guid conversationId)
@@ -626,21 +682,27 @@ public sealed class RunWorkerPostgreSqlTests
         }
     }
 
-    private static string TextStream(string content) =>
+    private static string TextStream(string content, long? promptTokens = null, long? completionTokens = null) =>
         "data: " + JsonSerializer.Serialize(new
         {
             choices = new[] { new { index = 0, delta = new { role = "assistant", content }, finish_reason = (string?)null } }
         }) + "\n\n"
         + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        + UsageChunk(promptTokens, completionTokens)
         + "data: [DONE]\n\n";
 
-    private static string ToolStream(string id, string name, string arguments) =>
+    private static string ToolStream(string id, string name, string arguments, long? promptTokens = null, long? completionTokens = null) =>
         "data: " + JsonSerializer.Serialize(new
         {
             choices = new[] { new { index = 0, delta = new { role = "assistant", tool_calls = new[] { new { index = 0, id, type = "function", function = new { name, arguments } } } }, finish_reason = (string?)null } }
         }) + "\n\n"
         + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        + UsageChunk(promptTokens, completionTokens)
         + "data: [DONE]\n\n";
+
+    private static string UsageChunk(long? promptTokens, long? completionTokens) =>
+        promptTokens is null || completionTokens is null ? "" :
+        $"data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{promptTokens},\"completion_tokens\":{completionTokens},\"total_tokens\":{promptTokens + completionTokens}}}}}\n\n";
 
     private static HttpResponseMessage Sse(HttpStatusCode statusCode, string body) => new(statusCode)
     {
@@ -653,6 +715,6 @@ public sealed class RunWorkerPostgreSqlTests
     };
 
     private sealed record Fixture(string ConnectionString, Guid UserId, Guid AgentId, Guid ConversationId, Guid RunId);
-    private sealed record State(string Status, string[] Messages, int AssistantCount);
+    private sealed record State(string Status, string[] Messages, int AssistantCount, long? PromptTokens, long? CompletionTokens, long? TotalTokens);
     private sealed record ToolState(Guid AgentId, string ProviderCallId, string? Command, string Status, string? Error, int? ExitCode);
 }

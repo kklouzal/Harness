@@ -196,10 +196,10 @@ internal static class ConversationEvents
             ORDER BY created_at, id;
 
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens
             FROM (
                 SELECT id, owner_user_id, conversation_id, status,
-                       created_at, started_at, completed_at, error
+                       created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens
                 FROM runs
                 WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
                 ORDER BY created_at DESC, id DESC
@@ -259,7 +259,10 @@ internal static class ConversationEvents
                 reader.GetDateTime(4),
                 reader.IsDBNull(5) ? null : reader.GetDateTime(5),
                 reader.IsDBNull(6) ? null : reader.GetDateTime(6),
-                reader.IsDBNull(7) ? null : reader.GetString(7)));
+                reader.IsDBNull(7) ? null : reader.GetString(7),
+                reader.IsDBNull(8) ? null : reader.GetInt64(8),
+                reader.IsDBNull(9) ? null : reader.GetInt64(9),
+                reader.IsDBNull(10) ? null : reader.GetInt64(10)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -307,7 +310,10 @@ internal static class ConversationEvents
         DateTime CreatedAt,
         DateTime? StartedAt,
         DateTime? CompletedAt,
-        string? Error);
+        string? Error,
+        long? PromptTokens,
+        long? CompletionTokens,
+        long? TotalTokens);
 
     private sealed record ToolExecutionState(
         Guid Id,

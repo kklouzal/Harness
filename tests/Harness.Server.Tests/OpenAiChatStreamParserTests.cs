@@ -64,6 +64,29 @@ public sealed class OpenAiChatStreamParserTests
     }
 
     [Fact]
+    public async Task AcceptsTerminalUsageOnlyChunk()
+    {
+        var turn = await Parse(Chunk("{\"content\":\"complete\"}", "stop")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}\n\n" + Done);
+        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(12, 3, 15), turn.Usage);
+    }
+
+    [Fact]
+    public async Task MissingUsageRemainsUnknown() =>
+        Assert.Null((await Parse(Chunk("{\"content\":\"complete\"}", "stop") + Done)).Usage);
+
+    [Theory]
+    [InlineData("-1", "0", "-1")]
+    [InlineData("1", "2", "4")]
+    [InlineData("9223372036854775807", "1", "0")]
+    public async Task RejectsInvalidUsage(string prompt, string completion, string total)
+    {
+        await Reject(Chunk("{\"content\":\"complete\"}", "stop")
+            + $"data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"total_tokens\":{total}}}}}\n\n" + Done,
+            "token usage");
+    }
+
+    [Fact]
     public async Task RejectsBytesAfterDoneInSameRead()
     {
         await Reject(
