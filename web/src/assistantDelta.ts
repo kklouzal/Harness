@@ -33,8 +33,7 @@ export function applyAssistantDelta(
   if (!current || current.runId !== delta.runId) {
     return { runId: delta.runId, sequence: delta.sequence, content: '', suppressed: true }
   }
-  if (delta.sequence <= current.sequence) return current
-  if (current.suppressed) return { ...current, sequence: delta.sequence }
+  if (delta.sequence <= current.sequence || current.suppressed) return current
   if (delta.sequence !== current.sequence + 1) {
     return { runId: delta.runId, sequence: delta.sequence, content: '', suppressed: true }
   }

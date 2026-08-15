@@ -88,7 +88,6 @@ internal sealed class RunCancellationCoordinator : IDisposable
         }
 
         internal CancellationToken Token => _linked.Token;
-        internal bool UserCancellationRequested => _entry.Source.IsCancellationRequested;
 
         public void Dispose()
         {

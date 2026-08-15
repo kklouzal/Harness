@@ -12,9 +12,11 @@ namespace Harness.Server.Tests;
 public sealed class HealthEndpointTests : IClassFixture<TestApplicationFactory>
 {
     private readonly HttpClient _client;
+    private readonly TestApplicationFactory _factory;
 
     public HealthEndpointTests(TestApplicationFactory factory)
     {
+        _factory = factory;
         _client = factory.CreateClient();
     }
 
@@ -37,6 +39,16 @@ public sealed class HealthEndpointTests : IClassFixture<TestApplicationFactory>
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.Equal("not_ready", body?.Status);
         Assert.Equal("unavailable", body?.Database);
+    }
+
+    [Fact]
+    public void NamedLlamaCppClientHasNoIndependentDeadline()
+    {
+        using var providerClient = _factory.Services
+            .GetRequiredService<IHttpClientFactory>()
+            .CreateClient("llama.cpp");
+
+        Assert.Equal(Timeout.InfiniteTimeSpan, providerClient.Timeout);
     }
 
     private sealed record HealthResponse(string Status, string? Database = null);

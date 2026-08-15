@@ -1,0 +1,107 @@
+using System.Net.Http.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+internal static class PostgresTestSupport
+{
+    internal static IConfiguration Configuration(
+        string connectionString,
+        string identityKey,
+        string displayName) =>
+        new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = connectionString,
+                ["TrustedLan:IdentityKey"] = identityKey,
+                ["TrustedLan:DisplayName"] = displayName
+            })
+            .Build();
+
+    internal static async Task<ConversationResponse> CreateConversation(HttpClient client)
+    {
+        using var agentResponse = await client.PostAsJsonAsync("/api/agents", new
+        {
+            name = "Runner",
+            systemPrompt = "Answer carefully."
+        });
+        var agent = (await agentResponse.Content.ReadFromJsonAsync<AgentResponse>())!;
+        using var conversationResponse = await client.PostAsJsonAsync(
+            $"/api/agents/{agent.Id}/conversations", new { title = "Run conversation" });
+        return (await conversationResponse.Content.ReadFromJsonAsync<ConversationResponse>())!;
+    }
+
+    internal static async Task DeleteUsers(string connectionString, params Guid[] userIds)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("DELETE FROM users WHERE id = ANY(@ids)", connection);
+        command.Parameters.AddWithValue("ids", userIds);
+        await command.ExecuteNonQueryAsync();
+    }
+}
+
+internal sealed class DatabaseApplicationFactory(string connectionString, CurrentUser user)
+    : WebApplicationFactory<Program>
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.ConfigureAppConfiguration(configuration => configuration.AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }));
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IHostedService>();
+            services.RemoveAll<CurrentIdentity>();
+            services.AddSingleton(new CurrentIdentity(user));
+        });
+    }
+}
+
+internal sealed class PostgreSqlFactAttribute : FactAttribute
+{
+    internal static string? ConnectionString => Environment.GetEnvironmentVariable("HARNESS_TEST_POSTGRES");
+
+    public PostgreSqlFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(ConnectionString))
+        {
+            Skip = "Set HARNESS_TEST_POSTGRES to run this PostgreSQL-backed integration test.";
+        }
+    }
+}
+
+internal sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
+internal sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
+internal sealed record MessageResponse(Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt);
+internal sealed record RunResponse(
+    Guid Id,
+    Guid OwnerUserId,
+    Guid ConversationId,
+    string Status,
+    DateTime CreatedAt,
+    DateTime? StartedAt,
+    DateTime? CompletedAt,
+    string? Error);
+internal sealed record ToolExecutionResponse(
+    Guid Id,
+    Guid OwnerUserId,
+    Guid AgentId,
+    Guid ConversationId,
+    Guid RunId,
+    int Sequence,
+    string ProviderCallId,
+    string? Command,
+    string Status,
+    string Stdout,
+    string Stderr,
+    string? Error,
+    int? ExitCode,
+    DateTime StartedAt,
+    DateTime? CompletedAt);

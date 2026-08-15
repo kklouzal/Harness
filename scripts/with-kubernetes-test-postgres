@@ -6,6 +6,9 @@ readonly DEFAULT_NAMESPACE='data-services'
 readonly DEFAULT_SECRET='harness-postgres-test-client'
 readonly FORBIDDEN_SECRET='harness-postgres-client'
 readonly REQUIRED_DATABASE='harness_test'
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SCRIPT_DIR
+readonly VALIDATOR_PROJECT="$SCRIPT_DIR/Harness.PostgresSecretValidator/Harness.PostgresSecretValidator.csproj"
 readonly -a REQUIRED_KEYS=(
   external-host
   port
@@ -51,6 +54,8 @@ unset HARNESS_TEST_POSTGRES_NAMESPACE HARNESS_TEST_POSTGRES_SECRET
 
 command -v kubectl >/dev/null 2>&1 || die 'kubectl is required'
 command -v jq >/dev/null 2>&1 || die 'jq is required'
+command -v dotnet >/dev/null 2>&1 || die 'dotnet is required'
+[[ -f "$VALIDATOR_PROJECT" ]] || die 'PostgreSQL Secret validator project is missing'
 
 if ! kubectl auth can-i get "secret/$secret" --namespace "$namespace" --quiet \
   >/dev/null 2>&1; then
@@ -79,8 +84,8 @@ if ! jq -e \
 fi
 unset required_keys_json
 
-# Decode every required value to catch malformed data, but retain only the two
-# values needed for the database safety check and child-process environment.
+# Decode every required value to catch malformed data, retaining only values
+# needed for connection-string validation and the child-process environment.
 for key in "${REQUIRED_KEYS[@]}"; do
   if ! decoded="$(jq -er --arg key "$key" \
     '.data[$key] | @base64d | select(length > 0)' <<<"$secret_json")"; then
@@ -89,7 +94,10 @@ for key in "${REQUIRED_KEYS[@]}"; do
   fi
 
   case "$key" in
+    external-host) external_host="$decoded" ;;
+    port) port="$decoded" ;;
     database) database="$decoded" ;;
+    username) username="$decoded" ;;
     connection-string) connection_string="$decoded" ;;
   esac
   unset decoded
@@ -97,26 +105,19 @@ done
 unset secret_json key
 
 [[ "$database" == "$REQUIRED_DATABASE" ]] || {
-  unset database connection_string
+  unset external_host port database username connection_string
   die "refusing test Secret whose database is not $REQUIRED_DATABASE"
 }
-unset database
 
-# Require exactly one Npgsql database selector and require it to select the
-# disposable test database. Counting only selector names avoids printing data.
-lower_connection_string="${connection_string,,}"
-database_key_count="$(
-  printf '%s' "$lower_connection_string" \
-    | { grep -Eio '(^|;)[[:space:]]*(database|initial[[:space:]]+catalog)[[:space:]]*=' || true; } \
-    | wc -l
-)"
-database_key_count="${database_key_count//[[:space:]]/}"
-if [[ "$database_key_count" != '1' ]] || \
-   [[ ! "$lower_connection_string" =~ (^|\;)[[:space:]]*(database|initial[[:space:]]+catalog)[[:space:]]*=[[:space:]]*[\"\']?harness_test[\"\']?[[:space:]]*(\;|$) ]]; then
-  unset lower_connection_string database_key_count connection_string
-  die "refusing connection string that does not select exactly one $REQUIRED_DATABASE database"
+# Npgsql is the authority for its connection-string grammar, including aliases,
+# quoted semicolons, and duplicate/conflicting selectors. Do not print input.
+if ! printf '%s' "$connection_string" | dotnet run \
+  --project "$VALIDATOR_PROJECT" -- \
+  "$external_host" "$port" "$username" "$database"; then
+  unset external_host port database username connection_string
+  die 'refusing connection string that failed Npgsql safety validation'
 fi
-unset lower_connection_string database_key_count
+unset external_host port database username
 
 export HARNESS_TEST_POSTGRES="$connection_string"
 unset connection_string

@@ -71,6 +71,39 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task RequestTimeoutCancelsBlockedResponseBodyWithInfiniteHttpClientTimeout()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(new BlockingStream())
+                {
+                    Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
+                }
+            }))) { Timeout = Timeout.InfiniteTimeSpan };
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var started = DateTime.UtcNow;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromMilliseconds(100)),
+                    Workspace(fixture),
+                    client,
+                    claim));
+
+            Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(5));
+            Assert.Equal(Timeout.InfiniteTimeSpan, client.Timeout);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderRequestContainsExactOrderedContext_AndSuccessIsAtomic()
     {
         var fixture = await CreateFixture();
@@ -125,7 +158,7 @@ public sealed class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
 
@@ -187,7 +220,7 @@ public sealed class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
 
@@ -218,7 +251,7 @@ public sealed class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
 
@@ -255,7 +288,7 @@ public sealed class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
 
@@ -285,7 +318,7 @@ public sealed class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
 
@@ -324,7 +357,7 @@ public sealed class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
 
@@ -341,7 +374,7 @@ public sealed class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
 
@@ -403,7 +436,7 @@ public sealed class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(fixture.ConnectionString, fixture.UserId);
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
 
@@ -445,7 +478,7 @@ public sealed class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(connectionString, user.Id);
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
         }
     }
 
@@ -572,6 +605,25 @@ public sealed class RunWorkerPostgreSqlTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             handler(request);
+    }
+
+    private sealed class BlockingStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
     }
 
     private static string TextStream(string content) =>

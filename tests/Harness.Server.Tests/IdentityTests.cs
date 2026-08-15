@@ -210,6 +210,206 @@ public sealed class DatabaseInitializerTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task Initialize_ValidatesCanonicalNotValidChecksAndPreservesUnrelatedChecks()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"not_valid_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var configuration = Configuration(schemaConnectionString, "not-valid-user", "Not Valid User");
+
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await using var connection = new NpgsqlConnection(schemaConnectionString);
+            await connection.OpenAsync();
+            await using (var replaceChecks = new NpgsqlCommand("""
+                ALTER TABLE messages DROP CONSTRAINT messages_role_check;
+                ALTER TABLE messages ADD CONSTRAINT messages_role_check
+                    CHECK (role IN ('user', 'assistant')) NOT VALID;
+                ALTER TABLE messages ADD CONSTRAINT operator_messages_role_policy
+                    CHECK (role <> 'operator_reserved');
+                ALTER TABLE runs DROP CONSTRAINT runs_status_check;
+                ALTER TABLE runs ADD CONSTRAINT runs_status_check
+                    CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')) NOT VALID;
+                ALTER TABLE runs ADD CONSTRAINT operator_runs_status_policy
+                    CHECK (status <> 'operator_reserved');
+                """, connection))
+                await replaceChecks.ExecuteNonQueryAsync();
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+
+            await using var verify = new NpgsqlCommand("""
+                SELECT conname, convalidated
+                FROM pg_constraint
+                WHERE conrelid IN ('messages'::regclass, 'runs'::regclass)
+                  AND conname IN (
+                    'messages_role_check', 'runs_status_check',
+                    'operator_messages_role_policy', 'operator_runs_status_policy')
+                ORDER BY conname;
+                """, connection);
+            await using var reader = await verify.ExecuteReaderAsync();
+            var checks = new Dictionary<string, bool>();
+            while (await reader.ReadAsync()) checks.Add(reader.GetString(0), reader.GetBoolean(1));
+
+            Assert.Equal(4, checks.Count);
+            Assert.All(checks, check => Assert.True(check.Value, check.Key));
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand($"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Initialize_FailsAndRollsBackWhenNotValidCanonicalCheckHasLegacyOutOfDomainRow()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"invalid_legacy_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var configuration = Configuration(schemaConnectionString, "legacy-user", "Legacy User");
+        var userId = Guid.NewGuid();
+        var agentId = Guid.NewGuid();
+        var conversationId = Guid.NewGuid();
+
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await using var connection = new NpgsqlConnection(schemaConnectionString);
+            await connection.OpenAsync();
+            await using (var seedLegacyRow = new NpgsqlCommand("""
+                INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                VALUES (@agent_id, @user_id, 'Legacy agent', '');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES (@conversation_id, @user_id, @agent_id, 'Legacy conversation');
+                ALTER TABLE messages DROP CONSTRAINT messages_role_check;
+                INSERT INTO messages (id, conversation_id, role, content)
+                VALUES (gen_random_uuid(), @conversation_id, 'legacy-system', 'Legacy row');
+                ALTER TABLE messages ADD CONSTRAINT messages_role_check
+                    CHECK (role IN ('user', 'assistant')) NOT VALID;
+                """, connection))
+            {
+                seedLegacyRow.Parameters.AddWithValue("agent_id", agentId);
+                seedLegacyRow.Parameters.AddWithValue("user_id", userId);
+                seedLegacyRow.Parameters.AddWithValue("conversation_id", conversationId);
+                await using var lookupUser = new NpgsqlCommand(
+                    "SELECT id FROM users WHERE trusted_lan_identity_key = 'legacy-user'", connection);
+                userId = (Guid)(await lookupUser.ExecuteScalarAsync())!;
+                seedLegacyRow.Parameters["user_id"].Value = userId;
+                await seedLegacyRow.ExecuteNonQueryAsync();
+            }
+
+            var exception = await Assert.ThrowsAsync<PostgresException>(
+                () => DatabaseInitializer.InitializeAsync(configuration));
+            Assert.Equal(PostgresErrorCodes.CheckViolation, exception.SqlState);
+            Assert.Equal("messages_role_check", exception.ConstraintName);
+
+            await using var verify = new NpgsqlCommand("""
+                SELECT convalidated
+                FROM pg_constraint
+                WHERE conrelid = 'messages'::regclass
+                  AND conname = 'messages_role_check';
+                """, connection);
+            Assert.False((bool)(await verify.ExecuteScalarAsync())!);
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand($"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Initialize_PreservesUnrelatedChecksAndIsStructurallyIdempotent()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"initializer_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var configuration = Configuration(schemaConnectionString, "initializer-user", "Initializer User");
+
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await using var connection = new NpgsqlConnection(schemaConnectionString);
+            await connection.OpenAsync();
+            await using (var addUnrelatedChecks = new NpgsqlCommand("""
+                ALTER TABLE messages ADD CONSTRAINT operator_messages_role_policy
+                    CHECK (role <> 'operator_reserved');
+                ALTER TABLE runs ADD CONSTRAINT operator_runs_status_policy
+                    CHECK (status <> 'operator_reserved');
+                """, connection))
+                await addUnrelatedChecks.ExecuteNonQueryAsync();
+
+            var before = await ReadInitializerStructure(connection);
+            await DatabaseInitializer.InitializeAsync(configuration);
+            var after = await ReadInitializerStructure(connection);
+
+            Assert.Equal(before, after);
+            Assert.Contains(before, item => item.Name == "operator_messages_role_policy");
+            Assert.Contains(before, item => item.Name == "operator_runs_status_policy");
+            Assert.Single(before, item => item.Name == "messages_role_check");
+            Assert.Single(before, item => item.Name == "runs_status_check");
+            Assert.DoesNotContain(before, item => item.Name == "tool_executions_owner_run_order_idx");
+            Assert.Contains(before, item => item.Name == "tool_executions_run_id_sequence_key"
+                                               && item.Definition.Contains("UNIQUE (run_id, sequence)", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand($"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static async Task<StructureItem[]> ReadInitializerStructure(NpgsqlConnection connection)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT 'constraint', conname, pg_get_constraintdef(oid), oid::bigint
+            FROM pg_constraint
+            WHERE (conrelid IN ('messages'::regclass, 'runs'::regclass)
+                   AND contype = 'c')
+               OR (conrelid = 'tool_executions'::regclass
+                   AND contype = 'u')
+            UNION ALL
+            SELECT 'index', indexname, indexdef, NULL::bigint
+            FROM pg_indexes
+            WHERE schemaname = current_schema()
+              AND tablename = 'tool_executions'
+            ORDER BY 1, 2, 3;
+            """, connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        var result = new List<StructureItem>();
+        while (await reader.ReadAsync())
+            result.Add(new StructureItem(
+                reader.GetString(0), reader.GetString(1), reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetInt64(3)));
+        return result.ToArray();
+    }
+
     private static IConfiguration Configuration(string connectionString, string identityKey, string displayName) =>
         new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -219,4 +419,6 @@ public sealed class DatabaseInitializerTests
                 ["TrustedLan:DisplayName"] = displayName
             })
             .Build();
+
+    private sealed record StructureItem(string Kind, string Name, string Definition, long? ObjectId);
 }

@@ -31,6 +31,36 @@ public sealed class WorkspaceSettingsTests : IDisposable
         Assert.True(Directory.Exists(first));
     }
 
+    [Fact]
+    public void SymlinkedWorkspaceRootAndAgentDirectoryAreAccepted()
+    {
+        var testRoot = Path.Combine(Path.GetTempPath(), "harness-workspace-links", Guid.NewGuid().ToString("N"));
+        var realRoot = Path.Combine(testRoot, "real-root");
+        var linkedRoot = Path.Combine(testRoot, "linked-root");
+        Directory.CreateDirectory(realRoot);
+        Directory.CreateSymbolicLink(linkedRoot, realRoot);
+
+        try
+        {
+            var settings = Settings(linkedRoot);
+            var ordinaryAgent = Guid.NewGuid();
+            Assert.True(Directory.Exists(settings.EnsureAgentWorkspace(ordinaryAgent)));
+
+            var linkedAgent = Guid.NewGuid();
+            var agentTarget = Path.Combine(testRoot, "agent-target");
+            Directory.CreateDirectory(agentTarget);
+            Directory.CreateSymbolicLink(Path.Combine(realRoot, linkedAgent.ToString("D")), agentTarget);
+
+            Assert.Equal(
+                Path.Combine(linkedRoot, linkedAgent.ToString("D")),
+                settings.EnsureAgentWorkspace(linkedAgent));
+        }
+        finally
+        {
+            Directory.Delete(testRoot, recursive: true);
+        }
+    }
+
     private static WorkspaceSettings Settings(string root) => WorkspaceSettings.FromConfiguration(
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {

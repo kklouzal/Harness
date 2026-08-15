@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+readonly REPO_ROOT
+readonly WRAPPER="$REPO_ROOT/scripts/with-kubernetes-test-postgres"
+readonly TEST_NAMESPACE='validator-tests'
+readonly TEST_SECRET='harness-postgres-test-client'
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+b64() { printf '%s' "$1" | base64 -w0; }
+
+make_secret() {
+  local connection_string="$1"
+  local host="${2:-db.example.test}"
+  local port="${3:-5432}"
+  local username="${4:-test_user}"
+  local database="${5:-harness_test}"
+  jq -cn \
+    --arg namespace "$TEST_NAMESPACE" --arg name "$TEST_SECRET" \
+    --arg host "$(b64 "$host")" --arg port "$(b64 "$port")" \
+    --arg database "$(b64 "$database")" --arg username "$(b64 "$username")" \
+    --arg password "$(b64 '***')" \
+    --arg connection "$(b64 "$connection_string")" \
+    '{metadata:{namespace:$namespace,name:$name},data:{
+      "external-host":$host,port:$port,database:$database,username:$username,
+      password:$password,"connection-string":$connection}}'
+}
+
+run_case() {
+  local expected="$1"
+  local secret_json="$2"
+  local clean_validator="${3:-false}"
+  local temp
+  temp="$(mktemp -d)"
+  cat >"$temp/kubectl" <<'KUBECTL'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == auth && "${2:-}" == can-i ]]; then exit 0; fi
+if [[ "${1:-}" == get && "${2:-}" == secret ]]; then printf '%s' "$FAKE_SECRET_JSON"; exit 0; fi
+exit 70
+KUBECTL
+  chmod +x "$temp/kubectl"
+  if [[ "$clean_validator" == true ]]; then
+    rm -rf "$REPO_ROOT/scripts/Harness.PostgresSecretValidator/bin" \
+      "$REPO_ROOT/scripts/Harness.PostgresSecretValidator/obj"
+  fi
+  set +e
+  output="$(PATH="$temp:$PATH" FAKE_SECRET_JSON="$secret_json" \
+    HARNESS_TEST_POSTGRES_NAMESPACE="$TEST_NAMESPACE" \
+    HARNESS_TEST_POSTGRES_SECRET="$TEST_SECRET" \
+    "$WRAPPER" bash -c "test \"\$HARNESS_TEST_POSTGRES\" = \"\$EXPECTED_CONNECTION\"" \
+    2>&1)"
+  status=$?
+  set -e
+  rm -rf "$temp"
+  if [[ "$expected" == pass ]]; then
+    [[ $status -eq 0 ]] || fail "expected acceptance; output: $output"
+  else
+    [[ $status -ne 0 ]] || fail 'expected rejection'
+    [[ "$output" != *'***'* ]] || fail 'secret leaked in rejection output'
+  fi
+}
+
+valid='Host=db.example.test;Port=5432;Database=harness_test;Username=test_user;Password="***"'
+EXPECTED_CONNECTION="$valid" run_case pass "$(make_secret "$valid")" true
+
+alias_valid='Server=db.example.test;Port=5432;DB=harness_test;User ID=test_user;Password="***"'
+EXPECTED_CONNECTION="$alias_valid" run_case pass "$(make_secret "$alias_valid")"
+
+quoted_semicolon='Host=db.example.test;Port=5432;Database=harness_test;Username=test_user;Password="***"'
+EXPECTED_CONNECTION="$quoted_semicolon" run_case pass "$(make_secret "$quoted_semicolon")"
+
+for rejected in \
+  'Host=db.example.test;Port=5432;Username=test_user;Password=***' \
+  'Host=db.example.test;Port=5432;Database=harness_test;DB=harness_test;Username=test_user;Password=***' \
+  'Host=db.example.test;Port=5432;Database=harness_test;DB=production;Username=test_user;Password=***' \
+  'Host=db.example.test;Port=5432;Database=production;Database=harness_test;Username=test_user;Password=***' \
+  'Host=db.example.test;Port=5432;Database=harness_test;Database=harness_test;Username=test_user;Password=***'; do
+  EXPECTED_CONNECTION="$rejected" run_case reject "$(make_secret "$rejected")"
+done
+
+EXPECTED_CONNECTION="$valid" run_case reject "$(make_secret "$valid" wrong.example.test)"
+EXPECTED_CONNECTION="$valid" run_case reject "$(make_secret "$valid" db.example.test 5433)"
+EXPECTED_CONNECTION="$valid" run_case reject "$(make_secret "$valid" db.example.test 5432 other_user)"
+
+missing_selector="$(make_secret "$valid" | jq 'del(.data.database)')"
+EXPECTED_CONNECTION="$valid" run_case reject "$missing_selector"
+
+printf 'PostgreSQL Secret helper adversarial tests passed.\n'

@@ -46,32 +46,53 @@ internal sealed class DatabaseInitializer(
 
         DO $migration$
         DECLARE
-            role_attnum smallint;
-            role_constraint record;
+            actual record;
+            expected record;
         BEGIN
-            SELECT attnum::smallint
-            INTO role_attnum
-            FROM pg_attribute
-            WHERE attrelid = 'messages'::regclass
-              AND attname = 'role'
-              AND NOT attisdropped;
-
-            FOR role_constraint IN
-                SELECT conname
-                FROM pg_constraint
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
                 WHERE conrelid = 'messages'::regclass
-                  AND contype = 'c'
-                  AND conkey = ARRAY[role_attnum]::smallint[]
-            LOOP
-                EXECUTE format(
-                    'ALTER TABLE messages DROP CONSTRAINT %I',
-                    role_constraint.conname);
-            END LOOP;
+                  AND conname = '__harness_expected_messages_role_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on messages';
+            END IF;
+
+            ALTER TABLE messages
+                ADD CONSTRAINT __harness_expected_messages_role_check
+                CHECK (role IN ('user', 'assistant')) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'messages'::regclass
+              AND conname = 'messages_role_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'messages'::regclass
+              AND conname = '__harness_expected_messages_role_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE messages
+                    DROP CONSTRAINT __harness_expected_messages_role_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE messages VALIDATE CONSTRAINT messages_role_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE messages DROP CONSTRAINT messages_role_check;
+                END IF;
+                ALTER TABLE messages
+                    RENAME CONSTRAINT __harness_expected_messages_role_check
+                    TO messages_role_check;
+                ALTER TABLE messages VALIDATE CONSTRAINT messages_role_check;
+            END IF;
         END
         $migration$;
-
-        ALTER TABLE messages ADD CONSTRAINT messages_role_check
-            CHECK (role IN ('user', 'assistant'));
 
         CREATE INDEX IF NOT EXISTS messages_conversation_order_idx
             ON messages (conversation_id, created_at, id);
@@ -80,7 +101,8 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             conversation_id uuid NOT NULL,
-            status text NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+            status text NOT NULL CONSTRAINT runs_status_check
+                CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             started_at timestamp with time zone,
             completed_at timestamp with time zone,
@@ -90,27 +112,54 @@ internal sealed class DatabaseInitializer(
         );
 
         DO $migration$
-        DECLARE status_constraint record;
-        DECLARE status_attnum smallint;
+        DECLARE
+            actual record;
+            expected record;
         BEGIN
-            SELECT attnum INTO status_attnum
-            FROM pg_attribute
-            WHERE attrelid = 'runs'::regclass AND attname = 'status';
-
-            FOR status_constraint IN
-                SELECT conname
-                FROM pg_constraint
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
                 WHERE conrelid = 'runs'::regclass
-                  AND contype = 'c'
-                  AND conkey = ARRAY[status_attnum]::smallint[]
-            LOOP
-                EXECUTE format('ALTER TABLE runs DROP CONSTRAINT %I', status_constraint.conname);
-            END LOOP;
+                  AND conname = '__harness_expected_runs_status_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on runs';
+            END IF;
+
+            ALTER TABLE runs
+                ADD CONSTRAINT __harness_expected_runs_status_check
+                CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'runs'::regclass
+              AND conname = 'runs_status_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'runs'::regclass
+              AND conname = '__harness_expected_runs_status_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE runs
+                    DROP CONSTRAINT __harness_expected_runs_status_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE runs VALIDATE CONSTRAINT runs_status_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE runs DROP CONSTRAINT runs_status_check;
+                END IF;
+                ALTER TABLE runs
+                    RENAME CONSTRAINT __harness_expected_runs_status_check
+                    TO runs_status_check;
+                ALTER TABLE runs VALIDATE CONSTRAINT runs_status_check;
+            END IF;
         END
         $migration$;
-
-        ALTER TABLE runs ADD CONSTRAINT runs_status_check
-            CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled'));
 
         CREATE INDEX IF NOT EXISTS runs_owner_conversation_order_idx
             ON runs (owner_user_id, conversation_id, created_at, id);
@@ -228,8 +277,7 @@ internal sealed class DatabaseInitializer(
         END
         $migration$;
 
-        CREATE INDEX IF NOT EXISTS tool_executions_owner_run_order_idx
-            ON tool_executions (owner_user_id, run_id, sequence);
+        DROP INDEX IF EXISTS tool_executions_owner_run_order_idx;
 
         INSERT INTO users (id, trusted_lan_identity_key, display_name)
         VALUES (@id, @identity_key, @display_name)

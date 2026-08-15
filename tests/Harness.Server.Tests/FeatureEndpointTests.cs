@@ -1,11 +1,5 @@
 using System.Net;
 using System.Net.Http.Json;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
-using Microsoft.Extensions.Hosting;
 using Npgsql;
 using Xunit;
 
@@ -17,15 +11,15 @@ public sealed class FeatureEndpointTests
     public async Task CreateTurn_IsAtomicOwnershipSafeAndSerializesConcurrentSubmissions()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"turn-a-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"turn-b-{Guid.NewGuid():N}", "Other"));
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"turn-a-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"turn-b-{Guid.NewGuid():N}", "Other"));
         try
         {
             await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
             await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
             using var client = ownerFactory.CreateClient();
             using var otherClient = otherFactory.CreateClient();
-            var conversation = await CreateConversation(client);
+            var conversation = await PostgresTestSupport.CreateConversation(client);
 
             using var invalid = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns", new { content = " \n " });
             Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
@@ -58,7 +52,7 @@ public sealed class FeatureEndpointTests
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
             Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>($"/api/conversations/{conversation.Id}/messages"))!);
         }
-        finally { await DeleteUsersAsync(connectionString, owner.Id, other.Id); }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
     }
 
     [PostgreSqlFact]
@@ -66,7 +60,7 @@ public sealed class FeatureEndpointTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var identityKey = $"features-{Guid.NewGuid():N}";
-        var user = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, identityKey, "Feature User"));
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, identityKey, "Feature User"));
 
         try
         {
@@ -199,7 +193,7 @@ public sealed class FeatureEndpointTests
         }
         finally
         {
-            await DeleteUsersAsync(connectionString, user.Id);
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
         }
     }
 
@@ -207,8 +201,8 @@ public sealed class FeatureEndpointTests
     public async Task DeleteAgent_IsOwnershipSafeRejectsActiveRunsAndCascadesAllHistory()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"agent-delete-a-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"agent-delete-b-{Guid.NewGuid():N}", "Other"));
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"agent-delete-a-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"agent-delete-b-{Guid.NewGuid():N}", "Other"));
         try
         {
             await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
@@ -245,22 +239,22 @@ public sealed class FeatureEndpointTests
             for (var index = 0; index < 5; index++) Assert.Equal(0L, reader.GetInt64(index));
             Assert.Equal(HttpStatusCode.NotFound, (await client.DeleteAsync($"/api/agents/{agent.Id}")).StatusCode);
         }
-        finally { await DeleteUsersAsync(connectionString, owner.Id, other.Id); }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
     }
 
     [PostgreSqlFact]
     public async Task DeleteConversation_IsOwnershipSafeRejectsActiveRunsAndCascadesHistory()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"delete-a-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, $"delete-b-{Guid.NewGuid():N}", "Other"));
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"delete-a-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"delete-b-{Guid.NewGuid():N}", "Other"));
         try
         {
             await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
             await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
             using var client = ownerFactory.CreateClient();
             using var otherClient = otherFactory.CreateClient();
-            var conversation = await CreateConversation(client);
+            var conversation = await PostgresTestSupport.CreateConversation(client);
             await PostMessage(client, conversation.Id, "history");
             using var createRun = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/runs", new { });
             var run = (await createRun.Content.ReadFromJsonAsync<RunResponse>())!;
@@ -291,7 +285,7 @@ public sealed class FeatureEndpointTests
             using var missing = await client.DeleteAsync($"/api/conversations/{conversation.Id}");
             Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
         }
-        finally { await DeleteUsersAsync(connectionString, owner.Id, other.Id); }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
     }
 
     [PostgreSqlFact]
@@ -299,9 +293,9 @@ public sealed class FeatureEndpointTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var firstUser = await DatabaseInitializer.InitializeAsync(
-            Configuration(connectionString, $"owner-a-{Guid.NewGuid():N}", "Owner A"));
+            PostgresTestSupport.Configuration(connectionString, $"owner-a-{Guid.NewGuid():N}", "Owner A"));
         var secondUser = await DatabaseInitializer.InitializeAsync(
-            Configuration(connectionString, $"owner-b-{Guid.NewGuid():N}", "Owner B"));
+            PostgresTestSupport.Configuration(connectionString, $"owner-b-{Guid.NewGuid():N}", "Owner B"));
 
         try
         {
@@ -351,7 +345,7 @@ public sealed class FeatureEndpointTests
         }
         finally
         {
-            await DeleteUsersAsync(connectionString, firstUser.Id, secondUser.Id);
+            await PostgresTestSupport.DeleteUsers(connectionString, firstUser.Id, secondUser.Id);
         }
     }
 
@@ -360,12 +354,12 @@ public sealed class FeatureEndpointTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var user = await DatabaseInitializer.InitializeAsync(
-            Configuration(connectionString, $"cancel-{Guid.NewGuid():N}", "Cancel User"));
+            PostgresTestSupport.Configuration(connectionString, $"cancel-{Guid.NewGuid():N}", "Cancel User"));
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, user);
             using var client = factory.CreateClient();
-            var conversation = await CreateConversation(client);
+            var conversation = await PostgresTestSupport.CreateConversation(client);
             using var create = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/runs", new { });
             var run = (await create.Content.ReadFromJsonAsync<RunResponse>())!;
 
@@ -386,7 +380,7 @@ public sealed class FeatureEndpointTests
         }
         finally
         {
-            await DeleteUsersAsync(connectionString, user.Id);
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
         }
     }
 
@@ -395,12 +389,12 @@ public sealed class FeatureEndpointTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var user = await DatabaseInitializer.InitializeAsync(
-            Configuration(connectionString, $"tools-{Guid.NewGuid():N}", "Tool User"));
+            PostgresTestSupport.Configuration(connectionString, $"tools-{Guid.NewGuid():N}", "Tool User"));
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, user);
             using var client = factory.CreateClient();
-            var conversation = await CreateConversation(client);
+            var conversation = await PostgresTestSupport.CreateConversation(client);
             using var runResponse = await client.PostAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/runs", new { });
             var run = (await runResponse.Content.ReadFromJsonAsync<RunResponse>())!;
@@ -427,7 +421,7 @@ public sealed class FeatureEndpointTests
         }
         finally
         {
-            await DeleteUsersAsync(connectionString, user.Id);
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
         }
     }
 
@@ -436,13 +430,13 @@ public sealed class FeatureEndpointTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var user = await DatabaseInitializer.InitializeAsync(
-            Configuration(connectionString, $"runs-{Guid.NewGuid():N}", "Run User"));
+            PostgresTestSupport.Configuration(connectionString, $"runs-{Guid.NewGuid():N}", "Run User"));
 
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, user);
             using var client = factory.CreateClient();
-            var conversation = await CreateConversation(client);
+            var conversation = await PostgresTestSupport.CreateConversation(client);
 
             using var missingList = await client.GetAsync($"/api/conversations/{Guid.NewGuid()}/runs");
             Assert.Equal(HttpStatusCode.NotFound, missingList.StatusCode);
@@ -470,7 +464,7 @@ public sealed class FeatureEndpointTests
         }
         finally
         {
-            await DeleteUsersAsync(connectionString, user.Id);
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
         }
     }
 
@@ -479,13 +473,13 @@ public sealed class FeatureEndpointTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var user = await DatabaseInitializer.InitializeAsync(
-            Configuration(connectionString, $"message-run-{Guid.NewGuid():N}", "Message Run User"));
+            PostgresTestSupport.Configuration(connectionString, $"message-run-{Guid.NewGuid():N}", "Message Run User"));
 
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, user);
             using var client = factory.CreateClient();
-            var conversation = await CreateConversation(client);
+            var conversation = await PostgresTestSupport.CreateConversation(client);
 
             using var runResponse = await client.PostAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/runs", new { });
@@ -503,7 +497,7 @@ public sealed class FeatureEndpointTests
         }
         finally
         {
-            await DeleteUsersAsync(connectionString, user.Id);
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
         }
     }
 
@@ -518,13 +512,13 @@ public sealed class FeatureEndpointTests
             MaxPoolSize = 10
         }.ConnectionString;
         var user = await DatabaseInitializer.InitializeAsync(
-            Configuration(endpointConnectionString, $"race-{Guid.NewGuid():N}", "Race User"));
+            PostgresTestSupport.Configuration(endpointConnectionString, $"race-{Guid.NewGuid():N}", "Race User"));
 
         try
         {
             await using var factory = new DatabaseApplicationFactory(endpointConnectionString, user);
             using var client = factory.CreateClient();
-            var conversation = await CreateConversation(client);
+            var conversation = await PostgresTestSupport.CreateConversation(client);
 
             await using var blockerConnection = new NpgsqlConnection(administrativeConnectionString);
             await blockerConnection.OpenAsync();
@@ -576,21 +570,8 @@ public sealed class FeatureEndpointTests
         finally
         {
             NpgsqlConnection.ClearAllPools();
-            await DeleteUsersAsync(administrativeConnectionString, user.Id);
+            await PostgresTestSupport.DeleteUsers(administrativeConnectionString, user.Id);
         }
-    }
-
-    internal static async Task<ConversationResponse> CreateConversation(HttpClient client)
-    {
-        using var agentResponse = await client.PostAsJsonAsync("/api/agents", new
-        {
-            name = "Runner",
-            systemPrompt = "Answer carefully."
-        });
-        var agent = (await agentResponse.Content.ReadFromJsonAsync<AgentResponse>())!;
-        using var conversationResponse = await client.PostAsJsonAsync(
-            $"/api/agents/{agent.Id}/conversations", new { title = "Run conversation" });
-        return (await conversationResponse.Content.ReadFromJsonAsync<ConversationResponse>())!;
     }
 
     private static async Task<MessageResponse> PostMessage(HttpClient client, Guid conversationId, string content)
@@ -694,85 +675,6 @@ public sealed class FeatureEndpointTests
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 
-    private static IConfiguration Configuration(string connectionString, string identityKey, string displayName) =>
-        new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["ConnectionStrings:Postgres"] = connectionString,
-                ["TrustedLan:IdentityKey"] = identityKey,
-                ["TrustedLan:DisplayName"] = displayName
-            })
-            .Build();
-
-    internal static async Task DeleteUsersForTests(string connectionString, params Guid[] userIds) =>
-        await DeleteUsersAsync(connectionString, userIds);
-
-    private static async Task DeleteUsersAsync(string connectionString, params Guid[] userIds)
-    {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync();
-        await using var command = new NpgsqlCommand("DELETE FROM users WHERE id = ANY(@ids)", connection);
-        command.Parameters.AddWithValue("ids", userIds);
-        await command.ExecuteNonQueryAsync();
-    }
-
-    internal sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
-    internal sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
-    internal sealed record MessageResponse(Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt);
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
     private sealed record ErrorResponse(string Error);
-    internal sealed record RunResponse(
-        Guid Id,
-        Guid OwnerUserId,
-        Guid ConversationId,
-        string Status,
-        DateTime CreatedAt,
-        DateTime? StartedAt,
-        DateTime? CompletedAt,
-        string? Error);
-    internal sealed record ToolExecutionResponse(
-        Guid Id,
-        Guid OwnerUserId,
-        Guid AgentId,
-        Guid ConversationId,
-        Guid RunId,
-        int Sequence,
-        string ProviderCallId,
-        string? Command,
-        string Status,
-        string Stdout,
-        string Stderr,
-        string? Error,
-        int? ExitCode,
-        DateTime StartedAt,
-        DateTime? CompletedAt);
-}
-
-internal sealed class DatabaseApplicationFactory(string connectionString, CurrentUser user)
-    : WebApplicationFactory<Program>
-{
-    protected override void ConfigureWebHost(IWebHostBuilder builder)
-    {
-        builder.ConfigureAppConfiguration(configuration => configuration.AddInMemoryCollection(
-            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }));
-        builder.ConfigureServices(services =>
-        {
-            services.RemoveAll<IHostedService>();
-            services.RemoveAll<CurrentIdentity>();
-            services.AddSingleton(new CurrentIdentity(user));
-        });
-    }
-}
-
-internal sealed class PostgreSqlFactAttribute : FactAttribute
-{
-    internal static string? ConnectionString => Environment.GetEnvironmentVariable("HARNESS_TEST_POSTGRES");
-
-    public PostgreSqlFactAttribute()
-    {
-        if (string.IsNullOrWhiteSpace(ConnectionString))
-        {
-            Skip = "Set HARNESS_TEST_POSTGRES to run this PostgreSQL-backed integration test.";
-        }
-    }
 }

@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
@@ -15,9 +14,9 @@ public sealed class ConversationEventsTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var firstUser = await DatabaseInitializer.InitializeAsync(
-            Configuration(connectionString, $"sse-owner-a-{Guid.NewGuid():N}", "SSE Owner A"));
+            PostgresTestSupport.Configuration(connectionString, $"sse-owner-a-{Guid.NewGuid():N}", "SSE Owner A"));
         var secondUser = await DatabaseInitializer.InitializeAsync(
-            Configuration(connectionString, $"sse-owner-b-{Guid.NewGuid():N}", "SSE Owner B"));
+            PostgresTestSupport.Configuration(connectionString, $"sse-owner-b-{Guid.NewGuid():N}", "SSE Owner B"));
 
         try
         {
@@ -25,7 +24,7 @@ public sealed class ConversationEventsTests
             await using var secondFactory = new DatabaseApplicationFactory(connectionString, secondUser);
             using var firstClient = firstFactory.CreateClient();
             using var secondClient = secondFactory.CreateClient();
-            var conversation = await FeatureEndpointTests.CreateConversation(firstClient);
+            var conversation = await PostgresTestSupport.CreateConversation(firstClient);
 
             using var missing = await firstClient.GetAsync($"/api/conversations/{Guid.NewGuid()}/events");
             using var notOwned = await secondClient.GetAsync($"/api/conversations/{conversation.Id}/events");
@@ -37,7 +36,7 @@ public sealed class ConversationEventsTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(connectionString, firstUser.Id, secondUser.Id);
+            await PostgresTestSupport.DeleteUsers(connectionString, firstUser.Id, secondUser.Id);
         }
     }
 
@@ -46,14 +45,14 @@ public sealed class ConversationEventsTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var user = await DatabaseInitializer.InitializeAsync(
-            Configuration(connectionString, $"sse-state-{Guid.NewGuid():N}", "SSE State User"));
+            PostgresTestSupport.Configuration(connectionString, $"sse-state-{Guid.NewGuid():N}", "SSE State User"));
 
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, user);
             using var client = factory.CreateClient();
             client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await FeatureEndpointTests.CreateConversation(client);
+            var conversation = await PostgresTestSupport.CreateConversation(client);
             var otherConversation = await CreateSecondConversation(client);
             var fixture = await InsertInitialState(connectionString, user.Id, conversation, otherConversation.Id);
 
@@ -82,16 +81,16 @@ public sealed class ConversationEventsTests
                 initial.GetProperty("messages").EnumerateArray(),
                 message => message.GetProperty("content").GetString() == "other secret");
             Assert.Equal(
-                [fixture.OlderRunId, fixture.LatestRunId],
+                [fixture.OlderRunId, fixture.ActiveRunId],
                 initial.GetProperty("runs").EnumerateArray()
                     .Select(run => run.GetProperty("id").GetGuid()).ToArray());
-            Assert.Equal(fixture.LatestRunId, initial.GetProperty("latestRunId").GetGuid());
+            Assert.False(initial.TryGetProperty("latestRunId", out _));
             Assert.Equal(
                 [1, 2],
                 initial.GetProperty("toolExecutions").EnumerateArray()
                     .Select(tool => tool.GetProperty("sequence").GetInt32()).ToArray());
 
-            var newMessageId = await PersistUpdate(connectionString, conversation.Id, fixture.LatestRunId);
+            var newMessageId = await PersistUpdate(connectionString, conversation.Id, fixture.ActiveRunId);
             var updated = await ReadStateEvent(reader, requestCancellation.Token);
 
             Assert.Equal(
@@ -110,7 +109,7 @@ public sealed class ConversationEventsTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(connectionString, user.Id);
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
         }
     }
 
@@ -119,13 +118,13 @@ public sealed class ConversationEventsTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var user = await DatabaseInitializer.InitializeAsync(
-            Configuration(connectionString, $"sse-delta-{Guid.NewGuid():N}", "SSE Delta User"));
+            PostgresTestSupport.Configuration(connectionString, $"sse-delta-{Guid.NewGuid():N}", "SSE Delta User"));
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, user);
             using var client = factory.CreateClient();
             client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await FeatureEndpointTests.CreateConversation(client);
+            var conversation = await PostgresTestSupport.CreateConversation(client);
             var runId = Guid.NewGuid();
             var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
             Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
@@ -154,7 +153,7 @@ public sealed class ConversationEventsTests
         }
         finally
         {
-            await FeatureEndpointTests.DeleteUsersForTests(connectionString, user.Id);
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
         }
     }
 
@@ -169,14 +168,14 @@ public sealed class ConversationEventsTests
             Pooling = false
         }.ConnectionString;
         var user = await DatabaseInitializer.InitializeAsync(
-            Configuration(endpointConnectionString, $"sse-cancel-{Guid.NewGuid():N}", "SSE Cancel User"));
+            PostgresTestSupport.Configuration(endpointConnectionString, $"sse-cancel-{Guid.NewGuid():N}", "SSE Cancel User"));
 
         try
         {
             await using var factory = new DatabaseApplicationFactory(endpointConnectionString, user);
             using var client = factory.CreateClient();
             client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await FeatureEndpointTests.CreateConversation(client);
+            var conversation = await PostgresTestSupport.CreateConversation(client);
             using var cancellation = new CancellationTokenSource();
             using var response = await client.GetAsync(
                 $"/api/conversations/{conversation.Id}/events",
@@ -198,7 +197,7 @@ public sealed class ConversationEventsTests
         finally
         {
             NpgsqlConnection.ClearAllPools();
-            await FeatureEndpointTests.DeleteUsersForTests(administrativeConnectionString, user.Id);
+            await PostgresTestSupport.DeleteUsers(administrativeConnectionString, user.Id);
         }
     }
 
@@ -234,26 +233,26 @@ public sealed class ConversationEventsTests
         }
     }
 
-    private static async Task<FeatureEndpointTests.ConversationResponse> CreateSecondConversation(HttpClient client)
+    private static async Task<ConversationResponse> CreateSecondConversation(HttpClient client)
     {
         using var agentsResponse = await client.GetAsync("/api/agents");
-        var agents = (await agentsResponse.Content.ReadFromJsonAsync<FeatureEndpointTests.AgentResponse[]>())!;
+        var agents = (await agentsResponse.Content.ReadFromJsonAsync<AgentResponse[]>())!;
         using var response = await client.PostAsJsonAsync(
             $"/api/agents/{agents[0].Id}/conversations", new { title = "Other conversation" });
-        return (await response.Content.ReadFromJsonAsync<FeatureEndpointTests.ConversationResponse>())!;
+        return (await response.Content.ReadFromJsonAsync<ConversationResponse>())!;
     }
 
     private static async Task<StateFixture> InsertInitialState(
         string connectionString,
         Guid ownerId,
-        FeatureEndpointTests.ConversationResponse conversation,
+        ConversationResponse conversation,
         Guid otherConversationId)
     {
         var firstMessageId = Guid.NewGuid();
         var secondMessageId = Guid.NewGuid();
         var otherMessageId = Guid.NewGuid();
         var olderRunId = Guid.NewGuid();
-        var latestRunId = Guid.NewGuid();
+        var activeRunId = Guid.NewGuid();
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
@@ -284,11 +283,11 @@ public sealed class ConversationEventsTests
         command.Parameters.AddWithValue("owner", ownerId);
         command.Parameters.AddWithValue("agent", conversation.AgentId);
         command.Parameters.AddWithValue("older_run", olderRunId);
-        command.Parameters.AddWithValue("latest_run", latestRunId);
+        command.Parameters.AddWithValue("latest_run", activeRunId);
         command.Parameters.AddWithValue("first_tool", Guid.NewGuid());
         command.Parameters.AddWithValue("second_tool", Guid.NewGuid());
         await command.ExecuteNonQueryAsync();
-        return new StateFixture(olderRunId, latestRunId);
+        return new StateFixture(olderRunId, activeRunId);
     }
 
     private static async Task<Guid> PersistUpdate(string connectionString, Guid conversationId, Guid runId)
@@ -326,18 +325,5 @@ public sealed class ConversationEventsTests
         return (long)(await command.ExecuteScalarAsync())!;
     }
 
-    private static Microsoft.Extensions.Configuration.IConfiguration Configuration(
-        string connectionString,
-        string identityKey,
-        string displayName) =>
-        new Microsoft.Extensions.Configuration.ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["ConnectionStrings:Postgres"] = connectionString,
-                ["TrustedLan:IdentityKey"] = identityKey,
-                ["TrustedLan:DisplayName"] = displayName
-            })
-            .Build();
-
-    private sealed record StateFixture(Guid OlderRunId, Guid LatestRunId);
+    private sealed record StateFixture(Guid OlderRunId, Guid ActiveRunId);
 }

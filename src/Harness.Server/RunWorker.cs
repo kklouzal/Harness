@@ -42,7 +42,6 @@ internal sealed class RunWorker(
                 {
                     using var cancellation = cancellationCoordinator.Register(claim.Id, stoppingToken);
                     using var client = httpClientFactory.CreateClient("llama.cpp");
-                    client.Timeout = settings.RequestTimeout;
                     if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
                     {
                         throw new InvalidOperationException("Assistant delta stream could not start for the active run.");

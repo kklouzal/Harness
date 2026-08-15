@@ -11,7 +11,6 @@ public sealed class RunCancellationCoordinatorTests
         {
             coordinator.Cancel(runId);
             Assert.True(registration.Token.IsCancellationRequested);
-            Assert.True(registration.UserCancellationRequested);
             Assert.Equal(1, coordinator.EntryCount);
         }
         Assert.Equal(0, coordinator.EntryCount);

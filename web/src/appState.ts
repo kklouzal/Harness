@@ -1,0 +1,226 @@
+export type ErrorChannel = 'bootstrap' | 'conversation' | 'mutation'
+export type ErrorScope = { agentId?: string; conversationId?: string }
+export type ScopedError = { message: string; scope?: ErrorScope }
+export type ErrorChannels = Record<ErrorChannel, ScopedError | null>
+
+export const emptyErrors = (): ErrorChannels => ({
+  bootstrap: null,
+  conversation: null,
+  mutation: null,
+})
+
+export function setErrorChannel(
+  current: ErrorChannels,
+  channel: ErrorChannel,
+  error: ScopedError | null,
+): ErrorChannels {
+  if (current[channel] === error) return current
+  return { ...current, [channel]: error }
+}
+
+export function relevantError(
+  error: ScopedError | null,
+  selectedAgentId: string | null,
+  selectedConversationId: string | null,
+): string | null {
+  if (!error) return null
+  if (error.scope?.agentId !== undefined && error.scope.agentId !== selectedAgentId) return null
+  if (error.scope?.conversationId !== undefined &&
+      error.scope.conversationId !== selectedConversationId) return null
+  return error.message
+}
+
+export function selectionMatches(targetId: string, selectedId: string | null): boolean {
+  return targetId === selectedId
+}
+
+export type RequestGuard = ReadonlySet<string>
+
+export function acquireRequest(current: RequestGuard, resourceId: string): RequestGuard {
+  if (current.has(resourceId)) return current
+  const next = new Set(current)
+  next.add(resourceId)
+  return next
+}
+
+export function releaseRequest(current: RequestGuard, resourceId: string): RequestGuard {
+  if (!current.has(resourceId)) return current
+  const next = new Set(current)
+  next.delete(resourceId)
+  return next
+}
+
+export type ConversationLoadState<T> = {
+  initialRestPending: boolean
+  pendingSnapshot: T | null
+  restFailed: boolean
+}
+
+export type ConversationLoadEvent<T> =
+  | { type: 'snapshot'; snapshot: T }
+  | { type: 'rest-succeeded' }
+  | { type: 'rest-failed' }
+
+export type ConversationLoadTransition<T> = {
+  state: ConversationLoadState<T>
+  snapshotToApply: T | null
+}
+
+export function initialConversationLoad<T>(): ConversationLoadState<T> {
+  return { initialRestPending: true, pendingSnapshot: null, restFailed: false }
+}
+
+export function transitionConversationLoad<T>(
+  current: ConversationLoadState<T>,
+  event: ConversationLoadEvent<T>,
+): ConversationLoadTransition<T> {
+  if (event.type === 'snapshot') {
+    if (current.initialRestPending) {
+      return {
+        state: { ...current, pendingSnapshot: event.snapshot },
+        snapshotToApply: null,
+      }
+    }
+    return { state: current, snapshotToApply: event.snapshot }
+  }
+
+  return {
+    state: {
+      initialRestPending: false,
+      pendingSnapshot: null,
+      restFailed: event.type === 'rest-failed',
+    },
+    snapshotToApply: current.pendingSnapshot,
+  }
+}
+
+export type ConversationResource = {
+  id: string
+  ownerUserId: string
+  agentId: string
+  title: string
+}
+
+export function reconcileConversationResource<T extends ConversationResource>(
+  current: T[],
+  updated: T,
+  listedAgentId: string | null,
+): T[] {
+  if (updated.agentId !== listedAgentId) return current
+  const reconciled = current.some((item) => item.id === updated.id)
+    ? current.map((item) => item.id === updated.id ? updated : item)
+    : [...current, updated]
+  return reconciled.sort(
+    (left, right) => left.title.localeCompare(right.title) || left.id.localeCompare(right.id),
+  )
+}
+
+export type ConversationSelection = {
+  agentId: string | null
+  conversationId: string | null
+  version: number
+}
+
+export function conversationSelectionMatches(
+  request: ConversationSelection,
+  current: ConversationSelection,
+): boolean {
+  return request.version === current.version && request.agentId === current.agentId &&
+    request.conversationId === current.conversationId
+}
+
+export type SnapshotMessage = {
+  id: string
+  conversationId: string
+  role: 'user' | 'assistant'
+  content: string
+  createdAt: string
+}
+export type SnapshotRun = {
+  id: string
+  ownerUserId: string
+  conversationId: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  createdAt: string
+  startedAt: string | null
+  completedAt: string | null
+  error: string | null
+}
+export type SnapshotToolExecution = {
+  id: string
+  ownerUserId: string
+  agentId: string
+  conversationId: string
+  runId: string
+  sequence: number
+  providerCallId: string
+  command: string | null
+  status: 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
+  stdout: string
+  stderr: string
+  error: string | null
+  exitCode: number | null
+  startedAt: string
+  completedAt: string | null
+}
+export type ValidConversationState = {
+  conversationId: string
+  messages: SnapshotMessage[]
+  runs: SnapshotRun[]
+  toolExecutions: SnapshotToolExecution[]
+}
+
+const runStatuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
+const toolStatuses = new Set([
+  'running', 'succeeded', 'failed', 'timed_out', 'malformed_arguments', 'execution_failed',
+])
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0
+const isNullableString = (value: unknown): value is string | null =>
+  value === null || typeof value === 'string'
+const isNullableInteger = (value: unknown): value is number | null =>
+  value === null || (typeof value === 'number' && Number.isInteger(value))
+
+export function isConversationState(
+  value: unknown,
+  conversationId: string,
+): value is ValidConversationState {
+  if (!isRecord(value) || value.conversationId !== conversationId ||
+      !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
+      !Array.isArray(value.toolExecutions)) return false
+
+  const messagesValid = value.messages.every((message) => isRecord(message) &&
+    isId(message.id) && message.conversationId === conversationId &&
+    (message.role === 'user' || message.role === 'assistant') &&
+    typeof message.content === 'string' && typeof message.createdAt === 'string')
+  const runsValid = value.runs.every((run) => isRecord(run) && isId(run.id) &&
+    isId(run.ownerUserId) && run.conversationId === conversationId &&
+    typeof run.status === 'string' && runStatuses.has(run.status) &&
+    typeof run.createdAt === 'string' && isNullableString(run.startedAt) &&
+    isNullableString(run.completedAt) && isNullableString(run.error))
+  if (!messagesValid || !runsValid) return false
+
+  const runs = value.runs as SnapshotRun[]
+  if (new Set(runs.map((run) => run.ownerUserId)).size > 1) return false
+  const runById = new Map(runs.map((run) => [run.id, run]))
+  const latestRunId = runs.at(-1)?.id
+  let toolAgentId: string | null = null
+  return value.toolExecutions.every((tool) => {
+    if (!isRecord(tool) || !isId(tool.id) || !isId(tool.ownerUserId) ||
+        !isId(tool.agentId) || tool.conversationId !== conversationId ||
+        !isId(tool.runId) || tool.runId !== latestRunId ||
+        typeof tool.sequence !== 'number' || !Number.isInteger(tool.sequence) ||
+        !isId(tool.providerCallId) || !isNullableString(tool.command) ||
+        typeof tool.status !== 'string' || !toolStatuses.has(tool.status) ||
+        typeof tool.stdout !== 'string' || typeof tool.stderr !== 'string' ||
+        !isNullableString(tool.error) || !isNullableInteger(tool.exitCode) ||
+        typeof tool.startedAt !== 'string' || !isNullableString(tool.completedAt)) return false
+
+    const run = runById.get(tool.runId)
+    if (!run || run.ownerUserId !== tool.ownerUserId ||
+        (toolAgentId !== null && toolAgentId !== tool.agentId)) return false
+    toolAgentId = tool.agentId
+    return true
+  })
+}

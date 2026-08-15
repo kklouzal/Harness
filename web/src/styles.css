@@ -111,7 +111,7 @@ input, textarea {
 }
 textarea { resize: vertical; line-height: 1.45; }
 input:focus, textarea:focus { border-color: #48cbb3; box-shadow: 0 0 0 2px rgba(72, 203, 179, 0.15); }
-form button {
+form button, .run-button {
   padding: 0.62rem 0.85rem;
   border: 1px solid #42bca6;
   border-radius: 0.45rem;
@@ -119,23 +119,13 @@ form button {
   font-weight: 800;
   background: #5dd7c1;
 }
-form button:hover { background: #80e4d2; }
-form button:disabled { cursor: not-allowed; opacity: 0.55; }
+form button:hover, .run-button:hover:not(:disabled) { background: #80e4d2; }
+form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55; }
 .form-actions { display: flex; align-items: center; gap: 0.75rem; }
 .form-actions span { color: #86efac; font-size: 0.78rem; }
 
 .messages-panel .panel-heading { justify-content: space-between; }
 .messages-panel .panel-heading h2 { font-size: 1.25rem; }
-.run-button {
-  padding: 0.62rem 0.85rem;
-  border: 1px solid #42bca6;
-  border-radius: 0.45rem;
-  color: #06110f;
-  font-weight: 800;
-  background: #5dd7c1;
-}
-.run-button:hover:not(:disabled) { background: #80e4d2; }
-.run-button:disabled { cursor: not-allowed; opacity: 0.55; }
 .run-status { margin: 0; padding: 0.65rem 1rem; border-bottom: 1px solid #263a36; color: #b8c9c5; background: #0d1715; font-size: 0.8rem; }
 .run-status.queued, .run-status.running { color: #fde68a; }
 .run-status.succeeded { color: #86efac; }

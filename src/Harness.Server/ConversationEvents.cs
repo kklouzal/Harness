@@ -283,15 +283,13 @@ internal static class ConversationEvents
                 reader.IsDBNull(14) ? null : reader.GetDateTime(14)));
         }
 
-        var latestRunId = runs.Count == 0 ? (Guid?)null : runs[^1].Id;
-        return new ConversationStateSnapshot(conversationId, messages, runs, latestRunId, tools);
+        return new ConversationStateSnapshot(conversationId, messages, runs, tools);
     }
 
     private sealed record ConversationStateSnapshot(
         Guid ConversationId,
         IReadOnlyList<MessageState> Messages,
         IReadOnlyList<RunState> Runs,
-        Guid? LatestRunId,
         IReadOnlyList<ToolExecutionState> ToolExecutions);
 
     private sealed record MessageState(

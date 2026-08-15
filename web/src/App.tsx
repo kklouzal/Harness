@@ -1,5 +1,22 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
 import { applyAssistantDelta, type AssistantDelta, type PartialAssistant } from './assistantDelta.ts'
+import {
+  acquireRequest,
+  conversationSelectionMatches,
+  emptyErrors,
+  initialConversationLoad,
+  isConversationState,
+  reconcileConversationResource,
+  releaseRequest,
+  relevantError,
+  selectionMatches,
+  setErrorChannel,
+  transitionConversationLoad,
+  type ErrorChannel,
+  type ErrorChannels,
+  type ErrorScope,
+  type RequestGuard,
+} from './appState.ts'
 
 type Health = 'checking' | 'ready' | 'unavailable'
 type ProviderStatus = { provider: string; model: string; status: 'reachable' | 'unavailable' }
@@ -36,7 +53,6 @@ type ConversationState = {
   conversationId: string
   messages: Message[]
   runs: Run[]
-  latestRunId: string | null
   toolExecutions: ToolExecution[]
 }
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -87,13 +103,21 @@ export function App() {
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
+  const [creatingAgent, setCreatingAgent] = useState(false)
+  const creatingAgentRef = useRef(false)
   const [editAgentName, setEditAgentName] = useState('')
   const [editSystemPrompt, setEditSystemPrompt] = useState('')
+  const [agentMutations, setAgentMutations] = useState<RequestGuard>(() => new Set())
+  const agentMutationsRef = useRef<RequestGuard>(new Set())
   const [savingAgentId, setSavingAgentId] = useState<string | null>(null)
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
   const [agentEditStatus, setAgentEditStatus] = useState<string | null>(null)
   const [conversationTitle, setConversationTitle] = useState('')
+  const [creatingConversation, setCreatingConversation] = useState(false)
+  const creatingConversationRef = useRef(false)
   const [editConversationTitle, setEditConversationTitle] = useState('')
+  const [conversationMutations, setConversationMutations] = useState<RequestGuard>(() => new Set())
+  const conversationMutationsRef = useRef<RequestGuard>(new Set())
   const [savingConversationId, setSavingConversationId] = useState<string | null>(null)
   const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null)
   const [conversationEditStatus, setConversationEditStatus] = useState<string | null>(null)
@@ -101,7 +125,7 @@ export function App() {
   const [loadingAgents, setLoadingAgents] = useState(true)
   const [loadingConversations, setLoadingConversations] = useState(false)
   const [loadingMessages, setLoadingMessages] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [errors, setErrors] = useState<ErrorChannels>(emptyErrors)
   const selectedConversationIdRef = useRef(selectedConversationId)
   selectedConversationIdRef.current = selectedConversationId
   const selectedAgentIdRef = useRef(selectedAgentId)
@@ -113,6 +137,52 @@ export function App() {
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+  const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
+  const selectedConversationMutating = selectedConversation
+    ? conversationMutations.has(selectedConversation.id)
+    : false
+
+  const setChannelError = (
+    channel: ErrorChannel,
+    error: string | null,
+    scope?: ErrorScope,
+  ) => setErrors((current) => setErrorChannel(
+    current,
+    channel,
+    error === null ? null : { message: error, scope },
+  ))
+
+  const bootstrapError = relevantError(errors.bootstrap, selectedAgentId, selectedConversationId)
+  const conversationError = relevantError(errors.conversation, selectedAgentId, selectedConversationId)
+  const mutationError = relevantError(errors.mutation, selectedAgentId, selectedConversationId)
+
+  const tryAcquireAgentMutation = (agentId: string) => {
+    const next = acquireRequest(agentMutationsRef.current, agentId)
+    if (next === agentMutationsRef.current) return false
+    agentMutationsRef.current = next
+    setAgentMutations(next)
+    return true
+  }
+
+  const releaseAgentMutation = (agentId: string) => {
+    const next = releaseRequest(agentMutationsRef.current, agentId)
+    agentMutationsRef.current = next
+    setAgentMutations(next)
+  }
+
+  const tryAcquireConversationMutation = (conversationId: string) => {
+    const next = acquireRequest(conversationMutationsRef.current, conversationId)
+    if (next === conversationMutationsRef.current) return false
+    conversationMutationsRef.current = next
+    setConversationMutations(next)
+    return true
+  }
+
+  const releaseConversationMutation = (conversationId: string) => {
+    const next = releaseRequest(conversationMutationsRef.current, conversationId)
+    conversationMutationsRef.current = next
+    setConversationMutations(next)
+  }
 
   useEffect(() => {
     const agent = agents.find((item) => item.id === selectedAgentId)
@@ -152,14 +222,16 @@ export function App() {
 
     api<CurrentUser>('/api/me', { signal: controller.signal })
       .then(setCurrentUser)
-      .catch(() => !controller.signal.aborted && setError('Current user is unavailable.'))
+      .catch(() => !controller.signal.aborted &&
+        setChannelError('bootstrap', 'Current user is unavailable.'))
 
     api<Agent[]>('/api/agents', { signal: controller.signal })
       .then((items) => {
         setAgents(items)
         if (items.length > 0) setSelectedAgentId(items[0].id)
       })
-      .catch((reason: Error) => !controller.signal.aborted && setError(reason.message))
+      .catch((reason: Error) => !controller.signal.aborted &&
+        setChannelError('bootstrap', reason.message))
       .finally(() => !controller.signal.aborted && setLoadingAgents(false))
 
     return () => controller.abort()
@@ -176,7 +248,7 @@ export function App() {
 
     const controller = new AbortController()
     setLoadingConversations(true)
-    setError(null)
+    setChannelError('conversation', null)
     api<Conversation[]>(`/api/agents/${selectedAgentId}/conversations`, {
       signal: controller.signal,
     })
@@ -184,7 +256,8 @@ export function App() {
         setConversations(items)
         if (items.length > 0) setSelectedConversationId(items[0].id)
       })
-      .catch((reason: Error) => !controller.signal.aborted && setError(reason.message))
+      .catch((reason: Error) => !controller.signal.aborted &&
+        setChannelError('conversation', reason.message))
       .finally(() => !controller.signal.aborted && setLoadingConversations(false))
 
     return () => controller.abort()
@@ -201,39 +274,50 @@ export function App() {
     const controller = new AbortController()
     const events = new EventSource(`/api/conversations/${conversationId}/events`)
     let receivedSnapshot = false
-    let initialLoaded = false
-    let pendingSnapshot: ConversationState | null = null
+    let loadState = initialConversationLoad<ConversationState>()
     let reportedSetupFailure = false
+    const applySnapshot = (snapshot: ConversationState, merge: boolean) => {
+      setMessages((current) => merge ? mergeOrdered(current, snapshot.messages) : snapshot.messages)
+      setRuns((current) => merge ? mergeOrdered(current, snapshot.runs) : snapshot.runs)
+      setToolExecutions(snapshot.toolExecutions)
+    }
     const setupFailureTimer = window.setTimeout(() => {
       if (!receivedSnapshot && selectedConversationIdRef.current === conversationId) {
         reportedSetupFailure = true
-        setError('Live updates are unavailable; reconnecting in the background.')
+        setChannelError('conversation', 'Live updates are unavailable; reconnecting in the background.')
       }
     }, 10_000)
 
     setLoadingMessages(true)
-    setError(null)
+    setChannelError('conversation', null)
 
     events.addEventListener('conversation-state', (event) => {
-      let snapshot: ConversationState
+      let parsed: unknown
       try {
-        snapshot = JSON.parse(event.data) as ConversationState
+        parsed = JSON.parse(event.data)
       } catch {
-        if (!reportedSetupFailure && selectedConversationIdRef.current === conversationId) {
+        parsed = null
+      }
+      if (!isConversationState(parsed, conversationId)) {
+        window.clearTimeout(setupFailureTimer)
+        if (selectedConversationIdRef.current === conversationId) {
           reportedSetupFailure = true
-          setError('Live updates returned an invalid response.')
+          setChannelError(
+            'conversation',
+            'Live updates returned an invalid response.',
+            { conversationId },
+          )
         }
         events.close()
         return
       }
+      const snapshot = parsed as ConversationState
 
-      if (
-        snapshot.conversationId !== conversationId ||
-        selectedConversationIdRef.current !== conversationId
-      ) return
+      if (selectedConversationIdRef.current !== conversationId) return
 
       receivedSnapshot = true
-      pendingSnapshot = snapshot
+      const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
+      loadState = transition.state
       const latest = snapshot.runs.length > 0 ? snapshot.runs[snapshot.runs.length - 1] : null
       setPartialAssistant((partial) => {
         if (!partial) return null
@@ -241,13 +325,8 @@ export function App() {
         return partial
       })
       window.clearTimeout(setupFailureTimer)
-      if (initialLoaded) {
-        setMessages((current) => mergeOrdered(current, snapshot.messages))
-        setRuns((current) => mergeOrdered(current, snapshot.runs))
-        setToolExecutions(snapshot.toolExecutions)
-        pendingSnapshot = null
-      }
-      if (reportedSetupFailure) setError(null)
+      if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
+      if (!loadState.restFailed && reportedSetupFailure) setChannelError('conversation', null)
     })
 
     const resetPartial = () => setPartialAssistant(null)
@@ -289,16 +368,24 @@ export function App() {
               { signal: controller.signal },
             )
         if (selectedConversationIdRef.current === conversationId) {
-          const snapshot = pendingSnapshot
-          setMessages(snapshot ? mergeOrdered(loadedMessages, snapshot.messages) : loadedMessages)
-          setRuns(snapshot ? mergeOrdered(loadedRuns, snapshot.runs) : loadedRuns)
-          setToolExecutions(snapshot ? snapshot.toolExecutions : loadedTools)
-          pendingSnapshot = null
-          initialLoaded = true
+          const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
+          loadState = transition.state
+          setMessages(loadedMessages)
+          setRuns(loadedRuns)
+          setToolExecutions(loadedTools)
+          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
         }
       } catch (reason) {
-        if (!controller.signal.aborted) {
-          setError(reason instanceof Error ? reason.message : 'Could not load conversation.')
+        if (!controller.signal.aborted && selectedConversationIdRef.current === conversationId) {
+          const transition = transitionConversationLoad(loadState, { type: 'rest-failed' })
+          loadState = transition.state
+          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, false)
+          const detail = reason instanceof Error ? reason.message : 'Could not load conversation.'
+          setChannelError(
+            'conversation',
+            `Full conversation history could not be loaded (${detail}). Showing bounded live state; history may be incomplete.`,
+            { conversationId },
+          )
         }
       } finally {
         if (!controller.signal.aborted) setLoadingMessages(false)
@@ -315,44 +402,67 @@ export function App() {
 
   async function createAgent(event: FormEvent) {
     event.preventDefault()
-    setError(null)
+    if (creatingAgentRef.current) return
+    creatingAgentRef.current = true
+    setCreatingAgent(true)
+    setChannelError('mutation', null)
     try {
       const created = await api<Agent>('/api/agents', jsonRequest({ name: agentName, systemPrompt }))
-      setAgents((current) => [...current, created].sort((a, b) => a.name.localeCompare(b.name)))
+      setAgents((current) => [...current, created]
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)))
       setAgentName('')
       setSystemPrompt('')
       setSelectedAgentId(created.id)
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not create agent.')
+      setChannelError(
+        'mutation',
+        reason instanceof Error ? reason.message : 'Could not create agent.',
+      )
+    } finally {
+      creatingAgentRef.current = false
+      setCreatingAgent(false)
     }
   }
 
   async function createConversation(event: FormEvent) {
     event.preventDefault()
-    if (!selectedAgentId) return
-    setError(null)
+    if (!selectedAgentId || creatingConversationRef.current) return
+    const agentId = selectedAgentId
+    creatingConversationRef.current = true
+    setCreatingConversation(true)
+    setChannelError('mutation', null)
     try {
       const created = await api<Conversation>(
-        `/api/agents/${selectedAgentId}/conversations`,
+        `/api/agents/${agentId}/conversations`,
         jsonRequest({ title: conversationTitle }),
       )
-      setConversations((current) =>
-        [...current, created].sort((a, b) => a.title.localeCompare(b.title)),
-      )
-      setConversationTitle('')
-      setSelectedConversationId(created.id)
+      if (selectionMatches(agentId, selectedAgentIdRef.current)) {
+        setConversations((current) => [...current, created]
+          .sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id)))
+        setConversationTitle('')
+        setSelectedConversationId(created.id)
+      }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not create conversation.')
+      if (selectionMatches(agentId, selectedAgentIdRef.current)) {
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not create conversation.',
+          { agentId },
+        )
+      }
+    } finally {
+      creatingConversationRef.current = false
+      setCreatingConversation(false)
     }
   }
 
   async function updateAgent(event: FormEvent) {
     event.preventDefault()
-    if (!selectedAgentId || savingAgentId) return
+    if (!selectedAgentId || !tryAcquireAgentMutation(selectedAgentId)) return
     const agentId = selectedAgentId
     setSavingAgentId(agentId)
     setAgentEditStatus(null)
-    setError(null)
+    setChannelError('mutation', null)
     try {
       const updated = await api<Agent>(
         `/api/agents/${agentId}`,
@@ -369,54 +479,78 @@ export function App() {
       }
     } catch (reason) {
       if (selectedAgentIdRef.current === agentId) {
-        setError(reason instanceof Error ? reason.message : 'Could not update agent.')
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not update agent.',
+          { agentId },
+        )
       }
     } finally {
+      releaseAgentMutation(agentId)
       setSavingAgentId((current) => current === agentId ? null : current)
     }
   }
 
   async function updateConversation(event: FormEvent) {
     event.preventDefault()
-    if (!selectedAgentId || !selectedConversationId || savingConversationId) return
+    if (!selectedAgentId || !selectedConversationId ||
+        !tryAcquireConversationMutation(selectedConversationId)) return
     const agentId = selectedAgentId
     const conversationId = selectedConversationId
-    const selectionVersion = conversationSelectionVersionRef.current
+    const requestSelection = {
+      agentId,
+      conversationId,
+      version: conversationSelectionVersionRef.current,
+    }
     setSavingConversationId(conversationId)
     setConversationEditStatus(null)
-    setError(null)
+    setChannelError('mutation', null)
     try {
       const updated = await api<Conversation>(
         `/api/conversations/${conversationId}`,
         jsonRequest({ title: editConversationTitle }, 'PUT'),
       )
-      if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId) {
-        setConversations((current) =>
-          current.map((conversation) => conversation.id === updated.id ? updated : conversation)
-            .sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id)),
-        )
+      setConversations((current) => reconcileConversationResource(
+        current,
+        updated,
+        selectedAgentIdRef.current,
+      ))
+      const currentSelection = {
+        agentId: selectedAgentIdRef.current,
+        conversationId: selectedConversationIdRef.current,
+        version: conversationSelectionVersionRef.current,
       }
-      if (conversationSelectionVersionRef.current === selectionVersion &&
-          selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
+      if (conversationSelectionMatches(requestSelection, currentSelection)) {
         setEditConversationTitle(updated.title)
         setConversationEditStatus('Saved.')
       }
     } catch (reason) {
-      if (conversationSelectionVersionRef.current === selectionVersion &&
-          selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
-        setError(reason instanceof Error ? reason.message : 'Could not rename conversation.')
+      const currentSelection = {
+        agentId: selectedAgentIdRef.current,
+        conversationId: selectedConversationIdRef.current,
+        version: conversationSelectionVersionRef.current,
+      }
+      if (conversationSelectionMatches(requestSelection, currentSelection)) {
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not rename conversation.',
+          { agentId, conversationId },
+        )
       }
     } finally {
+      releaseConversationMutation(conversationId)
       setSavingConversationId((current) => current === conversationId ? null : current)
     }
   }
 
   async function deleteAgent() {
-    if (!selectedAgent || deletingAgentId) return
+    if (!selectedAgent) return
     const agentId = selectedAgent.id
+    if (agentMutationsRef.current.has(agentId)) return
     if (!window.confirm(`Permanently delete agent “${selectedAgent.name}” and all of its conversations and history? This cannot be undone.`)) return
+    if (!tryAcquireAgentMutation(agentId)) return
     setDeletingAgentId(agentId)
-    setError(null)
+    setChannelError('mutation', null)
     try {
       await api<void>(`/api/agents/${agentId}`, { method: 'DELETE' })
       setAgents((current) => {
@@ -430,20 +564,27 @@ export function App() {
       }
     } catch (reason) {
       if (selectedAgentIdRef.current === agentId)
-        setError(reason instanceof Error ? reason.message : 'Could not delete agent.')
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not delete agent.',
+          { agentId },
+        )
     } finally {
+      releaseAgentMutation(agentId)
       setDeletingAgentId((current) => current === agentId ? null : current)
     }
   }
 
   async function deleteConversation() {
-    if (!selectedAgentId || !selectedConversationId || activeRun || deletingConversationId) return
+    if (!selectedAgentId || !selectedConversationId || activeRun) return
     const agentId = selectedAgentId
     const conversationId = selectedConversationId
+    if (conversationMutationsRef.current.has(conversationId)) return
     const selectionVersion = conversationSelectionVersionRef.current
     if (!window.confirm('Delete this conversation and all of its history? This cannot be undone.')) return
+    if (!tryAcquireConversationMutation(conversationId)) return
     setDeletingConversationId(conversationId)
-    setError(null)
+    setChannelError('mutation', null)
     try {
       await api<void>(`/api/conversations/${conversationId}`, { method: 'DELETE' })
       if (selectedAgentIdRef.current === agentId)
@@ -454,8 +595,13 @@ export function App() {
       }
     } catch (reason) {
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId)
-        setError(reason instanceof Error ? reason.message : 'Could not delete conversation.')
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not delete conversation.',
+          { agentId, conversationId },
+        )
     } finally {
+      releaseConversationMutation(conversationId)
       setDeletingConversationId((current) => current === conversationId ? null : current)
     }
   }
@@ -465,7 +611,7 @@ export function App() {
     if (!selectedConversationId || activeRun || startingRun || submittingTurn) return
     const conversationId = selectedConversationId
     setSubmittingTurn(true)
-    setError(null)
+    setChannelError('mutation', null)
     try {
       const created = await api<Turn>(
         `/api/conversations/${conversationId}/turns`,
@@ -479,7 +625,11 @@ export function App() {
       }
     } catch (reason) {
       if (selectedConversationIdRef.current === conversationId)
-        setError(reason instanceof Error ? reason.message : 'Could not send message and start assistant.')
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not send message and start assistant.',
+          { conversationId },
+        )
     } finally {
       setSubmittingTurn(false)
     }
@@ -489,7 +639,7 @@ export function App() {
     if (!selectedConversationId || activeRun) return
     const conversationId = selectedConversationId
     setStartingRun(true)
-    setError(null)
+    setChannelError('mutation', null)
     try {
       const created = await api<Run>(
         `/api/conversations/${conversationId}/runs`,
@@ -500,7 +650,13 @@ export function App() {
         setRuns((current) => mergeOrdered(current, [created]))
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not start assistant run.')
+      if (selectedConversationIdRef.current === conversationId) {
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not start assistant run.',
+          { conversationId },
+        )
+      }
     } finally {
       setStartingRun(false)
     }
@@ -511,7 +667,7 @@ export function App() {
     const runId = activeRun.id
     const conversationId = activeRun.conversationId
     setCancellingRunId(runId)
-    setError(null)
+    setChannelError('mutation', null)
     try {
       const cancelled = await api<Run>(`/api/runs/${runId}/cancel`, { method: 'POST' })
       if (selectedConversationIdRef.current === conversationId) {
@@ -520,7 +676,11 @@ export function App() {
       }
     } catch (reason) {
       if (selectedConversationIdRef.current === conversationId) {
-        setError(reason instanceof Error ? reason.message : 'Could not cancel assistant run.')
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not cancel assistant run.',
+          { conversationId },
+        )
       }
     } finally {
       setCancellingRunId(null)
@@ -543,7 +703,9 @@ export function App() {
         </dl>
       </header>
 
-      {error && <p className="error" role="alert">{error}</p>}
+      {bootstrapError && <p className="error" role="alert">{bootstrapError}</p>}
+      {conversationError && <p className="error" role="alert">{conversationError}</p>}
+      {mutationError && <p className="error" role="alert">{mutationError}</p>}
 
       <section className="command-center">
         <aside className="panel agents-panel" aria-labelledby="agents-title">
@@ -572,12 +734,12 @@ export function App() {
               <label>Name<input maxLength={100} required value={editAgentName} onChange={(e) => setEditAgentName(e.target.value)} /></label>
               <label>System prompt<textarea maxLength={10000} rows={3} value={editSystemPrompt} onChange={(e) => setEditSystemPrompt(e.target.value)} /></label>
               <div className="form-actions">
-                <button disabled={savingAgentId !== null || deletingAgentId !== null} type="submit">
+                <button disabled={selectedAgentMutating} type="submit">
                   {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
                 </button>
                 {agentEditStatus && <span role="status">{agentEditStatus}</span>}
               </div>
-              <button disabled={deletingAgentId !== null} onClick={deleteAgent} type="button">
+              <button disabled={selectedAgentMutating} onClick={deleteAgent} type="button">
                 {deletingAgentId === selectedAgent.id ? 'Deleting…' : 'Delete agent'}
               </button>
             </form>
@@ -586,7 +748,9 @@ export function App() {
             <h3>New agent</h3>
             <label>Name<input maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} /></label>
             <label>System prompt<textarea maxLength={10000} rows={3} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} /></label>
-            <button disabled={deletingAgentId !== null} type="submit">Create agent</button>
+            <button disabled={creatingAgent || deletingAgentId !== null} type="submit">
+              {creatingAgent ? 'Creating…' : 'Create agent'}
+            </button>
           </form>
         </aside>
 
@@ -618,12 +782,12 @@ export function App() {
                   <h3>Rename selected conversation</h3>
                   <label>Title<input maxLength={200} required value={editConversationTitle} onChange={(e) => setEditConversationTitle(e.target.value)} /></label>
                   <div className="form-actions">
-                    <button disabled={savingConversationId !== null || deletingAgentId !== null} type="submit">
+                    <button disabled={selectedConversationMutating || selectedAgentMutating} type="submit">
                       {savingConversationId === selectedConversation.id ? 'Saving…' : 'Save title'}
                     </button>
                     {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
                   </div>
-                  <button disabled={Boolean(activeRun) || deletingConversationId !== null || deletingAgentId !== null} onClick={deleteConversation} type="button">
+                  <button disabled={Boolean(activeRun) || selectedConversationMutating || selectedAgentMutating} onClick={deleteConversation} type="button">
                     {deletingConversationId === selectedConversation.id ? 'Deleting…' : 'Delete conversation'}
                   </button>
                 </form>
@@ -631,7 +795,9 @@ export function App() {
               <form className="create-form" onSubmit={createConversation}>
                 <h3>New conversation</h3>
                 <label>Title<input maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
-                <button disabled={deletingAgentId !== null} type="submit">Create conversation</button>
+                <button disabled={creatingConversation || selectedAgentMutating} type="submit">
+                  {creatingConversation ? 'Creating…' : 'Create conversation'}
+                </button>
               </form>
             </>
           )}

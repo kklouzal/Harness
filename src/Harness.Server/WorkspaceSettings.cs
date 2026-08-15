@@ -29,13 +29,11 @@ internal sealed record WorkspaceSettings(string RootPath)
         }
 
         Directory.CreateDirectory(root);
-        RejectLinkChain(root, "workspace root");
         return new WorkspaceSettings(root);
     }
 
     internal string EnsureAgentWorkspace(Guid agentId)
     {
-        RejectLinkChain(RootPath, "workspace root");
         var path = Path.GetFullPath(Path.Combine(RootPath, agentId.ToString("D")));
         var expectedPrefix = RootPath + Path.DirectorySeparatorChar;
         if (!path.StartsWith(expectedPrefix, StringComparison.Ordinal))
@@ -49,28 +47,6 @@ internal sealed record WorkspaceSettings(string RootPath)
         }
 
         Directory.CreateDirectory(path);
-        RejectLinkChain(RootPath, "workspace root");
-        RejectLink(new DirectoryInfo(path), "agent workspace");
         return path;
-    }
-
-    private static void RejectLink(DirectoryInfo directory, string description)
-    {
-        directory.Refresh();
-        if (directory.LinkTarget is not null
-            || (directory.Attributes & FileAttributes.ReparsePoint) != 0)
-        {
-            throw new InvalidOperationException($"Configured {description} must not be a symbolic link or reparse point.");
-        }
-    }
-
-    private static void RejectLinkChain(string path, string description)
-    {
-        DirectoryInfo? current = new(path);
-        while (current is not null)
-        {
-            RejectLink(current, description);
-            current = current.Parent;
-        }
     }
 }
