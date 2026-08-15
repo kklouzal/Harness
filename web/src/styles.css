@@ -191,13 +191,7 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
 .messages-panel .panel-heading { justify-content: space-between; }
 .messages-panel .panel-heading h2 { font-size: 1.25rem; }
 .messages-panel .panel-heading h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.run-inspector { border-bottom: 1px solid #263a36; background: #0d1715; }
-.run-history-control { display: flex; align-items: end; gap: 0.6rem; padding: 0.65rem 1rem 0; }
-.run-history-control label { min-width: 0; flex: 1; margin: 0; }
-.run-history-control select { display: block; width: 100%; margin-top: 0.25rem; padding: 0.4rem; border: 1px solid #304740; border-radius: 0.4rem; color: #edf5f3; background: #08110f; }
-.run-history-control button { flex: none; padding: 0.42rem 0.6rem; border: 1px solid #42bca6; border-radius: 0.4rem; color: #83ead6; background: transparent; }
 .run-status { margin: 0; padding: 0.65rem 1rem; border-bottom: 1px solid #263a36; color: #b8c9c5; background: #0d1715; font-size: 0.8rem; }
-.run-inspector .run-status { border-bottom: 0; overflow-wrap: anywhere; }
 .run-status.queued, .run-status.running { color: #fde68a; }
 .run-status.succeeded { color: #86efac; }
 .run-status.failed { color: #fda4af; }

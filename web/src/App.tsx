@@ -31,15 +31,11 @@ import {
   conversationUsageRefreshKey,
   formatConversationUsage,
   formatUsage,
-  inspectedRunId,
-  reconcileRunSelection,
-  toolRequestIdentityMatches,
   usageDisplayIdentityMatches,
   usageRequestIdentityMatches,
   type ConversationUsage,
-  type ToolRequestIdentity,
   type UsageRequestIdentity,
-} from './runHistory.ts'
+} from './runUsage.ts'
 import {
   acquireRequest,
   conversationSelectionMatches,
@@ -163,17 +159,11 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
-  const [inspectedRunSelection, setInspectedRunSelection] = useState<string | null>(null)
-  const [historicalTools, setHistoricalTools] = useState<ToolExecution[]>([])
-  const [historicalToolsStatus, setHistoricalToolsStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
-  const [historicalToolsError, setHistoricalToolsError] = useState<string | null>(null)
   const [conversationUsage, setConversationUsage] = useState<ConversationUsage | null>(null)
   const [conversationUsageStatus, setConversationUsageStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [acceptedUsageIdentity, setAcceptedUsageIdentity] = useState<UsageRequestIdentity | null>(null)
   const usageRequestSequenceRef = useRef(0)
   const usageRequestIdentityRef = useRef<UsageRequestIdentity | null>(null)
-  const toolRequestSequenceRef = useRef(0)
-  const toolRequestIdentityRef = useRef<ToolRequestIdentity | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [startingRun, setStartingRun] = useState(false)
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
@@ -232,9 +222,6 @@ export function App() {
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
-  const inspectedId = inspectedRunId(inspectedRunSelection, runs.map((run) => run.id))
-  const inspectedRun = runs.find((run) => run.id === inspectedId) ?? latestRun
-  const inspectingLatest = inspectedRun !== null && inspectedRun.id === latestRun?.id
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? []
     : []
@@ -339,55 +326,10 @@ export function App() {
 
   useEffect(() => {
     conversationSelectionVersionRef.current += 1
-    setInspectedRunSelection(null)
     const conversation = conversations.find((item) => item.id === selectedConversationId)
     setEditConversationTitle(conversation?.title ?? '')
     setConversationEditStatus(null)
   }, [selectedAgentId, selectedConversationId])
-
-  useEffect(() => {
-    if (runs.length > 0) {
-      setInspectedRunSelection((selection) => reconcileRunSelection(selection, runs.map((run) => run.id)))
-    }
-  }, [runs])
-
-  useEffect(() => {
-    const sequence = ++toolRequestSequenceRef.current
-    const runId = inspectedRun?.id ?? null
-    if (!selectedAgentId || !selectedConversationId || !runId || inspectingLatest) {
-      toolRequestIdentityRef.current = null
-      setHistoricalTools([])
-      setHistoricalToolsStatus('idle')
-      setHistoricalToolsError(null)
-      return
-    }
-    const identity: ToolRequestIdentity = {
-      sequence,
-      agentId: selectedAgentId,
-      conversationId: selectedConversationId,
-      reload: conversationReload,
-      runId,
-    }
-    toolRequestIdentityRef.current = identity
-    const controller = new AbortController()
-    setHistoricalTools([])
-    setHistoricalToolsStatus('loading')
-    setHistoricalToolsError(null)
-    api<ToolExecution[]>(`/api/runs/${runId}/tool-executions`, { signal: controller.signal })
-      .then((items) => {
-        if (toolRequestIdentityMatches(identity, toolRequestIdentityRef.current)) {
-          setHistoricalTools(items)
-          setHistoricalToolsStatus('ready')
-        }
-      })
-      .catch((reason: Error) => {
-        if (!controller.signal.aborted && toolRequestIdentityMatches(identity, toolRequestIdentityRef.current)) {
-          setHistoricalToolsStatus('error')
-          setHistoricalToolsError(reason.message)
-        }
-      })
-    return () => controller.abort()
-  }, [selectedAgentId, selectedConversationId, conversationReload, inspectedRun?.id, inspectingLatest])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -1272,43 +1214,20 @@ export function App() {
                   : 'Loading provider usage summary…'}
             </p>
           )}
-          {selectedConversation && inspectedRun && (
-            <section className="run-inspector" aria-label="Run history inspector">
-              <div className="run-history-control">
-                <label htmlFor="inspected-run">Inspect run</label>
-                <select
-                  id="inspected-run"
-                  value={inspectedRunSelection ?? ''}
-                  onChange={(event) => setInspectedRunSelection(event.target.value || null)}
-                >
-                  <option value="">Latest (follow live)</option>
-                  {[...runs].reverse().map((run, index) => (
-                    <option key={run.id} value={run.id}>
-                      {index === 0 ? 'Latest · ' : ''}{run.status} · {new Date(run.createdAt).toLocaleString()}
-                    </option>
-                  ))}
-                </select>
-                {!inspectingLatest && (
-                  <button onClick={() => setInspectedRunSelection(null)} type="button">Follow latest</button>
-                )}
-              </div>
-              <p className={`run-status ${inspectedRun.status}`} role="status">
-                Run {inspectedRun.status} · created {new Date(inspectedRun.createdAt).toLocaleString()}
-                {inspectedRun.startedAt ? ` · started ${new Date(inspectedRun.startedAt).toLocaleString()}` : ''}
-                {inspectedRun.completedAt ? ` · completed ${new Date(inspectedRun.completedAt).toLocaleString()}` : ''}
-                {` · ${formatUsage(inspectedRun.promptTokens, inspectedRun.completionTokens, inspectedRun.totalTokens)}`}
-                {inspectedRun.error ? ` · ${inspectedRun.error}` : ''}
-              </p>
-            </section>
+          {selectedConversation && latestRun && (
+            <p className={`run-status ${latestRun.status}`} role="status">
+              Run {latestRun.status} · created {new Date(latestRun.createdAt).toLocaleString()}
+              {latestRun.startedAt ? ` · started ${new Date(latestRun.startedAt).toLocaleString()}` : ''}
+              {latestRun.completedAt ? ` · completed ${new Date(latestRun.completedAt).toLocaleString()}` : ''}
+              {` · ${formatUsage(latestRun.promptTokens, latestRun.completionTokens, latestRun.totalTokens)}`}
+              {latestRun.error ? ` · ${latestRun.error}` : ''}
+            </p>
           )}
-          {selectedConversation && inspectedRun && (
-            <section className="tool-activity" aria-label="Inspected run tool activity">
+          {selectedConversation && latestRun && (
+            <section className="tool-activity" aria-label="Latest run tool activity">
               <h3>Tool activity</h3>
-              {!inspectingLatest && historicalToolsStatus === 'loading' && <p className="muted">Loading tool activity…</p>}
-              {!inspectingLatest && historicalToolsStatus === 'error' && <p className="tool-error">Could not load tool activity: {historicalToolsError}</p>}
-              {(inspectingLatest ? toolExecutions : historicalTools).length === 0 &&
-                (inspectingLatest || historicalToolsStatus === 'ready') && <p className="muted">No tool activity for this run.</p>}
-              {(inspectingLatest ? toolExecutions : historicalTools).map((tool) => (
+              {toolExecutions.length === 0 && <p className="muted">No tool activity for this run.</p>}
+              {toolExecutions.map((tool) => (
                 <details key={tool.id} open={tool.status !== 'succeeded'}>
                   <summary>
                     <code>exec</code> · {tool.status}
