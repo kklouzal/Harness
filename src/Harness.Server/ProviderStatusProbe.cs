@@ -18,7 +18,9 @@ internal sealed class ProviderStatusProbe(
                 timeout.Token);
             return response.IsSuccessStatusCode ? "reachable" : "unavailable";
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or TimeoutException)
+        catch (Exception exception) when (
+            exception is HttpRequestException or TimeoutException
+            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
             return "unavailable";
         }

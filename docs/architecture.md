@@ -12,7 +12,9 @@ Harness is one ASP.NET Core modular-monolith backend and one React/TypeScript/Vi
 
 The configured trusted-LAN identity resolves to one stable internal user. That user owns private agents, conversations, messages, runs, and tool-execution audit rows. There is no interactive authentication-provider system, external identity linking, sharing, or RBAC.
 
-The only provider path is one concrete OpenAI-compatible streaming llama.cpp integration. It sends an agent system prompt and durable conversation history, supports one strict native `exec` tool, and iterates through bounded provider/tool calls until terminal assistant text. There is no generalized provider or plugin-loading system.
+The only provider path is one concrete OpenAI-compatible streaming llama.cpp integration. It sends an agent system prompt and durable conversation history, supports one strict native `exec` tool, and iterates through bounded provider/tool calls until terminal assistant text. A concrete context service concurrently fetches and corroborates live runtime `n_ctx` from `/props` and the exact configured `/v1/models` entry (with explicit inconsistency and one-source fallback), and counts exact prompt tokens through `/apply-template` then `/tokenize` with `add_special: true`. It never falls back to training context. Status reads do not probe exact counting; an estimate's one current count or two current/candidate counts are the availability test. Generation and counting share one message/tool request builder to keep the strict `exec` advertisement identical. There is no generalized provider or plugin-loading system.
+
+Ownership-scoped conversation estimates load the selected agent prompt plus durable messages in creation/ID order and optionally append one validated candidate user message. They report current and candidate-inclusive prompt counts, their template-aware delta, and raw remaining runtime context. They do not reserve output tokens or perform compaction. Compaction/output-reserve policy and streamed provider-usage persistence remain later slices.
 
 ## Native execution and workspaces
 
@@ -50,6 +52,7 @@ Current source intentionally has no:
 - external messaging adapters or external conversation origins;
 - sharing, complex tenancy, or RBAC;
 - provider retry or non-streaming fallback;
+- context compaction, output-reserve policy, or streamed usage persistence;
 - cross-instance cancellation delivery or transient fan-out;
 - PTY/background process API;
 - generalized deletion, pagination, or metadata framework; or

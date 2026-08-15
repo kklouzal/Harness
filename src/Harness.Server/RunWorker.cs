@@ -295,18 +295,7 @@ internal sealed class RunWorker(
         Func<string, ValueTask> onContentDelta,
         CancellationToken cancellationToken)
     {
-        var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            model,
-            stream = true,
-            messages,
-            tools = new[] { ExecTool.Definition },
-            tool_choice = "auto"
-        });
-        if (requestBytes.Length > MaxProviderRequestBytes)
-        {
-            throw new InvalidOperationException("llama.cpp request exceeded the 4 MiB limit.");
-        }
+        var requestBytes = LlamaCppRequestBuilder.SerializeChatRequest(model, messages, stream: true);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
@@ -425,27 +414,18 @@ internal sealed class RunWorker(
             throw new InvalidOperationException("Claimed run context was not found.");
         }
 
-        var aggregateContentBytes = 0;
         var agentId = reader.GetGuid(0);
         var systemPrompt = reader.GetString(1);
-        AddContextContentBytes(ref aggregateContentBytes, systemPrompt);
-        var messages = new List<object>
-        {
-            new Dictionary<string, object?> { ["role"] = "system", ["content"] = systemPrompt }
-        };
+        var durableMessages = new List<(string Role, string Content)>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            var content = reader.GetString(1);
-            AddContextContentBytes(ref aggregateContentBytes, content);
-            messages.Add(new Dictionary<string, object?>
-            {
-                ["role"] = reader.GetString(0),
-                ["content"] = content
-            });
+            durableMessages.Add((reader.GetString(0), reader.GetString(1)));
         }
 
-        return new RunContext(agentId, messages);
+        return new RunContext(
+            agentId,
+            LlamaCppRequestBuilder.CreateInitialMessages(systemPrompt, durableMessages));
     }
 
     private static async Task<Guid> PersistToolStartedAsync(
@@ -632,17 +612,8 @@ internal sealed class RunWorker(
     private static string Bound(string value, int length) =>
         value.Length <= length ? value : value[..length];
 
-    internal static void AddContextContentBytes(ref int aggregateBytes, string content)
-    {
-        var contentBytes = Encoding.UTF8.GetByteCount(content);
-        if (contentBytes > MaxAggregateContextContentBytes - aggregateBytes)
-        {
-            throw new InvalidOperationException(
-                "Provider context exceeded the 1 MiB aggregate UTF-8 content limit.");
-        }
-
-        aggregateBytes += contentBytes;
-    }
+    internal static void AddContextContentBytes(ref int aggregateBytes, string content) =>
+        LlamaCppRequestBuilder.AddContextContentBytes(ref aggregateBytes, content);
 
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId);
     private sealed record RunContext(Guid AgentId, List<object> Messages);

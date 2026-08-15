@@ -1,0 +1,278 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class LlamaCppContextServiceTests
+{
+    [Fact]
+    public async Task Capability_CorroboratesMatchingMetadata_AndUsesPrefixedPaths()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => Json("{\"default_generation_settings\":{\"n_ctx\":8192}}"),
+            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"/models/gemma.gguf\",\"n_ctx\":8192,\"n_ctx_train\":131072}]}"),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+        var service = CreateService(handler, "/models/gemma.gguf");
+
+        var capability = await service.GetCapabilityAsync(CancellationToken.None);
+
+        Assert.Equal("available", capability.Status);
+        Assert.Equal(8192, capability.ContextMaximum);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.All(handler.Requests, x => Assert.Equal(HttpMethod.Get, x.Method));
+        Assert.Equal(
+            ["/prefix/props", "/prefix/v1/models"],
+            handler.Requests.Select(x => x.Path).Order());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Capability_FallsBackWhenOneSourceIsUnavailable(bool propsAvailable)
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" when propsAvailable => Json("{\"default_generation_settings\":{\"n_ctx\":4096}}"),
+            "/prefix/v1/models" when !propsAvailable => Json("{\"data\":[{\"id\":\"selected\",\"meta\":{\"n_ctx\":4096}}]}"),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+
+        var capability = await CreateService(handler).GetCapabilityAsync(CancellationToken.None);
+
+        Assert.Equal("available", capability.Status);
+        Assert.Equal(4096, capability.ContextMaximum);
+    }
+
+    [Fact]
+    public async Task Capability_ReturnsExplicitInconsistentStateOnDisagreement()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => Json("{\"default_generation_settings\":{\"n_ctx\":4096}}"),
+            _ => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":8192}]}"),
+        });
+
+        var capability = await CreateService(handler).GetCapabilityAsync(CancellationToken.None);
+
+        Assert.Equal("inconsistent", capability.Status);
+        Assert.Null(capability.ContextMaximum);
+    }
+
+    [Fact]
+    public async Task Capability_MatchesOnlyExactConfiguredLiveModel_AndIgnoresTrainingContext()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => new HttpResponseMessage(HttpStatusCode.NotFound),
+            "/prefix/v1/models" => Json("""
+                {"data":[
+                  {"id":"gemma.gguf","n_ctx":111},
+                  {"id":"/models/gemma.gguf-extra","n_ctx":222},
+                  {"id":"/models/gemma.gguf","n_ctx_train":131072,"metadata":{"n_ctx":8192}}
+                ]}
+                """),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+
+        var capability = await CreateService(handler, "/models/gemma.gguf")
+            .GetCapabilityAsync(CancellationToken.None);
+
+        Assert.Equal("available", capability.Status);
+        Assert.Equal(8192, capability.ContextMaximum);
+    }
+
+    [Fact]
+    public async Task Capability_DoesNotUseTrainingContextAsRuntimeFallback()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => new HttpResponseMessage(HttpStatusCode.NotFound),
+            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"/models/gemma.gguf\",\"n_ctx_train\":131072}]}"),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+
+        var capability = await CreateService(handler, "/models/gemma.gguf")
+            .GetCapabilityAsync(CancellationToken.None);
+
+        Assert.Equal("unavailable", capability.Status);
+        Assert.Null(capability.ContextMaximum);
+    }
+
+    [Fact]
+    public async Task Capability_ToleratesMalformedAndOversizeSourcesAsUnavailable()
+    {
+        var oversized = new string('x', LlamaCppContextService.MaxMetadataResponseBytes + 1);
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => Json("not-json"),
+            _ => Json($"{{\"padding\":\"{oversized}\"}}")
+        });
+
+        var capability = await CreateService(handler).GetCapabilityAsync(CancellationToken.None);
+
+        Assert.Equal("unavailable", capability.Status);
+        Assert.Null(capability.ContextMaximum);
+    }
+
+    [Fact]
+    public async Task Capability_BoundsProviderTimeout()
+    {
+        var handler = new RecordingHandler(async (_, cancellationToken) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return Json("{}");
+        });
+        var started = DateTime.UtcNow;
+
+        var capability = await CreateService(handler).GetCapabilityAsync(CancellationToken.None);
+
+        Assert.Equal("unavailable", capability.Status);
+        Assert.InRange(DateTime.UtcNow - started, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task ExactCount_AppliesTemplateThenTokenizesRenderedContentWithSpecialToken()
+    {
+        string? applyBody = null;
+        string? tokenizeBody = null;
+        var handler = new RecordingHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/apply-template")
+            {
+                applyBody = await request.Content!.ReadAsStringAsync();
+                return Json("{\"prompt\":\"rendered exact prompt\"}");
+            }
+
+            tokenizeBody = await request.Content!.ReadAsStringAsync();
+            return Json("{\"tokens\":[1,2,3,4]}" );
+        });
+        var messages = LlamaCppRequestBuilder.CreateInitialMessages(
+            "system",
+            new[] { ("user", "durable") },
+            "candidate");
+
+        var count = await CreateService(handler).CountPromptTokensAsync(messages, CancellationToken.None);
+
+        Assert.Equal(4, count);
+        Assert.Equal(["/prefix/apply-template", "/prefix/tokenize"], handler.Requests.Select(x => x.Path));
+        using var apply = JsonDocument.Parse(applyBody!);
+        Assert.False(apply.RootElement.TryGetProperty("model", out _));
+        Assert.Equal("auto", apply.RootElement.GetProperty("tool_choice").GetString());
+        var tool = Assert.Single(apply.RootElement.GetProperty("tools").EnumerateArray());
+        Assert.Equal(JsonSerializer.Serialize(ExecTool.Definition), tool.GetRawText());
+        Assert.Equal(
+            new[] { ("system", "system"), ("user", "durable"), ("user", "candidate") },
+            apply.RootElement.GetProperty("messages").EnumerateArray()
+                .Select(x => (x.GetProperty("role").GetString()!, x.GetProperty("content").GetString()!)));
+        using var tokenize = JsonDocument.Parse(tokenizeBody!);
+        Assert.Equal("rendered exact prompt", tokenize.RootElement.GetProperty("content").GetString());
+        Assert.True(tokenize.RootElement.GetProperty("add_special").GetBoolean());
+    }
+
+    [Fact]
+    public async Task ExactCount_AcceptsLlamaCppJsonContentTypeWithUtf8Charset()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}", "application/json; charset=utf-8"),
+            "/prefix/tokenize" => Json("{\"tokens\":[1,2]}", "application/json; charset=utf-8"),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+
+        var count = await CreateService(handler).CountPromptTokensAsync(
+            LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+            CancellationToken.None);
+
+        Assert.Equal(2, count);
+    }
+
+    [Fact]
+    public async Task CapabilityAndExactCount_PropagateCallerCancellation()
+    {
+        var handler = new RecordingHandler(async (_, cancellationToken) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return Json("{}");
+        });
+        var service = CreateService(handler);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            service.GetCapabilityAsync(cancellation.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            service.CountPromptTokensAsync(
+                LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+                cancellation.Token));
+    }
+
+    [Fact]
+    public void SharedGenerationAndTemplateRequestsAdvertiseIdenticalToolsAndChoice()
+    {
+        var messages = LlamaCppRequestBuilder.CreateInitialMessages("system", []);
+        using var generation = JsonDocument.Parse(
+            LlamaCppRequestBuilder.SerializeChatRequest("selected", messages, stream: true));
+        using var template = JsonDocument.Parse(
+            LlamaCppRequestBuilder.SerializeApplyTemplateRequest(messages));
+
+        Assert.Equal(
+            generation.RootElement.GetProperty("tools").GetRawText(),
+            template.RootElement.GetProperty("tools").GetRawText());
+        Assert.Equal(
+            generation.RootElement.GetProperty("tool_choice").GetRawText(),
+            template.RootElement.GetProperty("tool_choice").GetRawText());
+    }
+
+    private static LlamaCppContextService CreateService(
+        HttpMessageHandler handler,
+        string model = "selected") => new(
+        new StubHttpClientFactory(handler),
+        new LlamaCppSettings(
+            new Uri("http://provider.invalid/prefix/"),
+            model,
+            TimeSpan.FromSeconds(120)));
+
+    private static HttpResponseMessage Json(
+        string content,
+        string contentType = "application/json") => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(content)
+        {
+            Headers = { ContentType = MediaTypeHeaderValue.Parse(contentType) }
+        }
+    };
+
+    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+    }
+
+    private sealed class RecordingHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _response;
+        private readonly object _gate = new();
+        internal List<(HttpMethod Method, string Path)> Requests { get; } = [];
+
+        internal RecordingHandler(Func<HttpRequestMessage, HttpResponseMessage> response)
+            : this((request, _) => Task.FromResult(response(request))) { }
+
+        internal RecordingHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> response) =>
+            _response = response;
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            lock (_gate) Requests.Add((request.Method, request.RequestUri!.AbsolutePath));
+            return _response(request, cancellationToken);
+        }
+    }
+}

@@ -7,6 +7,8 @@ builder.Services.AddSingleton(sp => LlamaCppSettings.FromConfiguration(sp.GetReq
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddHttpClient("llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddSingleton<ProviderStatusProbe>();
+builder.Services.AddSingleton<LlamaCppContextService>();
+builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
 builder.Services.AddSingleton<RunCancellationCoordinator>();
 builder.Services.AddHostedService<RunWorker>();
@@ -47,13 +49,24 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
 
 app.MapGet("/api/provider/status", async (
     ProviderStatusProbe probe,
+    LlamaCppContextService contextService,
     LlamaCppSettings settings,
-    CancellationToken cancellationToken) => Results.Ok(new
+    CancellationToken cancellationToken) =>
+{
+    var statusTask = probe.GetStatusAsync(cancellationToken);
+    var capabilityTask = contextService.GetCapabilityAsync(cancellationToken);
+    await Task.WhenAll(statusTask, capabilityTask);
+    var capability = await capabilityTask;
+    return Results.Ok(new
     {
         provider = "llama.cpp",
         model = settings.Model,
-        status = await probe.GetStatusAsync(cancellationToken)
-    }));
+        status = await statusTask,
+        contextMaximum = capability.ContextMaximum,
+        contextCapabilityStatus = capability.Status,
+        exactPromptCountingStatus = "not_probed"
+    });
+});
 
 app.MapGet("/api/me", (CurrentIdentity currentIdentity) => Results.Ok(currentIdentity.User));
 

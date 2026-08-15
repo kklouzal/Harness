@@ -19,6 +19,7 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/context-estimate", EstimateContextAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/turns", CreateTurnAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
@@ -307,6 +308,42 @@ internal static class FeatureEndpoints
         }
 
         return Results.Ok(messages);
+    }
+
+    private static async Task<IResult> EstimateContextAsync(
+        Guid conversationId,
+        ContextEstimateRequest request,
+        CurrentIdentity currentIdentity,
+        ConversationContextService contextService,
+        CancellationToken cancellationToken)
+    {
+        if (request.CandidateMessage is not null
+            && (string.IsNullOrWhiteSpace(request.CandidateMessage)
+                || request.CandidateMessage.Length > MaxMessageLength))
+        {
+            return Invalid(
+                $"Candidate message must contain 1 to {MaxMessageLength} characters when provided.");
+        }
+
+        try
+        {
+            var estimate = await contextService.EstimateAsync(
+                conversationId,
+                currentIdentity.User.Id,
+                request.CandidateMessage,
+                cancellationToken);
+            return estimate is null ? Results.NotFound() : Results.Ok(estimate);
+        }
+        catch (Exception exception) when (
+            exception is ProviderContextUnavailableException
+                or HttpRequestException
+                or TimeoutException
+            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            return Results.Json(
+                new { error = "Provider context metadata or exact prompt counting is unavailable." },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
     }
 
     private static async Task<IResult> UpdateConversationAsync(
@@ -776,6 +813,7 @@ internal static class FeatureEndpoints
     private sealed record CreateAgentRequest(string? Name, string? SystemPrompt);
     private sealed record CreateConversationRequest(string? Title);
     private sealed record CreateMessageRequest(string? Content);
+    private sealed record ContextEstimateRequest(string? CandidateMessage);
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt);

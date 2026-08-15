@@ -23,12 +23,27 @@ public sealed class ProviderStatusEndpointTests
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(["model", "provider", "status"], body.RootElement.EnumerateObject().Select(x => x.Name).Order());
+        Assert.Equal(
+            ["contextCapabilityStatus", "contextMaximum", "exactPromptCountingStatus", "model", "provider", "status"],
+            body.RootElement.EnumerateObject().Select(x => x.Name).Order());
         Assert.Equal("llama.cpp", body.RootElement.GetProperty("provider").GetString());
         Assert.Equal("test-model", body.RootElement.GetProperty("model").GetString());
         Assert.Equal("reachable", body.RootElement.GetProperty("status").GetString());
-        Assert.Equal(HttpMethod.Get, handler.Method);
-        Assert.Equal("http://provider.invalid/prefix/health", handler.Uri?.AbsoluteUri);
+        Assert.Equal("unavailable", body.RootElement.GetProperty("contextCapabilityStatus").GetString());
+        Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("contextMaximum").ValueKind);
+        Assert.Equal("not_probed", body.RootElement.GetProperty("exactPromptCountingStatus").GetString());
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.All(handler.Requests, item => Assert.Equal(HttpMethod.Get, item.Method));
+        Assert.Equal(
+            [
+                "http://provider.invalid/prefix/health",
+                "http://provider.invalid/prefix/props",
+                "http://provider.invalid/prefix/v1/models"
+            ],
+            handler.Requests.Select(item => item.Uri.AbsoluteUri).Order());
+        Assert.DoesNotContain(handler.Requests, item =>
+            item.Uri.AbsolutePath.EndsWith("/apply-template", StringComparison.Ordinal)
+            || item.Uri.AbsolutePath.EndsWith("/tokenize", StringComparison.Ordinal));
         Assert.DoesNotContain("provider.invalid", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
     }
 
@@ -56,6 +71,27 @@ public sealed class ProviderStatusEndpointTests
             return new HttpResponseMessage(HttpStatusCode.OK);
         }));
         Assert.InRange(DateTime.UtcNow - started, TimeSpan.Zero, TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task StatusProbe_PropagatesCallerCancellation()
+    {
+        var handler = new StubHandler(async (_, cancellationToken) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        var probe = new ProviderStatusProbe(
+            new StubHttpClientFactory(handler),
+            new LlamaCppSettings(
+                new Uri("http://provider.invalid/prefix/"),
+                "test-model",
+                TimeSpan.FromSeconds(120)));
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            probe.GetStatusAsync(cancellation.Token));
     }
 
     [Fact]
@@ -107,6 +143,7 @@ public sealed class ProviderStatusEndpointTests
     private sealed class StubHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _response;
+        private readonly object _gate = new();
 
         internal StubHandler(Func<HttpRequestMessage, HttpResponseMessage> response)
             : this((request, _) => Task.FromResult(response(request))) { }
@@ -114,14 +151,21 @@ public sealed class ProviderStatusEndpointTests
         internal StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> response) =>
             _response = response;
 
-        internal HttpMethod? Method { get; private set; }
-        internal Uri? Uri { get; private set; }
+        internal List<(HttpMethod Method, Uri Uri)> Requests { get; } = [];
+        internal HttpMethod? Method => Requests.LastOrDefault().Method;
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Method = request.Method;
-            Uri = request.RequestUri;
+            lock (_gate) Requests.Add((request.Method, request.RequestUri!));
             return _response(request, cancellationToken);
         }
+    }
+
+    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
     }
 }

@@ -1,0 +1,314 @@
+using System.Net.Http.Headers;
+using System.Text.Json;
+
+internal sealed class LlamaCppContextService(
+    IHttpClientFactory httpClientFactory,
+    LlamaCppSettings settings)
+{
+    internal const int MaxMetadataResponseBytes = 262_144;
+    internal const int MaxTemplateResponseBytes = RunWorker.MaxProviderResponseBytes;
+    private static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
+
+    internal async Task<ProviderContextCapability> GetCapabilityAsync(CancellationToken cancellationToken)
+    {
+        var propsTask = TryGetPropsContextAsync(cancellationToken);
+        var modelsTask = TryGetModelContextAsync(cancellationToken);
+        await Task.WhenAll(propsTask, modelsTask);
+        var props = await propsTask;
+        var model = await modelsTask;
+
+        if (props is not null && model is not null && props != model)
+        {
+            return new("inconsistent", null);
+        }
+
+        var maximum = props ?? model;
+        return maximum is null
+            ? new("unavailable", null)
+            : new("available", maximum);
+    }
+
+    internal async Task<int> CountPromptTokensAsync(
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            templateTimeout.CancelAfter(CapabilityTimeout);
+            var rendered = await ApplyTemplateAsync(messages, templateTimeout.Token);
+            using var tokenizeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            tokenizeTimeout.CancelAfter(CapabilityTimeout);
+            return await TokenizeAsync(rendered, tokenizeTimeout.Token);
+        }
+        catch (ProviderContextUnavailableException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is HttpRequestException
+                or TimeoutException
+                or JsonException
+                or OverflowException
+            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            throw new ProviderContextUnavailableException(
+                "llama.cpp exact prompt counting was unavailable.", exception);
+        }
+    }
+
+    private async Task<int?> TryGetPropsContextAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(CapabilityTimeout);
+            using var document = await GetJsonAsync("props", MaxMetadataResponseBytes, timeout.Token);
+            var root = document.RootElement;
+            if (!root.TryGetProperty("default_generation_settings", out var defaults)
+                || defaults.ValueKind != JsonValueKind.Object
+                || !defaults.TryGetProperty("n_ctx", out var context))
+            {
+                return null;
+            }
+
+            return PositiveInt32(context);
+        }
+        catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
+        {
+            return null;
+        }
+    }
+
+    private async Task<int?> TryGetModelContextAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(CapabilityTimeout);
+            using var document = await GetJsonAsync("v1/models", MaxMetadataResponseBytes, timeout.Token);
+            var root = document.RootElement;
+            if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            foreach (var item in data.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object
+                    || !item.TryGetProperty("id", out var id)
+                    || id.ValueKind != JsonValueKind.String
+                    || !string.Equals(id.GetString(), settings.Model, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (TryGetRuntimeContext(item, out var context))
+                {
+                    return context;
+                }
+            }
+
+            return null;
+        }
+        catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
+        {
+            return null;
+        }
+    }
+
+    private async Task<string> ApplyTemplateAsync(
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken)
+    {
+        var requestBytes = LlamaCppRequestBuilder.SerializeApplyTemplateRequest(messages);
+        using var document = await SendJsonAsync(
+            HttpMethod.Post,
+            "apply-template",
+            requestBytes,
+            MaxTemplateResponseBytes,
+            cancellationToken);
+        if (!document.RootElement.TryGetProperty("prompt", out var prompt)
+            || prompt.ValueKind != JsonValueKind.String)
+        {
+            throw new ProviderContextUnavailableException("llama.cpp template rendering was unavailable.");
+        }
+
+        return prompt.GetString()!;
+    }
+
+    private async Task<int> TokenizeAsync(string content, CancellationToken cancellationToken)
+    {
+        var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new { content, add_special = true });
+        if (requestBytes.Length > RunWorker.MaxProviderRequestBytes)
+        {
+            throw new ProviderContextUnavailableException("llama.cpp token-count request exceeded the provider request limit.");
+        }
+
+        using var document = await SendJsonAsync(
+            HttpMethod.Post,
+            "tokenize",
+            requestBytes,
+            MaxTemplateResponseBytes,
+            cancellationToken);
+        if (!document.RootElement.TryGetProperty("tokens", out var tokens)
+            || tokens.ValueKind != JsonValueKind.Array)
+        {
+            throw new ProviderContextUnavailableException("llama.cpp token counting was unavailable.");
+        }
+
+        var count = 0;
+        foreach (var token in tokens.EnumerateArray())
+        {
+            if (token.ValueKind != JsonValueKind.Number || !token.TryGetInt64(out _))
+            {
+                throw new ProviderContextUnavailableException("llama.cpp returned invalid token data.");
+            }
+
+            count = checked(count + 1);
+        }
+
+        return count;
+    }
+
+    private Task<JsonDocument> GetJsonAsync(
+        string endpoint,
+        int maxBytes,
+        CancellationToken cancellationToken) =>
+        SendJsonAsync(HttpMethod.Get, endpoint, null, maxBytes, cancellationToken);
+
+    private async Task<JsonDocument> SendJsonAsync(
+        HttpMethod method,
+        string endpoint,
+        byte[]? requestBytes,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(method, new Uri(settings.BaseUrl, endpoint));
+        if (requestBytes is not null)
+        {
+            request.Content = new ByteArrayContent(requestBytes);
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        }
+
+        using var client = httpClientFactory.CreateClient("llama.cpp");
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new ProviderContextUnavailableException("llama.cpp context capability was unavailable.");
+        }
+
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (!string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ProviderContextUnavailableException("llama.cpp returned invalid context capability data.");
+        }
+
+        if (response.Content.Headers.ContentLength is long length && length > maxBytes)
+        {
+            throw new ProviderContextUnavailableException("llama.cpp context capability response exceeded its limit.");
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        await using var bounded = new BoundedReadStream(stream, maxBytes);
+        try
+        {
+            return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = false,
+                CommentHandling = JsonCommentHandling.Disallow,
+                MaxDepth = 32
+            }, cancellationToken);
+        }
+        catch (Exception exception) when (exception is JsonException or ResponseTooLargeException)
+        {
+            throw new ProviderContextUnavailableException(
+                "llama.cpp returned invalid context capability data.", exception);
+        }
+    }
+
+    private static int? PositiveInt32(JsonElement element) =>
+        element.ValueKind == JsonValueKind.Number
+        && element.TryGetInt32(out var value)
+        && value > 0
+            ? value
+            : null;
+
+    private static bool TryGetRuntimeContext(JsonElement model, out int context)
+    {
+        if (model.TryGetProperty("n_ctx", out var direct)
+            && PositiveInt32(direct) is int directContext)
+        {
+            context = directContext;
+            return true;
+        }
+
+        foreach (var containerName in new[] { "meta", "metadata" })
+        {
+            if (model.TryGetProperty(containerName, out var metadata)
+                && metadata.ValueKind == JsonValueKind.Object
+                && metadata.TryGetProperty("n_ctx", out var nested)
+                && PositiveInt32(nested) is int nestedContext)
+            {
+                context = nestedContext;
+                return true;
+            }
+        }
+
+        context = 0;
+        return false;
+    }
+
+    private static bool IsProviderUnavailable(Exception exception, CancellationToken callerToken) =>
+        exception is HttpRequestException
+            or TimeoutException
+            or JsonException
+            or ProviderContextUnavailableException
+        || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
+
+    private sealed class BoundedReadStream(Stream inner, int maxBytes) : Stream
+    {
+        private int _read;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var allowed = Math.Min(buffer.Length, maxBytes + 1 - _read);
+            if (allowed <= 0) throw new ResponseTooLargeException();
+            var read = await inner.ReadAsync(buffer[..allowed], cancellationToken);
+            _read += read;
+            if (_read > maxBytes) throw new ResponseTooLargeException();
+            return read;
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+        public override async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync();
+            GC.SuppressFinalize(this);
+        }
+    }
+
+    private sealed class ResponseTooLargeException : Exception;
+}
+
+internal sealed record ProviderContextCapability(
+    string Status,
+    int? ContextMaximum);
+
+internal sealed class ProviderContextUnavailableException : Exception
+{
+    internal ProviderContextUnavailableException(string message) : base(message) { }
+    internal ProviderContextUnavailableException(string message, Exception innerException) : base(message, innerException) { }
+}
