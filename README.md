@@ -14,7 +14,7 @@ This vertical slice provides:
 - one concrete, streaming llama.cpp OpenAI-compatible provider/tool/provider loop with one native `exec` function tool;
 - stable UUID-derived per-agent workspaces in a Compose-persisted volume;
 - durable, ownership-scoped tool execution audit rows;
-- a single-screen React command center for creating, selecting, and editing agents, creating/selecting/renaming/deleting conversations, posting messages, starting runs, and showing the latest run status, provider usage, messages, and live tool activity through REST plus ownership-scoped Server-Sent Events (SSE);
+- a React command center with first-class Chat and Agents views for creating, selecting, and editing agents, creating/selecting/renaming/deleting conversations, posting messages, starting runs, and showing actionable run status, provider usage, messages, and live tool activity through REST plus ownership-scoped Server-Sent Events (SSE);
 - liveness, PostgreSQL readiness, current-user status, configured llama.cpp model/reachability visibility, authoritative live context metadata, and exact provider-native prompt estimates; and
 - NGINX static hosting/API proxying plus a three-service Docker Compose stack.
 

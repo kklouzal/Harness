@@ -47,6 +47,8 @@ import {
   type UnsentNavigationRequest,
 } from './unsentWork.ts'
 import {
+  candidateMessageLabel,
+  contextEstimateDurableSubjectMatches,
   contextEstimateIdentityMatches,
   contextEstimateSubjectMatches,
   contextEstimateText,
@@ -54,16 +56,17 @@ import {
   type ContextEstimate,
   type ContextEstimateIdentity,
 } from './contextEstimate.ts'
+import { createdConversationNavigation } from './conversationCreation.ts'
 import { MessageBody } from './messageBody.ts'
 import {
   conversationUsageRefreshKey,
   formatConversationUsage,
-  formatUsage,
   usageDisplayIdentityMatches,
   usageRequestIdentityMatches,
   type ConversationUsage,
   type UsageRequestIdentity,
 } from './runUsage.ts'
+import { conciseTerminalRunStatus } from './runStatus.ts'
 import {
   acquireRequest,
   conversationSelectionMatches,
@@ -73,7 +76,6 @@ import {
   reconcileConversationResource,
   releaseRequest,
   relevantError,
-  selectionMatches,
   setErrorChannel,
   shouldSubmitComposerKey,
   transitionConversationLoad,
@@ -183,6 +185,7 @@ export function App() {
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
+  const [activeView, setActiveView] = useState<'chat' | 'agents'>('chat')
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null)
@@ -226,6 +229,7 @@ export function App() {
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
   const [agentEditStatus, setAgentEditStatus] = useState<string | null>(null)
   const [conversationTitle, setConversationTitle] = useState('')
+  const [newConversationAgentId, setNewConversationAgentId] = useState('')
   const [creatingConversation, setCreatingConversation] = useState(false)
   const creatingConversationRef = useRef(false)
   const [editConversationTitle, setEditConversationTitle] = useState('')
@@ -269,6 +273,7 @@ export function App() {
   composerSessionRef.current = composerSession
 
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
+  const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
@@ -291,8 +296,26 @@ export function App() {
     normalizedCandidateMessage,
     durableContextRevision,
   )
+  const contextEstimateDurableIsCurrent = contextEstimateDurableSubjectMatches(
+    contextEstimateStatusIdentity,
+    selectedConversationId,
+    durableContextRevision,
+  )
+  const exactEstimateReadyForCurrentDraft = queuedTurns.length === 0 &&
+    contextEstimateStatusIsCurrent && contextEstimateStatus === 'ready'
+  const messageLabel = candidateMessageLabel(
+    normalizedCandidateMessage !== null,
+    exactEstimateReadyForCurrentDraft,
+    contextEstimate,
+  )
+  const conciseLatestRunStatus = latestRun
+    ? conciseTerminalRunStatus(latestRun.status, latestRun.error)
+    : null
   const failedQueuedTurn = queuedTurns[0]?.phase === 'failed' ? queuedTurns[0] : null
   const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
+  const newConversationAgentMutating = newConversationAgent
+    ? agentMutations.has(newConversationAgent.id)
+    : false
   const selectedConversationMutating = selectedConversation
     ? conversationMutations.has(selectedConversation.id)
     : false
@@ -356,12 +379,13 @@ export function App() {
   useLayoutEffect(syncMessagesScroll)
 
   useLayoutEffect(() => {
+    if (activeView !== 'chat') return
     const content = messagesContentRef.current
     if (!content) return
     const observer = new ResizeObserver(syncMessagesScroll)
     observer.observe(content)
     return () => observer.disconnect()
-  }, [])
+  }, [activeView])
 
   const tryAcquireAgentMutation = (agentId: string) => {
     const next = acquireRequest(agentMutationsRef.current, agentId)
@@ -397,6 +421,14 @@ export function App() {
     setEditSystemPrompt(agent?.systemPrompt ?? '')
     setAgentEditStatus(null)
   }, [selectedAgentId])
+
+  useEffect(() => {
+    setNewConversationAgentId((current) => {
+      if (selectedAgentId && agents.some((agent) => agent.id === selectedAgentId)) return selectedAgentId
+      if (current && agents.some((agent) => agent.id === current)) return current
+      return agents[0]?.id ?? ''
+    })
+  }, [agents, selectedAgentId])
 
   useEffect(() => {
     conversationSelectionVersionRef.current += 1
@@ -759,8 +791,8 @@ export function App() {
 
   async function createConversation(event: FormEvent) {
     event.preventDefault()
-    if (!selectedAgentId || creatingConversationRef.current) return
-    const agentId = selectedAgentId
+    if (!newConversationAgent || creatingConversationRef.current) return
+    const agentId = newConversationAgent.id
     creatingConversationRef.current = true
     setCreatingConversation(true)
     setChannelError('mutation', null)
@@ -769,20 +801,21 @@ export function App() {
         `/api/agents/${agentId}/conversations`,
         jsonRequest({ title: conversationTitle }),
       )
-      if (selectionMatches(agentId, selectedAgentIdRef.current)) {
-        setConversations((current) => [...current, created]
-          .sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id)))
-        setConversationTitle('')
-        setSelectedConversationId(created.id)
+      const navigation = createdConversationNavigation(agentId, selectedAgentIdRef.current, created)
+      if (!navigation) throw new Error('Created conversation returned an unexpected agent owner.')
+      setConversationTitle('')
+      pendingUnsentNavigationRef.current = {
+        generation: ++unsentNavigationGenerationRef.current,
+        agentId: navigation.agentId,
+        conversationId: navigation.conversationId,
       }
+      if (navigation.reloadCurrentAgent) setConversationListRevision((current) => current + 1)
+      else setSelectedAgentId(navigation.agentId)
     } catch (reason) {
-      if (selectionMatches(agentId, selectedAgentIdRef.current)) {
-        setChannelError(
-          'mutation',
-          reason instanceof Error ? reason.message : 'Could not create conversation.',
-          { agentId },
-        )
-      }
+      setChannelError(
+        'mutation',
+        reason instanceof Error ? reason.message : 'Could not create conversation.',
+      )
     } finally {
       creatingConversationRef.current = false
       setCreatingConversation(false)
@@ -1152,12 +1185,14 @@ export function App() {
     )
     if (route) {
       pendingUnsentNavigationRef.current = null
+      setActiveView('chat')
       setSelectedConversationId(route.conversationId)
       return
     }
     if (agentId === reconciledConversationAgentId) return
     const request = { generation: ++unsentNavigationGenerationRef.current, agentId, conversationId }
     pendingUnsentNavigationRef.current = request
+    setActiveView('chat')
     if (agentId === selectedAgentId) setConversationListRevision((current) => current + 1)
     else setSelectedAgentId(agentId)
   }
@@ -1250,6 +1285,23 @@ export function App() {
         </dl>
       </header>
 
+      <nav className="primary-navigation" aria-label="Primary navigation">
+        <button
+          aria-current={activeView === 'chat' ? 'page' : undefined}
+          onClick={() => setActiveView('chat')}
+          type="button"
+        >
+          Chat
+        </button>
+        <button
+          aria-current={activeView === 'agents' ? 'page' : undefined}
+          onClick={() => setActiveView('agents')}
+          type="button"
+        >
+          Agents
+        </button>
+      </nav>
+
       <div className="error-list">
         {bootstrapError && <p className="error" role="alert">{bootstrapError}</p>}
         {conversationError && (
@@ -1286,8 +1338,9 @@ export function App() {
         </nav>
       )}
 
-      <section className="command-center">
-        <aside className="panel agents-panel" aria-labelledby="agents-title">
+      {activeView === 'agents' ? (
+        <section className="agents-view" aria-labelledby="agents-title">
+          <div className="panel agents-panel">
           <div className="panel-heading">
             <h2 id="agents-title">Agents</h2>
             <span>{agents.length}</span>
@@ -1331,14 +1384,21 @@ export function App() {
               {creatingAgent ? 'Creating…' : 'Create agent'}
             </button>
           </form>
-        </aside>
-
+          </div>
+        </section>
+      ) : (
+      <section className="command-center">
         <aside className="panel conversations-panel" aria-labelledby="conversations-title">
           <div className="panel-heading">
             <h2 id="conversations-title">Conversations</h2>
             <span>{conversations.length}</span>
           </div>
-          {!selectedAgent && <p className="muted padded">Select or create an agent.</p>}
+          {!selectedAgent && (
+            <div className="empty-state padded">
+              <p className="muted">No agent is available for chat.</p>
+              <button onClick={() => setActiveView('agents')} type="button">Go to Agents</button>
+            </div>
+          )}
           {selectedAgent && (
             <>
               <p className="context-label">For {selectedAgent.name}</p>
@@ -1373,8 +1433,19 @@ export function App() {
               )}
               <form className="create-form" onSubmit={createConversation}>
                 <h3>New conversation</h3>
+                <label>
+                  Agent
+                  <select
+                    disabled={creatingConversation}
+                    required
+                    value={newConversationAgentId}
+                    onChange={(event) => setNewConversationAgentId(event.target.value)}
+                  >
+                    {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+                  </select>
+                </label>
                 <label>Title<input maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
-                <button disabled={creatingConversation || selectedAgentMutating} type="submit">
+                <button disabled={creatingConversation || newConversationAgentMutating} type="submit">
                   {creatingConversation ? 'Creating…' : 'Create conversation'}
                 </button>
               </form>
@@ -1407,6 +1478,14 @@ export function App() {
                 : usageDisplayIsCurrent && conversationUsageStatus === 'error'
                   ? 'Provider usage summary unavailable; messaging and runs remain available.'
                   : 'Loading provider usage summary…'}
+            </p>
+          )}
+          {selectedConversation && conciseLatestRunStatus && (
+            <p
+              className={`run-status ${latestRun?.status ?? ''}`}
+              role={latestRun?.status === 'failed' ? 'alert' : 'status'}
+            >
+              {conciseLatestRunStatus}
             </p>
           )}
           {selectedConversation && latestRun && (
@@ -1458,16 +1537,7 @@ export function App() {
           </div>
           {selectedConversation && (
             <form className="message-form" onSubmit={postMessage}>
-              {latestRun && (
-                <p className={`run-status ${latestRun.status}`} role="status">
-                  Run {latestRun.status} · created {new Date(latestRun.createdAt).toLocaleString()}
-                  {latestRun.startedAt ? ` · started ${new Date(latestRun.startedAt).toLocaleString()}` : ''}
-                  {latestRun.completedAt ? ` · completed ${new Date(latestRun.completedAt).toLocaleString()}` : ''}
-                  {` · ${formatUsage(latestRun.promptTokens, latestRun.completionTokens, latestRun.totalTokens)}`}
-                  {latestRun.error ? ` · ${latestRun.error}` : ''}
-                </p>
-              )}
-              <label htmlFor="message">New user message</label>
+              <label htmlFor="message">{messageLabel}</label>
               <textarea
                 aria-describedby="message-context-status message-queue-status"
                 aria-keyshortcuts="Enter"
@@ -1500,9 +1570,9 @@ export function App() {
                 role="status"
               >
                 {queuedTurns.length > 0
-                  ? contextEstimateText(contextEstimate, queuedTurns.length, normalizedCandidateMessage !== null)
-                  : contextEstimateStatusIsCurrent && contextEstimateStatus === 'ready' && contextEstimate
-                    ? contextEstimateText(contextEstimate, 0, normalizedCandidateMessage !== null)
+                  ? contextEstimateText(contextEstimate, queuedTurns.length)
+                  : contextEstimateDurableIsCurrent && contextEstimate
+                    ? contextEstimateText(contextEstimate, 0)
                     : contextEstimateStatusIsCurrent && contextEstimateStatus === 'loading'
                       ? 'Checking exact context…'
                       : contextEstimateStatusIsCurrent && contextEstimateStatus === 'unavailable'
@@ -1556,6 +1626,7 @@ export function App() {
           )}
         </section>
       </section>
+      )}
     </main>
   )
 }

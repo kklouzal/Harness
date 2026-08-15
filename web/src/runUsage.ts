@@ -1,13 +1,3 @@
-export function formatUsage(
-  promptTokens: number | null,
-  completionTokens: number | null,
-  totalTokens: number | null,
-): string {
-  if (promptTokens === null || completionTokens === null || totalTokens === null) return 'usage unknown'
-  const format = (value: number) => value.toLocaleString('en-US')
-  return `usage ${format(promptTokens)} in + ${format(completionTokens)} out = ${format(totalTokens)} tokens`
-}
-
 export type ConversationUsage = {
   knownRuns: number
   unknownRuns: number

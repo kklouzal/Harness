@@ -3,7 +3,6 @@ import test from 'node:test'
 import {
   conversationUsageRefreshKey,
   formatConversationUsage,
-  formatUsage,
   usageDisplayIdentityMatches,
   usageRequestIdentityMatches,
 } from './runUsage.ts'
@@ -40,10 +39,4 @@ test('conversation usage display requires the accepted response to match the cur
   assert.equal(usageDisplayIdentityMatches(accepted, { ...current, refreshKey: 'new' }), false)
   assert.equal(usageDisplayIdentityMatches(null, current), false)
   assert.equal(usageDisplayIdentityMatches(accepted, null), false)
-})
-
-test('usage remains unknown unless every persisted total is known', () => {
-  assert.equal(formatUsage(null, null, null), 'usage unknown')
-  assert.equal(formatUsage(1234, null, 1234), 'usage unknown')
-  assert.equal(formatUsage(1234, 56, 1290), 'usage 1,234 in + 56 out = 1,290 tokens')
 })

@@ -39,16 +39,35 @@ export function contextEstimateSubjectMatches(
     && estimateIdentity.durableRevision === durableRevision
 }
 
-export function formatContextEstimate(estimate: ContextEstimate): string {
-  return `${estimate.promptTokens.toLocaleString()} / ${estimate.contextMaximum.toLocaleString()} prompt tokens · ${estimate.availableTokens.toLocaleString()} raw available`
+export function contextEstimateDurableSubjectMatches(
+  estimateIdentity: ContextEstimateIdentity | null,
+  conversationId: string | null,
+  durableRevision: string,
+): boolean {
+  return estimateIdentity !== null
+    && estimateIdentity.conversationId === conversationId
+    && estimateIdentity.durableRevision === durableRevision
+}
+
+export function formatCurrentContextEstimate(estimate: ContextEstimate): string {
+  const rawAvailable = Math.max(0, estimate.contextMaximum - estimate.currentPromptTokens)
+  return `Current: ${estimate.currentPromptTokens.toLocaleString()} / ${estimate.contextMaximum.toLocaleString()} prompt tokens · ${rawAvailable.toLocaleString()} raw available`
 }
 
 export function contextEstimateText(
   estimate: ContextEstimate | null,
   queuedTurnCount: number,
-  hasCandidate: boolean,
 ): string | null {
-  if (queuedTurnCount > 0) return 'Exact estimate paused: unsent queued turns are excluded'
+  if (queuedTurnCount > 0) return 'Current exact context paused: unsent queued turns are excluded'
   if (!estimate) return null
-  return `${hasCandidate ? 'With draft' : 'Current'}: ${formatContextEstimate(estimate)}`
+  return formatCurrentContextEstimate(estimate)
+}
+
+export function candidateMessageLabel(
+  hasCandidate: boolean,
+  readyForCurrentDraft: boolean,
+  estimate: ContextEstimate | null,
+): string {
+  if (!hasCandidate || !readyForCurrentDraft || !estimate) return 'New user message'
+  return `New user message (${estimate.candidateMessageTokens.toLocaleString()} tokens)`
 }

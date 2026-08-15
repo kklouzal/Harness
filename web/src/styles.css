@@ -11,6 +11,10 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 body { margin: 0; min-width: 320px; }
 button, input, textarea, select { font: inherit; }
 button { cursor: pointer; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+  outline: 2px solid #83ead6;
+  outline-offset: 2px;
+}
 
 .error-list, .agents-panel, .conversations-panel, .item-list, .tool-activity,
 .tool-activity pre, .messages, .assistant-message-body pre, .topbar, .command-center {
@@ -129,9 +133,33 @@ h3 { margin-bottom: 0.75rem; color: #c7d5d1; font-size: 0.8rem; text-transform: 
 .unsent-work span.attention button:first-child { border-color: #b45309; color: #fde68a; }
 .unsent-work button:disabled { cursor: not-allowed; opacity: 0.7; }
 
+.primary-navigation {
+  display: flex;
+  width: 100%;
+  max-width: 100rem;
+  margin: -0.5rem auto 0.75rem;
+  gap: 0.4rem;
+  flex: none;
+}
+.primary-navigation button {
+  min-width: 6rem;
+  padding: 0.55rem 0.9rem;
+  border: 1px solid #315148;
+  border-radius: 0.5rem;
+  color: #b8c9c5;
+  font-weight: 800;
+  background: #0d1715;
+}
+.primary-navigation button:hover { color: #e8efed; background: #152522; }
+.primary-navigation button[aria-current="page"] {
+  border-color: #46cdb3;
+  color: #06110f;
+  background: #5dd7c1;
+}
+
 .command-center {
   display: grid;
-  grid-template-columns: minmax(14rem, 0.8fr) minmax(14rem, 0.8fr) minmax(25rem, 2fr);
+  grid-template-columns: minmax(15rem, 0.75fr) minmax(30rem, 2.25fr);
   width: 100%;
   min-height: 0;
   flex: 1 1 0;
@@ -143,6 +171,21 @@ h3 { margin-bottom: 0.75rem; color: #c7d5d1; font-size: 0.8rem; text-transform: 
   background: #101b19;
   box-shadow: 0 1.5rem 4rem rgba(0, 0, 0, 0.25);
 }
+
+.agents-view {
+  width: 100%;
+  min-height: 0;
+  max-width: 64rem;
+  margin: 0 auto;
+  overflow: hidden;
+  flex: 1 1 0;
+  border: 1px solid #263a36;
+  border-radius: 0.9rem;
+  background: #101b19;
+  box-shadow: 0 1.5rem 4rem rgba(0, 0, 0, 0.25);
+}
+.agents-view .agents-panel { height: 100%; border-right: 0; }
+.agents-view .item-list { min-height: 8rem; }
 
 .panel { display: flex; min-width: 0; min-height: 0; overflow: hidden; flex-direction: column; }
 .agents-panel, .conversations-panel { overflow-y: auto; overscroll-behavior: contain; }
@@ -173,7 +216,7 @@ h3 { margin-bottom: 0.75rem; color: #c7d5d1; font-size: 0.8rem; text-transform: 
 
 .create-form, .edit-form, .message-form { padding: 1rem; border-top: 1px solid #263a36; flex: none; background: #0d1715; }
 label { display: block; margin-bottom: 0.7rem; color: #9fb0ac; font-size: 0.78rem; font-weight: 700; }
-input, textarea {
+input, textarea, select {
   display: block;
   width: 100%;
   margin-top: 0.35rem;
@@ -185,7 +228,7 @@ input, textarea {
   background: #08110f;
 }
 textarea { resize: vertical; line-height: 1.45; }
-input:focus, textarea:focus { border-color: #48cbb3; box-shadow: 0 0 0 2px rgba(72, 203, 179, 0.15); }
+input:focus, textarea:focus, select:focus { border-color: #48cbb3; box-shadow: 0 0 0 2px rgba(72, 203, 179, 0.15); }
 form button, .run-button {
   padding: 0.62rem 0.85rem;
   border: 1px solid #42bca6;
@@ -198,11 +241,19 @@ form button:hover, .run-button:hover:not(:disabled) { background: #80e4d2; }
 form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55; }
 .form-actions { display: flex; align-items: center; gap: 0.75rem; }
 .form-actions span { color: #86efac; font-size: 0.78rem; }
+.empty-state button {
+  padding: 0.55rem 0.75rem;
+  border: 1px solid #42bca6;
+  border-radius: 0.45rem;
+  color: #06110f;
+  font-weight: 800;
+  background: #5dd7c1;
+}
 
 .messages-panel .panel-heading { justify-content: space-between; }
 .messages-panel .panel-heading h2 { font-size: 1.25rem; }
 .messages-panel .panel-heading h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.run-status { margin: 0 0 0.7rem; padding: 0 0 0.65rem; overflow-wrap: anywhere; border-bottom: 1px solid #263a36; color: #b8c9c5; font-size: 0.8rem; }
+.run-status { margin: 0; padding: 0.65rem 1rem; overflow-wrap: anywhere; border-bottom: 1px solid #263a36; color: #b8c9c5; font-size: 0.8rem; background: #0d1715; }
 .run-status.queued, .run-status.running { color: #fde68a; }
 .run-status.succeeded { color: #86efac; }
 .run-status.failed { color: #fda4af; }
@@ -215,7 +266,7 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
 .tool-activity pre { max-height: 10rem; margin: 0.6rem 0 0; padding: 0.6rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #c7d5d1; background: #07100e; font-size: 0.72rem; }
 .tool-error { margin: 0.55rem 0 0; color: #fda4af; font-size: 0.75rem; }
 .messages { min-height: 0; padding: 1rem; overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; }
-.messages article { max-width: 46rem; margin: 0 0 0.85rem; padding: 0.9rem 1rem; border: 1px solid #28423c; border-radius: 0.7rem; background: #142521; }
+.messages article { max-width: 64rem; margin: 0 0 0.85rem; padding: 0.9rem 1rem; border: 1px solid #28423c; border-radius: 0.7rem; background: #142521; }
 .messages article .message-header { display: flex; justify-content: space-between; gap: 1rem; margin-bottom: 0.5rem; color: #68dac5; font-size: 0.72rem; text-transform: uppercase; }
 .messages article .message-header time, .messages article .message-header span { color: #80938e; text-transform: none; }
 .messages article.partial-assistant { border-style: dashed; border-color: #46cdb3; background: #102d27; }
@@ -299,8 +350,10 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
   .status-list { width: 100%; flex-wrap: wrap; }
   .error-list { max-height: min(20dvh, 9rem); }
   .command-center { display: flex; overflow-y: auto; flex-direction: column; overscroll-behavior: contain; }
+  .agents-view { overflow-y: auto; }
   .agents-panel, .conversations-panel { border-right: 0; border-bottom: 1px solid #263a36; }
-  .agents-panel, .conversations-panel { overflow: visible; flex: none; }
+  .command-center .conversations-panel { overflow: visible; flex: none; }
+  .agents-view .agents-panel { min-height: 100%; overflow: visible; }
   .item-list { max-height: min(18rem, 45dvh); flex: none; }
   .messages-panel { height: max(32rem, 100%); min-height: 32rem; overflow: hidden; flex: none; }
 }
