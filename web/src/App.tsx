@@ -127,7 +127,10 @@ export function App() {
   const [loadingAgents, setLoadingAgents] = useState(true)
   const [loadingConversations, setLoadingConversations] = useState(false)
   const [loadingMessages, setLoadingMessages] = useState(false)
+  const [conversationReload, setConversationReload] = useState(0)
   const [errors, setErrors] = useState<ErrorChannels>(emptyErrors)
+  const conversationReloadingRef = useRef(false)
+  const conversationLifecycleRef = useRef(0)
   const selectedConversationIdRef = useRef(selectedConversationId)
   selectedConversationIdRef.current = selectedConversationId
   const selectedAgentIdRef = useRef(selectedAgentId)
@@ -266,6 +269,7 @@ export function App() {
   }, [selectedAgentId])
 
   useEffect(() => {
+    conversationReloadingRef.current = false
     setMessages([])
     setRuns([])
     setToolExecutions([])
@@ -273,6 +277,10 @@ export function App() {
     if (!selectedConversationId) return
 
     const conversationId = selectedConversationId
+    const lifecycle = ++conversationLifecycleRef.current
+    const isCurrentLifecycle = () =>
+      conversationLifecycleRef.current === lifecycle &&
+      selectedConversationIdRef.current === conversationId
     const controller = new AbortController()
     const events = new EventSource(`/api/conversations/${conversationId}/events`)
     let receivedSnapshot = false
@@ -284,9 +292,13 @@ export function App() {
       setToolExecutions(snapshot.toolExecutions)
     }
     const setupFailureTimer = window.setTimeout(() => {
-      if (!receivedSnapshot && selectedConversationIdRef.current === conversationId) {
+      if (!receivedSnapshot && isCurrentLifecycle()) {
         reportedSetupFailure = true
-        setChannelError('conversation', 'Live updates are unavailable; reconnecting in the background.')
+        setChannelError(
+          'conversation',
+          'Live updates are unavailable; reconnecting in the background.',
+          { conversationId },
+        )
       }
     }, 10_000)
 
@@ -302,7 +314,7 @@ export function App() {
       }
       if (!isConversationState(parsed, conversationId)) {
         window.clearTimeout(setupFailureTimer)
-        if (selectedConversationIdRef.current === conversationId) {
+        if (isCurrentLifecycle()) {
           reportedSetupFailure = true
           setChannelError(
             'conversation',
@@ -315,7 +327,7 @@ export function App() {
       }
       const snapshot = parsed as ConversationState
 
-      if (selectedConversationIdRef.current !== conversationId) return
+      if (!isCurrentLifecycle()) return
 
       receivedSnapshot = true
       const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
@@ -331,7 +343,9 @@ export function App() {
       if (!loadState.restFailed && reportedSetupFailure) setChannelError('conversation', null)
     })
 
-    const resetPartial = () => setPartialAssistant(null)
+    const resetPartial = () => {
+      if (isCurrentLifecycle()) setPartialAssistant(null)
+    }
     const consumeDelta = (event: MessageEvent, reset: boolean) => {
       let delta: AssistantDelta
       try {
@@ -340,7 +354,7 @@ export function App() {
         resetPartial()
         return
       }
-      if (delta.conversationId !== conversationId || selectedConversationIdRef.current !== conversationId
+      if (delta.conversationId !== conversationId || !isCurrentLifecycle()
           || !Number.isSafeInteger(delta.sequence) || delta.sequence < 0) return
       setPartialAssistant((partial) => applyAssistantDelta(partial, delta, reset))
     }
@@ -369,16 +383,17 @@ export function App() {
               `/api/runs/${loadedRuns[loadedRuns.length - 1].id}/tool-executions`,
               { signal: controller.signal },
             )
-        if (selectedConversationIdRef.current === conversationId) {
+        if (isCurrentLifecycle()) {
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
           loadState = transition.state
           setMessages(loadedMessages)
           setRuns(loadedRuns)
           setToolExecutions(loadedTools)
           if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
+          if (!reportedSetupFailure) setChannelError('conversation', null)
         }
       } catch (reason) {
-        if (!controller.signal.aborted && selectedConversationIdRef.current === conversationId) {
+        if (!controller.signal.aborted && isCurrentLifecycle()) {
           const transition = transitionConversationLoad(loadState, { type: 'rest-failed' })
           loadState = transition.state
           if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, false)
@@ -399,8 +414,16 @@ export function App() {
       window.clearTimeout(setupFailureTimer)
       controller.abort()
       events.close()
+      if (conversationLifecycleRef.current === lifecycle) conversationLifecycleRef.current += 1
     }
-  }, [selectedConversationId])
+  }, [selectedConversationId, conversationReload])
+
+  const reloadConversation = () => {
+    if (!selectedConversationId || conversationReloadingRef.current) return
+    conversationReloadingRef.current = true
+    setPartialAssistant(null)
+    setConversationReload((current) => current + 1)
+  }
 
   async function createAgent(event: FormEvent) {
     event.preventDefault()
@@ -706,7 +729,14 @@ export function App() {
       </header>
 
       {bootstrapError && <p className="error" role="alert">{bootstrapError}</p>}
-      {conversationError && <p className="error" role="alert">{conversationError}</p>}
+      {conversationError && (
+        <div className="error" role="alert">
+          <span>{conversationError}</span>
+          {selectedConversationId && errors.conversation?.scope?.conversationId === selectedConversationId && (
+            <button type="button" onClick={reloadConversation}>Reload conversation</button>
+          )}
+        </div>
+      )}
       {mutationError && <p className="error" role="alert">{mutationError}</p>}
 
       <section className="command-center">
