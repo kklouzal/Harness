@@ -220,7 +220,6 @@ internal static class OpenAiChatStreamParser
     private static ProviderUsage ParseUsage(JsonElement usage)
     {
         if (usage.ValueKind != JsonValueKind.Object
-            || usage.EnumerateObject().Any(property => property.Name is not ("prompt_tokens" or "completion_tokens" or "total_tokens"))
             || !TryReadTokenCount(usage, "prompt_tokens", out var prompt)
             || !TryReadTokenCount(usage, "completion_tokens", out var completion)
             || !TryReadTokenCount(usage, "total_tokens", out var total))
