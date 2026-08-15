@@ -11,12 +11,26 @@ import {
   relevantError,
   selectionMatches,
   setErrorChannel,
+  shouldSubmitComposerKey,
   transitionConversationLoad,
 } from './appState.ts'
 
 test('conversation creation completion is accepted only for the still-selected agent', () => {
   assert.equal(selectionMatches('agent-a', 'agent-a'), true)
   assert.equal(selectionMatches('agent-a', 'agent-b'), false)
+})
+
+test('composer plain Enter submits', () => {
+  assert.equal(shouldSubmitComposerKey('Enter', false, false, 13), true)
+})
+
+test('composer Shift+Enter preserves newline insertion', () => {
+  assert.equal(shouldSubmitComposerKey('Enter', true, false, 13), false)
+})
+
+test('composer composition Enter does not submit', () => {
+  assert.equal(shouldSubmitComposerKey('Enter', false, true, 13), false)
+  assert.equal(shouldSubmitComposerKey('Enter', false, false, 229), false)
 })
 
 test('request guard rejects a duplicate submit until the first request releases', () => {

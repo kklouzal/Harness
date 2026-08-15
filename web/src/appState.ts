@@ -34,6 +34,15 @@ export function selectionMatches(targetId: string, selectedId: string | null): b
   return targetId === selectedId
 }
 
+export function shouldSubmitComposerKey(
+  key: string,
+  shiftKey: boolean,
+  isComposing: boolean,
+  keyCode: number,
+): boolean {
+  return key === 'Enter' && !shiftKey && !isComposing && keyCode !== 229
+}
+
 export type RequestGuard = ReadonlySet<string>
 
 export function acquireRequest(current: RequestGuard, resourceId: string): RequestGuard {

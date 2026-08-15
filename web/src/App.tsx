@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useRef, useState } from 'react'
+import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react'
 import { applyAssistantDelta, type AssistantDelta, type PartialAssistant } from './assistantDelta.ts'
 import { MessageBody } from './messageBody.ts'
 import {
@@ -12,6 +12,7 @@ import {
   relevantError,
   selectionMatches,
   setErrorChannel,
+  shouldSubmitComposerKey,
   transitionConversationLoad,
   type ErrorChannel,
   type ErrorChannels,
@@ -866,6 +867,7 @@ export function App() {
               <label htmlFor="message">New user message</label>
               <textarea
                 aria-describedby={activeRun ? 'message-active-run' : undefined}
+                aria-keyshortcuts="Enter"
                 disabled={Boolean(activeRun) || startingRun || submittingTurn}
                 id="message"
                 maxLength={20000}
@@ -873,6 +875,16 @@ export function App() {
                 rows={4}
                 value={messageContent}
                 onChange={(e) => setMessageContent(e.target.value)}
+                onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
+                  if (!shouldSubmitComposerKey(
+                    event.key,
+                    event.shiftKey,
+                    event.nativeEvent.isComposing,
+                    event.nativeEvent.keyCode,
+                  )) return
+                  event.preventDefault()
+                  event.currentTarget.form?.requestSubmit()
+                }}
               />
               {activeRun && (
                 <p className="muted" id="message-active-run" role="status">
