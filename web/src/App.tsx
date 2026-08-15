@@ -16,6 +16,14 @@ import {
   type QueuedTurn,
 } from './composerQueue.ts'
 import { composerDraft, removeComposerDraft, setComposerDraft } from './composerDrafts.ts'
+import {
+  contextEstimateIdentityMatches,
+  contextEstimateSubjectMatches,
+  contextEstimateText,
+  normalizeCandidateMessage,
+  type ContextEstimate,
+  type ContextEstimateIdentity,
+} from './contextEstimate.ts'
 import { MessageBody } from './messageBody.ts'
 import {
   acquireRequest,
@@ -37,7 +45,14 @@ import {
 } from './appState.ts'
 
 type Health = 'checking' | 'ready' | 'unavailable'
-type ProviderStatus = { provider: string; model: string; status: 'reachable' | 'unavailable' }
+type ProviderStatus = {
+  provider: string
+  model: string
+  status: 'reachable' | 'unavailable'
+  contextMaximum: number | null
+  contextCapabilityStatus: string
+  exactPromptCountingStatus: string
+}
 type CurrentUser = { id: string; displayName: string }
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
 type Conversation = { id: string; ownerUserId: string; agentId: string; title: string }
@@ -149,6 +164,11 @@ export function App() {
   const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null)
   const [conversationEditStatus, setConversationEditStatus] = useState<string | null>(null)
   const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>({})
+  const [contextEstimate, setContextEstimate] = useState<ContextEstimate | null>(null)
+  const [contextEstimateStatus, setContextEstimateStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle')
+  const [contextEstimateStatusIdentity, setContextEstimateStatusIdentity] = useState<ContextEstimateIdentity | null>(null)
+  const contextEstimateSequenceRef = useRef(0)
+  const contextEstimateIdentityRef = useRef<ContextEstimateIdentity | null>(null)
   const [loadingAgents, setLoadingAgents] = useState(true)
   const [loadingConversations, setLoadingConversations] = useState(false)
   const [loadingMessages, setLoadingMessages] = useState(false)
@@ -176,6 +196,14 @@ export function App() {
     ? queuedTurnsByConversation[selectedConversationId] ?? []
     : []
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
+  const durableContextRevision = `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}`
+  const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
+  const contextEstimateStatusIsCurrent = contextEstimateSubjectMatches(
+    contextEstimateStatusIdentity,
+    selectedConversationId,
+    normalizedCandidateMessage,
+    durableContextRevision,
+  )
   const failedQueuedTurn = queuedTurns[0]?.phase === 'failed' ? queuedTurns[0] : null
   const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
   const selectedConversationMutating = selectedConversation
@@ -276,7 +304,14 @@ export function App() {
       .then(setProviderStatus)
       .catch(() =>
         !controller.signal.aborted &&
-        setProviderStatus({ provider: 'llama.cpp', model: 'unavailable', status: 'unavailable' }),
+        setProviderStatus({
+          provider: 'llama.cpp',
+          model: 'unavailable',
+          status: 'unavailable',
+          contextMaximum: null,
+          contextCapabilityStatus: 'unavailable',
+          exactPromptCountingStatus: 'not_probed',
+        }),
       )
 
     api<CurrentUser>('/api/me', { signal: controller.signal })
@@ -471,6 +506,61 @@ export function App() {
       if (conversationLifecycleRef.current === lifecycle) conversationLifecycleRef.current += 1
     }
   }, [selectedConversationId, conversationReload])
+
+  useEffect(() => {
+    const sequence = ++contextEstimateSequenceRef.current
+    const candidateMessage = normalizeCandidateMessage(messageContent)
+    const conversationId = selectedConversationId
+    const identity = conversationId ? {
+      sequence,
+      conversationId,
+      candidateMessage,
+      durableRevision: durableContextRevision,
+    } : null
+    contextEstimateIdentityRef.current = identity
+
+    if (!identity) {
+      setContextEstimate(null)
+      setContextEstimateStatus('idle')
+      setContextEstimateStatusIdentity(null)
+      return
+    }
+    if (queuedTurns.length > 0) {
+      setContextEstimate(null)
+      setContextEstimateStatus('idle')
+      setContextEstimateStatusIdentity(null)
+      return
+    }
+
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      setContextEstimateStatus('loading')
+      setContextEstimateStatusIdentity(identity)
+      api<ContextEstimate>(
+        `/api/conversations/${conversationId}/context-estimate`,
+        { ...jsonRequest({ candidateMessage }), signal: controller.signal },
+      ).then((estimate) => {
+        const current = contextEstimateIdentityRef.current
+        if (current && contextEstimateIdentityMatches(identity, current)) {
+          setContextEstimate(estimate)
+          setContextEstimateStatus('ready')
+          setContextEstimateStatusIdentity(identity)
+        }
+      }).catch(() => {
+        const current = contextEstimateIdentityRef.current
+        if (!controller.signal.aborted && current && contextEstimateIdentityMatches(identity, current)) {
+          setContextEstimate(null)
+          setContextEstimateStatus('unavailable')
+          setContextEstimateStatusIdentity(identity)
+        }
+      })
+    }, 500)
+
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [selectedConversationId, messageContent, durableContextRevision, queuedTurns.length])
 
   const reloadConversation = () => {
     if (!selectedConversationId || conversationReloadingRef.current) return
@@ -903,6 +993,12 @@ export function App() {
           <div><dt>Database</dt><dd className={databaseStatus}>{databaseStatus}</dd></div>
           <div><dt>Provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatus.provider} · ${providerStatus.status}` : 'checking'}</dd></div>
           <div><dt>Model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
+          <div><dt>Context</dt><dd>{providerStatus
+            ? providerStatus.contextMaximum === null
+              ? providerStatus.contextCapabilityStatus
+              : `${providerStatus.contextMaximum.toLocaleString()} · ${providerStatus.contextCapabilityStatus}`
+            : 'checking'}</dd></div>
+          <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
           <div><dt>User</dt><dd>{currentUser?.displayName ?? 'checking'}</dd></div>
         </dl>
       </header>
@@ -1089,7 +1185,7 @@ export function App() {
             <form className="message-form" onSubmit={postMessage}>
               <label htmlFor="message">New user message</label>
               <textarea
-                aria-describedby="message-queue-status"
+                aria-describedby="message-context-status message-queue-status"
                 aria-keyshortcuts="Enter"
                 id="message"
                 maxLength={20000}
@@ -1112,6 +1208,23 @@ export function App() {
                   event.currentTarget.form?.requestSubmit()
                 }}
               />
+              <div
+                aria-atomic="true"
+                aria-live="polite"
+                className="context-estimate-status"
+                id="message-context-status"
+                role="status"
+              >
+                {queuedTurns.length > 0
+                  ? contextEstimateText(contextEstimate, queuedTurns.length, normalizedCandidateMessage !== null)
+                  : contextEstimateStatusIsCurrent && contextEstimateStatus === 'ready' && contextEstimate
+                    ? contextEstimateText(contextEstimate, 0, normalizedCandidateMessage !== null)
+                    : contextEstimateStatusIsCurrent && contextEstimateStatus === 'loading'
+                      ? 'Checking exact context…'
+                      : contextEstimateStatusIsCurrent && contextEstimateStatus === 'unavailable'
+                        ? 'Exact context unavailable'
+                        : 'Exact context pending'}
+              </div>
               <div className="queue-status" id="message-queue-status" role="status">
                 <span>
                   {failedQueuedTurn

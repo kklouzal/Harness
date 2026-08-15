@@ -65,6 +65,8 @@ Health endpoints are `GET /api/health/live` and `GET /api/health/ready`. Provide
 
 Conversation estimates load the selected agent system prompt and all durable messages in creation/ID order, fetch `/props` and `/v1/models` once and concurrently, then use the exact generation message/tool construction with llama.cpp `/apply-template` followed by `/tokenize` and `add_special: true`. Current-only estimates perform one exact count; candidate estimates perform current and candidate-inclusive counts. Those count calls are the exact-count availability test, without a separate pre-probe. `candidateMessageTokens` is the inclusive-minus-current prompt delta, so it intentionally includes template-boundary effects. `availableTokens` is only raw `max(0, contextMaximum - promptTokens)` capacity: output-reserve/compaction policy, actual compaction, and streamed usage persistence are later slices and are not claimed here.
 
+The web composer shows this exact current or draft-inclusive prompt count and raw available capacity before send. It debounces draft changes and remains sendable when llama.cpp metadata/counting is unavailable. The estimate is paused while local unsent turns are queued because those turns are not durable provider context; it refreshes after the queue drains. It is not an output-safe budget and does not reserve output tokens or compact context.
+
 ## Configuration
 
 Required server settings use normal ASP.NET Core configuration keys:

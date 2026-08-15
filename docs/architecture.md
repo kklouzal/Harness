@@ -16,6 +16,8 @@ The only provider path is one concrete OpenAI-compatible streaming llama.cpp int
 
 Ownership-scoped conversation estimates load the selected agent prompt plus durable messages in creation/ID order and optionally append one validated candidate user message. They report current and candidate-inclusive prompt counts, their template-aware delta, and raw remaining runtime context. They do not reserve output tokens or perform compaction. Compaction/output-reserve policy and streamed provider-usage persistence remain later slices.
 
+The web composer consumes that endpoint with a debounced, abortable request keyed to conversation, draft, and durable message/run state. It displays exact current or draft-inclusive prompt use and labels remaining capacity as raw availability. Provider failures are non-blocking, and exact figures are suppressed with an explicit caveat while local unsent turns are queued, then refreshed after the queue drains.
+
 ## Native execution and workspaces
 
 `exec` runs `/bin/sh -c` in a persistent UUID-derived per-agent workspace. Harness bounds provider calls, executions, command length, time, output, and persisted errors; records durable tool audit state; and terminates the Linux process/session group on timeout or cancellation.
