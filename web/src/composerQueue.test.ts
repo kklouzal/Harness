@@ -6,6 +6,7 @@ import {
   dispatchableHead,
   hasActiveRun,
   removeDispatchedHead,
+  removeFailedHead,
   shouldWaitForTerminalAfterConflict,
   updateQueuedTurn,
   type QueuedTurn,
@@ -121,6 +122,31 @@ test('non-conflict failure blocks overtaking until explicit recovery', () => {
     startingRun: false,
     latestRun: terminalRun,
   })?.id, 'first')
+})
+
+test('discard removes only the matching failed head and preserves later FIFO order', () => {
+  const queue = [queued('failed-head', 'failed'), queued('second'), queued('third')]
+  const discarded = removeFailedHead(queue, 'failed-head')
+  assert.deepEqual(discarded.map((turn) => turn.id), ['second', 'third'])
+  assert.equal(dispatchableHead(discarded, {
+    activeRun: false,
+    startingRun: false,
+    latestRun: terminalRun,
+  })?.id, 'second')
+  assert.equal(dispatchableHead(discarded, {
+    activeRun: true,
+    startingRun: false,
+    latestRun: { id: 'run-active', status: 'running' },
+  }), null)
+})
+
+test('discard leaves the queue unchanged for a wrong id, non-head, or non-failed head', () => {
+  const failedHead = [queued('first', 'failed'), queued('second', 'failed')]
+  assert.strictEqual(removeFailedHead(failedHead, 'missing'), failedHead)
+  assert.strictEqual(removeFailedHead(failedHead, 'second'), failedHead)
+
+  const pendingHead = [queued('first'), queued('second', 'failed')]
+  assert.strictEqual(removeFailedHead(pendingHead, 'first'), pendingHead)
 })
 
 test('composer action is stable Send or Queue based on dispatch state', () => {

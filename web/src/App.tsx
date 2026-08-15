@@ -10,6 +10,7 @@ import {
   composerActionLabel,
   dispatchableHead,
   removeDispatchedHead,
+  removeFailedHead,
   shouldWaitForTerminalAfterConflict,
   updateQueuedTurn,
   type QueuedTurn,
@@ -175,7 +176,7 @@ export function App() {
     ? queuedTurnsByConversation[selectedConversationId] ?? []
     : []
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
-  const failedQueuedTurn = queuedTurns.find((turn) => turn.phase === 'failed') ?? null
+  const failedQueuedTurn = queuedTurns[0]?.phase === 'failed' ? queuedTurns[0] : null
   const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
   const selectedConversationMutating = selectedConversation
     ? conversationMutations.has(selectedConversation.id)
@@ -821,6 +822,23 @@ export function App() {
     setChannelError('mutation', null)
   }
 
+  function discardFailedQueuedTurn() {
+    if (!selectedConversationId || !failedQueuedTurn) return
+    const conversationId = selectedConversationId
+    const turnId = failedQueuedTurn.id
+    if (!window.confirm('Permanently discard this unsent turn?')) return
+    setQueuedTurnsByConversation((current) => {
+      const queue = current[conversationId] ?? []
+      const remaining = removeFailedHead(queue, turnId)
+      if (remaining === queue) return current
+      if (remaining.length === 0) {
+        const { [conversationId]: _removed, ...rest } = current
+        return rest
+      }
+      return { ...current, [conversationId]: remaining }
+    })
+  }
+
   async function runAssistant() {
     if (!selectedConversationId || activeRun || queuedTurns.length > 0) return
     const conversationId = selectedConversationId
@@ -1103,9 +1121,14 @@ export function App() {
                       : 'Ready'}
                 </span>
                 {failedQueuedTurn && (
-                  <button className="queue-retry" onClick={retryFailedQueuedTurn} type="button">
-                    Retry
-                  </button>
+                  <span className="queue-actions">
+                    <button className="queue-retry" onClick={retryFailedQueuedTurn} type="button">
+                      Retry
+                    </button>
+                    <button className="queue-discard" onClick={discardFailedQueuedTurn} type="button">
+                      Discard
+                    </button>
+                  </span>
                 )}
               </div>
               <button className="message-submit" type="submit">

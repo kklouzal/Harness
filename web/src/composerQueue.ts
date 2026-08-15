@@ -37,6 +37,11 @@ export function removeDispatchedHead(queue: QueuedTurn[], turnId: string): Queue
   return queue[0]?.id === turnId ? queue.slice(1) : queue
 }
 
+export function removeFailedHead(queue: QueuedTurn[], turnId: string): QueuedTurn[] {
+  const head = queue[0]
+  return head?.id === turnId && head.phase === 'failed' ? queue.slice(1) : queue
+}
+
 export function dispatchableHead(
   queue: QueuedTurn[],
   observation: DispatchObservation,

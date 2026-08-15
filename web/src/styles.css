@@ -238,13 +238,14 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
   font-size: 0.78rem;
 }
 .queue-status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.message-form .queue-retry {
+.queue-status .queue-actions { display: flex; flex: none; gap: 0.35rem; overflow: visible; }
+.message-form .queue-retry, .message-form .queue-discard {
   padding: 0.25rem 0.45rem;
   color: #fecdd3;
   border-color: #9f3654;
   background: #310f1d;
 }
-.message-form .queue-retry:hover { background: #501329; }
+.message-form .queue-retry:hover, .message-form .queue-discard:hover { background: #501329; }
 .message-submit { width: 5.5rem; white-space: nowrap; }
 
 @media (max-width: 900px) {
