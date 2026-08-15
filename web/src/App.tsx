@@ -1,5 +1,14 @@
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react'
 import { applyAssistantDelta, type AssistantDelta, type PartialAssistant } from './assistantDelta.ts'
+import {
+  appendQueuedTurn,
+  composerActionLabel,
+  dispatchableHead,
+  removeDispatchedHead,
+  shouldWaitForTerminalAfterConflict,
+  updateQueuedTurn,
+  type QueuedTurn,
+} from './composerQueue.ts'
 import { MessageBody } from './messageBody.ts'
 import {
   acquireRequest,
@@ -57,6 +66,13 @@ type ConversationState = {
   runs: Run[]
   toolExecutions: ToolExecution[]
 }
+
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+  }
+}
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init)
   if (!response.ok) {
@@ -67,7 +83,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep the HTTP status when the response has no JSON body.
     }
-    throw new Error(detail)
+    throw new ApiError(detail, response.status)
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
@@ -101,7 +117,9 @@ export function App() {
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [startingRun, setStartingRun] = useState(false)
-  const [submittingTurn, setSubmittingTurn] = useState(false)
+  const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>({})
+  const dispatchingConversationIdsRef = useRef(new Set<string>())
+  const queuedTurnSequenceRef = useRef(0)
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
@@ -142,6 +160,10 @@ export function App() {
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+  const queuedTurns = selectedConversationId
+    ? queuedTurnsByConversation[selectedConversationId] ?? []
+    : []
+  const failedQueuedTurn = queuedTurns.find((turn) => turn.phase === 'failed') ?? null
   const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
   const selectedConversationMutating = selectedConversation
     ? conversationMutations.has(selectedConversation.id)
@@ -601,7 +623,7 @@ export function App() {
   }
 
   async function deleteConversation() {
-    if (!selectedAgentId || !selectedConversationId || activeRun) return
+    if (!selectedAgentId || !selectedConversationId || activeRun || queuedTurns.length > 0) return
     const agentId = selectedAgentId
     const conversationId = selectedConversationId
     if (conversationMutationsRef.current.has(conversationId)) return
@@ -631,37 +653,144 @@ export function App() {
     }
   }
 
-  async function postMessage(event: FormEvent) {
+  function postMessage(event: FormEvent) {
     event.preventDefault()
-    if (!selectedConversationId || activeRun || startingRun || submittingTurn) return
+    const content = messageContent
+    if (!selectedConversationId || !content.trim()) return
     const conversationId = selectedConversationId
-    setSubmittingTurn(true)
+    const turn: QueuedTurn = {
+      id: `queued-turn-${++queuedTurnSequenceRef.current}`,
+      content,
+      phase: 'pending',
+    }
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: appendQueuedTurn(current[conversationId] ?? [], turn),
+    }))
+    setMessageContent('')
     setChannelError('mutation', null)
-    try {
-      const created = await api<Turn>(
-        `/api/conversations/${conversationId}/turns`,
-        jsonRequest({ content: messageContent }),
-      )
+  }
+
+  useEffect(() => {
+    const conversationId = selectedConversationId
+    if (!conversationId || dispatchingConversationIdsRef.current.has(conversationId)) return
+    const observation = {
+      activeRun: Boolean(activeRun),
+      startingRun,
+      latestRun,
+    }
+    const turn = dispatchableHead(queuedTurns, observation)
+    if (!turn) return
+
+    dispatchingConversationIdsRef.current.add(conversationId)
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id, (item) => ({
+        ...item,
+        phase: 'dispatching',
+        error: undefined,
+      })),
+    }))
+
+    void api<Turn>(
+      `/api/conversations/${conversationId}/turns`,
+      jsonRequest({ content: turn.content }),
+    ).then((created) => {
+      setQueuedTurnsByConversation((current) => ({
+        ...current,
+        [conversationId]: removeDispatchedHead(current[conversationId] ?? [], turn.id),
+      }))
       if (selectedConversationIdRef.current === conversationId) {
         setPartialAssistant(null)
         setMessages((current) => mergeOrdered(current, [created.message]))
         setRuns((current) => mergeOrdered(current, [created.run]))
-        setMessageContent('')
+        setChannelError('mutation', null)
       }
-    } catch (reason) {
-      if (selectedConversationIdRef.current === conversationId)
-        setChannelError(
-          'mutation',
-          reason instanceof Error ? reason.message : 'Could not send message and start assistant.',
-          { conversationId },
-        )
-    } finally {
-      setSubmittingTurn(false)
-    }
+    }).catch((reason: unknown) => {
+      const conflict = reason instanceof ApiError && reason.status === 409
+      if (conflict) {
+        const conflictedRunId = latestRun?.id ?? null
+        void api<Run[]>(`/api/conversations/${conversationId}/runs`).then((observedRuns) => {
+          const observedLatest = observedRuns.at(-1) ?? null
+          const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)
+          if (selectedConversationIdRef.current === conversationId) {
+            setRuns((current) => mergeOrdered(current, observedRuns))
+          }
+          setQueuedTurnsByConversation((current) => ({
+            ...current,
+            [conversationId]: updateQueuedTurn(
+              current[conversationId] ?? [],
+              turn.id,
+              (item) => ({
+                ...item,
+                phase: disposition.wait
+                  ? 'waiting-for-terminal'
+                  : observedLatest?.id !== conflictedRunId
+                    ? 'pending'
+                    : 'failed',
+                retryAfterRunId: disposition.wait ? disposition.retryAfterRunId : undefined,
+                error: disposition.wait || observedLatest?.id !== conflictedRunId
+                  ? undefined
+                  : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
+              }),
+            ),
+          }))
+        }).catch((refreshReason: unknown) => {
+          setQueuedTurnsByConversation((current) => ({
+            ...current,
+            [conversationId]: updateQueuedTurn(
+              current[conversationId] ?? [],
+              turn.id,
+              (item) => ({
+                ...item,
+                phase: 'failed',
+                error: refreshReason instanceof Error
+                  ? `Could not refresh active run state: ${refreshReason.message}`
+                  : 'Could not refresh active run state.',
+              }),
+            ),
+          }))
+        }).finally(() => {
+          dispatchingConversationIdsRef.current.delete(conversationId)
+        })
+        return
+      }
+      setQueuedTurnsByConversation((current) => ({
+        ...current,
+        [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id, (item) => ({
+          ...item,
+          phase: 'failed',
+          retryAfterRunId: undefined,
+          error: reason instanceof Error
+            ? reason.message
+            : 'Could not send message and start assistant.',
+        })),
+      }))
+      if (selectedConversationIdRef.current === conversationId) {
+        setChannelError('mutation', null)
+      }
+    }).finally(() => {
+      if (!dispatchingConversationIdsRef.current.has(conversationId)) return
+      dispatchingConversationIdsRef.current.delete(conversationId)
+    })
+  }, [activeRun, latestRun, queuedTurns, selectedConversationId, startingRun])
+
+  function retryFailedQueuedTurn() {
+    if (!selectedConversationId || !failedQueuedTurn) return
+    const conversationId = selectedConversationId
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(
+        current[conversationId] ?? [],
+        failedQueuedTurn.id,
+        (turn) => ({ ...turn, phase: 'pending', error: undefined }),
+      ),
+    }))
+    setChannelError('mutation', null)
   }
 
   async function runAssistant() {
-    if (!selectedConversationId || activeRun) return
+    if (!selectedConversationId || activeRun || queuedTurns.length > 0) return
     const conversationId = selectedConversationId
     setStartingRun(true)
     setChannelError('mutation', null)
@@ -821,7 +950,7 @@ export function App() {
                     </button>
                     {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
                   </div>
-                  <button disabled={Boolean(activeRun) || selectedConversationMutating || selectedAgentMutating} onClick={deleteConversation} type="button">
+                  <button disabled={Boolean(activeRun) || queuedTurns.length > 0 || selectedConversationMutating || selectedAgentMutating} onClick={deleteConversation} type="button">
                     {deletingConversationId === selectedConversation.id ? 'Deleting…' : 'Delete conversation'}
                   </button>
                 </form>
@@ -849,7 +978,7 @@ export function App() {
                   {cancellingRunId === activeRun.id ? 'Cancelling…' : 'Cancel run'}
                 </button>
               ) : (
-                <button className="run-button" disabled={startingRun} onClick={runAssistant} type="button">
+                <button className="run-button" disabled={startingRun || queuedTurns.length > 0} onClick={runAssistant} type="button">
                   {startingRun ? 'Starting…' : 'Run assistant'}
                 </button>
               )
@@ -898,9 +1027,8 @@ export function App() {
             <form className="message-form" onSubmit={postMessage}>
               <label htmlFor="message">New user message</label>
               <textarea
-                aria-describedby={activeRun ? 'message-active-run' : undefined}
+                aria-describedby="message-queue-status"
                 aria-keyshortcuts="Enter"
-                disabled={Boolean(activeRun) || startingRun || submittingTurn}
                 id="message"
                 maxLength={20000}
                 required
@@ -918,13 +1046,22 @@ export function App() {
                   event.currentTarget.form?.requestSubmit()
                 }}
               />
-              {activeRun && (
-                <p className="muted" id="message-active-run" role="status">
-                  Wait for the active assistant run to finish before posting another message.
-                </p>
-              )}
-              <button disabled={Boolean(activeRun) || startingRun || submittingTurn} type="submit">
-                {activeRun ? 'Assistant active' : submittingTurn ? 'Sending and starting…' : 'Send and run'}
+              <div className="queue-status" id="message-queue-status" role="status">
+                <span>
+                  {failedQueuedTurn
+                    ? `${queuedTurns.length} queued · send failed: ${failedQueuedTurn.error}`
+                    : queuedTurns.length > 0
+                      ? `${queuedTurns.length} queued`
+                      : 'Ready'}
+                </span>
+                {failedQueuedTurn && (
+                  <button className="queue-retry" onClick={retryFailedQueuedTurn} type="button">
+                    Retry
+                  </button>
+                )}
+              </div>
+              <button className="message-submit" type="submit">
+                {composerActionLabel(Boolean(activeRun), startingRun, queuedTurns.length)}
               </button>
             </form>
           )}
