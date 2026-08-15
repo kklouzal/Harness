@@ -728,16 +728,18 @@ export function App() {
         </dl>
       </header>
 
-      {bootstrapError && <p className="error" role="alert">{bootstrapError}</p>}
-      {conversationError && (
-        <div className="error" role="alert">
-          <span>{conversationError}</span>
-          {selectedConversationId && errors.conversation?.scope?.conversationId === selectedConversationId && (
-            <button type="button" onClick={reloadConversation}>Reload conversation</button>
-          )}
-        </div>
-      )}
-      {mutationError && <p className="error" role="alert">{mutationError}</p>}
+      <div className="error-list">
+        {bootstrapError && <p className="error" role="alert">{bootstrapError}</p>}
+        {conversationError && (
+          <div className="error" role="alert">
+            <span>{conversationError}</span>
+            {selectedConversationId && errors.conversation?.scope?.conversationId === selectedConversationId && (
+              <button type="button" onClick={reloadConversation}>Reload conversation</button>
+            )}
+          </div>
+        )}
+        {mutationError && <p className="error" role="alert">{mutationError}</p>}
+      </div>
 
       <section className="command-center">
         <aside className="panel agents-panel" aria-labelledby="agents-title">
