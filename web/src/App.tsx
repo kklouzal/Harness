@@ -26,11 +26,17 @@ import {
 } from './contextEstimate.ts'
 import { MessageBody } from './messageBody.ts'
 import {
+  conversationUsageRefreshKey,
+  formatConversationUsage,
   formatUsage,
   inspectedRunId,
   reconcileRunSelection,
   toolRequestIdentityMatches,
+  usageDisplayIdentityMatches,
+  usageRequestIdentityMatches,
+  type ConversationUsage,
   type ToolRequestIdentity,
+  type UsageRequestIdentity,
 } from './runHistory.ts'
 import {
   acquireRequest,
@@ -151,6 +157,11 @@ export function App() {
   const [historicalTools, setHistoricalTools] = useState<ToolExecution[]>([])
   const [historicalToolsStatus, setHistoricalToolsStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [historicalToolsError, setHistoricalToolsError] = useState<string | null>(null)
+  const [conversationUsage, setConversationUsage] = useState<ConversationUsage | null>(null)
+  const [conversationUsageStatus, setConversationUsageStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
+  const [acceptedUsageIdentity, setAcceptedUsageIdentity] = useState<UsageRequestIdentity | null>(null)
+  const usageRequestSequenceRef = useRef(0)
+  const usageRequestIdentityRef = useRef<UsageRequestIdentity | null>(null)
   const toolRequestSequenceRef = useRef(0)
   const toolRequestIdentityRef = useRef<ToolRequestIdentity | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
@@ -216,6 +227,11 @@ export function App() {
     : []
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const durableContextRevision = `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}`
+  const usageRefreshKey = conversationUsageRefreshKey(runs)
+  const usageDisplayIsCurrent = usageDisplayIdentityMatches(acceptedUsageIdentity,
+    selectedAgentId && selectedConversationId
+      ? { agentId: selectedAgentId, conversationId: selectedConversationId, reload: conversationReload, refreshKey: usageRefreshKey }
+      : null)
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
   const contextEstimateStatusIsCurrent = contextEstimateSubjectMatches(
     contextEstimateStatusIdentity,
@@ -570,6 +586,37 @@ export function App() {
       if (conversationLifecycleRef.current === lifecycle) conversationLifecycleRef.current += 1
     }
   }, [selectedConversationId, conversationReload])
+
+  useEffect(() => {
+    const sequence = ++usageRequestSequenceRef.current
+    const agentId = selectedAgentId
+    const conversationId = selectedConversationId
+    const identity = agentId && conversationId
+      ? { sequence, agentId, conversationId, reload: conversationReload, refreshKey: usageRefreshKey }
+      : null
+    usageRequestIdentityRef.current = identity
+    if (!identity) {
+      setConversationUsage(null)
+      setConversationUsageStatus('idle')
+      return
+    }
+    const controller = new AbortController()
+    setConversationUsageStatus('loading')
+    void api<ConversationUsage>(`/api/conversations/${conversationId}/usage`, { signal: controller.signal })
+      .then((usage) => {
+        if (!usageRequestIdentityMatches(identity, usageRequestIdentityRef.current)) return
+        setConversationUsage(usage)
+        setAcceptedUsageIdentity(identity)
+        setConversationUsageStatus('ready')
+      })
+      .catch(() => {
+        if (controller.signal.aborted || !usageRequestIdentityMatches(identity, usageRequestIdentityRef.current)) return
+        setConversationUsage(null)
+        setAcceptedUsageIdentity(identity)
+        setConversationUsageStatus('error')
+      })
+    return () => controller.abort()
+  }, [selectedAgentId, selectedConversationId, conversationReload, usageRefreshKey])
 
   useEffect(() => {
     const sequence = ++contextEstimateSequenceRef.current
@@ -1194,6 +1241,15 @@ export function App() {
               )
             )}
           </div>
+          {selectedConversation && (
+            <p className="muted" role="status">
+              {usageDisplayIsCurrent && conversationUsageStatus === 'ready' && conversationUsage
+                ? formatConversationUsage(conversationUsage)
+                : usageDisplayIsCurrent && conversationUsageStatus === 'error'
+                  ? 'Provider usage summary unavailable; messaging and runs remain available.'
+                  : 'Loading provider usage summary…'}
+            </p>
+          )}
           {selectedConversation && inspectedRun && (
             <section className="run-inspector" aria-label="Run history inspector">
               <div className="run-history-control">

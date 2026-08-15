@@ -54,6 +54,7 @@ JSON properties use camel case. Agent/conversation/message creates return `201`;
 | `POST /api/conversations/{conversationId}/turns` | `{ content }` | atomically created `{ message, run }` with a queued run; `202`, or `409` while a run is queued/running |
 | `GET /api/conversations/{conversationId}/events` | — | owned `text/event-stream`; `conversation-state` snapshots described below; missing/not-owned is `404` before streaming |
 | `GET /api/conversations/{conversationId}/runs` | — | ordered owned run records |
+| `GET /api/conversations/{conversationId}/usage` | — | all-history provider usage for owned terminal runs, including known/unknown counts and known token totals |
 | `POST /api/conversations/{conversationId}/runs` | `{}` | queued run, or `409` while that conversation already has queued/running work |
 | `GET /api/runs/{runId}` | — | owned run record with timestamps and bounded failure text |
 | `POST /api/runs/{runId}/cancel` | empty | terminal `cancelled` run; `409` if already terminal |
@@ -81,7 +82,7 @@ Required server settings use normal ASP.NET Core configuration keys:
 | `LlamaCpp:RequestTimeoutSeconds` | `HARNESS_LLAMACPP_TIMEOUT_SECONDS` | request timeout, integer 1–600 |
 | `Workspaces:RootPath` | fixed to `/var/lib/harness/workspaces` in Compose | required absolute, non-filesystem-root directory; symlinked paths are accepted and are not an isolation boundary |
 
-The concrete endpoint must accept OpenAI-compatible `POST /v1/chat/completions`, strict function-tool definitions, assistant `tool_calls`, and follow-up `tool` messages, and return OpenAI-compatible `text/event-stream` chunks terminated by `[DONE]`. Harness requests `stream_options.include_usage: true`. Validated nonnegative usage from each fully parsed provider call is accumulated with checked arithmetic and saved on the run. Totals remain null if a completed call omits usage; if a later call fails, complete totals from prior calls remain available. These totals are provider work, not context occupancy, composer estimates, cost, or per-tool allocation. In Compose, a provider on the Docker host can use `http://host.docker.internal:8081/` (the default).
+The concrete endpoint must accept OpenAI-compatible `POST /v1/chat/completions`, strict function-tool definitions, assistant `tool_calls`, and follow-up `tool` messages, and return OpenAI-compatible `text/event-stream` chunks terminated by `[DONE]`. Harness requests `stream_options.include_usage: true`. Validated nonnegative usage from each fully parsed provider call is accumulated with checked arithmetic and saved on the run. Totals remain null if a completed call omits usage; if a later call fails, complete totals from prior calls remain available. These totals are provider work, not context occupancy, composer estimates, cost, or per-tool allocation. The selected-conversation run area also fetches an abortable all-history summary when durable terminal-run state changes; active runs are excluded and unknown terminal usage is disclosed. In Compose, a provider on the Docker host can use `http://host.docker.internal:8081/` (the default).
 
 ## Run with Docker Compose
 

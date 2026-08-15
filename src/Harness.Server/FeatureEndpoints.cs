@@ -23,6 +23,7 @@ internal static class FeatureEndpoints
         app.MapPost("/api/conversations/{conversationId:guid}/turns", CreateTurnAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/usage", GetConversationUsageAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/runs", CreateRunAsync);
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);
         app.MapPost("/api/runs/{runId:guid}/cancel", CancelRunAsync);
@@ -531,6 +532,54 @@ internal static class FeatureEndpoints
         return Results.Ok(runs);
     }
 
+    private static async Task<IResult> GetConversationUsageAsync(
+        Guid conversationId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT EXISTS (
+                SELECT 1 FROM conversations
+                WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            );
+
+            SELECT count(*) FILTER (WHERE prompt_tokens IS NOT NULL),
+                   count(*) FILTER (WHERE prompt_tokens IS NULL),
+                   coalesce(sum(prompt_tokens), 0)::numeric,
+                   coalesce(sum(completion_tokens), 0)::numeric,
+                   coalesce(sum(total_tokens), 0)::numeric
+            FROM runs
+            WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+              AND status IN ('succeeded', 'failed', 'cancelled');
+            """;
+
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return Results.NotFound();
+
+        await reader.NextResultAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        try
+        {
+            return Results.Ok(new ConversationUsageResponse(
+                reader.GetInt64(0),
+                reader.GetInt64(1),
+                checked((long)reader.GetFieldValue<decimal>(2)),
+                checked((long)reader.GetFieldValue<decimal>(3)),
+                checked((long)reader.GetFieldValue<decimal>(4))));
+        }
+        catch (OverflowException exception)
+        {
+            throw new InvalidOperationException("Conversation provider usage exceeds the supported integer range.", exception);
+        }
+    }
+
     private static async Task<IResult> CreateTurnAsync(
         Guid conversationId,
         CreateMessageRequest request,
@@ -821,6 +870,12 @@ internal static class FeatureEndpoints
     private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt);
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
+    private sealed record ConversationUsageResponse(
+        long KnownRuns,
+        long UnknownRuns,
+        long PromptTokens,
+        long CompletionTokens,
+        long TotalTokens);
     private sealed record RunResponse(
         Guid Id,
         Guid OwnerUserId,
