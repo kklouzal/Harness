@@ -59,7 +59,7 @@ import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
 import { conciseTerminalRunStatus } from './runStatus.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
-import { agentPromptPreview } from './agentView.ts'
+import { agentDraftIsDirty, agentPromptPreview } from './agentView.ts'
 import {
   acquireRequest,
   conversationSelectionMatches,
@@ -207,6 +207,7 @@ export function App() {
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
+  const [createAgentOpen, setCreateAgentOpen] = useState(false)
   const [creatingAgent, setCreatingAgent] = useState(false)
   const creatingAgentRef = useRef(false)
   const [editAgentName, setEditAgentName] = useState('')
@@ -290,6 +291,9 @@ export function App() {
     : null
   const failedQueuedTurn = queuedTurns[0]?.phase === 'failed' ? queuedTurns[0] : null
   const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
+  const selectedAgentDirty = selectedAgent
+    ? agentDraftIsDirty(selectedAgent, { name: editAgentName, systemPrompt: editSystemPrompt })
+    : false
   const newConversationAgentMutating = newConversationAgent
     ? agentMutations.has(newConversationAgent.id)
     : false
@@ -398,6 +402,10 @@ export function App() {
     setEditSystemPrompt(agent?.systemPrompt ?? '')
     setAgentEditStatus(null)
   }, [selectedAgentId])
+
+  useEffect(() => {
+    if (!loadingAgents && agents.length === 0) setCreateAgentOpen(true)
+  }, [loadingAgents, agents.length])
 
   useEffect(() => {
     setNewConversationAgentId((current) => {
@@ -710,6 +718,7 @@ export function App() {
         .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)))
       setAgentName('')
       setSystemPrompt('')
+      setCreateAgentOpen(false)
       setSelectedAgentId(created.id)
     } catch (reason) {
       setChannelError(
@@ -1295,14 +1304,43 @@ export function App() {
           <aside className="agent-directory" aria-label="Agent directory">
             <div className="agent-directory-heading">
               <div>
+                <p className="agent-kicker">Workspace</p>
                 <h2 id="agents-title">Agents</h2>
-                <p>Choose an agent to manage.</p>
               </div>
               <span aria-label={`${agents.length} agents`}>{agents.length}</span>
             </div>
+            <button
+              aria-controls="agent-create-panel"
+              aria-expanded={createAgentOpen}
+              className="agent-create-toggle"
+              onClick={() => setCreateAgentOpen((open) => !open)}
+              type="button"
+            >
+              <span aria-hidden="true">+</span>
+              <span><strong>Create agent</strong><small>Define a new assistant</small></span>
+              <span aria-hidden="true">{createAgentOpen ? '−' : '›'}</span>
+            </button>
+            <div className="agent-create-panel" hidden={!createAgentOpen} id="agent-create-panel">
+              <div className="agent-create-heading">
+                <div><strong>New agent</strong><small>Start with a name; instructions are optional.</small></div>
+                <button aria-label="Close new agent form" onClick={() => setCreateAgentOpen(false)} type="button">×</button>
+              </div>
+              <form aria-label="Create agent" onSubmit={createAgent}>
+                <label htmlFor="new-agent-name">Name <span className="agent-required">required</span></label>
+                <input autoComplete="off" id="new-agent-name" maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} />
+                <label htmlFor="new-agent-prompt">System prompt <span className="agent-field-hint">optional</span></label>
+                <textarea id="new-agent-prompt" maxLength={10000} rows={4} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} />
+                <div className="agent-create-actions">
+                  <small>{systemPrompt.length.toLocaleString()} / 10,000</small>
+                  <button disabled={creatingAgent || deletingAgentId !== null} type="submit">
+                    {creatingAgent ? 'Creating…' : 'Create agent'}
+                  </button>
+                </div>
+              </form>
+            </div>
             <div className="agent-list" aria-busy={loadingAgents}>
               {loadingAgents && <p className="muted" role="status">Loading agents…</p>}
-              {!loadingAgents && agents.length === 0 && <p className="muted">No agents yet. Create one below.</p>}
+              {!loadingAgents && agents.length === 0 && <p className="agent-list-empty">No agents yet. Use the create form above to add your first.</p>}
               {agents.map((agent) => (
                 <button
                   aria-current={agent.id === selectedAgentId ? 'true' : undefined}
@@ -1310,21 +1348,13 @@ export function App() {
                   onClick={() => selectAgent(agent.id)}
                   type="button"
                 >
-                  <strong>{agent.name}</strong>
-                  <small>{agentPromptPreview(agent.systemPrompt)}</small>
+                  <span className="agent-avatar" aria-hidden="true">{agent.name.trim().charAt(0).toUpperCase() || 'A'}</span>
+                  <span className="agent-list-copy"><strong>{agent.name}</strong><small>{agentPromptPreview(agent.systemPrompt)}</small></span>
+                  <span className="agent-list-arrow" aria-hidden="true">›</span>
                 </button>
               ))}
             </div>
-            <details className="agent-create-disclosure" open={!loadingAgents && agents.length === 0 ? true : undefined}>
-              <summary>New agent</summary>
-              <form aria-label="Create agent" onSubmit={createAgent}>
-                <label>Name<input maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} /></label>
-                <label>System prompt <span className="agent-field-hint">optional</span><textarea maxLength={10000} rows={4} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} /></label>
-                <button disabled={creatingAgent || deletingAgentId !== null} type="submit">
-                  {creatingAgent ? 'Creating…' : 'Create agent'}
-                </button>
-              </form>
-            </details>
+            <p className="agent-directory-footer">Select an agent to edit its identity and instructions.</p>
           </aside>
 
           <div className="agent-editor">
@@ -1332,26 +1362,44 @@ export function App() {
               <>
                 <form aria-labelledby="agent-editor-title" className="agent-edit-form" onSubmit={updateAgent}>
                   <div className="agent-editor-heading">
-                    <div>
-                      <p>Selected agent</p>
-                      <h2 id="agent-editor-title">Edit {selectedAgent.name}</h2>
+                    <div className="agent-editor-identity">
+                      <span className="agent-avatar" aria-hidden="true">{selectedAgent.name.trim().charAt(0).toUpperCase() || 'A'}</span>
+                      <div>
+                        <p>Agent configuration</p>
+                        <h2 id="agent-editor-title">{selectedAgent.name}</h2>
+                      </div>
                     </div>
-                    {agentEditStatus && <span aria-live="polite" role="status">{agentEditStatus}</span>}
+                    <div className="agent-save-bar">
+                      <span className={selectedAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
+                        {savingAgentId === selectedAgent.id ? 'Saving…' : agentEditStatus ?? (selectedAgentDirty ? 'Unsaved changes' : 'Up to date')}
+                      </span>
+                      <button disabled={selectedAgentMutating || !selectedAgentDirty} type="submit">
+                        {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
+                      </button>
+                    </div>
                   </div>
-                  <div className="agent-edit-fields">
-                    <label>Name<input maxLength={100} required value={editAgentName} onChange={(e) => setEditAgentName(e.target.value)} /></label>
-                    <label>System prompt <span className="agent-field-hint">instructions used for every conversation</span><textarea maxLength={10000} rows={6} value={editSystemPrompt} onChange={(e) => setEditSystemPrompt(e.target.value)} /></label>
-                  </div>
-                  <div className="agent-form-actions">
-                    <button disabled={selectedAgentMutating} type="submit">
-                      {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
-                    </button>
+                  <div className="agent-editor-body">
+                    <section className="agent-field-card agent-identity-card" aria-labelledby="agent-identity-title">
+                      <div className="agent-field-card-heading">
+                        <div><h3 id="agent-identity-title">Identity</h3><p>The display name used throughout Harness.</p></div>
+                      </div>
+                      <label htmlFor="edit-agent-name">Agent name <span className="agent-required">required</span></label>
+                      <input autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
+                    </section>
+                    <section className="agent-field-card agent-prompt-card" aria-labelledby="agent-prompt-title">
+                      <div className="agent-field-card-heading">
+                        <div><h3 id="agent-prompt-title">System prompt</h3><p>Core instructions applied to every conversation with this agent.</p></div>
+                        <span>{editSystemPrompt.length.toLocaleString()} / 10,000</span>
+                      </div>
+                      <label className="agent-visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
+                      <textarea id="edit-agent-prompt" maxLength={10000} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
+                    </section>
                   </div>
                 </form>
                 <details className="agent-danger-zone">
-                  <summary>Delete agent…</summary>
+                  <summary><span><strong>Danger zone</strong><small>Permanent agent removal</small></span><span aria-hidden="true">›</span></summary>
                   <div>
-                    <p>Deletes this agent and all of its conversations and history. You will be asked to confirm before anything is removed.</p>
+                    <div><strong>Delete this agent</strong><p>Deletes this agent and all of its conversations and history. You will be asked to confirm before anything is removed.</p></div>
                     <button className="danger-button" disabled={selectedAgentMutating} onClick={deleteAgent} type="button">
                       {deletingAgentId === selectedAgent.id ? 'Deleting…' : `Delete ${selectedAgent.name}`}
                     </button>
