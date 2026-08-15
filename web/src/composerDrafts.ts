@@ -1,0 +1,23 @@
+export type ComposerDrafts = Record<string, string>
+
+export function composerDraft(drafts: ComposerDrafts, conversationId: string | null): string {
+  return conversationId ? drafts[conversationId] ?? '' : ''
+}
+
+export function setComposerDraft(
+  drafts: ComposerDrafts,
+  conversationId: string,
+  content: string,
+): ComposerDrafts {
+  return { ...drafts, [conversationId]: content }
+}
+
+export function removeComposerDraft(
+  drafts: ComposerDrafts,
+  conversationId: string,
+): ComposerDrafts {
+  if (!(conversationId in drafts)) return drafts
+  const next = { ...drafts }
+  delete next[conversationId]
+  return next
+}

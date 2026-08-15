@@ -1,5 +1,10 @@
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react'
+import { FormEvent, KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { applyAssistantDelta, type AssistantDelta, type PartialAssistant } from './assistantDelta.ts'
+import {
+  createChatScrollState,
+  layoutChatScroll,
+  updateChatScrollFromUser,
+} from './chatScroll.ts'
 import {
   appendQueuedTurn,
   composerActionLabel,
@@ -9,6 +14,7 @@ import {
   updateQueuedTurn,
   type QueuedTurn,
 } from './composerQueue.ts'
+import { composerDraft, removeComposerDraft, setComposerDraft } from './composerDrafts.ts'
 import { MessageBody } from './messageBody.ts'
 import {
   acquireRequest,
@@ -141,7 +147,7 @@ export function App() {
   const [savingConversationId, setSavingConversationId] = useState<string | null>(null)
   const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null)
   const [conversationEditStatus, setConversationEditStatus] = useState<string | null>(null)
-  const [messageContent, setMessageContent] = useState('')
+  const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>({})
   const [loadingAgents, setLoadingAgents] = useState(true)
   const [loadingConversations, setLoadingConversations] = useState(false)
   const [loadingMessages, setLoadingMessages] = useState(false)
@@ -154,6 +160,11 @@ export function App() {
   const selectedAgentIdRef = useRef(selectedAgentId)
   selectedAgentIdRef.current = selectedAgentId
   const conversationSelectionVersionRef = useRef(0)
+  const messagesRef = useRef<HTMLDivElement>(null)
+  const messagesContentRef = useRef<HTMLDivElement>(null)
+  const chatScrollStateRef = useRef(createChatScrollState())
+  const chatScrollKeyRef = useRef('')
+  chatScrollKeyRef.current = `${selectedConversationId ?? 'none'}:${conversationReload}`
 
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
   const selectedConversation =
@@ -163,6 +174,7 @@ export function App() {
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? []
     : []
+  const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const failedQueuedTurn = queuedTurns.find((turn) => turn.phase === 'failed') ?? null
   const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
   const selectedConversationMutating = selectedConversation
@@ -182,6 +194,25 @@ export function App() {
   const bootstrapError = relevantError(errors.bootstrap, selectedAgentId, selectedConversationId)
   const conversationError = relevantError(errors.conversation, selectedAgentId, selectedConversationId)
   const mutationError = relevantError(errors.mutation, selectedAgentId, selectedConversationId)
+
+  const syncMessagesScroll = () => {
+    const element = messagesRef.current
+    if (!element) return
+    const layout = layoutChatScroll(chatScrollStateRef.current, chatScrollKeyRef.current, element)
+    chatScrollStateRef.current = layout.state
+    if (layout.scrollTop !== null && element.scrollTop !== layout.scrollTop)
+      element.scrollTop = layout.scrollTop
+  }
+
+  useLayoutEffect(syncMessagesScroll)
+
+  useLayoutEffect(() => {
+    const content = messagesContentRef.current
+    if (!content) return
+    const observer = new ResizeObserver(syncMessagesScroll)
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [])
 
   const tryAcquireAgentMutation = (agentId: string) => {
     const next = acquireRequest(agentMutationsRef.current, agentId)
@@ -634,6 +665,7 @@ export function App() {
     setChannelError('mutation', null)
     try {
       await api<void>(`/api/conversations/${conversationId}`, { method: 'DELETE' })
+      setComposerDrafts((current) => removeComposerDraft(current, conversationId))
       if (selectedAgentIdRef.current === agentId)
         setConversations((current) => current.filter((item) => item.id !== conversationId))
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
@@ -667,7 +699,7 @@ export function App() {
       ...current,
       [conversationId]: appendQueuedTurn(current[conversationId] ?? [], turn),
     }))
-    setMessageContent('')
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
     setChannelError('mutation', null)
   }
 
@@ -1006,22 +1038,34 @@ export function App() {
               ))}
             </section>
           )}
-          <div className="messages" aria-live="polite">
-            {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
-            {selectedConversation && loadingMessages && <p className="muted">Loading messages…</p>}
-            {selectedConversation && !loadingMessages && messages.length === 0 && <p className="muted">No messages yet.</p>}
-            {messages.map((message) => (
-              <article key={message.id}>
-                <div className="message-header"><strong>{message.role}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time></div>
-                <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
-              </article>
-            ))}
-            {partialAssistant && !partialAssistant.suppressed && partialAssistant.content && (
-              <article className="partial-assistant" aria-label="Assistant response in progress">
-                <div className="message-header"><strong>assistant</strong><span>responding…</span></div>
-                <MessageBody content={partialAssistant.content} kind="plain" />
-              </article>
-            )}
+          <div
+            className="messages"
+            aria-live="polite"
+            onScroll={(event) => {
+              chatScrollStateRef.current = updateChatScrollFromUser(
+                chatScrollStateRef.current,
+                event.currentTarget,
+              )
+            }}
+            ref={messagesRef}
+          >
+            <div ref={messagesContentRef}>
+              {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
+              {selectedConversation && loadingMessages && <p className="muted">Loading messages…</p>}
+              {selectedConversation && !loadingMessages && messages.length === 0 && <p className="muted">No messages yet.</p>}
+              {messages.map((message) => (
+                <article key={message.id}>
+                  <div className="message-header"><strong>{message.role}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time></div>
+                  <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
+                </article>
+              ))}
+              {partialAssistant && !partialAssistant.suppressed && partialAssistant.content && (
+                <article className="partial-assistant" aria-label="Assistant response in progress">
+                  <div className="message-header"><strong>assistant</strong><span>responding…</span></div>
+                  <MessageBody content={partialAssistant.content} kind="plain" />
+                </article>
+              )}
+            </div>
           </div>
           {selectedConversation && (
             <form className="message-form" onSubmit={postMessage}>
@@ -1034,7 +1078,11 @@ export function App() {
                 required
                 rows={4}
                 value={messageContent}
-                onChange={(e) => setMessageContent(e.target.value)}
+                onChange={(event) => {
+                  const conversationId = selectedConversationId
+                  if (!conversationId) return
+                  setComposerDrafts((current) => setComposerDraft(current, conversationId, event.target.value))
+                }}
                 onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
                   if (!shouldSubmitComposerKey(
                     event.key,
