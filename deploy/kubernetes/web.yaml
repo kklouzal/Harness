@@ -7,9 +7,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: 621c161
+    app.kubernetes.io/version: aa28aa3
   annotations:
-    harness.openclaw.dev/source-commit: 621c161fabc946c033b17cb2c5b9d7f9cbcf07e9
+    harness.openclaw.dev/source-commit: aa28aa359f43f6ff6437f54dfa0a8e750355d278
 spec:
   replicas: 1
   selector:
@@ -22,15 +22,15 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: web
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: 621c161
+        app.kubernetes.io/version: aa28aa3
       annotations:
-        harness.openclaw.dev/source-commit: 621c161fabc946c033b17cb2c5b9d7f9cbcf07e9
+        harness.openclaw.dev/source-commit: aa28aa359f43f6ff6437f54dfa0a8e750355d278
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       containers:
         - name: web
-          image: harness-web:621c161
+          image: harness-web:aa28aa3
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -97,9 +97,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: 621c161
+    app.kubernetes.io/version: aa28aa3
   annotations:
-    harness.openclaw.dev/source-commit: 621c161fabc946c033b17cb2c5b9d7f9cbcf07e9
+    harness.openclaw.dev/source-commit: aa28aa359f43f6ff6437f54dfa0a8e750355d278
 spec:
   type: ClusterIP
   selector:
@@ -120,9 +120,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: 621c161
+    app.kubernetes.io/version: aa28aa3
   annotations:
-    harness.openclaw.dev/source-commit: 621c161fabc946c033b17cb2c5b9d7f9cbcf07e9
+    harness.openclaw.dev/source-commit: aa28aa359f43f6ff6437f54dfa0a8e750355d278
     io.cilium/lb-ipam-ips: 172.16.8.18
 spec:
   type: LoadBalancer
