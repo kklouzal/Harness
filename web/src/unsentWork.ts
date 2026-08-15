@@ -1,0 +1,215 @@
+import {
+  AMBIGUOUS_DISPATCH_ERROR,
+  normalizeComposerSession,
+  type ComposerConversationMetadata,
+  type ComposerSessionState,
+} from './composerSession.ts'
+
+export type UnsentRouteStatus = 'routable' | 'unresolved' | 'missing'
+
+export type UnsentWorkItem = {
+  conversationId: string
+  agentId: string | null
+  title: string
+  draft: boolean
+  queuedCount: number
+  headStatus: 'ready' | 'failed' | 'ambiguous'
+  routeStatus: UnsentRouteStatus
+  orphan: boolean
+}
+
+export type KnownConversation = { id: string; agentId: string; title: string }
+
+export type LocalUnsentWorkSummary = {
+  conversationCount: number
+  draftCount: number
+  queuedTurnCount: number
+  deliveryUnknownCount: number
+}
+
+export type UnsentNavigationRequest = {
+  generation: number
+  agentId: string
+  conversationId: string
+}
+
+export type UnsentConversationLoadIdentity = {
+  generation: number
+  agentId: string
+  navigationGeneration: number | null
+}
+
+export type ConversationDeletionPolicy = {
+  selectedAgentId: string | null
+  selectedConversationId: string | null
+  activeRun: boolean
+  conversationMutationInFlight: boolean
+  agentMutationInFlight: boolean
+  deletionInProgress: boolean
+  localQueuedTurnCount: number
+}
+
+const emptySummary = (): LocalUnsentWorkSummary => ({
+  conversationCount: 0,
+  draftCount: 0,
+  queuedTurnCount: 0,
+  deliveryUnknownCount: 0,
+})
+
+export function canDeleteConversation(policy: ConversationDeletionPolicy): boolean {
+  return Boolean(policy.selectedAgentId && policy.selectedConversationId)
+    && !policy.activeRun
+    && !policy.conversationMutationInFlight
+    && !policy.agentMutationInFlight
+    && !policy.deletionInProgress
+}
+
+function summarizeConversationIds(state: ComposerSessionState, conversationIds: string[]): LocalUnsentWorkSummary {
+  const summary = emptySummary()
+  for (const conversationId of conversationIds) {
+    const draft = Boolean(state.drafts[conversationId]?.trim())
+    const queue = state.queues[conversationId] ?? []
+    if (!draft && queue.length === 0) continue
+    summary.conversationCount += 1
+    if (draft) summary.draftCount += 1
+    summary.queuedTurnCount += queue.length
+    summary.deliveryUnknownCount += queue.filter((turn) =>
+      turn.phase === 'dispatching' || turn.error === AMBIGUOUS_DISPATCH_ERROR,
+    ).length
+  }
+  return summary
+}
+
+export function knownConversationIdsForAgent(
+  state: ComposerSessionState,
+  agentId: string,
+  knownConversations: KnownConversation[] = [],
+): string[] {
+  const ids = new Set(
+    knownConversations.filter((conversation) => conversation.agentId === agentId)
+      .map((conversation) => conversation.id),
+  )
+  for (const [conversationId, metadata] of Object.entries(state.conversations))
+    if (metadata.agentId === agentId) ids.add(conversationId)
+  return [...ids].sort()
+}
+
+export function summarizeAgentUnsentWork(
+  state: ComposerSessionState,
+  agentId: string,
+  knownConversations: KnownConversation[] = [],
+): LocalUnsentWorkSummary {
+  return summarizeConversationIds(state, knownConversationIdsForAgent(state, agentId, knownConversations))
+}
+
+export function summarizeConversationUnsentWork(
+  state: ComposerSessionState,
+  conversationId: string,
+): LocalUnsentWorkSummary {
+  return summarizeConversationIds(state, [conversationId])
+}
+
+export function describeLocalUnsentWork(summary: LocalUnsentWorkSummary): string {
+  const drafts = summary.draftCount === 0
+    ? 'No draft'
+    : summary.draftCount === 1 ? 'Draft present' : `${summary.draftCount} drafts present`
+  const unknown = summary.deliveryUnknownCount > 0
+    ? ` Delivery may be unknown for ${summary.deliveryUnknownCount} queued ${summary.deliveryUnknownCount === 1 ? 'turn' : 'turns'}.`
+    : ''
+  return `${drafts}; ${summary.queuedTurnCount} queued ${summary.queuedTurnCount === 1 ? 'turn' : 'turns'}.${unknown}`
+}
+
+export function removeConversationsFromComposerSession(
+  state: ComposerSessionState,
+  conversationIds: Iterable<string>,
+): ComposerSessionState {
+  const removed = new Set(conversationIds)
+  const drafts = Object.fromEntries(Object.entries(state.drafts).filter(([id]) => !removed.has(id)))
+  const queues = Object.fromEntries(Object.entries(state.queues).filter(([id]) => !removed.has(id)))
+  const conversations = Object.fromEntries(Object.entries(state.conversations).filter(([id]) => !removed.has(id)))
+  return normalizeComposerSession({ drafts, queues, conversations })
+}
+
+export function removeAgentFromComposerSession(
+  state: ComposerSessionState,
+  agentId: string,
+  knownConversations: KnownConversation[] = [],
+): ComposerSessionState {
+  return removeConversationsFromComposerSession(
+    state,
+    knownConversationIdsForAgent(state, agentId, knownConversations),
+  )
+}
+
+export function summarizeUnsentWork(
+  state: ComposerSessionState,
+  selectedConversationId: string | null,
+  knownConversations: KnownConversation[] = [],
+  reconciledAgentId: string | null = null,
+): UnsentWorkItem[] {
+  const known = new Map(knownConversations.map((conversation) => [conversation.id, conversation]))
+  const ids = new Set([...Object.keys(state.drafts), ...Object.keys(state.queues)])
+  const items: UnsentWorkItem[] = []
+  for (const conversationId of ids) {
+    if (conversationId === selectedConversationId) continue
+    const draft = Boolean(state.drafts[conversationId]?.trim())
+    const queue = state.queues[conversationId] ?? []
+    if (!draft && queue.length === 0) continue
+
+    const stored = state.conversations[conversationId]
+    const current = known.get(conversationId)
+    const liveMatch = current && current.agentId === reconciledAgentId
+      && (!stored || stored.agentId === current.agentId) ? current : undefined
+    const metadata: ComposerConversationMetadata | undefined = liveMatch ?? stored
+    const agentId = metadata?.agentId ?? null
+    const routeStatus: UnsentRouteStatus = liveMatch
+      ? 'routable'
+      : agentId && agentId === reconciledAgentId ? 'missing' : 'unresolved'
+    const head = queue[0]
+    items.push({
+      conversationId,
+      agentId,
+      title: metadata?.title ?? 'Unavailable conversation',
+      draft,
+      queuedCount: queue.length,
+      headStatus: head?.phase !== 'failed' ? 'ready'
+        : head.error === AMBIGUOUS_DISPATCH_ERROR ? 'ambiguous' : 'failed',
+      routeStatus,
+      orphan: routeStatus !== 'routable',
+    })
+  }
+  return items.sort((left, right) => left.title.localeCompare(right.title) || left.conversationId.localeCompare(right.conversationId))
+}
+
+export function safeUnsentRoute(
+  item: Pick<UnsentWorkItem, 'agentId' | 'conversationId'>,
+  agents: { id: string }[],
+  conversations: KnownConversation[],
+  reconciledAgentId: string | null,
+): { agentId: string; conversationId: string } | null {
+  if (!item.agentId || item.agentId !== reconciledAgentId
+    || !agents.some((agent) => agent.id === item.agentId)) return null
+  const conversation = conversations.find((candidate) => candidate.id === item.conversationId)
+  if (!conversation || conversation.agentId !== item.agentId) return null
+  return { agentId: item.agentId, conversationId: item.conversationId }
+}
+
+export function unsentNavigationMatchesLoad(
+  request: UnsentNavigationRequest | null,
+  load: UnsentConversationLoadIdentity,
+  currentLoadGeneration: number,
+): request is UnsentNavigationRequest {
+  return Boolean(request && load.generation === currentLoadGeneration
+    && load.navigationGeneration === request.generation
+    && load.agentId === request.agentId)
+}
+
+export function resolveUnsentNavigation(
+  request: UnsentNavigationRequest | null,
+  load: UnsentConversationLoadIdentity,
+  currentLoadGeneration: number,
+  conversations: KnownConversation[],
+): { agentId: string; conversationId: string } | null {
+  if (!unsentNavigationMatchesLoad(request, load, currentLoadGeneration)) return null
+  return safeUnsentRoute(request, [{ id: load.agentId }], conversations, load.agentId)
+}

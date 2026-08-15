@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { AMBIGUOUS_DISPATCH_ERROR, createQueueItemId, decodeComposerSession, encodeComposerSession } from './composerSession.ts'
+import {
+  AMBIGUOUS_DISPATCH_ERROR,
+  COMPOSER_SESSION_KEY,
+  createQueueItemId,
+  decodeComposerSession,
+  encodeComposerSession,
+  normalizeComposerSession,
+  recoverComposerSession,
+} from './composerSession.ts'
 
 test('queue item IDs prefer randomUUID when available', () => {
   assert.equal(createQueueItemId({ crypto: { randomUUID: () => 'preferred-id' } }), 'preferred-id')
@@ -17,6 +25,7 @@ test('queue item IDs remain nonblank and distinct without randomUUID', () => {
 
 const state = {
   drafts: { c1: 'draft' },
+  conversations: { c1: { agentId: 'a1', title: 'One' } },
   queues: { c1: [
     { id: 'one', content: 'first', phase: 'pending' as const },
     { id: 'two', content: 'second', phase: 'waiting-for-terminal' as const, retryAfterRunId: 'run-1' },
@@ -29,8 +38,8 @@ test('composer session round-trips drafts, FIFO identity, phases, and retry targ
 })
 
 test('corrupt and unsupported records fail closed', () => {
-  assert.deepEqual(decodeComposerSession('{'), { drafts: {}, queues: {} })
-  assert.deepEqual(decodeComposerSession('{"version":2,"drafts":{"c":"lost"}}'), { drafts: {}, queues: {} })
+  assert.deepEqual(decodeComposerSession('{'), { drafts: {}, queues: {}, conversations: {} })
+  assert.deepEqual(decodeComposerSession('{"version":3,"drafts":{"c":"lost"}}'), { drafts: {}, queues: {}, conversations: {} })
 })
 
 test('invalid entries and phases are ignored without discarding valid siblings', () => {
@@ -44,7 +53,7 @@ test('invalid entries and phases are ignored without discarding valid siblings',
       { id: 'valid', content: 'keep', phase: 'pending' },
     ] },
   }))
-  assert.deepEqual(decoded, { drafts: { ok: 'draft' }, queues: { ok: [{ id: 'valid', content: 'keep', phase: 'pending' }] } })
+  assert.deepEqual(decoded, { drafts: { ok: 'draft' }, queues: { ok: [{ id: 'valid', content: 'keep', phase: 'pending' }] }, conversations: {} })
 })
 
 test('ambiguous dispatching head becomes explicit failure and preserves FIFO', () => {
@@ -57,4 +66,67 @@ test('ambiguous dispatching head becomes explicit failure and preserves FIFO', (
     { id: 'stable-two', content: 'next', phase: 'pending' },
   ])
   assert.equal(decoded.queues.c1[0].error, AMBIGUOUS_DISPATCH_ERROR)
+})
+
+test('the stable deployed key reads and upgrades v1 drafts and FIFO queues', () => {
+  const v1 = JSON.stringify({ version: 1, drafts: { c1: 'draft' }, queues: { c1: [
+    { id: 'one', content: 'first', phase: 'pending' },
+    { id: 'two', content: 'second', phase: 'waiting-for-terminal', retryAfterRunId: 'run-1' },
+  ] } })
+  const calls: string[] = []
+  const storage = {
+    getItem(key: string) { calls.push(`get:${key}`); return key === COMPOSER_SESSION_KEY ? v1 : null },
+    setItem(key: string, value: string) { calls.push(`set:${key}:${value}`) },
+    removeItem(key: string) { calls.push(`remove:${key}`) },
+  }
+  const decoded = recoverComposerSession(storage)
+  assert.deepEqual(decoded, {
+    drafts: { c1: 'draft' },
+    queues: { c1: [
+      { id: 'one', content: 'first', phase: 'pending' },
+      { id: 'two', content: 'second', phase: 'waiting-for-terminal', retryAfterRunId: 'run-1' },
+    ] },
+    conversations: {},
+  })
+  assert.deepEqual(calls, [`get:${COMPOSER_SESSION_KEY}`])
+  assert.equal(JSON.parse(encodeComposerSession(decoded)).version, 2)
+})
+
+test('v2 metadata validation preserves valid siblings', () => {
+  const decoded = decodeComposerSession(JSON.stringify({ version: 2, drafts: { good: 'draft' }, queues: {}, conversations: {
+    good: { agentId: 'agent', title: 'Current title' }, bad: { agentId: '', title: 'Bad' }, corrupt: 7,
+  } }))
+  assert.deepEqual(decoded.conversations, { good: { agentId: 'agent', title: 'Current title' } })
+})
+
+test('decode prunes stale metadata that has neither a nonblank draft nor a queue', () => {
+  const decoded = decodeComposerSession(JSON.stringify({
+    version: 2,
+    drafts: { blank: '  ' },
+    queues: {},
+    conversations: { blank: { agentId: 'agent', title: 'Blank' }, stale: { agentId: 'agent', title: 'Stale' } },
+  }))
+  assert.deepEqual(decoded.conversations, {})
+})
+
+test('metadata normalization deterministically retains only conversations with genuine unsent work', () => {
+  const normalized = normalizeComposerSession({
+    drafts: { blank: '  ', draft: 'keep', queued: '' },
+    queues: { blank: [], queued: [{ id: 'q', content: 'queued', phase: 'pending' }] },
+    conversations: {
+      blank: { agentId: 'old', title: 'Blank' },
+      draft: { agentId: 'old', title: 'Old draft title' },
+      queued: { agentId: 'old', title: 'Old queued title' },
+      loadedOnly: { agentId: 'old', title: 'Loaded only' },
+    },
+  }, [
+    { id: 'draft', agentId: 'current', title: 'Current draft title' },
+    { id: 'loadedOnly', agentId: 'current', title: 'Must not persist' },
+  ])
+
+  assert.deepEqual(normalized.conversations, {
+    draft: { agentId: 'current', title: 'Current draft title' },
+    queued: { agentId: 'old', title: 'Old queued title' },
+  })
+  assert.deepEqual(JSON.parse(encodeComposerSession(normalized)).conversations, normalized.conversations)
 })

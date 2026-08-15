@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { AMBIGUOUS_DISPATCH_ERROR } from './composerSession.ts'
+import {
+  canDeleteConversation,
+  describeLocalUnsentWork,
+  removeAgentFromComposerSession,
+  removeConversationsFromComposerSession,
+  resolveUnsentNavigation,
+  safeUnsentRoute,
+  summarizeAgentUnsentWork,
+  summarizeConversationUnsentWork,
+  summarizeUnsentWork,
+  unsentNavigationMatchesLoad,
+} from './unsentWork.ts'
+
+const deletionPolicy = {
+  selectedAgentId: 'a',
+  selectedConversationId: 'conversation',
+  activeRun: false,
+  conversationMutationInFlight: false,
+  agentMutationInFlight: false,
+  deletionInProgress: false,
+  localQueuedTurnCount: 0,
+}
+
+const state = {
+  drafts: { selected: 'here', blank: '  ', draft: 'text', both: 'text', orphan: 'text' },
+  queues: {
+    both: [{ id: 'q', content: 'secret', phase: 'failed' as const, error: AMBIGUOUS_DISPATCH_ERROR }],
+    failed: [{ id: 'f', content: 'secret', phase: 'failed' as const, error: 'network' }],
+  },
+  conversations: {
+    selected: { agentId: 'a', title: 'Selected' }, draft: { agentId: 'a', title: 'Draft only' },
+    both: { agentId: 'b', title: 'Both' }, failed: { agentId: 'a', title: 'Failed' },
+  },
+}
+const knownA = [
+  { id: 'selected', agentId: 'a', title: 'Selected current' },
+  { id: 'draft', agentId: 'a', title: 'Draft current' },
+  { id: 'failed', agentId: 'a', title: 'Failed current' },
+]
+const knownB = [{ id: 'both', agentId: 'b', title: 'Both current' }]
+
+test('summary exposes no message bodies and distinguishes exact, unresolved, and stale targets', () => {
+  const items = summarizeUnsentWork(state, 'selected', knownA, 'a')
+  assert.deepEqual(items.map(({ title, draft, queuedCount, headStatus, routeStatus, orphan }) => (
+    { title, draft, queuedCount, headStatus, routeStatus, orphan }
+  )), [
+    { title: 'Both', draft: true, queuedCount: 1, headStatus: 'ambiguous', routeStatus: 'unresolved', orphan: true },
+    { title: 'Draft current', draft: true, queuedCount: 0, headStatus: 'ready', routeStatus: 'routable', orphan: false },
+    { title: 'Failed current', draft: false, queuedCount: 1, headStatus: 'failed', routeStatus: 'routable', orphan: false },
+    { title: 'Unavailable conversation', draft: true, queuedCount: 0, headStatus: 'ready', routeStatus: 'unresolved', orphan: true },
+  ])
+  assert.equal(JSON.stringify(items).includes('secret'), false)
+
+  const missing = summarizeUnsentWork(state, 'selected', knownA.filter(({ id }) => id !== 'draft'), 'a')
+    .find(({ conversationId }) => conversationId === 'draft')
+  assert.equal(missing?.routeStatus, 'missing')
+  assert.equal(missing?.orphan, true)
+})
+
+test('safe routing requires an exact live agent and conversation reconciliation', () => {
+  const agents = [{ id: 'a' }, { id: 'b' }]
+  assert.deepEqual(safeUnsentRoute({ agentId: 'b', conversationId: 'both' }, agents, knownB, 'b'),
+    { agentId: 'b', conversationId: 'both' })
+  assert.equal(safeUnsentRoute({ agentId: 'b', conversationId: 'both' }, agents, knownA, 'a'), null)
+  assert.equal(safeUnsentRoute({ agentId: 'a', conversationId: 'both' }, agents, knownB, 'b'), null)
+  assert.equal(safeUnsentRoute({ agentId: null, conversationId: 'orphan' }, agents, knownA, 'a'), null)
+})
+
+test('navigation consumes only the exact request generation and intended agent load', () => {
+  const first = { generation: 1, agentId: 'a', conversationId: 'draft' }
+  const latest = { generation: 2, agentId: 'b', conversationId: 'both' }
+
+  const staleAgentLoad = { generation: 10, agentId: 'a', navigationGeneration: first.generation }
+  const supersededLoad = { generation: 11, agentId: 'b', navigationGeneration: latest.generation }
+  const wrongRequestLoad = { generation: 12, agentId: 'b', navigationGeneration: first.generation }
+  const matchingLoad = { generation: 12, agentId: 'b', navigationGeneration: latest.generation }
+  assert.equal(unsentNavigationMatchesLoad(latest, staleAgentLoad, 10), false)
+  assert.equal(unsentNavigationMatchesLoad(latest, supersededLoad, 12), false)
+  assert.equal(unsentNavigationMatchesLoad(latest, wrongRequestLoad, 12), false)
+  assert.equal(unsentNavigationMatchesLoad(latest, matchingLoad, 12), true)
+  assert.equal(resolveUnsentNavigation(latest, staleAgentLoad, 10, knownA), null)
+  assert.equal(resolveUnsentNavigation(latest, supersededLoad, 12, knownB), null)
+  assert.equal(resolveUnsentNavigation(latest, wrongRequestLoad, 12, knownB), null)
+  assert.deepEqual(resolveUnsentNavigation(latest, matchingLoad, 12, knownB),
+    { agentId: 'b', conversationId: 'both' })
+})
+
+test('same-agent absence does not fall back and a moved target is removable', () => {
+  const request = { generation: 3, agentId: 'a', conversationId: 'draft' }
+  const moved = [{ id: 'draft', agentId: 'b', title: 'Moved' }]
+  assert.equal(resolveUnsentNavigation(request,
+    { generation: 20, agentId: 'a', navigationGeneration: request.generation }, 20, []), null)
+  assert.equal(resolveUnsentNavigation(request,
+    { generation: 20, agentId: 'a', navigationGeneration: request.generation }, 20, moved), null)
+
+  const item = summarizeUnsentWork(state, 'selected', moved, 'a')
+    .find(({ conversationId }) => conversationId === 'draft')
+  assert.equal(item?.routeStatus, 'missing')
+  assert.equal(item?.orphan, true)
+})
+
+test('local removal description reports counts and ambiguous delivery without message bodies', () => {
+  const summary = summarizeConversationUnsentWork(state, 'both')
+  const description = describeLocalUnsentWork(summary)
+  assert.deepEqual(summary, {
+    conversationCount: 1,
+    draftCount: 1,
+    queuedTurnCount: 1,
+    deliveryUnknownCount: 1,
+  })
+  assert.equal(description, 'Draft present; 1 queued turn. Delivery may be unknown for 1 queued turn.')
+  assert.equal(description.includes('secret'), false)
+})
+
+test('conversation deletion allows queued local work but retains server and mutation guards', () => {
+  assert.equal(canDeleteConversation({ ...deletionPolicy, localQueuedTurnCount: 2 }), true)
+  assert.equal(canDeleteConversation({ ...deletionPolicy, selectedAgentId: null }), false)
+  assert.equal(canDeleteConversation({ ...deletionPolicy, selectedConversationId: null }), false)
+  assert.equal(canDeleteConversation({ ...deletionPolicy, activeRun: true }), false)
+  assert.equal(canDeleteConversation({ ...deletionPolicy, conversationMutationInFlight: true }), false)
+  assert.equal(canDeleteConversation({ ...deletionPolicy, agentMutationInFlight: true }), false)
+  assert.equal(canDeleteConversation({ ...deletionPolicy, deletionInProgress: true }), false)
+})
+
+test('agent cleanup and summary use only live or stored ownership evidence', () => {
+  const withUnknownOrphan = {
+    ...state,
+    drafts: { ...state.drafts, unknown: 'preserve', liveOnly: 'remove' },
+  }
+  const known = [...knownA, { id: 'liveOnly', agentId: 'a', title: 'Live only' }]
+  const summary = summarizeAgentUnsentWork(withUnknownOrphan, 'a', known)
+  assert.deepEqual(summary, {
+    conversationCount: 4,
+    draftCount: 3,
+    queuedTurnCount: 1,
+    deliveryUnknownCount: 0,
+  })
+
+  const cleaned = removeAgentFromComposerSession(withUnknownOrphan, 'a', known)
+  assert.equal(cleaned.drafts.draft, undefined)
+  assert.equal(cleaned.drafts.liveOnly, undefined)
+  assert.equal(cleaned.queues.failed, undefined)
+  assert.equal(cleaned.drafts.unknown, 'preserve')
+  assert.equal(cleaned.drafts.orphan, 'text')
+  assert.deepEqual(cleaned.conversations, { both: { agentId: 'b', title: 'Both' } })
+})
+
+test('modeled successful deletion counts failed and ambiguous work, then removes all composer state', () => {
+  const deletionState = {
+    drafts: { preserve: 'keep', target: 'draft' },
+    queues: {
+      preserve: [{ id: 'p', content: 'keep', phase: 'pending' as const }],
+      target: [
+        { id: 'f', content: 'failed', phase: 'failed' as const, error: 'network' },
+        { id: 'a', content: 'ambiguous', phase: 'failed' as const, error: AMBIGUOUS_DISPATCH_ERROR },
+      ],
+    },
+    conversations: {
+      preserve: { agentId: 'a', title: 'Preserve' },
+      target: { agentId: 'a', title: 'Target' },
+    },
+  }
+  const summary = summarizeConversationUnsentWork(deletionState, 'target')
+  assert.deepEqual(summary, {
+    conversationCount: 1,
+    draftCount: 1,
+    queuedTurnCount: 2,
+    deliveryUnknownCount: 1,
+  })
+  assert.equal(describeLocalUnsentWork(summary),
+    'Draft present; 2 queued turns. Delivery may be unknown for 1 queued turn.')
+
+  const cleaned = removeConversationsFromComposerSession(deletionState, ['target'])
+  assert.equal(cleaned.drafts.target, undefined)
+  assert.equal(cleaned.queues.target, undefined)
+  assert.equal(cleaned.conversations.target, undefined)
+  assert.equal(cleaned.drafts.preserve, 'keep')
+  assert.equal(cleaned.queues.preserve?.length, 1)
+  assert.deepEqual(cleaned.conversations.preserve, { agentId: 'a', title: 'Preserve' })
+})

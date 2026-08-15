@@ -117,6 +117,17 @@ h3 { margin-bottom: 0.75rem; color: #c7d5d1; font-size: 0.8rem; text-transform: 
   background: transparent;
 }
 .error button:hover { background: #501329; }
+.storage-warning { margin: 0; padding: 0.65rem 0.8rem; border: 1px solid #b45309; border-radius: 0.5rem; color: #fde68a; background: #2b1b08; }
+
+.unsent-work { display: flex; align-items: center; gap: 0.65rem; width: 100%; max-width: 100rem; margin: 0 auto 0.75rem; padding: 0.5rem 0.7rem; overflow-x: auto; flex: none; border: 1px solid #315148; border-radius: 0.6rem; background: #0d1715; font-size: 0.75rem; }
+.unsent-work > strong { flex: none; color: #83ead6; }
+.unsent-work > div { display: flex; gap: 0.4rem; }
+.unsent-work span { display: flex; flex: none; }
+.unsent-work button { padding: 0.3rem 0.5rem; border: 1px solid #397f72; color: #c7d5d1; background: #142521; }
+.unsent-work span > button:first-child { border-radius: 0.35rem 0 0 0.35rem; }
+.unsent-work span > button:last-child:not(:first-child) { border-left: 0; border-radius: 0 0.35rem 0.35rem 0; color: #fda4af; }
+.unsent-work span.attention button:first-child { border-color: #b45309; color: #fde68a; }
+.unsent-work button:disabled { cursor: not-allowed; opacity: 0.7; }
 
 .command-center {
   display: grid;

@@ -1,92 +1,103 @@
 import type { QueuedTurn } from './composerQueue.ts'
 
+// Keep the deployed key stable; payload versions migrate in decodeComposerSession.
 export const COMPOSER_SESSION_KEY = 'harness.composer-session.v1'
 export const AMBIGUOUS_DISPATCH_ERROR = 'Delivery status is unknown after reload. Inspect conversation history before retrying.'
 const MAX_CONTENT_LENGTH = 20_000
+const MAX_ID_LENGTH = 200
+const MAX_TITLE_LENGTH = 200
 const phases = new Set<QueuedTurn['phase']>(['pending', 'dispatching', 'waiting-for-terminal', 'failed'])
 
+export type ComposerConversationMetadata = { agentId: string; title: string }
 export type ComposerSessionState = {
   drafts: Record<string, string>
   queues: Record<string, QueuedTurn[]>
+  conversations: Record<string, ComposerConversationMetadata>
 }
 
-export const emptyComposerSession = (): ComposerSessionState => ({ drafts: {}, queues: {} })
+export type KnownComposerConversation = { id: string; agentId: string; title: string }
+
+export const emptyComposerSession = (): ComposerSessionState => ({ drafts: {}, queues: {}, conversations: {} })
 
 let fallbackQueueIdSequence = 0
-
-type QueueIdDependencies = {
-  crypto?: { randomUUID?: () => string } | null
-  now?: () => number
-  random?: () => number
-}
-
+type QueueIdDependencies = { crypto?: { randomUUID?: () => string } | null; now?: () => number; random?: () => number }
 export function createQueueItemId(dependencies: QueueIdDependencies = {}): string {
   const crypto = dependencies.crypto === undefined ? globalThis.crypto : dependencies.crypto
   if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID()
-
   const now = dependencies.now ?? Date.now
   const random = dependencies.random ?? Math.random
   fallbackQueueIdSequence += 1
-  return [
-    now().toString(36),
-    fallbackQueueIdSequence.toString(36),
-    random().toString(36).slice(2),
-    random().toString(36).slice(2),
-  ].join('-')
+  return [now().toString(36), fallbackQueueIdSequence.toString(36), random().toString(36).slice(2), random().toString(36).slice(2)].join('-')
 }
 
-const validKey = (value: unknown): value is string => typeof value === 'string' && value.length > 0
+const validKey = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= MAX_ID_LENGTH
+
+export function hasComposerUnsentWork(
+  state: Pick<ComposerSessionState, 'drafts' | 'queues'>,
+  conversationId: string,
+): boolean {
+  return Boolean(state.drafts[conversationId]?.trim()) || (state.queues[conversationId]?.length ?? 0) > 0
+}
+
+export function normalizeComposerSession(
+  state: ComposerSessionState,
+  knownConversations: KnownComposerConversation[] = [],
+): ComposerSessionState {
+  const known = new Map(knownConversations.map((conversation) => [conversation.id, conversation]))
+  const conversations: Record<string, ComposerConversationMetadata> = {}
+  const ids = new Set([...Object.keys(state.drafts), ...Object.keys(state.queues)])
+  for (const conversationId of ids) {
+    if (!hasComposerUnsentWork(state, conversationId)) continue
+    const current = known.get(conversationId)
+    const metadata = current
+      ? { agentId: current.agentId, title: current.title }
+      : state.conversations[conversationId]
+    if (metadata) conversations[conversationId] = metadata
+  }
+  return { drafts: state.drafts, queues: state.queues, conversations }
+}
 
 export function decodeComposerSession(raw: string | null): ComposerSessionState {
   if (raw === null) return emptyComposerSession()
   let value: unknown
   try { value = JSON.parse(raw) } catch { return emptyComposerSession() }
-  if (!value || typeof value !== 'object' || (value as { version?: unknown }).version !== 1)
-    return emptyComposerSession()
-
-  const record = value as { drafts?: unknown; queues?: unknown }
+  if (!value || typeof value !== 'object' || ![1, 2].includes((value as { version?: number }).version ?? 0)) return emptyComposerSession()
+  const record = value as { drafts?: unknown; queues?: unknown; conversations?: unknown }
   const drafts: Record<string, string> = {}
-  if (record.drafts && typeof record.drafts === 'object' && !Array.isArray(record.drafts)) {
-    for (const [conversationId, content] of Object.entries(record.drafts)) {
-      if (validKey(conversationId) && typeof content === 'string' && content.length <= MAX_CONTENT_LENGTH)
-        drafts[conversationId] = content
-    }
-  }
-
+  if (record.drafts && typeof record.drafts === 'object' && !Array.isArray(record.drafts))
+    for (const [id, content] of Object.entries(record.drafts)) if (validKey(id) && typeof content === 'string' && content.length <= MAX_CONTENT_LENGTH) drafts[id] = content
   const queues: Record<string, QueuedTurn[]> = {}
-  if (record.queues && typeof record.queues === 'object' && !Array.isArray(record.queues)) {
-    for (const [conversationId, candidate] of Object.entries(record.queues)) {
-      if (!validKey(conversationId) || !Array.isArray(candidate)) continue
-      const queue: QueuedTurn[] = []
-      for (const item of candidate) {
-        if (!item || typeof item !== 'object') continue
-        const turn = item as Record<string, unknown>
-        if (!validKey(turn.id) || typeof turn.content !== 'string' || !turn.content.trim()
-          || turn.content.length > MAX_CONTENT_LENGTH || !phases.has(turn.phase as QueuedTurn['phase'])) continue
-        if (turn.retryAfterRunId !== undefined && turn.retryAfterRunId !== null && !validKey(turn.retryAfterRunId)) continue
-        if (turn.error !== undefined && typeof turn.error !== 'string') continue
-        let phase = turn.phase as QueuedTurn['phase']
-        let error = turn.error as string | undefined
-        let retryAfterRunId = turn.retryAfterRunId as string | null | undefined
-        if (phase === 'dispatching') {
-          phase = 'failed'
-          error = AMBIGUOUS_DISPATCH_ERROR
-          retryAfterRunId = undefined
-        }
-        queue.push({
-          id: turn.id,
-          content: turn.content,
-          phase,
-          ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}),
-          ...(error !== undefined ? { error } : {}),
-        })
-      }
-      if (queue.length > 0) queues[conversationId] = queue
+  if (record.queues && typeof record.queues === 'object' && !Array.isArray(record.queues)) for (const [id, candidate] of Object.entries(record.queues)) {
+    if (!validKey(id) || !Array.isArray(candidate)) continue
+    const queue: QueuedTurn[] = []
+    for (const item of candidate) {
+      if (!item || typeof item !== 'object') continue
+      const turn = item as Record<string, unknown>
+      if (!validKey(turn.id) || typeof turn.content !== 'string' || !turn.content.trim() || turn.content.length > MAX_CONTENT_LENGTH || !phases.has(turn.phase as QueuedTurn['phase'])) continue
+      if (turn.retryAfterRunId !== undefined && turn.retryAfterRunId !== null && !validKey(turn.retryAfterRunId)) continue
+      if (turn.error !== undefined && (typeof turn.error !== 'string' || turn.error.length > 1000)) continue
+      let phase = turn.phase as QueuedTurn['phase']; let error = turn.error as string | undefined; let retryAfterRunId = turn.retryAfterRunId as string | null | undefined
+      if (phase === 'dispatching') { phase = 'failed'; error = AMBIGUOUS_DISPATCH_ERROR; retryAfterRunId = undefined }
+      queue.push({ id: turn.id, content: turn.content, phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(error !== undefined ? { error } : {}) })
     }
+    if (queue.length) queues[id] = queue
   }
-  return { drafts, queues }
+  const conversations: Record<string, ComposerConversationMetadata> = {}
+  if (record.conversations && typeof record.conversations === 'object' && !Array.isArray(record.conversations)) for (const [id, candidate] of Object.entries(record.conversations)) {
+    if (!validKey(id) || !candidate || typeof candidate !== 'object') continue
+    const metadata = candidate as Record<string, unknown>
+    if (validKey(metadata.agentId) && typeof metadata.title === 'string' && metadata.title.trim() && metadata.title.length <= MAX_TITLE_LENGTH)
+      conversations[id] = { agentId: metadata.agentId, title: metadata.title }
+  }
+  return normalizeComposerSession({ drafts, queues, conversations })
+}
+
+export type ComposerSessionStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
+
+export function recoverComposerSession(storage: ComposerSessionStorage): ComposerSessionState {
+  return decodeComposerSession(storage.getItem(COMPOSER_SESSION_KEY))
 }
 
 export function encodeComposerSession(state: ComposerSessionState): string {
-  return JSON.stringify({ version: 1, drafts: state.drafts, queues: state.queues })
+  return JSON.stringify({ version: 2, ...normalizeComposerSession(state) })
 }

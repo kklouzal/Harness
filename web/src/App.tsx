@@ -23,7 +23,29 @@ import {
   type QueuedTurn,
 } from './composerQueue.ts'
 import { composerDraft, removeComposerDraft, setComposerDraft } from './composerDrafts.ts'
-import { COMPOSER_SESSION_KEY, createQueueItemId, decodeComposerSession, encodeComposerSession } from './composerSession.ts'
+import {
+  COMPOSER_SESSION_KEY,
+  createQueueItemId,
+  decodeComposerSession,
+  encodeComposerSession,
+  normalizeComposerSession,
+  recoverComposerSession,
+  type ComposerSessionState,
+} from './composerSession.ts'
+import {
+  canDeleteConversation,
+  describeLocalUnsentWork,
+  knownConversationIdsForAgent,
+  removeAgentFromComposerSession,
+  removeConversationsFromComposerSession,
+  resolveUnsentNavigation,
+  safeUnsentRoute,
+  summarizeAgentUnsentWork,
+  summarizeConversationUnsentWork,
+  summarizeUnsentWork,
+  unsentNavigationMatchesLoad,
+  type UnsentNavigationRequest,
+} from './unsentWork.ts'
 import {
   contextEstimateIdentityMatches,
   contextEstimateSubjectMatches,
@@ -147,10 +169,12 @@ function mergeOrdered<T extends { id: string; createdAt: string }>(current: T[],
 
 export function App() {
   const recoveredComposerSession = useRef<ReturnType<typeof decodeComposerSession> | null>(null)
+  const composerRecoveryFailedRef = useRef(false)
   if (recoveredComposerSession.current === null) {
     try {
-      recoveredComposerSession.current = decodeComposerSession(sessionStorage.getItem(COMPOSER_SESSION_KEY))
+      recoveredComposerSession.current = recoverComposerSession(sessionStorage)
     } catch {
+      composerRecoveryFailedRef.current = true
       recoveredComposerSession.current = decodeComposerSession(null)
     }
   }
@@ -175,6 +199,19 @@ export function App() {
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
     () => recoveredComposerSession.current!.queues,
   )
+  const [composerConversations, setComposerConversations] = useState(
+    () => recoveredComposerSession.current!.conversations,
+  )
+  const [composerStorageWarning, setComposerStorageWarning] = useState<string | null>(
+    () => composerRecoveryFailedRef.current
+      ? 'Same-tab reload recovery is unavailable because browser session storage could not be read. Keep this tab open; composing and sending still work.'
+      : null,
+  )
+  const [reconciledConversationAgentId, setReconciledConversationAgentId] = useState<string | null>(null)
+  const pendingUnsentNavigationRef = useRef<UnsentNavigationRequest | null>(null)
+  const unsentNavigationGenerationRef = useRef(0)
+  const [conversationListRevision, setConversationListRevision] = useState(0)
+  const conversationListGenerationRef = useRef(0)
   const dispatchingConversationIdsRef = useRef(new Set<string>())
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [agentName, setAgentName] = useState('')
@@ -222,6 +259,14 @@ export function App() {
   const chatScrollStateRef = useRef(createChatScrollState())
   const chatScrollKeyRef = useRef('')
   chatScrollKeyRef.current = `${selectedConversationId ?? 'none'}:${conversationReload}`
+  const composerSession = normalizeComposerSession({
+    drafts: composerDrafts,
+    queues: queuedTurnsByConversation,
+    conversations: composerConversations,
+  }, conversations)
+  const composerSessionFingerprint = encodeComposerSession(composerSession)
+  const composerSessionRef = useRef<ComposerSessionState>(composerSession)
+  composerSessionRef.current = composerSession
 
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
   const selectedConversation =
@@ -251,6 +296,21 @@ export function App() {
   const selectedConversationMutating = selectedConversation
     ? conversationMutations.has(selectedConversation.id)
     : false
+  const conversationDeletionAllowed = canDeleteConversation({
+    selectedAgentId,
+    selectedConversationId,
+    activeRun: Boolean(activeRun),
+    conversationMutationInFlight: selectedConversationMutating,
+    agentMutationInFlight: selectedAgentMutating,
+    deletionInProgress: deletingConversationId === selectedConversationId,
+    localQueuedTurnCount: queuedTurns.length,
+  })
+  const unsentWork = summarizeUnsentWork(
+    { drafts: composerDrafts, queues: queuedTurnsByConversation, conversations: composerConversations },
+    selectedConversationId,
+    conversations,
+    reconciledConversationAgentId,
+  )
 
   const setChannelError = (
     channel: ErrorChannel,
@@ -264,14 +324,23 @@ export function App() {
 
   useEffect(() => {
     try {
-      sessionStorage.setItem(COMPOSER_SESSION_KEY, encodeComposerSession({
+      sessionStorage.setItem(COMPOSER_SESSION_KEY, composerSessionFingerprint)
+      setComposerStorageWarning(null)
+    } catch {
+      setComposerStorageWarning('Same-tab reload recovery is unavailable because browser session storage could not be updated. Keep this tab open; composing and sending still work.')
+    }
+  }, [composerSessionFingerprint])
+
+  useEffect(() => {
+    setComposerConversations((current) => {
+      const next = normalizeComposerSession({
         drafts: composerDrafts,
         queues: queuedTurnsByConversation,
-      }))
-    } catch {
-      // Browser storage denial or quota exhaustion must not block composing.
-    }
-  }, [composerDrafts, queuedTurnsByConversation])
+        conversations: current,
+      }, conversations).conversations
+      return JSON.stringify(next) === JSON.stringify(current) ? current : next
+    })
+  }, [composerDrafts, queuedTurnsByConversation, conversations])
 
   const bootstrapError = relevantError(errors.bootstrap, selectedAgentId, selectedConversationId)
   const conversationError = relevantError(errors.conversation, selectedAgentId, selectedConversationId)
@@ -383,6 +452,10 @@ export function App() {
   }, [])
 
   useEffect(() => {
+    const loadGeneration = ++conversationListGenerationRef.current
+    const pending = pendingUnsentNavigationRef.current
+    const navigationGeneration = pending?.agentId === selectedAgentId ? pending.generation : null
+    setReconciledConversationAgentId(null)
     setConversations([])
     setSelectedConversationId(null)
     setMessages([])
@@ -398,15 +471,30 @@ export function App() {
       signal: controller.signal,
     })
       .then((items) => {
+        if (conversationListGenerationRef.current !== loadGeneration) return
         setConversations(items)
-        if (items.length > 0) setSelectedConversationId(items[0].id)
+        setReconciledConversationAgentId(selectedAgentId)
+        const target = resolveUnsentNavigation(
+          pendingUnsentNavigationRef.current,
+          { generation: loadGeneration, agentId: selectedAgentId, navigationGeneration },
+          conversationListGenerationRef.current,
+          items,
+        )
+        const matchingPendingLoad = unsentNavigationMatchesLoad(
+          pendingUnsentNavigationRef.current,
+          { generation: loadGeneration, agentId: selectedAgentId, navigationGeneration },
+          conversationListGenerationRef.current,
+        )
+        if (matchingPendingLoad) pendingUnsentNavigationRef.current = null
+        if (target) setSelectedConversationId(target.conversationId)
+        else if (!matchingPendingLoad && items.length > 0) setSelectedConversationId(items[0].id)
       })
       .catch((reason: Error) => !controller.signal.aborted &&
         setChannelError('conversation', reason.message))
       .finally(() => !controller.signal.aborted && setLoadingConversations(false))
 
     return () => controller.abort()
-  }, [selectedAgentId])
+  }, [selectedAgentId, conversationListRevision])
 
   useEffect(() => {
     conversationReloadingRef.current = false
@@ -792,12 +880,31 @@ export function App() {
     if (!selectedAgent) return
     const agentId = selectedAgent.id
     if (agentMutationsRef.current.has(agentId)) return
-    if (!window.confirm(`Permanently delete agent “${selectedAgent.name}” and all of its conversations and history? This cannot be undone.`)) return
+    const knownAgentConversations = conversations.filter((conversation) => conversation.agentId === agentId)
+    const localSummary = summarizeAgentUnsentWork(composerSessionRef.current, agentId, knownAgentConversations)
+    const localDescription = localSummary.conversationCount === 0
+      ? 'No local drafts or queued turns are known for this agent.'
+      : `${localSummary.conversationCount} ${localSummary.conversationCount === 1 ? 'conversation has' : 'conversations have'} local unsent work: ${describeLocalUnsentWork(localSummary)}`
+    if (!window.confirm(`Permanently delete agent “${selectedAgent.name}” and all of its conversations and history? ${localDescription} That local unsent work will also be permanently deleted from this tab. This cannot be undone.`)) return
     if (!tryAcquireAgentMutation(agentId)) return
     setDeletingAgentId(agentId)
     setChannelError('mutation', null)
     try {
       await api<void>(`/api/agents/${agentId}`, { method: 'DELETE' })
+      const conversationIds = knownConversationIdsForAgent(
+        composerSessionRef.current,
+        agentId,
+        knownAgentConversations,
+      )
+      setComposerDrafts((current) => removeAgentFromComposerSession(
+        { ...composerSessionRef.current, drafts: current }, agentId, knownAgentConversations,
+      ).drafts)
+      setQueuedTurnsByConversation((current) => removeAgentFromComposerSession(
+        { ...composerSessionRef.current, queues: current }, agentId, knownAgentConversations,
+      ).queues)
+      setComposerConversations((current) => removeConversationsFromComposerSession(
+        { ...composerSessionRef.current, conversations: current }, conversationIds,
+      ).conversations)
       setAgents((current) => {
         const remaining = current.filter((agent) => agent.id !== agentId)
         if (selectedAgentIdRef.current === agentId) setSelectedAgentId(remaining[0]?.id ?? null)
@@ -821,18 +928,40 @@ export function App() {
   }
 
   async function deleteConversation() {
-    if (!selectedAgentId || !selectedConversationId || activeRun || queuedTurns.length > 0) return
+    if (!canDeleteConversation({
+      selectedAgentId,
+      selectedConversationId,
+      activeRun: Boolean(activeRun),
+      conversationMutationInFlight: selectedConversationId
+        ? conversationMutationsRef.current.has(selectedConversationId)
+        : false,
+      agentMutationInFlight: selectedAgentId ? agentMutationsRef.current.has(selectedAgentId) : false,
+      deletionInProgress: deletingConversationId === selectedConversationId,
+      localQueuedTurnCount: queuedTurns.length,
+    })) return
     const agentId = selectedAgentId
     const conversationId = selectedConversationId
-    if (conversationMutationsRef.current.has(conversationId)) return
+    if (!agentId || !conversationId) return
     const selectionVersion = conversationSelectionVersionRef.current
-    if (!window.confirm('Delete this conversation and all of its history? This cannot be undone.')) return
+    const localSummary = summarizeConversationUnsentWork(composerSessionRef.current, conversationId)
+    const localDescription = localSummary.conversationCount === 0
+      ? ''
+      : ` Local unsent work will also be deleted from this tab: ${describeLocalUnsentWork(localSummary)}`
+    if (!window.confirm(`Delete this conversation and all of its history?${localDescription} This cannot be undone.`)) return
     if (!tryAcquireConversationMutation(conversationId)) return
     setDeletingConversationId(conversationId)
     setChannelError('mutation', null)
     try {
       await api<void>(`/api/conversations/${conversationId}`, { method: 'DELETE' })
-      setComposerDrafts((current) => removeComposerDraft(current, conversationId))
+      setComposerDrafts((current) => removeConversationsFromComposerSession(
+        { ...composerSessionRef.current, drafts: current }, [conversationId],
+      ).drafts)
+      setQueuedTurnsByConversation((current) => removeConversationsFromComposerSession(
+        { ...composerSessionRef.current, queues: current }, [conversationId],
+      ).queues)
+      setComposerConversations((current) => removeConversationsFromComposerSession(
+        { ...composerSessionRef.current, conversations: current }, [conversationId],
+      ).conversations)
       if (selectedAgentIdRef.current === agentId)
         setConversations((current) => current.filter((item) => item.id !== conversationId))
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
@@ -1003,6 +1132,50 @@ export function App() {
     })
   }
 
+  function selectAgent(agentId: string) {
+    pendingUnsentNavigationRef.current = null
+    setSelectedAgentId(agentId)
+  }
+
+  function selectConversation(conversationId: string) {
+    pendingUnsentNavigationRef.current = null
+    setSelectedConversationId(conversationId)
+  }
+
+  function openUnsentWork(conversationId: string, agentId: string | null) {
+    if (!agentId || !agents.some((agent) => agent.id === agentId)) return
+    const route = safeUnsentRoute(
+      { agentId, conversationId },
+      agents,
+      conversations,
+      reconciledConversationAgentId,
+    )
+    if (route) {
+      pendingUnsentNavigationRef.current = null
+      setSelectedConversationId(route.conversationId)
+      return
+    }
+    if (agentId === reconciledConversationAgentId) return
+    const request = { generation: ++unsentNavigationGenerationRef.current, agentId, conversationId }
+    pendingUnsentNavigationRef.current = request
+    if (agentId === selectedAgentId) setConversationListRevision((current) => current + 1)
+    else setSelectedAgentId(agentId)
+  }
+
+  function removeOrphanedUnsentWork(conversationId: string) {
+    const summary = summarizeConversationUnsentWork(composerSessionRef.current, conversationId)
+    if (!window.confirm(`Remove this orphaned local unsent work? ${describeLocalUnsentWork(summary)} Deletion is permanent for this tab and cannot be undone.`)) return
+    setComposerDrafts((current) => removeConversationsFromComposerSession(
+      { ...composerSessionRef.current, drafts: current }, [conversationId],
+    ).drafts)
+    setQueuedTurnsByConversation((current) => removeConversationsFromComposerSession(
+      { ...composerSessionRef.current, queues: current }, [conversationId],
+    ).queues)
+    setComposerConversations((current) => removeConversationsFromComposerSession(
+      { ...composerSessionRef.current, conversations: current }, [conversationId],
+    ).conversations)
+  }
+
   async function runAssistant() {
     if (!selectedConversationId || activeRun || queuedTurns.length > 0) return
     const conversationId = selectedConversationId
@@ -1088,7 +1261,30 @@ export function App() {
           </div>
         )}
         {mutationError && <p className="error" role="alert">{mutationError}</p>}
+        {composerStorageWarning && <p className="storage-warning" role="status">{composerStorageWarning}</p>}
       </div>
+
+      {unsentWork.length > 0 && (
+        <nav className="unsent-work" aria-label="Unsent work in other conversations">
+          <strong>Unsent work</strong>
+          <div>
+            {unsentWork.map((item) => {
+              const agentAvailable = item.agentId !== null && agents.some((agent) => agent.id === item.agentId)
+              const loadingTarget = agentAvailable && item.agentId !== reconciledConversationAgentId
+              const navigable = item.routeStatus === 'routable' || loadingTarget
+              const removable = item.routeStatus !== 'routable'
+              return <span className={item.headStatus !== 'ready' ? 'attention' : ''} key={item.conversationId}>
+                <button disabled={!navigable} onClick={() => openUnsentWork(item.conversationId, item.agentId)} type="button">
+                  {item.title} · {item.draft ? 'draft' : 'no draft'} · {item.queuedCount} queued
+                  {item.headStatus === 'failed' ? ' · failed head' : item.headStatus === 'ambiguous' ? ' · delivery unknown' : ''}
+                  {loadingTarget ? ' · verify target' : item.routeStatus === 'missing' ? ' · target missing' : ''}
+                </button>
+                {removable && <button aria-label={`Remove orphaned unsent work for ${item.title}`} onClick={() => removeOrphanedUnsentWork(item.conversationId)} type="button">Remove</button>}
+              </span>
+            })}
+          </div>
+        </nav>
+      )}
 
       <section className="command-center">
         <aside className="panel agents-panel" aria-labelledby="agents-title">
@@ -1103,7 +1299,7 @@ export function App() {
               <button
                 className={agent.id === selectedAgentId ? 'selected' : ''}
                 key={agent.id}
-                onClick={() => setSelectedAgentId(agent.id)}
+                onClick={() => selectAgent(agent.id)}
                 type="button"
               >
                 <strong>{agent.name}</strong>
@@ -1153,7 +1349,7 @@ export function App() {
                   <button
                     className={conversation.id === selectedConversationId ? 'selected' : ''}
                     key={conversation.id}
-                    onClick={() => setSelectedConversationId(conversation.id)}
+                    onClick={() => selectConversation(conversation.id)}
                     type="button"
                   >
                     <strong>{conversation.title}</strong>
@@ -1170,7 +1366,7 @@ export function App() {
                     </button>
                     {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
                   </div>
-                  <button disabled={Boolean(activeRun) || queuedTurns.length > 0 || selectedConversationMutating || selectedAgentMutating} onClick={deleteConversation} type="button">
+                  <button disabled={!conversationDeletionAllowed} onClick={deleteConversation} type="button">
                     {deletingConversationId === selectedConversation.id ? 'Deleting…' : 'Delete conversation'}
                   </button>
                 </form>
