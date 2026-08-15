@@ -9,15 +9,22 @@ export type CreatedConversationNavigation = {
   reloadCurrentAgent: boolean
 }
 
+export type ConversationCreationRequest = {
+  agentId: string
+  explicitNavigationGeneration: number
+}
+
 export function createdConversationNavigation(
-  requestedAgentId: string,
+  request: ConversationCreationRequest,
   currentAgentId: string | null,
+  currentExplicitNavigationGeneration: number,
   created: CreatedConversation,
 ): CreatedConversationNavigation | null {
-  if (created.agentId !== requestedAgentId) return null
+  if (created.agentId !== request.agentId ||
+      currentExplicitNavigationGeneration !== request.explicitNavigationGeneration) return null
   return {
-    agentId: requestedAgentId,
+    agentId: request.agentId,
     conversationId: created.id,
-    reloadCurrentAgent: currentAgentId === requestedAgentId,
+    reloadCurrentAgent: currentAgentId === request.agentId,
   }
 }

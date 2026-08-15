@@ -257,6 +257,7 @@ export function App() {
   selectedConversationIdRef.current = selectedConversationId
   const selectedAgentIdRef = useRef(selectedAgentId)
   selectedAgentIdRef.current = selectedAgentId
+  const explicitNavigationGenerationRef = useRef(0)
   const conversationSelectionVersionRef = useRef(0)
   const messagesRef = useRef<HTMLDivElement>(null)
   const messagesContentRef = useRef<HTMLDivElement>(null)
@@ -793,6 +794,11 @@ export function App() {
     event.preventDefault()
     if (!newConversationAgent || creatingConversationRef.current) return
     const agentId = newConversationAgent.id
+    if (!tryAcquireAgentMutation(agentId)) return
+    const request = {
+      agentId,
+      explicitNavigationGeneration: explicitNavigationGenerationRef.current,
+    }
     creatingConversationRef.current = true
     setCreatingConversation(true)
     setChannelError('mutation', null)
@@ -801,22 +807,31 @@ export function App() {
         `/api/agents/${agentId}/conversations`,
         jsonRequest({ title: conversationTitle }),
       )
-      const navigation = createdConversationNavigation(agentId, selectedAgentIdRef.current, created)
-      if (!navigation) throw new Error('Created conversation returned an unexpected agent owner.')
+      if (created.agentId !== agentId)
+        throw new Error('Created conversation returned an unexpected agent owner.')
       setConversationTitle('')
-      pendingUnsentNavigationRef.current = {
-        generation: ++unsentNavigationGenerationRef.current,
-        agentId: navigation.agentId,
-        conversationId: navigation.conversationId,
+      const navigation = createdConversationNavigation(
+        request,
+        selectedAgentIdRef.current,
+        explicitNavigationGenerationRef.current,
+        created,
+      )
+      if (navigation) {
+        pendingUnsentNavigationRef.current = {
+          generation: ++unsentNavigationGenerationRef.current,
+          agentId: navigation.agentId,
+          conversationId: navigation.conversationId,
+        }
+        if (navigation.reloadCurrentAgent) setConversationListRevision((current) => current + 1)
+        else setSelectedAgentId(navigation.agentId)
       }
-      if (navigation.reloadCurrentAgent) setConversationListRevision((current) => current + 1)
-      else setSelectedAgentId(navigation.agentId)
     } catch (reason) {
       setChannelError(
         'mutation',
         reason instanceof Error ? reason.message : 'Could not create conversation.',
       )
     } finally {
+      releaseAgentMutation(agentId)
       creatingConversationRef.current = false
       setCreatingConversation(false)
     }
@@ -1166,13 +1181,21 @@ export function App() {
   }
 
   function selectAgent(agentId: string) {
+    explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
     setSelectedAgentId(agentId)
   }
 
   function selectConversation(conversationId: string) {
+    explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
     setSelectedConversationId(conversationId)
+  }
+
+  function selectView(view: 'chat' | 'agents') {
+    explicitNavigationGenerationRef.current += 1
+    pendingUnsentNavigationRef.current = null
+    setActiveView(view)
   }
 
   function openUnsentWork(conversationId: string, agentId: string | null) {
@@ -1184,12 +1207,14 @@ export function App() {
       reconciledConversationAgentId,
     )
     if (route) {
+      explicitNavigationGenerationRef.current += 1
       pendingUnsentNavigationRef.current = null
       setActiveView('chat')
       setSelectedConversationId(route.conversationId)
       return
     }
     if (agentId === reconciledConversationAgentId) return
+    explicitNavigationGenerationRef.current += 1
     const request = { generation: ++unsentNavigationGenerationRef.current, agentId, conversationId }
     pendingUnsentNavigationRef.current = request
     setActiveView('chat')
@@ -1288,14 +1313,14 @@ export function App() {
       <nav className="primary-navigation" aria-label="Primary navigation">
         <button
           aria-current={activeView === 'chat' ? 'page' : undefined}
-          onClick={() => setActiveView('chat')}
+          onClick={() => selectView('chat')}
           type="button"
         >
           Chat
         </button>
         <button
           aria-current={activeView === 'agents' ? 'page' : undefined}
-          onClick={() => setActiveView('agents')}
+          onClick={() => selectView('agents')}
           type="button"
         >
           Agents
@@ -1396,7 +1421,7 @@ export function App() {
           {!selectedAgent && (
             <div className="empty-state padded">
               <p className="muted">No agent is available for chat.</p>
-              <button onClick={() => setActiveView('agents')} type="button">Go to Agents</button>
+              <button onClick={() => selectView('agents')} type="button">Go to Agents</button>
             </div>
           )}
           {selectedAgent && (
@@ -1444,7 +1469,7 @@ export function App() {
                     {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
                   </select>
                 </label>
-                <label>Title<input maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
+                <label>Title<input disabled={creatingConversation} maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
                 <button disabled={creatingConversation || newConversationAgentMutating} type="submit">
                   {creatingConversation ? 'Creating…' : 'Create conversation'}
                 </button>
