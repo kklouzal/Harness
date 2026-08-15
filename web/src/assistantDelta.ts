@@ -14,6 +14,23 @@ export type PartialAssistant = {
   suppressed: boolean
 }
 
+export type DurableAssistantMessage = { role: 'user' | 'assistant'; runId: string | null }
+export type AssistantRunState = {
+  id: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+}
+
+export function reconcilePartialAssistant(
+  partial: PartialAssistant | null,
+  messages: readonly DurableAssistantMessage[],
+  runs: readonly AssistantRunState[],
+): PartialAssistant | null {
+  if (!partial) return null
+  if (messages.some((message) => message.role === 'assistant' && message.runId === partial.runId)) return null
+  const run = runs.find((candidate) => candidate.id === partial.runId)
+  return run?.status === 'failed' || run?.status === 'cancelled' ? null : partial
+}
+
 export function applyAssistantDelta(
   current: PartialAssistant | null,
   delta: AssistantDelta,

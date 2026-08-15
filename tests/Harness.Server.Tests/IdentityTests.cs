@@ -170,11 +170,11 @@ public sealed class DatabaseInitializerTests
             await using var upgradedConnection = new NpgsqlConnection(schemaConnectionString);
             await upgradedConnection.OpenAsync();
             await using var verify = new NpgsqlCommand("""
-                INSERT INTO messages (id, conversation_id, role, content)
-                VALUES (@assistant_id, @conversation_id, 'assistant', 'Assistant works');
+                INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
+                VALUES (@assistant_id, @user_id, @conversation_id, 'assistant', 'Assistant works');
                 INSERT INTO runs (id, owner_user_id, conversation_id, status)
                 VALUES (@run_id, @user_id, @conversation_id, 'queued');
-                SELECT id, role, content
+                SELECT id, role, content, owner_user_id, run_id
                 FROM messages
                 WHERE conversation_id = @conversation_id
                 ORDER BY created_at, id;
@@ -188,11 +188,24 @@ public sealed class DatabaseInitializerTests
             Assert.Equal(messageId, reader.GetGuid(0));
             Assert.Equal("user", reader.GetString(1));
             Assert.Equal("Preserve me", reader.GetString(2));
+            Assert.Equal(userId, reader.GetGuid(3));
+            Assert.True(reader.IsDBNull(4));
             Assert.True(await reader.ReadAsync());
             Assert.Equal("assistant", reader.GetString(1));
             Assert.Equal("Assistant works", reader.GetString(2));
+            Assert.Equal(userId, reader.GetGuid(3));
+            Assert.True(reader.IsDBNull(4));
             Assert.False(await reader.ReadAsync());
             await reader.DisposeAsync();
+
+            await using var ownerColumnVerify = new NpgsqlCommand("""
+                SELECT is_nullable
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'messages'
+                  AND column_name = 'owner_user_id';
+                """, upgradedConnection);
+            Assert.Equal("NO", (string)(await ownerColumnVerify.ExecuteScalarAsync())!);
 
             await using var schemaVerify = new NpgsqlCommand("""
                 SELECT EXISTS (
@@ -300,8 +313,8 @@ public sealed class DatabaseInitializerTests
                 INSERT INTO conversations (id, owner_user_id, agent_id, title)
                 VALUES (@conversation_id, @user_id, @agent_id, 'Legacy conversation');
                 ALTER TABLE messages DROP CONSTRAINT messages_role_check;
-                INSERT INTO messages (id, conversation_id, role, content)
-                VALUES (gen_random_uuid(), @conversation_id, 'legacy-system', 'Legacy row');
+                INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
+                VALUES (gen_random_uuid(), @user_id, @conversation_id, 'legacy-system', 'Legacy row');
                 ALTER TABLE messages ADD CONSTRAINT messages_role_check
                     CHECK (role IN ('user', 'assistant')) NOT VALID;
                 """, connection))
@@ -362,9 +375,20 @@ public sealed class DatabaseInitializerTests
                     CHECK (role <> 'operator_reserved');
                 ALTER TABLE runs ADD CONSTRAINT operator_runs_status_policy
                     CHECK (status <> 'operator_reserved');
+
+                ALTER TABLE messages DROP CONSTRAINT messages_run_identity_fkey;
+                ALTER TABLE messages DROP CONSTRAINT messages_owner_conversation_fkey;
+                ALTER TABLE messages DROP CONSTRAINT messages_run_role_check;
+                ALTER TABLE messages ADD CONSTRAINT messages_owner_conversation_fkey
+                    FOREIGN KEY (conversation_id) REFERENCES conversations (id);
+                ALTER TABLE messages ADD CONSTRAINT messages_run_role_check
+                    CHECK (run_id IS NULL OR role = 'user');
+                ALTER TABLE messages ADD CONSTRAINT messages_run_identity_fkey
+                    FOREIGN KEY (run_id) REFERENCES runs (id);
                 """, connection))
                 await addUnrelatedChecks.ExecuteNonQueryAsync();
 
+            await DatabaseInitializer.InitializeAsync(configuration);
             var before = await ReadInitializerStructure(connection);
             await DatabaseInitializer.InitializeAsync(configuration);
             var after = await ReadInitializerStructure(connection);
@@ -374,6 +398,18 @@ public sealed class DatabaseInitializerTests
             Assert.Contains(before, item => item.Name == "operator_runs_status_policy");
             Assert.Single(before, item => item.Name == "messages_role_check");
             Assert.Single(before, item => item.Name == "runs_status_check");
+            Assert.Contains(before, item => item.Name == "messages_owner_conversation_fkey"
+                                               && item.Definition.Contains(
+                                                   "FOREIGN KEY (conversation_id, owner_user_id) REFERENCES conversations(id, owner_user_id) ON DELETE CASCADE",
+                                                   StringComparison.Ordinal));
+            Assert.Contains(before, item => item.Name == "messages_run_role_check"
+                                               && item.Definition.Contains(
+                                                   "CHECK (((run_id IS NULL) OR (role = 'assistant'::text)))",
+                                                   StringComparison.Ordinal));
+            Assert.Contains(before, item => item.Name == "messages_run_identity_fkey"
+                                               && item.Definition.Contains(
+                                                   "FOREIGN KEY (run_id, owner_user_id, conversation_id) REFERENCES runs(id, owner_user_id, conversation_id) ON DELETE CASCADE",
+                                                   StringComparison.Ordinal));
             Assert.DoesNotContain(before, item => item.Name == "tool_executions_owner_run_order_idx");
             Assert.Contains(before, item => item.Name == "tool_executions_run_id_sequence_key"
                                                && item.Definition.Contains("UNIQUE (run_id, sequence)", StringComparison.Ordinal));
@@ -391,7 +427,10 @@ public sealed class DatabaseInitializerTests
             SELECT 'constraint', conname, pg_get_constraintdef(oid), oid::bigint
             FROM pg_constraint
             WHERE (conrelid IN ('messages'::regclass, 'runs'::regclass)
-                   AND contype = 'c')
+                   AND (contype = 'c'
+                        OR conname IN (
+                            'messages_owner_conversation_fkey',
+                            'messages_run_identity_fkey')))
                OR (conrelid = 'tool_executions'::regclass
                    AND contype = 'u')
             UNION ALL

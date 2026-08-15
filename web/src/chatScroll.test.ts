@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  applyChatScrollLayout,
   createChatScrollState,
   layoutChatScroll,
   updateChatScrollFromUser,
@@ -44,12 +45,42 @@ test('downward movement short of full bottom does not re-engage follow', () => {
   assert.equal(stillUnlocked.bottomLocked, false)
 })
 
-test('locked content growth follows the new full bottom', () => {
+test('repeated locked content growth follows each new full bottom', () => {
+  let current = layout(createChatScrollState(), metrics(0))
+  assert.equal(current.scrollTop, 600)
+
+  for (const scrollHeight of [1_050, 1_200, 1_475]) {
+    current = layout(current.state, metrics(current.scrollTop!, scrollHeight))
+    assert.equal(current.scrollTop, scrollHeight - 400)
+    assert.equal(current.state.lastScrollTop, scrollHeight - 400)
+    assert.equal(current.state.bottomLocked, true)
+  }
+})
+
+test('layout does not erase an upward user scroll that happened before its scroll event', () => {
   const initial = layout(createChatScrollState(), metrics(600))
-  const afterGrowth = layout(initial.state, metrics(600, 1_200))
-  assert.equal(afterGrowth.scrollTop, 800)
-  assert.equal(afterGrowth.state.lastScrollTop, 800)
-  assert.equal(afterGrowth.state.bottomLocked, true)
+  const beforeScrollEvent = layout(initial.state, metrics(450, 1_000))
+
+  assert.equal(beforeScrollEvent.scrollTop, null)
+  assert.equal(beforeScrollEvent.state.lastScrollTop, 450)
+  assert.equal(beforeScrollEvent.state.bottomLocked, false)
+})
+
+test('applied locked layout records the browser-clamped scroll position', () => {
+  const desired = layout(createChatScrollState(), metrics(0, 1_000, 400))
+  const target = {
+    value: 0,
+    get scrollTop() { return this.value },
+    set scrollTop(value: number) { this.value = Math.min(value, 525) },
+  }
+
+  const applied = applyChatScrollLayout(desired, target)
+  assert.equal(target.scrollTop, 525)
+  assert.equal(applied.lastScrollTop, 525)
+  assert.equal(applied.bottomLocked, true)
+
+  const userMovedUp = updateChatScrollFromUser(applied, metrics(500, 1_000, 400))
+  assert.equal(userMovedUp.bottomLocked, false)
 })
 
 test('a programmatic move to a shorter full bottom is not mistaken for user scrolling up', () => {
@@ -60,13 +91,17 @@ test('a programmatic move to a shorter full bottom is not mistaken for user scro
   assert.equal(programmaticScrollEvent.bottomLocked, true)
 })
 
-test('unlocked content growth preserves the user position', () => {
+test('repeated unlocked content growth preserves the user position', () => {
   const initial = layout(createChatScrollState(), metrics(600))
-  const unlocked = updateChatScrollFromUser(initial.state, metrics(450))
-  const afterGrowth = layout(unlocked, metrics(475, 1_200))
-  assert.equal(afterGrowth.scrollTop, 450)
-  assert.equal(afterGrowth.state.lastScrollTop, 450)
-  assert.equal(afterGrowth.state.bottomLocked, false)
+  let current = updateChatScrollFromUser(initial.state, metrics(450))
+
+  for (const scrollHeight of [1_050, 1_200, 1_475]) {
+    const afterGrowth = layout(current, metrics(450, scrollHeight))
+    assert.equal(afterGrowth.scrollTop, 450)
+    assert.equal(afterGrowth.state.lastScrollTop, 450)
+    assert.equal(afterGrowth.state.bottomLocked, false)
+    current = afterGrowth.state
+  }
 })
 
 test('switching or reloading a conversation resets follow and settles at its bottom', () => {

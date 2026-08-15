@@ -100,6 +100,9 @@ public sealed class ConversationEventsTests
             Assert.Equal(
                 newMessageId,
                 updated.GetProperty("messages")[2].GetProperty("id").GetGuid());
+            Assert.Equal(
+                fixture.ActiveRunId,
+                updated.GetProperty("messages")[2].GetProperty("runId").GetGuid());
             var latestRun = updated.GetProperty("runs")[1];
             Assert.Equal("succeeded", latestRun.GetProperty("status").GetString());
             Assert.Equal(
@@ -256,10 +259,10 @@ public sealed class ConversationEventsTests
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
-            INSERT INTO messages (id, conversation_id, role, content, created_at) VALUES
-                (@second_message, @conversation, 'user', 'second', '2026-01-01 00:00:02+00'),
-                (@first_message, @conversation, 'user', 'first', '2026-01-01 00:00:01+00'),
-                (@other_message, @other_conversation, 'user', 'other secret', '2026-01-01 00:00:00+00');
+            INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at) VALUES
+                (@second_message, @owner, @conversation, 'user', 'second', '2026-01-01 00:00:02+00'),
+                (@first_message, @owner, @conversation, 'user', 'first', '2026-01-01 00:00:01+00'),
+                (@other_message, @owner, @other_conversation, 'user', 'other secret', '2026-01-01 00:00:00+00');
 
             INSERT INTO runs (id, owner_user_id, conversation_id, status, created_at, started_at, completed_at) VALUES
                 (@latest_run, @owner, @conversation, 'running', '2026-01-01 00:00:04+00', '2026-01-01 00:00:05+00', NULL),
@@ -300,8 +303,10 @@ public sealed class ConversationEventsTests
             UPDATE tool_executions
             SET status = 'failed', exit_code = 7, completed_at = clock_timestamp()
             WHERE run_id = @run_id AND sequence = 2;
-            INSERT INTO messages (id, conversation_id, role, content)
-            VALUES (@message_id, @conversation_id, 'assistant', 'assistant done');
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content)
+            SELECT @message_id, owner_user_id, conversation_id, id, 'assistant', 'assistant done'
+            FROM runs
+            WHERE id = @run_id AND conversation_id = @conversation_id;
             UPDATE runs
             SET status = 'succeeded', completed_at = clock_timestamp()
             WHERE id = @run_id;

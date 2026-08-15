@@ -103,6 +103,7 @@ const representativeConversationState = () => ({
   messages: [{
     id: 'message-a',
     conversationId: 'conversation-a',
+    runId: 'run-a',
     role: 'assistant',
     content: 'Done.',
     createdAt: '2026-01-01T00:00:00Z',
@@ -160,6 +161,7 @@ test('conversation-state validation rejects malformed rendered message fields', 
   assert.equal(isConversationState(withMessage('content', { text: 'unsafe' }), 'conversation-a'), false)
   assert.equal(isConversationState(withMessage('role', ['assistant']), 'conversation-a'), false)
   assert.equal(isConversationState(withMessage('role', 'system'), 'conversation-a'), false)
+  assert.equal(isConversationState(withMessage('runId', 42), 'conversation-a'), false)
 })
 
 test('conversation-state validation rejects malformed run status and error fields', () => {

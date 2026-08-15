@@ -158,6 +158,7 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal("succeeded", state.Status);
             Assert.Equal(new[] { "First user", "Earlier assistant", "Second user", "Assistant answer" }, state.Messages);
             Assert.Equal(2, state.AssistantCount);
+            Assert.Equal(fixture.RunId, state.PersistedAssistantRunId);
         }
         finally
         {
@@ -555,10 +556,10 @@ public sealed class RunWorkerPostgreSqlTests
             VALUES (@agent_id, @user_id, 'Worker', 'Exact system prompt');
             INSERT INTO conversations (id, owner_user_id, agent_id, title)
             VALUES (@conversation_id, @user_id, @agent_id, 'Conversation');
-            INSERT INTO messages (id, conversation_id, role, content, created_at) VALUES
-              (@message_a, @conversation_id, 'user', 'First user', '2026-01-01T00:00:01Z'),
-              (@message_b, @conversation_id, 'assistant', 'Earlier assistant', '2026-01-01T00:00:02Z'),
-              (@message_c, @conversation_id, 'user', 'Second user', '2026-01-01T00:00:03Z');
+            INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at) VALUES
+              (@message_a, @user_id, @conversation_id, 'user', 'First user', '2026-01-01T00:00:01Z'),
+              (@message_b, @user_id, @conversation_id, 'assistant', 'Earlier assistant', '2026-01-01T00:00:02Z'),
+              (@message_c, @user_id, @conversation_id, 'user', 'Second user', '2026-01-01T00:00:03Z');
             INSERT INTO runs (id, owner_user_id, conversation_id, status)
             VALUES (@run_id, @user_id, @conversation_id, 'queued');
             """;
@@ -587,7 +588,7 @@ public sealed class RunWorkerPostgreSqlTests
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
             SELECT status, prompt_tokens, completion_tokens, total_tokens FROM runs WHERE id = @run_id;
-            SELECT role, content FROM messages WHERE conversation_id = @conversation_id ORDER BY created_at, id;
+            SELECT role, content, run_id FROM messages WHERE conversation_id = @conversation_id ORDER BY created_at, id;
             """, connection);
         command.Parameters.AddWithValue("run_id", runId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -600,12 +601,17 @@ public sealed class RunWorkerPostgreSqlTests
         await reader.NextResultAsync();
         var messages = new List<string>();
         var assistants = 0;
+        Guid? persistedAssistantRunId = null;
         while (await reader.ReadAsync())
         {
-            if (reader.GetString(0) == "assistant") assistants++;
+            if (reader.GetString(0) == "assistant")
+            {
+                assistants++;
+                if (!reader.IsDBNull(2)) persistedAssistantRunId = reader.GetGuid(2);
+            }
             messages.Add(reader.GetString(1));
         }
-        return new State(status, messages.ToArray(), assistants, promptTokens, completionTokens, totalTokens);
+        return new State(status, messages.ToArray(), assistants, persistedAssistantRunId, promptTokens, completionTokens, totalTokens);
     }
 
     private static async Task AddOversizeContext(string connectionString, Guid conversationId)
@@ -715,6 +721,6 @@ public sealed class RunWorkerPostgreSqlTests
     };
 
     private sealed record Fixture(string ConnectionString, Guid UserId, Guid AgentId, Guid ConversationId, Guid RunId);
-    private sealed record State(string Status, string[] Messages, int AssistantCount, long? PromptTokens, long? CompletionTokens, long? TotalTokens);
+    private sealed record State(string Status, string[] Messages, int AssistantCount, Guid? PersistedAssistantRunId, long? PromptTokens, long? CompletionTokens, long? TotalTokens);
     private sealed record ToolState(Guid AgentId, string ProviderCallId, string? Command, string Status, string? Error, int? ExitCode);
 }

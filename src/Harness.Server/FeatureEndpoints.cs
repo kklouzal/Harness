@@ -277,7 +277,7 @@ internal static class FeatureEndpoints
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             );
 
-            SELECT m.id, m.conversation_id, m.role, m.content, m.created_at
+            SELECT m.id, m.conversation_id, m.run_id, m.role, m.content, m.created_at
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id AND c.owner_user_id = @owner_user_id
@@ -303,9 +303,10 @@ internal static class FeatureEndpoints
             messages.Add(new MessageResponse(
                 reader.GetGuid(0),
                 reader.GetGuid(1),
-                reader.GetString(2),
+                reader.IsDBNull(2) ? null : reader.GetGuid(2),
                 reader.GetString(3),
-                reader.GetDateTime(4)));
+                reader.GetString(4),
+                reader.GetDateTime(5)));
         }
 
         return Results.Ok(messages);
@@ -440,9 +441,9 @@ internal static class FeatureEndpoints
             );
             """;
         const string insertSql = """
-            INSERT INTO messages (id, conversation_id, role, content)
-            VALUES (@id, @conversation_id, 'user', @content)
-            RETURNING id, conversation_id, role, content, created_at;
+            INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
+            VALUES (@id, @owner_user_id, @conversation_id, 'user', @content)
+            RETURNING id, conversation_id, run_id, role, content, created_at;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -475,6 +476,7 @@ internal static class FeatureEndpoints
         await using (var insertCommand = new NpgsqlCommand(insertSql, connection, transaction))
         {
             insertCommand.Parameters.AddWithValue("id", Guid.NewGuid());
+            insertCommand.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             insertCommand.Parameters.AddWithValue("conversation_id", conversationId);
             insertCommand.Parameters.AddWithValue("content", request.Content);
             await using var reader = await insertCommand.ExecuteReaderAsync(cancellationToken);
@@ -482,9 +484,10 @@ internal static class FeatureEndpoints
             response = new MessageResponse(
                 reader.GetGuid(0),
                 reader.GetGuid(1),
-                reader.GetString(2),
+                reader.IsDBNull(2) ? null : reader.GetGuid(2),
                 reader.GetString(3),
-                reader.GetDateTime(4));
+                reader.GetString(4),
+                reader.GetDateTime(5));
         }
 
         await transaction.CommitAsync(cancellationToken);
@@ -594,7 +597,7 @@ internal static class FeatureEndpoints
 
         const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
-        const string messageSql = "INSERT INTO messages (id, conversation_id, role, content) VALUES (@id, @conversation_id, 'user', @content) RETURNING id, conversation_id, role, content, created_at";
+        const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, role, content) VALUES (@id, @owner_user_id, @conversation_id, 'user', @content) RETURNING id, conversation_id, run_id, role, content, created_at";
         const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@id, @owner_user_id, @conversation_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens";
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -619,11 +622,12 @@ internal static class FeatureEndpoints
             await using (var command = new NpgsqlCommand(messageSql, connection, transaction))
             {
                 command.Parameters.AddWithValue("id", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
                 command.Parameters.AddWithValue("conversation_id", conversationId);
                 command.Parameters.AddWithValue("content", request.Content!);
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 await reader.ReadAsync(cancellationToken);
-                message = new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetDateTime(4));
+                message = new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2), reader.GetString(3), reader.GetString(4), reader.GetDateTime(5));
             }
             RunResponse run;
             await using (var command = new NpgsqlCommand(runSql, connection, transaction))
@@ -868,7 +872,7 @@ internal static class FeatureEndpoints
     private sealed record ContextEstimateRequest(string? CandidateMessage);
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
-    private sealed record MessageResponse(Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt);
+    private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, string Role, string Content, DateTime CreatedAt);
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
     private sealed record ConversationUsageResponse(
         long KnownRuns,

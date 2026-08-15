@@ -581,8 +581,8 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         const string insertSql = """
-            INSERT INTO messages (id, conversation_id, role, content)
-            SELECT @message_id, conversation_id, 'assistant', @content
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content)
+            SELECT @message_id, owner_user_id, conversation_id, id, 'assistant', @content
             FROM runs
             WHERE id = @run_id
               AND owner_user_id = @owner_user_id

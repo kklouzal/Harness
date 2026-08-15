@@ -205,6 +205,197 @@ internal sealed class DatabaseInitializer(
         END
         $migration$;
 
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS owner_user_id uuid;
+
+        UPDATE messages m
+        SET owner_user_id = c.owner_user_id
+        FROM conversations c
+        WHERE c.id = m.conversation_id
+          AND m.owner_user_id IS NULL;
+
+        ALTER TABLE messages ALTER COLUMN owner_user_id SET NOT NULL;
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'messages'::regclass
+                  AND conname = 'messages_id_owner_conversation_key'
+            ) THEN
+                ALTER TABLE messages
+                    ADD CONSTRAINT messages_id_owner_conversation_key
+                    UNIQUE (id, owner_user_id, conversation_id);
+            END IF;
+        END
+        $migration$;
+
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS run_id uuid;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            local_columns smallint[];
+            referenced_columns smallint[];
+        BEGIN
+            SELECT ARRAY[
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'messages'::regclass AND attname = 'conversation_id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'messages'::regclass AND attname = 'owner_user_id')
+            ]::smallint[] INTO local_columns;
+            SELECT ARRAY[
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'conversations'::regclass AND attname = 'id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'conversations'::regclass AND attname = 'owner_user_id')
+            ]::smallint[] INTO referenced_columns;
+
+            SELECT oid, contype, conkey, confrelid, confkey, confupdtype, confdeltype,
+                   confmatchtype, condeferrable, condeferred, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'messages'::regclass
+              AND conname = 'messages_owner_conversation_fkey';
+
+            IF actual.oid IS NOT NULL
+               AND (actual.contype <> 'f'
+                    OR actual.conkey <> local_columns
+                    OR actual.confrelid <> 'conversations'::regclass
+                    OR actual.confkey <> referenced_columns
+                    OR actual.confupdtype <> 'a'
+                    OR actual.confdeltype <> 'c'
+                    OR actual.confmatchtype <> 's'
+                    OR actual.condeferrable
+                    OR actual.condeferred) THEN
+                ALTER TABLE messages
+                    DROP CONSTRAINT messages_owner_conversation_fkey CASCADE;
+                actual.oid := NULL;
+            END IF;
+
+            IF actual.oid IS NULL THEN
+                ALTER TABLE messages
+                    ADD CONSTRAINT messages_owner_conversation_fkey
+                    FOREIGN KEY (conversation_id, owner_user_id)
+                    REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE;
+            ELSIF NOT actual.convalidated THEN
+                ALTER TABLE messages VALIDATE CONSTRAINT messages_owner_conversation_fkey;
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'messages'::regclass
+                  AND conname = 'messages_run_owner_required_check'
+            ) THEN
+                ALTER TABLE messages
+                    ADD CONSTRAINT messages_run_owner_required_check
+                    CHECK (run_id IS NULL OR owner_user_id IS NOT NULL);
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'messages'::regclass
+                  AND conname = '__harness_expected_messages_run_role_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on messages';
+            END IF;
+
+            ALTER TABLE messages
+                ADD CONSTRAINT __harness_expected_messages_run_role_check
+                CHECK (run_id IS NULL OR role = 'assistant') NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'messages'::regclass
+              AND conname = 'messages_run_role_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'messages'::regclass
+              AND conname = '__harness_expected_messages_run_role_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE messages
+                    DROP CONSTRAINT __harness_expected_messages_run_role_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE messages VALIDATE CONSTRAINT messages_run_role_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE messages DROP CONSTRAINT messages_run_role_check;
+                END IF;
+                ALTER TABLE messages
+                    RENAME CONSTRAINT __harness_expected_messages_run_role_check
+                    TO messages_run_role_check;
+                ALTER TABLE messages VALIDATE CONSTRAINT messages_run_role_check;
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            local_columns smallint[];
+            referenced_columns smallint[];
+        BEGIN
+            SELECT ARRAY[
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'messages'::regclass AND attname = 'run_id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'messages'::regclass AND attname = 'owner_user_id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'messages'::regclass AND attname = 'conversation_id')
+            ]::smallint[] INTO local_columns;
+            SELECT ARRAY[
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'owner_user_id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'conversation_id')
+            ]::smallint[] INTO referenced_columns;
+
+            SELECT oid, contype, conkey, confrelid, confkey, confupdtype, confdeltype,
+                   confmatchtype, condeferrable, condeferred, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'messages'::regclass
+              AND conname = 'messages_run_identity_fkey';
+
+            IF actual.oid IS NOT NULL
+               AND (actual.contype <> 'f'
+                    OR actual.conkey <> local_columns
+                    OR actual.confrelid <> 'runs'::regclass
+                    OR actual.confkey <> referenced_columns
+                    OR actual.confupdtype <> 'a'
+                    OR actual.confdeltype <> 'c'
+                    OR actual.confmatchtype <> 's'
+                    OR actual.condeferrable
+                    OR actual.condeferred) THEN
+                ALTER TABLE messages DROP CONSTRAINT messages_run_identity_fkey;
+                actual.oid := NULL;
+            END IF;
+
+            IF actual.oid IS NULL THEN
+                ALTER TABLE messages
+                    ADD CONSTRAINT messages_run_identity_fkey
+                    FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                    REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE;
+            ELSIF NOT actual.convalidated THEN
+                ALTER TABLE messages VALIDATE CONSTRAINT messages_run_identity_fkey;
+            END IF;
+        END
+        $migration$;
+
+        CREATE INDEX IF NOT EXISTS messages_run_identity_idx
+            ON messages (run_id, owner_user_id, conversation_id)
+            WHERE run_id IS NOT NULL;
+
         CREATE TABLE IF NOT EXISTS tool_executions (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,

@@ -1,6 +1,12 @@
 import { FormEvent, KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { applyAssistantDelta, type AssistantDelta, type PartialAssistant } from './assistantDelta.ts'
 import {
+  applyAssistantDelta,
+  reconcilePartialAssistant,
+  type AssistantDelta,
+  type PartialAssistant,
+} from './assistantDelta.ts'
+import {
+  applyChatScrollLayout,
   createChatScrollState,
   layoutChatScroll,
   updateChatScrollFromUser,
@@ -67,7 +73,7 @@ type ProviderStatus = {
 type CurrentUser = { id: string; displayName: string }
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
 type Conversation = { id: string; ownerUserId: string; agentId: string; title: string }
-type Message = { id: string; conversationId: string; role: 'user' | 'assistant'; content: string; createdAt: string }
+type Message = { id: string; conversationId: string; runId: string | null; role: 'user' | 'assistant'; content: string; createdAt: string }
 type Run = {
   id: string
   ownerUserId: string
@@ -222,6 +228,7 @@ export function App() {
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+  const visiblePartialAssistant = reconcilePartialAssistant(partialAssistant, messages, runs)
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? []
     : []
@@ -274,9 +281,7 @@ export function App() {
     const element = messagesRef.current
     if (!element) return
     const layout = layoutChatScroll(chatScrollStateRef.current, chatScrollKeyRef.current, element)
-    chatScrollStateRef.current = layout.state
-    if (layout.scrollTop !== null && element.scrollTop !== layout.scrollTop)
-      element.scrollTop = layout.scrollTop
+    chatScrollStateRef.current = applyChatScrollLayout(layout, element)
   }
 
   useLayoutEffect(syncMessagesScroll)
@@ -467,12 +472,6 @@ export function App() {
       receivedSnapshot = true
       const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
       loadState = transition.state
-      const latest = snapshot.runs.length > 0 ? snapshot.runs[snapshot.runs.length - 1] : null
-      setPartialAssistant((partial) => {
-        if (!partial) return null
-        if (!latest || latest.id !== partial.runId || !['queued', 'running'].includes(latest.status)) return null
-        return partial
-      })
       window.clearTimeout(setupFailureTimer)
       if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
       if (!loadState.restFailed && reportedSetupFailure) setChannelError('conversation', null)
@@ -1253,10 +1252,10 @@ export function App() {
                   <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
                 </article>
               ))}
-              {partialAssistant && !partialAssistant.suppressed && partialAssistant.content && (
+              {visiblePartialAssistant && !visiblePartialAssistant.suppressed && visiblePartialAssistant.content && (
                 <article className="partial-assistant" aria-label="Assistant response in progress">
                   <div className="message-header"><strong>assistant</strong><span>responding…</span></div>
-                  <MessageBody content={partialAssistant.content} kind="plain" />
+                  <MessageBody content={visiblePartialAssistant.content} kind="plain" />
                 </article>
               )}
             </div>

@@ -182,9 +182,9 @@ internal static class ConversationEvents
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             );
 
-            SELECT id, conversation_id, role, content, created_at
+            SELECT id, conversation_id, run_id, role, content, created_at
             FROM (
-                SELECT m.id, m.conversation_id, m.role, m.content, m.created_at
+                SELECT m.id, m.conversation_id, m.run_id, m.role, m.content, m.created_at
                 FROM messages m
                 WHERE m.conversation_id = @conversation_id
                   AND EXISTS (
@@ -243,9 +243,10 @@ internal static class ConversationEvents
             messages.Add(new MessageState(
                 reader.GetGuid(0),
                 reader.GetGuid(1),
-                reader.GetString(2),
+                reader.IsDBNull(2) ? null : reader.GetGuid(2),
                 reader.GetString(3),
-                reader.GetDateTime(4)));
+                reader.GetString(4),
+                reader.GetDateTime(5)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -298,6 +299,7 @@ internal static class ConversationEvents
     private sealed record MessageState(
         Guid Id,
         Guid ConversationId,
+        Guid? RunId,
         string Role,
         string Content,
         DateTime CreatedAt);

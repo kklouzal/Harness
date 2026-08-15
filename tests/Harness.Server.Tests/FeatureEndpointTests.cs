@@ -78,6 +78,7 @@ public sealed class FeatureEndpointTests
                 var turn = await accepted.Content.ReadFromJsonAsync<TurnResponse>();
                 Assert.NotNull(turn);
                 Assert.Equal("user", turn.Message.Role);
+                Assert.Null(turn.Message.RunId);
                 Assert.Equal("queued", turn.Run.Status);
                 Assert.Equal(conversation.Id, turn.Message.ConversationId);
                 Assert.Equal(conversation.Id, turn.Run.ConversationId);
@@ -94,6 +95,45 @@ public sealed class FeatureEndpointTests
             Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>($"/api/conversations/{conversation.Id}/messages"))!);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ListMessages_ReturnsRunIdForRunLinkedAssistantMessage()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"message-run-{Guid.NewGuid():N}", "Owner"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var runId = Guid.NewGuid();
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                    VALUES (@run_id, @owner_user_id, @conversation_id, 'succeeded');
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content)
+                    VALUES (gen_random_uuid(), @owner_user_id, @conversation_id, @run_id, 'assistant', 'Run result');
+                    """, connection);
+                command.Parameters.AddWithValue("run_id", runId);
+                command.Parameters.AddWithValue("owner_user_id", owner.Id);
+                command.Parameters.AddWithValue("conversation_id", conversation.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var messages = await client.GetFromJsonAsync<MessageResponse[]>(
+                $"/api/conversations/{conversation.Id}/messages");
+
+            var message = Assert.Single(messages!);
+            Assert.Equal("assistant", message.Role);
+            Assert.Equal("Run result", message.Content);
+            Assert.Equal(runId, message.RunId);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
     [PostgreSqlFact]
@@ -204,6 +244,8 @@ public sealed class FeatureEndpointTests
             var second = await PostMessage(client, conversation.Id, "Second message");
             Assert.Equal("user", first.Role);
             Assert.Equal("user", second.Role);
+            Assert.Null(first.RunId);
+            Assert.Null(second.RunId);
             Assert.True(first.CreatedAt <= second.CreatedAt);
 
             var messages = await client.GetFromJsonAsync<MessageResponse[]>(

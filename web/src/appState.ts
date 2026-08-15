@@ -141,6 +141,7 @@ export function conversationSelectionMatches(
 export type SnapshotMessage = {
   id: string
   conversationId: string
+  runId: string | null
   role: 'user' | 'assistant'
   content: string
   createdAt: string
@@ -204,6 +205,7 @@ export function isConversationState(
 
   const messagesValid = value.messages.every((message) => isRecord(message) &&
     isId(message.id) && message.conversationId === conversationId &&
+    (message.runId === null || isId(message.runId)) &&
     (message.role === 'user' || message.role === 'assistant') &&
     typeof message.content === 'string' && typeof message.createdAt === 'string')
   const runsValid = value.runs.every((run) => isRecord(run) && isId(run.id) &&

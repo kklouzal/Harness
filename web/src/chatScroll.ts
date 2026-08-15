@@ -15,6 +15,10 @@ export type ChatScrollLayout = {
   scrollTop: number | null
 }
 
+type ChatScrollTarget = {
+  scrollTop: number
+}
+
 export const createChatScrollState = (): ChatScrollState => ({
   conversationKey: null,
   bottomLocked: true,
@@ -26,6 +30,24 @@ export const bottomScrollTop = ({ scrollHeight, clientHeight }: ChatScrollMetric
 
 export const isFullyScrolledDown = (metrics: ChatScrollMetrics): boolean =>
   metrics.scrollTop >= bottomScrollTop(metrics)
+
+export function applyChatScrollLayout(
+  layout: ChatScrollLayout,
+  target: ChatScrollTarget,
+): ChatScrollState {
+  if (layout.scrollTop === null) return layout.state
+  if (target.scrollTop !== layout.scrollTop) target.scrollTop = layout.scrollTop
+  return { ...layout.state, lastScrollTop: target.scrollTop }
+}
+
+// A streamed React commit can run after scrollTop changes but before its scroll event fires.
+const hasUnrecordedUpwardScroll = (
+  state: ChatScrollState,
+  metrics: ChatScrollMetrics,
+): boolean =>
+  state.bottomLocked
+  && metrics.scrollTop < state.lastScrollTop
+  && bottomScrollTop(metrics) >= state.lastScrollTop
 
 export function updateChatScrollFromUser(
   state: ChatScrollState,
@@ -45,8 +67,19 @@ export function layoutChatScroll(
   metrics: ChatScrollMetrics,
 ): ChatScrollLayout {
   const switchedConversation = state.conversationKey !== conversationKey
-  const bottomLocked = switchedConversation || state.bottomLocked
-  if (!bottomLocked) {
+  if (!switchedConversation && hasUnrecordedUpwardScroll(state, metrics)) {
+    return {
+      state: {
+        ...state,
+        conversationKey,
+        bottomLocked: false,
+        lastScrollTop: metrics.scrollTop,
+      },
+      scrollTop: null,
+    }
+  }
+
+  if (!switchedConversation && !state.bottomLocked) {
     return {
       state: { ...state, conversationKey },
       scrollTop: state.lastScrollTop,

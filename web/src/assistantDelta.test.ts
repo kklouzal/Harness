@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { applyAssistantDelta, type AssistantDelta } from './assistantDelta.ts'
+import {
+  applyAssistantDelta,
+  reconcilePartialAssistant,
+  type AssistantDelta,
+  type PartialAssistant,
+} from './assistantDelta.ts'
 
 const event = (sequence: number, text: string | null, reset = false, complete = false): AssistantDelta => ({
   conversationId: 'conversation',
@@ -84,4 +89,31 @@ test('a delta without a fresh sequence-zero reset cannot start a partial', () =>
   partial = applyAssistantDelta(partial, event(2, 'more suffix'))
   assert.strictEqual(partial, suppressed)
   assert.deepEqual(partial, { runId: 'run', sequence: 1, content: '', suppressed: true })
+})
+
+const completedPartial: PartialAssistant = {
+  runId: 'run', sequence: 2, content: 'complete response', suppressed: false,
+}
+
+test('a completed stream remains visible until its matching durable message arrives', () => {
+  assert.strictEqual(reconcilePartialAssistant(completedPartial, [], [
+    { id: 'run', status: 'succeeded' },
+  ]), completedPartial)
+  assert.strictEqual(reconcilePartialAssistant(completedPartial, [
+    { role: 'assistant', runId: 'other-run' },
+  ], [{ id: 'run', status: 'succeeded' }]), completedPartial)
+})
+
+test('the matching durable assistant atomically suppresses the streamed partial', () => {
+  assert.strictEqual(reconcilePartialAssistant(completedPartial, [
+    { role: 'assistant', runId: 'run' },
+  ], [{ id: 'run', status: 'succeeded' }]), null)
+})
+
+test('a matching failed or cancelled run clears the streamed partial', () => {
+  for (const status of ['failed', 'cancelled'] as const) {
+    assert.strictEqual(reconcilePartialAssistant(completedPartial, [], [
+      { id: 'run', status },
+    ]), null)
+  }
 })
