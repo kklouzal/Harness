@@ -17,6 +17,7 @@ import {
   type QueuedTurn,
 } from './composerQueue.ts'
 import { composerDraft, removeComposerDraft, setComposerDraft } from './composerDrafts.ts'
+import { COMPOSER_SESSION_KEY, createQueueItemId, decodeComposerSession, encodeComposerSession } from './composerSession.ts'
 import {
   contextEstimateIdentityMatches,
   contextEstimateSubjectMatches,
@@ -143,6 +144,14 @@ function mergeOrdered<T extends { id: string; createdAt: string }>(current: T[],
 }
 
 export function App() {
+  const recoveredComposerSession = useRef<ReturnType<typeof decodeComposerSession> | null>(null)
+  if (recoveredComposerSession.current === null) {
+    try {
+      recoveredComposerSession.current = decodeComposerSession(sessionStorage.getItem(COMPOSER_SESSION_KEY))
+    } catch {
+      recoveredComposerSession.current = decodeComposerSession(null)
+    }
+  }
   const [apiStatus, setApiStatus] = useState<Health>('checking')
   const [databaseStatus, setDatabaseStatus] = useState<Health>('checking')
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
@@ -167,9 +176,10 @@ export function App() {
   const toolRequestIdentityRef = useRef<ToolRequestIdentity | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [startingRun, setStartingRun] = useState(false)
-  const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>({})
+  const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
+    () => recoveredComposerSession.current!.queues,
+  )
   const dispatchingConversationIdsRef = useRef(new Set<string>())
-  const queuedTurnSequenceRef = useRef(0)
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
@@ -191,7 +201,9 @@ export function App() {
   const [savingConversationId, setSavingConversationId] = useState<string | null>(null)
   const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null)
   const [conversationEditStatus, setConversationEditStatus] = useState<string | null>(null)
-  const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>({})
+  const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>(
+    () => recoveredComposerSession.current!.drafts,
+  )
   const [contextEstimate, setContextEstimate] = useState<ContextEstimate | null>(null)
   const [contextEstimateStatus, setContextEstimateStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle')
   const [contextEstimateStatusIdentity, setContextEstimateStatusIdentity] = useState<ContextEstimateIdentity | null>(null)
@@ -255,6 +267,17 @@ export function App() {
     channel,
     error === null ? null : { message: error, scope },
   ))
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(COMPOSER_SESSION_KEY, encodeComposerSession({
+        drafts: composerDrafts,
+        queues: queuedTurnsByConversation,
+      }))
+    } catch {
+      // Browser storage denial or quota exhaustion must not block composing.
+    }
+  }, [composerDrafts, queuedTurnsByConversation])
 
   const bootstrapError = relevantError(errors.bootstrap, selectedAgentId, selectedConversationId)
   const conversationError = relevantError(errors.conversation, selectedAgentId, selectedConversationId)
@@ -894,7 +917,7 @@ export function App() {
     if (!selectedConversationId || !content.trim()) return
     const conversationId = selectedConversationId
     const turn: QueuedTurn = {
-      id: `queued-turn-${++queuedTurnSequenceRef.current}`,
+      id: `queued-turn-${createQueueItemId()}`,
       content,
       phase: 'pending',
     }
@@ -908,7 +931,7 @@ export function App() {
 
   useEffect(() => {
     const conversationId = selectedConversationId
-    if (!conversationId || dispatchingConversationIdsRef.current.has(conversationId)) return
+    if (!conversationId || loadingMessages || dispatchingConversationIdsRef.current.has(conversationId)) return
     const observation = {
       activeRun: Boolean(activeRun),
       startingRun,
@@ -1008,7 +1031,7 @@ export function App() {
       if (!dispatchingConversationIdsRef.current.has(conversationId)) return
       dispatchingConversationIdsRef.current.delete(conversationId)
     })
-  }, [activeRun, latestRun, queuedTurns, selectedConversationId, startingRun])
+  }, [activeRun, latestRun, loadingMessages, queuedTurns, selectedConversationId, startingRun])
 
   function retryFailedQueuedTurn() {
     if (!selectedConversationId || !failedQueuedTurn) return
