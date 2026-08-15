@@ -1215,15 +1215,6 @@ export function App() {
             </p>
           )}
           {selectedConversation && latestRun && (
-            <p className={`run-status ${latestRun.status}`} role="status">
-              Run {latestRun.status} · created {new Date(latestRun.createdAt).toLocaleString()}
-              {latestRun.startedAt ? ` · started ${new Date(latestRun.startedAt).toLocaleString()}` : ''}
-              {latestRun.completedAt ? ` · completed ${new Date(latestRun.completedAt).toLocaleString()}` : ''}
-              {` · ${formatUsage(latestRun.promptTokens, latestRun.completionTokens, latestRun.totalTokens)}`}
-              {latestRun.error ? ` · ${latestRun.error}` : ''}
-            </p>
-          )}
-          {selectedConversation && latestRun && (
             <section className="tool-activity" aria-label="Latest run tool activity">
               <h3>Tool activity</h3>
               {toolExecutions.length === 0 && <p className="muted">No tool activity for this run.</p>}
@@ -1272,6 +1263,15 @@ export function App() {
           </div>
           {selectedConversation && (
             <form className="message-form" onSubmit={postMessage}>
+              {latestRun && (
+                <p className={`run-status ${latestRun.status}`} role="status">
+                  Run {latestRun.status} · created {new Date(latestRun.createdAt).toLocaleString()}
+                  {latestRun.startedAt ? ` · started ${new Date(latestRun.startedAt).toLocaleString()}` : ''}
+                  {latestRun.completedAt ? ` · completed ${new Date(latestRun.completedAt).toLocaleString()}` : ''}
+                  {` · ${formatUsage(latestRun.promptTokens, latestRun.completionTokens, latestRun.totalTokens)}`}
+                  {latestRun.error ? ` · ${latestRun.error}` : ''}
+                </p>
+              )}
               <label htmlFor="message">New user message</label>
               <textarea
                 aria-describedby="message-context-status message-queue-status"

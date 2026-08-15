@@ -191,7 +191,7 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
 .messages-panel .panel-heading { justify-content: space-between; }
 .messages-panel .panel-heading h2 { font-size: 1.25rem; }
 .messages-panel .panel-heading h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.run-status { margin: 0; padding: 0.65rem 1rem; border-bottom: 1px solid #263a36; color: #b8c9c5; background: #0d1715; font-size: 0.8rem; }
+.run-status { margin: 0 0 0.7rem; padding: 0 0 0.65rem; overflow-wrap: anywhere; border-bottom: 1px solid #263a36; color: #b8c9c5; font-size: 0.8rem; }
 .run-status.queued, .run-status.running { color: #fde68a; }
 .run-status.succeeded { color: #86efac; }
 .run-status.failed { color: #fda4af; }
