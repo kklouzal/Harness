@@ -23,7 +23,6 @@ internal static class FeatureEndpoints
         app.MapPost("/api/conversations/{conversationId:guid}/turns", CreateTurnAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
-        app.MapGet("/api/conversations/{conversationId:guid}/usage", GetConversationUsageAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/runs", CreateRunAsync);
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);
         app.MapPost("/api/runs/{runId:guid}/cancel", CancelRunAsync);
@@ -535,54 +534,6 @@ internal static class FeatureEndpoints
         return Results.Ok(runs);
     }
 
-    private static async Task<IResult> GetConversationUsageAsync(
-        Guid conversationId,
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken)
-    {
-        const string sql = """
-            SELECT EXISTS (
-                SELECT 1 FROM conversations
-                WHERE id = @conversation_id AND owner_user_id = @owner_user_id
-            );
-
-            SELECT count(*) FILTER (WHERE prompt_tokens IS NOT NULL),
-                   count(*) FILTER (WHERE prompt_tokens IS NULL),
-                   coalesce(sum(prompt_tokens), 0)::numeric,
-                   coalesce(sum(completion_tokens), 0)::numeric,
-                   coalesce(sum(total_tokens), 0)::numeric
-            FROM runs
-            WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
-              AND status IN ('succeeded', 'failed', 'cancelled');
-            """;
-
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("conversation_id", conversationId);
-        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
-
-        await reader.NextResultAsync(cancellationToken);
-        await reader.ReadAsync(cancellationToken);
-        try
-        {
-            return Results.Ok(new ConversationUsageResponse(
-                reader.GetInt64(0),
-                reader.GetInt64(1),
-                checked((long)reader.GetFieldValue<decimal>(2)),
-                checked((long)reader.GetFieldValue<decimal>(3)),
-                checked((long)reader.GetFieldValue<decimal>(4))));
-        }
-        catch (OverflowException exception)
-        {
-            throw new InvalidOperationException("Conversation provider usage exceeds the supported integer range.", exception);
-        }
-    }
-
     private static async Task<IResult> CreateTurnAsync(
         Guid conversationId,
         CreateMessageRequest request,
@@ -597,7 +548,7 @@ internal static class FeatureEndpoints
 
         const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
-        const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, role, content) VALUES (@id, @owner_user_id, @conversation_id, 'user', @content) RETURNING id, conversation_id, run_id, role, content, created_at";
+        const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 'user', @content) RETURNING id, conversation_id, run_id, role, content, created_at";
         const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@id, @owner_user_id, @conversation_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens";
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -618,26 +569,28 @@ internal static class FeatureEndpoints
 
         try
         {
+            var runId = Guid.NewGuid();
+            RunResponse run;
+            await using (var command = new NpgsqlCommand(runSql, connection, transaction))
+            {
+                command.Parameters.AddWithValue("id", runId);
+                command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+                command.Parameters.AddWithValue("conversation_id", conversationId);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                await reader.ReadAsync(cancellationToken);
+                run = ReadRun(reader);
+            }
             MessageResponse message;
             await using (var command = new NpgsqlCommand(messageSql, connection, transaction))
             {
                 command.Parameters.AddWithValue("id", Guid.NewGuid());
                 command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
                 command.Parameters.AddWithValue("conversation_id", conversationId);
+                command.Parameters.AddWithValue("run_id", runId);
                 command.Parameters.AddWithValue("content", request.Content!);
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 await reader.ReadAsync(cancellationToken);
                 message = new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2), reader.GetString(3), reader.GetString(4), reader.GetDateTime(5));
-            }
-            RunResponse run;
-            await using (var command = new NpgsqlCommand(runSql, connection, transaction))
-            {
-                command.Parameters.AddWithValue("id", Guid.NewGuid());
-                command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-                command.Parameters.AddWithValue("conversation_id", conversationId);
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-                await reader.ReadAsync(cancellationToken);
-                run = ReadRun(reader);
             }
             await transaction.CommitAsync(cancellationToken);
             return Results.Json(new TurnResponse(message, run), statusCode: StatusCodes.Status202Accepted);
@@ -874,12 +827,6 @@ internal static class FeatureEndpoints
     private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, string Role, string Content, DateTime CreatedAt);
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
-    private sealed record ConversationUsageResponse(
-        long KnownRuns,
-        long UnknownRuns,
-        long PromptTokens,
-        long CompletionTokens,
-        long TotalTokens);
     private sealed record RunResponse(
         Guid Id,
         Guid OwnerUserId,

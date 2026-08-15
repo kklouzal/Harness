@@ -8,47 +8,6 @@ namespace Harness.Server.Tests;
 public sealed class FeatureEndpointTests
 {
     [PostgreSqlFact]
-    public async Task ConversationUsage_AggregatesOnlyTerminalKnownRowsAndIsOwnershipSafe()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"usage-a-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"usage-b-{Guid.NewGuid():N}", "Other"));
-        try
-        {
-            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
-            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
-            using var client = ownerFactory.CreateClient();
-            using var otherClient = otherFactory.CreateClient();
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-
-            Assert.Equal(new UsageResponse(0, 0, 0, 0, 0), await client.GetFromJsonAsync<UsageResponse>($"/api/conversations/{conversation.Id}/usage"));
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var command = new NpgsqlCommand("""
-                    INSERT INTO runs (id, owner_user_id, conversation_id, status, prompt_tokens, completion_tokens, total_tokens)
-                    VALUES
-                      (@one, @owner, @conversation, 'succeeded', 10, 2, 12),
-                      (@two, @owner, @conversation, 'failed', 20, 3, 23),
-                      (@three, @owner, @conversation, 'cancelled', 30, 4, 34),
-                      (@unknown, @owner, @conversation, 'failed', NULL, NULL, NULL),
-                      (@active, @owner, @conversation, 'running', NULL, NULL, NULL);
-                    """, connection);
-                command.Parameters.AddWithValue("one", Guid.NewGuid()); command.Parameters.AddWithValue("two", Guid.NewGuid());
-                command.Parameters.AddWithValue("three", Guid.NewGuid()); command.Parameters.AddWithValue("unknown", Guid.NewGuid());
-                command.Parameters.AddWithValue("active", Guid.NewGuid()); command.Parameters.AddWithValue("owner", owner.Id);
-                command.Parameters.AddWithValue("conversation", conversation.Id);
-                await command.ExecuteNonQueryAsync();
-            }
-
-            Assert.Equal(new UsageResponse(3, 1, 60, 9, 69), await client.GetFromJsonAsync<UsageResponse>($"/api/conversations/{conversation.Id}/usage"));
-            await AssertNotFound(otherClient.GetAsync($"/api/conversations/{conversation.Id}/usage"));
-            await AssertNotFound(client.GetAsync($"/api/conversations/{Guid.NewGuid()}/usage"));
-        }
-        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
-    }
-
-    [PostgreSqlFact]
     public async Task CreateTurn_IsAtomicOwnershipSafeAndSerializesConcurrentSubmissions()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -78,7 +37,7 @@ public sealed class FeatureEndpointTests
                 var turn = await accepted.Content.ReadFromJsonAsync<TurnResponse>();
                 Assert.NotNull(turn);
                 Assert.Equal("user", turn.Message.Role);
-                Assert.Null(turn.Message.RunId);
+                Assert.Equal(turn.Run.Id, turn.Message.RunId);
                 Assert.Equal("queued", turn.Run.Status);
                 Assert.Equal(conversation.Id, turn.Message.ConversationId);
                 Assert.Equal(conversation.Id, turn.Run.ConversationId);
@@ -95,6 +54,24 @@ public sealed class FeatureEndpointTests
             Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>($"/api/conversations/{conversation.Id}/messages"))!);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task RemovedConversationUsageEndpoint_IsNotExposed()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"usage-removed-{Guid.NewGuid():N}", "Owner"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+
+            using var response = await client.GetAsync($"/api/conversations/{conversation.Id}/usage");
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
     [PostgreSqlFact]
@@ -759,6 +736,5 @@ public sealed class FeatureEndpointTests
     }
 
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
-    private sealed record UsageResponse(long KnownRuns, long UnknownRuns, long PromptTokens, long CompletionTokens, long TotalTokens);
     private sealed record ErrorResponse(string Error);
 }

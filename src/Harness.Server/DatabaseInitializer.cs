@@ -308,7 +308,7 @@ internal sealed class DatabaseInitializer(
 
             ALTER TABLE messages
                 ADD CONSTRAINT __harness_expected_messages_run_role_check
-                CHECK (run_id IS NULL OR role = 'assistant') NOT VALID;
+                CHECK (run_id IS NULL OR role IN ('user', 'assistant')) NOT VALID;
 
             SELECT oid, contype, conkey, conbin, convalidated
             INTO actual
@@ -395,6 +395,10 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS messages_run_identity_idx
             ON messages (run_id, owner_user_id, conversation_id)
             WHERE run_id IS NOT NULL;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS messages_run_user_idx
+            ON messages (run_id)
+            WHERE run_id IS NOT NULL AND role = 'user';
 
         CREATE TABLE IF NOT EXISTS tool_executions (
             id uuid PRIMARY KEY,

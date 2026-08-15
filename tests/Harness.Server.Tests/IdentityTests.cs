@@ -404,12 +404,15 @@ public sealed class DatabaseInitializerTests
                                                    StringComparison.Ordinal));
             Assert.Contains(before, item => item.Name == "messages_run_role_check"
                                                && item.Definition.Contains(
-                                                   "CHECK (((run_id IS NULL) OR (role = 'assistant'::text)))",
+                                                   "CHECK (((run_id IS NULL) OR (role = ANY (ARRAY['user'::text, 'assistant'::text]))))",
                                                    StringComparison.Ordinal));
             Assert.Contains(before, item => item.Name == "messages_run_identity_fkey"
                                                && item.Definition.Contains(
                                                    "FOREIGN KEY (run_id, owner_user_id, conversation_id) REFERENCES runs(id, owner_user_id, conversation_id) ON DELETE CASCADE",
                                                    StringComparison.Ordinal));
+            Assert.Contains(before, item => item.Name == "messages_run_user_idx"
+                                               && item.Definition.Contains("UNIQUE", StringComparison.Ordinal)
+                                               && item.Definition.Contains("WHERE ((run_id IS NOT NULL) AND (role = 'user'::text))", StringComparison.Ordinal));
             Assert.DoesNotContain(before, item => item.Name == "tool_executions_owner_run_order_idx");
             Assert.Contains(before, item => item.Name == "tool_executions_run_id_sequence_key"
                                                && item.Definition.Contains("UNIQUE (run_id, sequence)", StringComparison.Ordinal));
@@ -437,7 +440,8 @@ public sealed class DatabaseInitializerTests
             SELECT 'index', indexname, indexdef, NULL::bigint
             FROM pg_indexes
             WHERE schemaname = current_schema()
-              AND tablename = 'tool_executions'
+              AND (tablename = 'tool_executions'
+                   OR (tablename = 'messages' AND indexname = 'messages_run_user_idx'))
             ORDER BY 1, 2, 3;
             """, connection);
         await using var reader = await command.ExecuteReaderAsync();

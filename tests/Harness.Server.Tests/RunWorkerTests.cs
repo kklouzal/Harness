@@ -556,12 +556,12 @@ public sealed class RunWorkerPostgreSqlTests
             VALUES (@agent_id, @user_id, 'Worker', 'Exact system prompt');
             INSERT INTO conversations (id, owner_user_id, agent_id, title)
             VALUES (@conversation_id, @user_id, @agent_id, 'Conversation');
-            INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at) VALUES
-              (@message_a, @user_id, @conversation_id, 'user', 'First user', '2026-01-01T00:00:01Z'),
-              (@message_b, @user_id, @conversation_id, 'assistant', 'Earlier assistant', '2026-01-01T00:00:02Z'),
-              (@message_c, @user_id, @conversation_id, 'user', 'Second user', '2026-01-01T00:00:03Z');
             INSERT INTO runs (id, owner_user_id, conversation_id, status)
             VALUES (@run_id, @user_id, @conversation_id, 'queued');
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content, created_at) VALUES
+              (@message_a, @user_id, @conversation_id, NULL, 'user', 'First user', '2026-01-01T00:00:01Z'),
+              (@message_b, @user_id, @conversation_id, NULL, 'assistant', 'Earlier assistant', '2026-01-01T00:00:02Z'),
+              (@message_c, @user_id, @conversation_id, @run_id, 'user', 'Second user', '2026-01-01T00:00:03Z');
             """;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -618,12 +618,17 @@ public sealed class RunWorkerPostgreSqlTests
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
+        await using var ownerCommand = new NpgsqlCommand(
+            "SELECT owner_user_id FROM conversations WHERE id = @id", connection);
+        ownerCommand.Parameters.AddWithValue("id", conversationId);
+        var ownerUserId = (Guid)(await ownerCommand.ExecuteScalarAsync())!;
         await using var importer = await connection.BeginBinaryImportAsync(
-            "COPY messages (id, conversation_id, role, content, created_at) FROM STDIN (FORMAT BINARY)");
+            "COPY messages (id, owner_user_id, conversation_id, role, content, created_at) FROM STDIN (FORMAT BINARY)");
         for (var index = 0; index < 53; index++)
         {
             await importer.StartRowAsync();
             await importer.WriteAsync(Guid.NewGuid());
+            await importer.WriteAsync(ownerUserId);
             await importer.WriteAsync(conversationId);
             await importer.WriteAsync("user");
             await importer.WriteAsync(new string('x', 20_000));

@@ -48,24 +48,15 @@ import {
 } from './unsentWork.ts'
 import {
   candidateMessageLabel,
-  contextEstimateDurableSubjectMatches,
   contextEstimateIdentityMatches,
   contextEstimateSubjectMatches,
-  contextEstimateText,
   normalizeCandidateMessage,
   type ContextEstimate,
   type ContextEstimateIdentity,
 } from './contextEstimate.ts'
 import { createdConversationNavigation } from './conversationCreation.ts'
 import { MessageBody } from './messageBody.ts'
-import {
-  conversationUsageRefreshKey,
-  formatConversationUsage,
-  usageDisplayIdentityMatches,
-  usageRequestIdentityMatches,
-  type ConversationUsage,
-  type UsageRequestIdentity,
-} from './runUsage.ts'
+import { messageUsageLabel } from './messageUsage.ts'
 import { conciseTerminalRunStatus } from './runStatus.ts'
 import {
   acquireRequest,
@@ -192,11 +183,6 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
-  const [conversationUsage, setConversationUsage] = useState<ConversationUsage | null>(null)
-  const [conversationUsageStatus, setConversationUsageStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
-  const [acceptedUsageIdentity, setAcceptedUsageIdentity] = useState<UsageRequestIdentity | null>(null)
-  const usageRequestSequenceRef = useRef(0)
-  const usageRequestIdentityRef = useRef<UsageRequestIdentity | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [startingRun, setStartingRun] = useState(false)
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
@@ -242,8 +228,7 @@ export function App() {
     () => recoveredComposerSession.current!.drafts,
   )
   const [contextEstimate, setContextEstimate] = useState<ContextEstimate | null>(null)
-  const [contextEstimateStatus, setContextEstimateStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle')
-  const [contextEstimateStatusIdentity, setContextEstimateStatusIdentity] = useState<ContextEstimateIdentity | null>(null)
+  const [contextEstimateIdentity, setContextEstimateIdentity] = useState<ContextEstimateIdentity | null>(null)
   const contextEstimateSequenceRef = useRef(0)
   const contextEstimateIdentityRef = useRef<ContextEstimateIdentity | null>(null)
   const [loadingAgents, setLoadingAgents] = useState(true)
@@ -285,25 +270,14 @@ export function App() {
     : []
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const durableContextRevision = `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}`
-  const usageRefreshKey = conversationUsageRefreshKey(runs)
-  const usageDisplayIsCurrent = usageDisplayIdentityMatches(acceptedUsageIdentity,
-    selectedAgentId && selectedConversationId
-      ? { agentId: selectedAgentId, conversationId: selectedConversationId, reload: conversationReload, refreshKey: usageRefreshKey }
-      : null)
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
-  const contextEstimateStatusIsCurrent = contextEstimateSubjectMatches(
-    contextEstimateStatusIdentity,
+  const contextEstimateIsCurrent = contextEstimateSubjectMatches(
+    contextEstimateIdentity,
     selectedConversationId,
     normalizedCandidateMessage,
     durableContextRevision,
   )
-  const contextEstimateDurableIsCurrent = contextEstimateDurableSubjectMatches(
-    contextEstimateStatusIdentity,
-    selectedConversationId,
-    durableContextRevision,
-  )
-  const exactEstimateReadyForCurrentDraft = queuedTurns.length === 0 &&
-    contextEstimateStatusIsCurrent && contextEstimateStatus === 'ready'
+  const exactEstimateReadyForCurrentDraft = queuedTurns.length === 0 && contextEstimateIsCurrent
   const messageLabel = candidateMessageLabel(
     normalizedCandidateMessage !== null,
     exactEstimateReadyForCurrentDraft,
@@ -674,37 +648,6 @@ export function App() {
   }, [selectedConversationId, conversationReload])
 
   useEffect(() => {
-    const sequence = ++usageRequestSequenceRef.current
-    const agentId = selectedAgentId
-    const conversationId = selectedConversationId
-    const identity = agentId && conversationId
-      ? { sequence, agentId, conversationId, reload: conversationReload, refreshKey: usageRefreshKey }
-      : null
-    usageRequestIdentityRef.current = identity
-    if (!identity) {
-      setConversationUsage(null)
-      setConversationUsageStatus('idle')
-      return
-    }
-    const controller = new AbortController()
-    setConversationUsageStatus('loading')
-    void api<ConversationUsage>(`/api/conversations/${conversationId}/usage`, { signal: controller.signal })
-      .then((usage) => {
-        if (!usageRequestIdentityMatches(identity, usageRequestIdentityRef.current)) return
-        setConversationUsage(usage)
-        setAcceptedUsageIdentity(identity)
-        setConversationUsageStatus('ready')
-      })
-      .catch(() => {
-        if (controller.signal.aborted || !usageRequestIdentityMatches(identity, usageRequestIdentityRef.current)) return
-        setConversationUsage(null)
-        setAcceptedUsageIdentity(identity)
-        setConversationUsageStatus('error')
-      })
-    return () => controller.abort()
-  }, [selectedAgentId, selectedConversationId, conversationReload, usageRefreshKey])
-
-  useEffect(() => {
     const sequence = ++contextEstimateSequenceRef.current
     const candidateMessage = normalizeCandidateMessage(messageContent)
     const conversationId = selectedConversationId
@@ -716,23 +659,12 @@ export function App() {
     } : null
     contextEstimateIdentityRef.current = identity
 
-    if (!identity) {
-      setContextEstimate(null)
-      setContextEstimateStatus('idle')
-      setContextEstimateStatusIdentity(null)
-      return
-    }
-    if (queuedTurns.length > 0) {
-      setContextEstimate(null)
-      setContextEstimateStatus('idle')
-      setContextEstimateStatusIdentity(null)
-      return
-    }
+    setContextEstimate(null)
+    setContextEstimateIdentity(null)
+    if (!identity || queuedTurns.length > 0) return
 
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
-      setContextEstimateStatus('loading')
-      setContextEstimateStatusIdentity(identity)
       api<ContextEstimate>(
         `/api/conversations/${conversationId}/context-estimate`,
         { ...jsonRequest({ candidateMessage }), signal: controller.signal },
@@ -740,15 +672,13 @@ export function App() {
         const current = contextEstimateIdentityRef.current
         if (current && contextEstimateIdentityMatches(identity, current)) {
           setContextEstimate(estimate)
-          setContextEstimateStatus('ready')
-          setContextEstimateStatusIdentity(identity)
+          setContextEstimateIdentity(identity)
         }
       }).catch(() => {
         const current = contextEstimateIdentityRef.current
         if (!controller.signal.aborted && current && contextEstimateIdentityMatches(identity, current)) {
           setContextEstimate(null)
-          setContextEstimateStatus('unavailable')
-          setContextEstimateStatusIdentity(identity)
+          setContextEstimateIdentity(null)
         }
       })
     }, 500)
@@ -1496,15 +1426,6 @@ export function App() {
               )
             )}
           </div>
-          {selectedConversation && (
-            <p className="muted" role="status">
-              {usageDisplayIsCurrent && conversationUsageStatus === 'ready' && conversationUsage
-                ? formatConversationUsage(conversationUsage)
-                : usageDisplayIsCurrent && conversationUsageStatus === 'error'
-                  ? 'Provider usage summary unavailable; messaging and runs remain available.'
-                  : 'Loading provider usage summary…'}
-            </p>
-          )}
           {selectedConversation && conciseLatestRunStatus && (
             <p
               className={`run-status ${latestRun?.status ?? ''}`}
@@ -1546,12 +1467,18 @@ export function App() {
               {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
               {selectedConversation && loadingMessages && <p className="muted">Loading messages…</p>}
               {selectedConversation && !loadingMessages && messages.length === 0 && <p className="muted">No messages yet.</p>}
-              {messages.map((message) => (
-                <article key={message.id}>
-                  <div className="message-header"><strong>{message.role}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time></div>
-                  <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
-                </article>
-              ))}
+              {messages.map((message) => {
+                const usage = messageUsageLabel(message, runs)
+                return (
+                  <article key={message.id}>
+                    <div className="message-header">
+                      <span className="message-label"><strong>{message.role}</strong>{usage && <span>{usage}</span>}</span>
+                      <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
+                    </div>
+                    <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
+                  </article>
+                )
+              })}
               {visiblePartialAssistant && !visiblePartialAssistant.suppressed && visiblePartialAssistant.content && (
                 <article className="partial-assistant" aria-label="Assistant response in progress">
                   <div className="message-header"><strong>assistant</strong><span>responding…</span></div>
@@ -1564,7 +1491,7 @@ export function App() {
             <form className="message-form" onSubmit={postMessage}>
               <label htmlFor="message">{messageLabel}</label>
               <textarea
-                aria-describedby="message-context-status message-queue-status"
+                aria-describedby="message-queue-status"
                 aria-keyshortcuts="Enter"
                 id="message"
                 maxLength={20000}
@@ -1587,23 +1514,6 @@ export function App() {
                   event.currentTarget.form?.requestSubmit()
                 }}
               />
-              <div
-                aria-atomic="true"
-                aria-live="polite"
-                className="context-estimate-status"
-                id="message-context-status"
-                role="status"
-              >
-                {queuedTurns.length > 0
-                  ? contextEstimateText(contextEstimate, queuedTurns.length)
-                  : contextEstimateDurableIsCurrent && contextEstimate
-                    ? contextEstimateText(contextEstimate, 0)
-                    : contextEstimateStatusIsCurrent && contextEstimateStatus === 'loading'
-                      ? 'Checking exact context…'
-                      : contextEstimateStatusIsCurrent && contextEstimateStatus === 'unavailable'
-                        ? 'Exact context unavailable'
-                        : 'Exact context pending'}
-              </div>
               <div className="queue-status" id="message-queue-status" role="status">
                 <span>
                   {failedQueuedTurn
