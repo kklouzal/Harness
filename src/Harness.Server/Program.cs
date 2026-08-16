@@ -7,8 +7,10 @@ builder.Services.AddSingleton(sp => LlamaCppSettings.FromConfiguration(sp.GetReq
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => CompactionSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddHttpClient("llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
+builder.Services.AddHttpClient("compaction.llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<LlamaCppContextService>();
+builder.Services.AddSingleton<LlamaCppCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
 builder.Services.AddSingleton<RunCancellationCoordinator>();
