@@ -5,6 +5,7 @@ builder.Services.AddSingleton<CurrentIdentity>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton(sp => LlamaCppSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton(sp => CompactionSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddHttpClient("llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<LlamaCppContextService>();

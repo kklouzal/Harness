@@ -163,6 +163,12 @@ LlamaCpp__BaseUrl='http://localhost:8081/' \
 LlamaCpp__Model='local-model' \
 LlamaCpp__RequestTimeoutSeconds=120 \
 LlamaCpp__ReservedCompletionTokens=4096 \
+Compaction__BaseUrl='http://localhost:8082/' \
+Compaction__Model='summary-model' \
+Compaction__RequestTimeoutSeconds=120 \
+Compaction__TriggerPercentage=80 \
+Compaction__ProtectedSuffixTokens=32768 \
+Compaction__ReservedCompletionTokens=8192 \
 Workspaces__RootPath='/tmp/harness-workspaces' \
   dotnet run --project src/Harness.Server --urls http://localhost:5080
 

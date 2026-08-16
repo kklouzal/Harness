@@ -1,0 +1,277 @@
+internal enum ContextItemKind
+{
+    Message,
+    ToolCall,
+    ToolResult,
+    MissingToolResult
+}
+
+internal enum ContextToolStatus
+{
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+    MalformedArguments,
+    ExecutionFailed
+}
+
+internal sealed record ContextSourceMessage(
+    Guid Id,
+    Guid? RunId,
+    int? RunSequence,
+    string Role,
+    DateTime CreatedAt,
+    int RenderedTokens);
+
+internal sealed record ContextSourceToolExecution(
+    Guid Id,
+    Guid RunId,
+    int RunSequence,
+    DateTime CreatedAt,
+    int CallRenderedTokens,
+    int ResultRenderedTokens,
+    ContextToolStatus Status);
+
+internal sealed record ContextItem(
+    ContextItemKind Kind,
+    Guid SourceId,
+    int? RunSequence,
+    int RenderedTokens,
+    ContextToolStatus? ToolStatus = null);
+
+internal sealed record ContextUnit(
+    Guid Id,
+    string Kind,
+    DateTime CreatedAt,
+    bool IsCurrentActiveRun,
+    IReadOnlyList<ContextItem> Items,
+    int RenderedTokens);
+
+internal sealed record CompactionCutPlan(
+    IReadOnlyList<ContextUnit> Prefix,
+    ContextUnit Cutoff,
+    int PrefixRenderedTokens,
+    int ProtectedSuffixRenderedTokens);
+
+internal static class ConversationCompactionPlanner
+{
+    internal static IReadOnlyList<ContextUnit> BuildUnits(
+        IReadOnlyList<ContextSourceMessage> messages,
+        IReadOnlyList<ContextSourceToolExecution> toolExecutions,
+        Guid? currentActiveRunId)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentNullException.ThrowIfNull(toolExecutions);
+
+        ValidateUniqueIds(messages.Select(message => message.Id), "message");
+        ValidateUniqueIds(toolExecutions.Select(tool => tool.Id), "tool execution");
+
+        foreach (var message in messages)
+        {
+            ValidateMessage(message, linkedToRun: message.RunId.HasValue);
+        }
+        foreach (var tool in toolExecutions)
+        {
+            ValidateTool(tool);
+        }
+
+        var units = BuildOrdinaryTurnUnits(messages.Where(message => message.RunId is null));
+        var runMessages = messages.Where(message => message.RunId is not null)
+            .GroupBy(message => message.RunId!.Value)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+        var runTools = toolExecutions.GroupBy(tool => tool.RunId)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+
+        foreach (var runId in runMessages.Keys.Concat(runTools.Keys).Distinct().Order())
+        {
+            var linkedMessages = runMessages.GetValueOrDefault(runId) ?? [];
+            var linkedTools = runTools.GetValueOrDefault(runId) ?? [];
+            var userMessages = linkedMessages.Where(message => message.Role == "user").ToArray();
+            if (userMessages.Length != 1 || userMessages[0].RunSequence != 0)
+            {
+                throw new ArgumentException($"Run '{runId}' must contain exactly one run-sequence-zero user message.");
+            }
+
+            var sequenced = new List<(int Sequence, int TieBreak, ContextItem Item)>();
+            foreach (var message in linkedMessages)
+            {
+                sequenced.Add((
+                    message.RunSequence!.Value,
+                    0,
+                    new ContextItem(
+                        ContextItemKind.Message,
+                        message.Id,
+                        message.RunSequence,
+                        message.RenderedTokens)));
+            }
+
+            foreach (var tool in linkedTools)
+            {
+                sequenced.Add((
+                    tool.RunSequence,
+                    1,
+                    new ContextItem(
+                        ContextItemKind.ToolCall,
+                        tool.Id,
+                        tool.RunSequence,
+                        tool.CallRenderedTokens,
+                        tool.Status)));
+                sequenced.Add((
+                    tool.RunSequence,
+                    2,
+                    new ContextItem(
+                        tool.Status == ContextToolStatus.Running
+                            ? ContextItemKind.MissingToolResult
+                            : ContextItemKind.ToolResult,
+                        tool.Id,
+                        tool.RunSequence,
+                        tool.ResultRenderedTokens,
+                        tool.Status)));
+            }
+
+            var duplicateSequence = sequenced
+                .Where(entry => entry.TieBreak is 0 or 1)
+                .GroupBy(entry => entry.Sequence)
+                .FirstOrDefault(group => group.Count() > 1);
+            if (duplicateSequence is not null)
+            {
+                throw new ArgumentException(
+                    $"Run '{runId}' has more than one message or tool call at run sequence {duplicateSequence.Key}.");
+            }
+
+            var items = sequenced.OrderBy(entry => entry.Sequence)
+                .ThenBy(entry => entry.TieBreak)
+                .Select(entry => entry.Item)
+                .ToArray();
+            units.Add(new ContextUnit(
+                runId,
+                "run",
+                userMessages[0].CreatedAt,
+                runId == currentActiveRunId,
+                items,
+                SumTokens(items.Select(item => item.RenderedTokens))));
+        }
+
+        return units.OrderBy(unit => unit.CreatedAt)
+            .ThenBy(unit => unit.Id)
+            .ToArray();
+    }
+
+    internal static CompactionCutPlan? Plan(
+        IReadOnlyList<ContextUnit> units,
+        int currentRenderedTokens,
+        int contextMaximumTokens,
+        int triggerPercentage,
+        int protectedSuffixTokens)
+    {
+        ArgumentNullException.ThrowIfNull(units);
+        if (currentRenderedTokens < 0) throw new ArgumentOutOfRangeException(nameof(currentRenderedTokens));
+        if (contextMaximumTokens <= 0) throw new ArgumentOutOfRangeException(nameof(contextMaximumTokens));
+        if (triggerPercentage is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(triggerPercentage));
+        if (protectedSuffixTokens <= 0) throw new ArgumentOutOfRangeException(nameof(protectedSuffixTokens));
+        if (units.Any(unit => unit.RenderedTokens < 0)) throw new ArgumentOutOfRangeException(nameof(units));
+        if (units.Count(unit => unit.IsCurrentActiveRun) > 1)
+            throw new ArgumentException("At most one context unit may be the current active run.", nameof(units));
+
+        var triggerTokens = ((long)contextMaximumTokens * triggerPercentage + 99) / 100;
+        if (currentRenderedTokens < triggerTokens || units.Count == 0) return null;
+
+        var suffixTokens = 0;
+        var suffixStart = units.Count;
+        while (suffixStart > 0 && suffixTokens < protectedSuffixTokens)
+        {
+            suffixStart--;
+            suffixTokens = checked(suffixTokens + units[suffixStart].RenderedTokens);
+        }
+
+        if (suffixTokens < protectedSuffixTokens || suffixStart == 0) return null;
+
+        var prefixEnd = suffixStart;
+        for (var index = 0; index < prefixEnd; index++)
+        {
+            if (units[index].IsCurrentActiveRun)
+            {
+                prefixEnd = index;
+                break;
+            }
+        }
+
+        if (prefixEnd == 0) return null;
+
+        var prefix = units.Take(prefixEnd).ToArray();
+        return new CompactionCutPlan(
+            prefix,
+            prefix[^1],
+            SumTokens(prefix.Select(unit => unit.RenderedTokens)),
+            SumTokens(units.Skip(prefixEnd).Select(unit => unit.RenderedTokens)));
+    }
+
+    private static List<ContextUnit> BuildOrdinaryTurnUnits(IEnumerable<ContextSourceMessage> source)
+    {
+        var ordered = source.OrderBy(message => message.CreatedAt).ThenBy(message => message.Id).ToArray();
+        var groups = new List<List<ContextSourceMessage>>();
+        List<ContextSourceMessage>? current = null;
+
+        foreach (var message in ordered)
+        {
+            if (message.Role == "user" || current is null)
+            {
+                current = [];
+                groups.Add(current);
+            }
+            current.Add(message);
+        }
+
+        return groups.Select(group =>
+        {
+            var first = group[0];
+            var items = group.Select(message => new ContextItem(
+                ContextItemKind.Message,
+                message.Id,
+                null,
+                message.RenderedTokens)).ToArray();
+            return new ContextUnit(
+                first.Id,
+                "ordinary_turn",
+                first.CreatedAt,
+                false,
+                items,
+                SumTokens(items.Select(item => item.RenderedTokens)));
+        }).ToList();
+    }
+
+    private static void ValidateMessage(ContextSourceMessage message, bool linkedToRun)
+    {
+        if (message.Role is not ("user" or "assistant"))
+            throw new ArgumentException($"Message '{message.Id}' has an unsupported role.");
+        if (message.RenderedTokens < 0)
+            throw new ArgumentOutOfRangeException(nameof(message.RenderedTokens));
+        if (linkedToRun != message.RunSequence.HasValue)
+            throw new ArgumentException($"Message '{message.Id}' has inconsistent run metadata.");
+        if (message.RunSequence < 0)
+            throw new ArgumentException($"Message '{message.Id}' has a negative run sequence.");
+    }
+
+    private static void ValidateTool(ContextSourceToolExecution tool)
+    {
+        if (tool.RunSequence < 0) throw new ArgumentException($"Tool execution '{tool.Id}' has a negative run sequence.");
+        if (tool.CallRenderedTokens < 0 || tool.ResultRenderedTokens < 0)
+            throw new ArgumentOutOfRangeException(nameof(tool.CallRenderedTokens));
+        if (!Enum.IsDefined(tool.Status))
+            throw new ArgumentException($"Tool execution '{tool.Id}' has an unsupported status.");
+    }
+
+    private static void ValidateUniqueIds(IEnumerable<Guid> ids, string sourceName)
+    {
+        var duplicate = ids.GroupBy(id => id).FirstOrDefault(group => group.Count() > 1);
+        if (duplicate is not null) throw new ArgumentException($"Duplicate {sourceName} id '{duplicate.Key}'.");
+    }
+
+    private static int SumTokens(IEnumerable<int> costs)
+    {
+        var total = 0;
+        foreach (var cost in costs) total = checked(total + cost);
+        return total;
+    }
+}

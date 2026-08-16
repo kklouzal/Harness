@@ -606,6 +606,152 @@ internal sealed class DatabaseInitializer(
 
         DROP INDEX IF EXISTS tool_executions_owner_run_order_idx;
 
+        CREATE TABLE IF NOT EXISTS conversation_compactions (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            conversation_id uuid NOT NULL,
+            parent_compaction_id uuid,
+            trigger_run_id uuid,
+            status text NOT NULL CONSTRAINT conversation_compactions_status_check
+                CHECK (status IN ('pending', 'succeeded', 'failed')),
+            cutoff_kind text NOT NULL
+                CHECK (cutoff_kind IN ('ordinary_turn', 'run')),
+            cutoff_source_id uuid NOT NULL,
+            cutoff_created_at timestamp with time zone NOT NULL,
+            source_unit_count bigint NOT NULL CHECK (source_unit_count > 0),
+            source_rendered_tokens bigint NOT NULL CHECK (source_rendered_tokens >= 0),
+            source_digest text NOT NULL
+                CHECK (source_digest ~ '^[0-9a-f]{64}$'),
+            output_rendered_tokens bigint CHECK (output_rendered_tokens IS NULL OR output_rendered_tokens >= 0),
+            model text NOT NULL
+                CHECK (model = btrim(model) AND char_length(model) BETWEEN 1 AND 500),
+            content text CHECK (content IS NULL OR char_length(content) <= 100000),
+            error text CHECK (error IS NULL OR char_length(error) <= 1000),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            completed_at timestamp with time zone,
+            FOREIGN KEY (conversation_id, owner_user_id)
+                REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (id, owner_user_id, conversation_id),
+            FOREIGN KEY (parent_compaction_id, owner_user_id, conversation_id)
+                REFERENCES conversation_compactions (id, owner_user_id, conversation_id),
+            FOREIGN KEY (trigger_run_id, owner_user_id, conversation_id)
+                REFERENCES runs (id, owner_user_id, conversation_id),
+            CHECK (
+                (status = 'pending' AND completed_at IS NULL AND content IS NULL
+                    AND output_rendered_tokens IS NULL AND error IS NULL) OR
+                (status = 'succeeded' AND completed_at IS NOT NULL AND content IS NOT NULL
+                    AND output_rendered_tokens IS NOT NULL AND error IS NULL) OR
+                (status = 'failed' AND completed_at IS NOT NULL AND content IS NULL
+                    AND output_rendered_tokens IS NULL AND error IS NOT NULL)
+            )
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS conversation_compactions_one_pending_idx
+            ON conversation_compactions (conversation_id)
+            WHERE status = 'pending';
+
+        CREATE INDEX IF NOT EXISTS conversation_compactions_owner_conversation_order_idx
+            ON conversation_compactions (owner_user_id, conversation_id, created_at, id);
+
+        CREATE OR REPLACE FUNCTION harness_validate_compaction_parent()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $function$
+        BEGIN
+            IF NEW.parent_compaction_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1
+                FROM conversation_compactions parent
+                WHERE parent.id = NEW.parent_compaction_id
+                  AND parent.owner_user_id = NEW.owner_user_id
+                  AND parent.conversation_id = NEW.conversation_id
+                  AND parent.status = 'succeeded'
+            ) THEN
+                RAISE EXCEPTION 'parent compaction must be successful and belong to the same conversation'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END
+        $function$;
+
+        DROP TRIGGER IF EXISTS conversation_compactions_parent_valid
+            ON conversation_compactions;
+        CREATE TRIGGER conversation_compactions_parent_valid
+            BEFORE INSERT OR UPDATE OF parent_compaction_id, owner_user_id, conversation_id
+            ON conversation_compactions
+            FOR EACH ROW
+            EXECUTE FUNCTION harness_validate_compaction_parent();
+
+        CREATE OR REPLACE FUNCTION harness_reject_successful_compaction_mutation()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $function$
+        BEGIN
+            IF OLD.status = 'succeeded' THEN
+                RAISE EXCEPTION 'successful conversation compactions are immutable'
+                    USING ERRCODE = '23000';
+            END IF;
+            IF TG_OP = 'DELETE' THEN
+                RETURN OLD;
+            END IF;
+            RETURN NEW;
+        END
+        $function$;
+
+        DROP TRIGGER IF EXISTS conversation_compactions_success_immutable
+            ON conversation_compactions;
+        CREATE TRIGGER conversation_compactions_success_immutable
+            BEFORE UPDATE OR DELETE ON conversation_compactions
+            FOR EACH ROW
+            EXECUTE FUNCTION harness_reject_successful_compaction_mutation();
+
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS active_compaction_id uuid;
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'conversations'::regclass
+                  AND conname = 'conversations_active_compaction_fkey'
+            ) THEN
+                ALTER TABLE conversations
+                    ADD CONSTRAINT conversations_active_compaction_fkey
+                    FOREIGN KEY (active_compaction_id, owner_user_id, id)
+                    REFERENCES conversation_compactions (id, owner_user_id, conversation_id)
+                    DEFERRABLE INITIALLY IMMEDIATE;
+            END IF;
+        END
+        $migration$;
+
+        DROP INDEX IF EXISTS conversations_active_compaction_idx;
+
+        CREATE OR REPLACE FUNCTION harness_validate_active_compaction()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $function$
+        BEGIN
+            IF NEW.active_compaction_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1
+                FROM conversation_compactions cc
+                WHERE cc.id = NEW.active_compaction_id
+                  AND cc.owner_user_id = NEW.owner_user_id
+                  AND cc.conversation_id = NEW.id
+                  AND cc.status = 'succeeded'
+            ) THEN
+                RAISE EXCEPTION 'active compaction must reference a successful compaction for the same conversation'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END
+        $function$;
+
+        DROP TRIGGER IF EXISTS conversations_active_compaction_valid
+            ON conversations;
+        CREATE CONSTRAINT TRIGGER conversations_active_compaction_valid
+            AFTER INSERT OR UPDATE OF active_compaction_id, owner_user_id, id ON conversations
+            DEFERRABLE INITIALLY IMMEDIATE
+            FOR EACH ROW
+            EXECUTE FUNCTION harness_validate_active_compaction();
+
         INSERT INTO users (id, trusted_lan_identity_key, display_name)
         VALUES (@id, @identity_key, @display_name)
         ON CONFLICT (trusted_lan_identity_key) DO UPDATE

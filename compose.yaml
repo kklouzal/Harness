@@ -22,6 +22,12 @@ services:
       LlamaCpp__Model: ${HARNESS_LLAMACPP_MODEL:-local-model}
       LlamaCpp__RequestTimeoutSeconds: ${HARNESS_LLAMACPP_TIMEOUT_SECONDS:-120}
       LlamaCpp__ReservedCompletionTokens: ${HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS:-4096}
+      Compaction__BaseUrl: ${HARNESS_COMPACTION_BASE_URL:-http://host.docker.internal:8081/}
+      Compaction__Model: ${HARNESS_COMPACTION_MODEL:-local-model}
+      Compaction__RequestTimeoutSeconds: ${HARNESS_COMPACTION_TIMEOUT_SECONDS:-120}
+      Compaction__TriggerPercentage: ${HARNESS_COMPACTION_TRIGGER_PERCENTAGE:-80}
+      Compaction__ProtectedSuffixTokens: ${HARNESS_COMPACTION_PROTECTED_SUFFIX_TOKENS:-32768}
+      Compaction__ReservedCompletionTokens: ${HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS:-8192}
       Workspaces__RootPath: /var/lib/harness/workspaces
     volumes:
       - workspace-data:/var/lib/harness/workspaces
