@@ -1,10 +1,10 @@
 # Kubernetes deployment
 
-These manifests deploy source commit `607169a855120ad0479c9cf20e3c4f01bd2076d4` as one Harness server and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
+These manifests deploy source commit `184903882e5940917e3f6a8077f93d9777e97baa` as one Harness server and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
 
 ## Assumptions
 
-- `harness-server:607169a` and `harness-web:607169a` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
+- `harness-server:1849038` and `harness-web:1849038` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
 - PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value.
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
 - Node `k8s-cp-01` has at least 10 GiB available beneath `/srv/harness/workspaces`. The static hostPath PV pins the server there and retains data after PVC deletion.
