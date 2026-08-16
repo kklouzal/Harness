@@ -123,7 +123,7 @@ public sealed class ConversationCompactionPlannerTests
     }
 
     [Fact]
-    public void BuildUnits_GroupsWholeRunAndPreservesToolResultStatus()
+    public void BuildUnits_DecomposesToolRunIntoChronologicalAtomicUnits()
     {
         var runId = Guid.NewGuid();
         var user = Message(runId, 0, "user", At(1), 20);
@@ -133,12 +133,14 @@ public sealed class ConversationCompactionPlannerTests
         var failed = Tool(runId, 3, At(4), 11, 13, ContextToolStatus.Failed);
         var missing = Tool(runId, 4, At(5), 17, 0, ContextToolStatus.Running);
 
-        var run = Assert.Single(ConversationCompactionPlanner.BuildUnits(
+        var units = ConversationCompactionPlanner.BuildUnits(
             [assistantAfterTools, user, assistantBeforeTool],
             [missing, failed, succeeded],
-            currentActiveRunId: null));
+            currentActiveRunId: null);
 
-        Assert.Equal("run", run.Kind);
+        Assert.Equal(
+            ["run_messages", "tool_execution", "tool_execution", "tool_execution", "run_messages"],
+            units.Select(unit => unit.Kind));
         Assert.Equal(
             [
                 ContextItemKind.Message,
@@ -151,11 +153,16 @@ public sealed class ConversationCompactionPlannerTests
                 ContextItemKind.MissingToolResult,
                 ContextItemKind.Message
             ],
-            run.Items.Select(item => item.Kind));
-        Assert.Equal([0, 1, 2, 2, 3, 3, 4, 4, 5], run.Items.Select(item => item.RunSequence));
-        Assert.Equal(ContextToolStatus.Failed, run.Items[5].ToolStatus);
-        Assert.Equal(ContextToolStatus.Running, run.Items[7].ToolStatus);
-        Assert.Equal(143, run.RenderedTokens);
+            units.SelectMany(unit => unit.Items).Select(item => item.Kind));
+        Assert.Equal(
+            [0, 1, 2, 2, 3, 3, 4, 4, 5],
+            units.SelectMany(unit => unit.Items).Select(item => item.RunSequence));
+        Assert.Equal([50, 12, 24, 17, 40], units.Select(unit => unit.RenderedTokens));
+        Assert.Equal(ContextToolStatus.Failed, units[2].Items[1].ToolStatus);
+        Assert.Equal(ContextToolStatus.Running, units[3].Items[1].ToolStatus);
+        Assert.All(
+            units.Where(unit => unit.Kind == "tool_execution"),
+            unit => Assert.Equal(2, unit.Items.Count));
     }
 
     [Theory]
@@ -170,15 +177,82 @@ public sealed class ConversationCompactionPlannerTests
         ContextItemKind resultKind)
     {
         var runId = Guid.NewGuid();
-        var run = Assert.Single(ConversationCompactionPlanner.BuildUnits(
+        var units = ConversationCompactionPlanner.BuildUnits(
             [Message(runId, 0, "user", At(1), 10)],
             [Tool(runId, 1, At(2), 3, status == ContextToolStatus.Running ? 0 : 5, status)],
-            currentActiveRunId: null));
+            currentActiveRunId: null);
+        var tool = Assert.Single(units, unit => unit.Kind == "tool_execution");
 
-        Assert.Equal(ContextItemKind.ToolCall, run.Items[1].Kind);
-        Assert.Equal(status, run.Items[1].ToolStatus);
-        Assert.Equal(resultKind, run.Items[2].Kind);
-        Assert.Equal(status, run.Items[2].ToolStatus);
+        Assert.Equal(ContextItemKind.ToolCall, tool.Items[0].Kind);
+        Assert.Equal(status, tool.Items[0].ToolStatus);
+        Assert.Equal(resultKind, tool.Items[1].Kind);
+        Assert.Equal(status, tool.Items[1].ToolStatus);
+    }
+
+    [Fact]
+    public void BuildUnits_PreservesEverySourceAndProtectsEveryActiveRunUnit()
+    {
+        var runId = Guid.NewGuid();
+        var user = Message(runId, 0, "user", At(1), 10);
+        var firstText = Message(runId, 1, "assistant", At(1), 20);
+        var firstTool = Tool(runId, 2, At(1), 3, 5, ContextToolStatus.Succeeded);
+        var secondTool = Tool(runId, 3, At(1), 7, 11, ContextToolStatus.Failed);
+        var finalText = Message(runId, 4, "assistant", At(1), 13);
+
+        var units = ConversationCompactionPlanner.BuildUnits(
+            [finalText, user, firstText],
+            [secondTool, firstTool],
+            currentActiveRunId: runId);
+
+        Assert.Equal(
+            [user.Id, firstText.Id, firstTool.Id, firstTool.Id, secondTool.Id, secondTool.Id, finalText.Id],
+            units.SelectMany(unit => unit.Items).Select(item => item.SourceId));
+        Assert.Equal(
+            [0, 1, 2, 2, 3, 3, 4],
+            units.SelectMany(unit => unit.Items).Select(item => item.RunSequence));
+        Assert.All(units, unit => Assert.True(unit.IsCurrentActiveRun));
+        Assert.Equal(69, units.Sum(unit => unit.RenderedTokens));
+    }
+
+    [Fact]
+    public void BuildUnits_AndPlan_ProtectEveryUnitOfTheActiveRun()
+    {
+        var ordinary = Message(null, null, "user", At(1), 20);
+        var runId = Guid.NewGuid();
+        var activeUser = Message(runId, 0, "user", At(2), 30);
+        var activeTool = Tool(runId, 1, At(3), 40, 50, ContextToolStatus.Succeeded);
+        var activeReply = Message(runId, 2, "assistant", At(4), 60);
+        var later = Message(null, null, "user", At(5), 300);
+        var units = ConversationCompactionPlanner.BuildUnits(
+            [later, activeReply, ordinary, activeUser],
+            [activeTool],
+            currentActiveRunId: runId);
+
+        var plan = ConversationCompactionPlanner.Plan(
+            units, 800, 1_000, 80, 300);
+
+        Assert.NotNull(plan);
+        Assert.Equal([ordinary.Id], plan.Prefix.SelectMany(unit => unit.Items).Select(item => item.SourceId));
+        Assert.DoesNotContain(plan.Prefix, unit => unit.IsCurrentActiveRun);
+        Assert.Equal(480, plan.ProtectedSuffixRenderedTokens);
+    }
+
+    [Fact]
+    public void BuildUnits_OrdersOrdinaryTurnBeforeRunAtTiedTimestamp()
+    {
+        var runId = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        var ordinaryId = Guid.Parse("00000000-0000-0000-0000-000000000002");
+        var timestamp = At(1);
+
+        var units = ConversationCompactionPlanner.BuildUnits(
+            [
+                Message(runId, 0, "user", timestamp, 10),
+                Message(null, null, "user", timestamp, 10, ordinaryId)
+            ],
+            [],
+            currentActiveRunId: null);
+
+        Assert.Equal([ordinaryId, runId], units.Select(unit => unit.Id));
     }
 
     [Fact]

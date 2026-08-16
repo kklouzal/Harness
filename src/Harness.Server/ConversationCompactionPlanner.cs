@@ -56,6 +56,12 @@ internal sealed record CompactionCutPlan(
 
 internal static class ConversationCompactionPlanner
 {
+    private sealed record ContextEnvelope(
+        Guid Id,
+        DateTime CreatedAt,
+        int TieBreak,
+        IReadOnlyList<ContextUnit> Units);
+
     internal static IReadOnlyList<ContextUnit> BuildUnits(
         IReadOnlyList<ContextSourceMessage> messages,
         IReadOnlyList<ContextSourceToolExecution> toolExecutions,
@@ -76,7 +82,9 @@ internal static class ConversationCompactionPlanner
             ValidateTool(tool);
         }
 
-        var units = BuildOrdinaryTurnUnits(messages.Where(message => message.RunId is null));
+        var envelopes = BuildOrdinaryTurnUnits(messages.Where(message => message.RunId is null))
+            .Select(unit => new ContextEnvelope(unit.Id, unit.CreatedAt, 0, [unit]))
+            .ToList();
         var runMessages = messages.Where(message => message.RunId is not null)
             .GroupBy(message => message.RunId!.Value)
             .ToDictionary(group => group.Key, group => group.ToArray());
@@ -93,17 +101,18 @@ internal static class ConversationCompactionPlanner
                 throw new ArgumentException($"Run '{runId}' must contain exactly one run-sequence-zero user message.");
             }
 
-            var sequenced = new List<(int Sequence, int TieBreak, ContextItem Item)>();
+            var sequenced = new List<(int Sequence, int TieBreak, Guid Id, IReadOnlyList<ContextItem> Items)>();
             foreach (var message in linkedMessages)
             {
                 sequenced.Add((
                     message.RunSequence!.Value,
                     0,
-                    new ContextItem(
+                    message.Id,
+                    [new ContextItem(
                         ContextItemKind.Message,
                         message.Id,
                         message.RunSequence,
-                        message.RenderedTokens)));
+                        message.RenderedTokens)]));
             }
 
             foreach (var tool in linkedTools)
@@ -111,27 +120,26 @@ internal static class ConversationCompactionPlanner
                 sequenced.Add((
                     tool.RunSequence,
                     1,
-                    new ContextItem(
-                        ContextItemKind.ToolCall,
-                        tool.Id,
-                        tool.RunSequence,
-                        tool.CallRenderedTokens,
-                        tool.Status)));
-                sequenced.Add((
-                    tool.RunSequence,
-                    2,
-                    new ContextItem(
-                        tool.Status == ContextToolStatus.Running
-                            ? ContextItemKind.MissingToolResult
-                            : ContextItemKind.ToolResult,
-                        tool.Id,
-                        tool.RunSequence,
-                        tool.ResultRenderedTokens,
-                        tool.Status)));
+                    tool.Id,
+                    [
+                        new ContextItem(
+                            ContextItemKind.ToolCall,
+                            tool.Id,
+                            tool.RunSequence,
+                            tool.CallRenderedTokens,
+                            tool.Status),
+                        new ContextItem(
+                            tool.Status == ContextToolStatus.Running
+                                ? ContextItemKind.MissingToolResult
+                                : ContextItemKind.ToolResult,
+                            tool.Id,
+                            tool.RunSequence,
+                            tool.ResultRenderedTokens,
+                            tool.Status)
+                    ]));
             }
 
             var duplicateSequence = sequenced
-                .Where(entry => entry.TieBreak is 0 or 1)
                 .GroupBy(entry => entry.Sequence)
                 .FirstOrDefault(group => group.Count() > 1);
             if (duplicateSequence is not null)
@@ -140,21 +148,57 @@ internal static class ConversationCompactionPlanner
                     $"Run '{runId}' has more than one message or tool call at run sequence {duplicateSequence.Key}.");
             }
 
-            var items = sequenced.OrderBy(entry => entry.Sequence)
-                .ThenBy(entry => entry.TieBreak)
-                .Select(entry => entry.Item)
-                .ToArray();
-            units.Add(new ContextUnit(
+            var runUnits = new List<ContextUnit>();
+            var pendingMessages = new List<ContextItem>();
+            Guid pendingId = default;
+
+            void FlushMessages()
+            {
+                if (pendingMessages.Count == 0) return;
+                var items = pendingMessages.ToArray();
+                runUnits.Add(new ContextUnit(
+                    runUnits.Count == 0 ? runId : pendingId,
+                    "run_messages",
+                    userMessages[0].CreatedAt,
+                    runId == currentActiveRunId,
+                    items,
+                    SumTokens(items.Select(item => item.RenderedTokens))));
+                pendingMessages.Clear();
+            }
+
+            foreach (var entry in sequenced.OrderBy(entry => entry.Sequence)
+                         .ThenBy(entry => entry.TieBreak)
+                         .ThenBy(entry => entry.Id))
+            {
+                if (entry.Items[0].Kind == ContextItemKind.Message)
+                {
+                    if (pendingMessages.Count == 0) pendingId = entry.Id;
+                    pendingMessages.Add(entry.Items[0]);
+                    continue;
+                }
+
+                FlushMessages();
+                runUnits.Add(new ContextUnit(
+                    entry.Id,
+                    "tool_execution",
+                    userMessages[0].CreatedAt,
+                    runId == currentActiveRunId,
+                    entry.Items,
+                    SumTokens(entry.Items.Select(item => item.RenderedTokens))));
+            }
+            FlushMessages();
+
+            envelopes.Add(new ContextEnvelope(
                 runId,
-                "run",
                 userMessages[0].CreatedAt,
-                runId == currentActiveRunId,
-                items,
-                SumTokens(items.Select(item => item.RenderedTokens))));
+                1,
+                runUnits));
         }
 
-        return units.OrderBy(unit => unit.CreatedAt)
-            .ThenBy(unit => unit.Id)
+        return envelopes.OrderBy(envelope => envelope.CreatedAt)
+            .ThenBy(envelope => envelope.TieBreak)
+            .ThenBy(envelope => envelope.Id)
+            .SelectMany(envelope => envelope.Units)
             .ToArray();
     }
 
@@ -171,8 +215,6 @@ internal static class ConversationCompactionPlanner
         if (triggerPercentage is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(triggerPercentage));
         if (protectedSuffixTokens <= 0) throw new ArgumentOutOfRangeException(nameof(protectedSuffixTokens));
         if (units.Any(unit => unit.RenderedTokens < 0)) throw new ArgumentOutOfRangeException(nameof(units));
-        if (units.Count(unit => unit.IsCurrentActiveRun) > 1)
-            throw new ArgumentException("At most one context unit may be the current active run.", nameof(units));
 
         var triggerTokens = ((long)contextMaximumTokens * triggerPercentage + 99) / 100;
         if (currentRenderedTokens < triggerTokens || units.Count == 0) return null;
