@@ -48,6 +48,8 @@ import {
 } from './unsentWork.ts'
 import {
   candidateMessageLabel,
+  composerContextStatus,
+  contextEstimateDurableSubjectMatches,
   contextEstimateIdentityMatches,
   contextEstimateSubjectMatches,
   normalizeCandidateMessage,
@@ -232,6 +234,8 @@ export function App() {
   )
   const [contextEstimate, setContextEstimate] = useState<ContextEstimate | null>(null)
   const [contextEstimateIdentity, setContextEstimateIdentity] = useState<ContextEstimateIdentity | null>(null)
+  const [contextEstimateStatus, setContextEstimateStatus] = useState<'pending' | 'loading' | 'unavailable'>('pending')
+  const [contextEstimateStatusIdentity, setContextEstimateStatusIdentity] = useState<ContextEstimateIdentity | null>(null)
   const contextEstimateSequenceRef = useRef(0)
   const contextEstimateIdentityRef = useRef<ContextEstimateIdentity | null>(null)
   const [loadingAgents, setLoadingAgents] = useState(true)
@@ -281,6 +285,11 @@ export function App() {
     normalizedCandidateMessage,
     durableContextRevision,
   )
+  const contextEstimateDurableIsCurrent = contextEstimateDurableSubjectMatches(
+    contextEstimateIdentity,
+    selectedConversationId,
+    durableContextRevision,
+  )
   const exactEstimateReadyForCurrentDraft = queuedTurns.length === 0 && contextEstimateIsCurrent
   const messageLabel = candidateMessageLabel(
     normalizedCandidateMessage !== null,
@@ -291,6 +300,17 @@ export function App() {
     ? conciseTerminalRunStatus(latestRun.status, latestRun.error)
     : null
   const failedQueuedTurn = queuedTurns[0]?.phase === 'failed' ? queuedTurns[0] : null
+  const contextStatus = composerContextStatus(
+    contextEstimate,
+    contextEstimateDurableIsCurrent,
+    contextEstimateStatusIdentity
+      && contextEstimateStatusIdentity.conversationId === selectedConversationId
+      && contextEstimateStatusIdentity.durableRevision === durableContextRevision
+      ? contextEstimateStatus
+      : 'pending',
+    queuedTurns.length,
+    failedQueuedTurn?.error ?? null,
+  )
   const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
   const selectedAgentDirty = selectedAgent
     ? agentDraftIsDirty(selectedAgent, { name: editAgentName, systemPrompt: editSystemPrompt })
@@ -676,12 +696,19 @@ export function App() {
     } : null
     contextEstimateIdentityRef.current = identity
 
-    setContextEstimate(null)
-    setContextEstimateIdentity(null)
-    if (!identity || queuedTurns.length > 0) return
+    if (!identity) {
+      setContextEstimate(null)
+      setContextEstimateIdentity(null)
+      setContextEstimateStatus('pending')
+      setContextEstimateStatusIdentity(null)
+      return
+    }
+    if (queuedTurns.length > 0) return
 
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
+      setContextEstimateStatus('loading')
+      setContextEstimateStatusIdentity(identity)
       api<ContextEstimate>(
         `/api/conversations/${conversationId}/context-estimate`,
         { ...jsonRequest({ candidateMessage }), signal: controller.signal },
@@ -690,12 +717,14 @@ export function App() {
         if (current && contextEstimateIdentityMatches(identity, current)) {
           setContextEstimate(estimate)
           setContextEstimateIdentity(identity)
+          setContextEstimateStatus('pending')
+          setContextEstimateStatusIdentity(identity)
         }
       }).catch(() => {
         const current = contextEstimateIdentityRef.current
         if (!controller.signal.aborted && current && contextEstimateIdentityMatches(identity, current)) {
-          setContextEstimate(null)
-          setContextEstimateIdentity(null)
+          setContextEstimateStatus('unavailable')
+          setContextEstimateStatusIdentity(identity)
         }
       })
     }, 500)
@@ -1599,14 +1628,14 @@ export function App() {
                   event.currentTarget.form?.requestSubmit()
                 }}
               />
-              <div className="queue-status" id="message-queue-status" role="status">
-                <span>
-                  {failedQueuedTurn
-                    ? `${queuedTurns.length} queued · send failed: ${failedQueuedTurn.error}`
-                    : queuedTurns.length > 0
-                      ? `${queuedTurns.length} queued`
-                      : 'Ready'}
-                </span>
+              <div
+                aria-atomic="true"
+                aria-live="polite"
+                className="queue-status"
+                id="message-queue-status"
+                role="status"
+              >
+                <span className="composer-status-text">{contextStatus}</span>
                 {failedQueuedTurn && (
                   <span className="queue-actions">
                     <button className="queue-retry" onClick={retryFailedQueuedTurn} type="button">

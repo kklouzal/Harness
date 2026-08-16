@@ -342,7 +342,7 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
   color: #94a8a3;
   font-size: 0.78rem;
 }
-.queue-status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-status .composer-status-text { min-width: 0; overflow-wrap: anywhere; line-height: 1.35; }
 .queue-status .queue-actions { display: flex; flex: none; gap: 0.35rem; overflow: visible; }
 .message-form .queue-retry, .message-form .queue-discard {
   padding: 0.25rem 0.45rem;
