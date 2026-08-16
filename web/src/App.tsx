@@ -251,6 +251,7 @@ export function App() {
   const messagesContentRef = useRef<HTMLDivElement>(null)
   const chatScrollStateRef = useRef(createChatScrollState())
   const chatScrollKeyRef = useRef('')
+  const userScrollPendingRef = useRef(false)
   chatScrollKeyRef.current = `${selectedConversationId ?? 'none'}:${conversationReload}`
   const composerSession = normalizeComposerSession({
     drafts: composerDrafts,
@@ -353,7 +354,13 @@ export function App() {
   const syncMessagesScroll = () => {
     const element = messagesRef.current
     if (!element) return
-    const layout = layoutChatScroll(chatScrollStateRef.current, chatScrollKeyRef.current, element)
+    const layout = layoutChatScroll(
+      chatScrollStateRef.current,
+      chatScrollKeyRef.current,
+      element,
+      userScrollPendingRef.current,
+    )
+    userScrollPendingRef.current = false
     chatScrollStateRef.current = applyChatScrollLayout(layout, element)
   }
 
@@ -1527,10 +1534,17 @@ export function App() {
             className="messages"
             aria-live="polite"
             onScroll={(event) => {
+              userScrollPendingRef.current = false
               chatScrollStateRef.current = updateChatScrollFromUser(
                 chatScrollStateRef.current,
                 event.currentTarget,
               )
+            }}
+            onWheel={(event) => {
+              if (event.deltaY < 0) userScrollPendingRef.current = true
+            }}
+            onTouchMove={() => {
+              userScrollPendingRef.current = true
             }}
             ref={messagesRef}
           >

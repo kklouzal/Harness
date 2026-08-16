@@ -65,9 +65,10 @@ export function layoutChatScroll(
   state: ChatScrollState,
   conversationKey: string,
   metrics: ChatScrollMetrics,
+  userScrollPending = true,
 ): ChatScrollLayout {
   const switchedConversation = state.conversationKey !== conversationKey
-  if (!switchedConversation && hasUnrecordedUpwardScroll(state, metrics)) {
+  if (userScrollPending && !switchedConversation && hasUnrecordedUpwardScroll(state, metrics)) {
     return {
       state: {
         ...state,

@@ -57,6 +57,27 @@ test('repeated locked content growth follows each new full bottom', () => {
   }
 })
 
+test('refresh bootstrap ignores browser scroll races and settles locked at durable bottom', () => {
+  let current = layout(createChatScrollState(), metrics(0, 400), 'none:0')
+  assert.equal(current.scrollTop, 0)
+
+  current = layout(current.state, metrics(0), 'conversation-a:0')
+  assert.equal(current.scrollTop, 600)
+
+  // Browser restoration/layout can move the loading placeholder after the key switched.
+  current = layoutChatScroll(current.state, 'conversation-a:0', metrics(0), false)
+  assert.equal(current.scrollTop, 600)
+  assert.equal(current.state.bottomLocked, true)
+
+  // Durable messages and later font/content layout must continue following exact bottom.
+  current = layoutChatScroll(current.state, 'conversation-a:0', metrics(600, 3_000), false)
+  assert.equal(current.scrollTop, 2_600)
+  current = layoutChatScroll(current.state, 'conversation-a:0', metrics(2_400, 3_200), false)
+  assert.equal(current.scrollTop, 2_800)
+  assert.equal(current.state.lastScrollTop, 2_800)
+  assert.equal(current.state.bottomLocked, true)
+})
+
 test('layout does not erase an upward user scroll that happened before its scroll event', () => {
   const initial = layout(createChatScrollState(), metrics(600))
   const beforeScrollEvent = layout(initial.state, metrics(450, 1_000))
