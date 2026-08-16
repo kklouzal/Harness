@@ -28,7 +28,7 @@ Approval frameworks, a Harness SSH subsystem or host agent, and stronger executi
 
 ## PostgreSQL state and concurrency
 
-PostgreSQL persists all meaningful state. Normal UI submission locks the owned conversation row and atomically inserts one user message plus one queued run. Standalone message and run endpoints remain supported and use the same lock. A partial unique index is the final guard against more than one queued/running run per conversation.
+PostgreSQL persists all meaningful state. Normal assistant work starts only through the atomic turn endpoint, which locks the owned conversation row and atomically inserts one user message plus one queued run. Standalone message creation remains supported only for manual history workflows and uses the same conversation lock. A partial unique index is the final guard against more than one queued/running run per conversation.
 
 Owned conversation deletion locks the conversation and rejects active work before using foreign-key cascades. Owned agent deletion locks the agent and its conversations in ID order, rejects active descendant work, and uses the same cascades. Message and run ordering is creation timestamp then ID; tool ordering is sequence then ID.
 

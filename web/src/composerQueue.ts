@@ -13,7 +13,6 @@ export type QueuedTurn = {
 
 export type DispatchObservation = {
   activeRun: boolean
-  startingRun: boolean
   latestRun: ObservedRun | null
 }
 
@@ -58,7 +57,7 @@ export function dispatchableHead(
   observation: DispatchObservation,
 ): QueuedTurn | null {
   const head = queue[0]
-  if (!head || observation.activeRun || observation.startingRun) return null
+  if (!head || observation.activeRun) return null
   if (head.phase === 'pending') return head
   if (head.phase !== 'waiting-for-terminal') return null
 
@@ -80,8 +79,7 @@ export function shouldWaitForTerminalAfterConflict(
 
 export function composerActionLabel(
   activeRun: boolean,
-  startingRun: boolean,
   queuedCount: number,
 ): 'Send' | 'Queue' {
-  return activeRun || startingRun || queuedCount > 0 ? 'Queue' : 'Send'
+  return activeRun || queuedCount > 0 ? 'Queue' : 'Send'
 }

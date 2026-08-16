@@ -188,7 +188,6 @@ export function App() {
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
-  const [startingRun, setStartingRun] = useState(false)
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
     () => recoveredComposerSession.current!.queues,
   )
@@ -1029,7 +1028,6 @@ export function App() {
     if (!conversationId || loadingMessages || dispatchingConversationIdsRef.current.has(conversationId)) return
     const observation = {
       activeRun: Boolean(activeRun),
-      startingRun,
       latestRun,
     }
     const turn = dispatchableHead(queuedTurns, observation)
@@ -1126,7 +1124,7 @@ export function App() {
       if (!dispatchingConversationIdsRef.current.has(conversationId)) return
       dispatchingConversationIdsRef.current.delete(conversationId)
     })
-  }, [activeRun, latestRun, loadingMessages, queuedTurns, selectedConversationId, startingRun])
+  }, [activeRun, latestRun, loadingMessages, queuedTurns, selectedConversationId])
 
   function retryFailedQueuedTurn() {
     if (!selectedConversationId || !failedQueuedTurn) return
@@ -1211,33 +1209,6 @@ export function App() {
     setComposerConversations((current) => removeConversationsFromComposerSession(
       { ...composerSessionRef.current, conversations: current }, [conversationId],
     ).conversations)
-  }
-
-  async function runAssistant() {
-    if (!selectedConversationId || activeRun || queuedTurns.length > 0) return
-    const conversationId = selectedConversationId
-    setStartingRun(true)
-    setChannelError('mutation', null)
-    try {
-      const created = await api<Run>(
-        `/api/conversations/${conversationId}/runs`,
-        jsonRequest({}),
-      )
-      if (selectedConversationIdRef.current === conversationId) {
-        setPartialAssistant(null)
-        setRuns((current) => mergeOrdered(current, [created]))
-      }
-    } catch (reason) {
-      if (selectedConversationIdRef.current === conversationId) {
-        setChannelError(
-          'mutation',
-          reason instanceof Error ? reason.message : 'Could not start assistant run.',
-          { conversationId },
-        )
-      }
-    } finally {
-      setStartingRun(false)
-    }
   }
 
   async function cancelRun() {
@@ -1522,16 +1493,10 @@ export function App() {
               <p className="eyebrow">Messages</p>
               <h2 id="messages-title">{selectedConversation?.title ?? 'No conversation selected'}</h2>
             </div>
-            {selectedConversation && (
-              activeRun ? (
-                <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
-                  {cancellingRunId === activeRun.id ? 'Cancelling…' : 'Cancel run'}
-                </button>
-              ) : (
-                <button className="run-button" disabled={startingRun || queuedTurns.length > 0} onClick={runAssistant} type="button">
-                  {startingRun ? 'Starting…' : 'Run assistant'}
-                </button>
-              )
+            {selectedConversation && activeRun && (
+              <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
+                {cancellingRunId === activeRun.id ? 'Cancelling…' : 'Cancel run'}
+              </button>
             )}
           </div>
           {selectedConversation && conciseLatestRunStatus && (
@@ -1669,7 +1634,7 @@ export function App() {
                 </ol>
               )}
               <button className="message-submit" type="submit">
-                {composerActionLabel(Boolean(activeRun), startingRun, queuedTurns.length)}
+                {composerActionLabel(Boolean(activeRun), queuedTurns.length)}
               </button>
             </form>
           )}

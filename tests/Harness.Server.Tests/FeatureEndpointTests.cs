@@ -277,8 +277,7 @@ public sealed class FeatureEndpointTests
                 var conversation = (await result.Content.ReadFromJsonAsync<ConversationResponse>())!;
                 conversations.Add(conversation); await PostMessage(client, conversation.Id, $"history-{title}");
             }
-            using var runResult = await client.PostAsJsonAsync($"/api/conversations/{conversations[0].Id}/runs", new { });
-            var activeRun = (await runResult.Content.ReadFromJsonAsync<RunResponse>())!;
+            var activeRun = (await CreateTurn(client, conversations[0].Id, "active work")).Run;
             using var hidden = await otherClient.DeleteAsync($"/api/agents/{agent.Id}");
             Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode); Assert.Empty(await hidden.Content.ReadAsStringAsync());
             using var conflict = await client.DeleteAsync($"/api/agents/{agent.Id}");
@@ -287,8 +286,7 @@ public sealed class FeatureEndpointTests
             Assert.Equal(2, (await client.GetFromJsonAsync<ConversationResponse[]>($"/api/agents/{agent.Id}/conversations"))!.Length);
             await SetRunStatus(connectionString, activeRun.Id, "succeeded");
             await InsertToolExecutions(connectionString, owner.Id, conversations[0], activeRun.Id);
-            using var terminalRunResult = await client.PostAsJsonAsync($"/api/conversations/{conversations[1].Id}/runs", new { });
-            var terminalRun = (await terminalRunResult.Content.ReadFromJsonAsync<RunResponse>())!;
+            var terminalRun = (await CreateTurn(client, conversations[1].Id, "terminal work")).Run;
             await SetRunStatus(connectionString, terminalRun.Id, "failed");
             using var deleted = await client.DeleteAsync($"/api/agents/{agent.Id}");
             Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode); Assert.Empty(await deleted.Content.ReadAsStringAsync());
@@ -316,13 +314,17 @@ public sealed class FeatureEndpointTests
             using var otherClient = otherFactory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
             await PostMessage(client, conversation.Id, "history");
-            using var createRun = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/runs", new { });
-            var run = (await createRun.Content.ReadFromJsonAsync<RunResponse>())!;
+            var run = (await CreateTurn(client, conversation.Id, "active work")).Run;
 
             using var hidden = await otherClient.DeleteAsync($"/api/conversations/{conversation.Id}");
             Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
             Assert.Empty(await hidden.Content.ReadAsStringAsync());
-            Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>($"/api/conversations/{conversation.Id}/messages"))!);
+            var messages = (await client.GetFromJsonAsync<MessageResponse[]>(
+                $"/api/conversations/{conversation.Id}/messages"))!;
+            Assert.Collection(
+                messages,
+                message => Assert.Equal("history", message.Content),
+                message => Assert.Equal("active work", message.Content));
 
             using var conflict = await client.DeleteAsync($"/api/conversations/{conversation.Id}");
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
@@ -395,12 +397,10 @@ public sealed class FeatureEndpointTests
                 $"/api/conversations/{conversation.Id}/messages", new { content = "Intrusion" }));
             await AssertNotFound(secondClient.GetAsync($"/api/conversations/{conversation.Id}/runs"));
             await AssertNotFound(secondClient.PostAsJsonAsync(
-                $"/api/conversations/{conversation.Id}/runs", new { ownerUserId = secondUser.Id }));
+                $"/api/conversations/{conversation.Id}/turns", new { content = "Intrusion" }));
 
-            using var runResult = await firstClient.PostAsJsonAsync(
-                $"/api/conversations/{conversation.Id}/runs", new { });
-            var run = await runResult.Content.ReadFromJsonAsync<RunResponse>();
-            await AssertNotFound(secondClient.GetAsync($"/api/runs/{run!.Id}/tool-executions"));
+            var run = (await CreateTurn(firstClient, conversation.Id, "Private work")).Run;
+            await AssertNotFound(secondClient.GetAsync($"/api/runs/{run.Id}/tool-executions"));
             await AssertNotFound(secondClient.PostAsync($"/api/runs/{run.Id}/cancel", null));
         }
         finally
@@ -420,8 +420,7 @@ public sealed class FeatureEndpointTests
             await using var factory = new DatabaseApplicationFactory(connectionString, user);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
-            using var create = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/runs", new { });
-            var run = (await create.Content.ReadFromJsonAsync<RunResponse>())!;
+            var run = (await CreateTurn(client, conversation.Id, "First turn")).Run;
 
             using var cancel = await client.PostAsync($"/api/runs/{run.Id}/cancel", null);
             Assert.Equal(HttpStatusCode.OK, cancel.StatusCode);
@@ -434,8 +433,8 @@ public sealed class FeatureEndpointTests
 
             using var again = await client.PostAsync($"/api/runs/{run.Id}/cancel", null);
             Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
-            using var replacement = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/runs", new { });
-            Assert.Equal(HttpStatusCode.Accepted, replacement.StatusCode);
+            var replacement = await CreateTurn(client, conversation.Id, "Replacement turn");
+            Assert.Equal("queued", replacement.Run.Status);
             await AssertNotFound(client.PostAsync($"/api/runs/{Guid.NewGuid()}/cancel", null));
         }
         finally
@@ -455,9 +454,7 @@ public sealed class FeatureEndpointTests
             await using var factory = new DatabaseApplicationFactory(connectionString, user);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
-            using var runResponse = await client.PostAsJsonAsync(
-                $"/api/conversations/{conversation.Id}/runs", new { });
-            var run = (await runResponse.Content.ReadFromJsonAsync<RunResponse>())!;
+            var run = (await CreateTurn(client, conversation.Id, "Run tools")).Run;
             await InsertToolExecutions(connectionString, user.Id, conversation, run.Id);
 
             var rows = await client.GetFromJsonAsync<ToolExecutionResponse[]>(
@@ -486,7 +483,7 @@ public sealed class FeatureEndpointTests
     }
 
     [PostgreSqlFact]
-    public async Task Runs_CreateListGetAndRejectDuplicateActiveWork()
+    public async Task Runs_ListGetAndRejectDuplicateActiveTurns_WithoutManualCreation()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var user = await DatabaseInitializer.InitializeAsync(
@@ -501,11 +498,11 @@ public sealed class FeatureEndpointTests
             using var missingList = await client.GetAsync($"/api/conversations/{Guid.NewGuid()}/runs");
             Assert.Equal(HttpStatusCode.NotFound, missingList.StatusCode);
 
-            using var createdResponse = await client.PostAsJsonAsync(
-                $"/api/conversations/{conversation.Id}/runs",
-                new { ownerUserId = Guid.NewGuid(), model = "ignored" });
-            Assert.Equal(HttpStatusCode.Accepted, createdResponse.StatusCode);
-            var created = (await createdResponse.Content.ReadFromJsonAsync<RunResponse>())!;
+            using var manualCreate = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/runs", new { });
+            Assert.Equal(HttpStatusCode.MethodNotAllowed, manualCreate.StatusCode);
+
+            var created = (await CreateTurn(client, conversation.Id, "Start work")).Run;
             Assert.Equal(user.Id, created.OwnerUserId);
             Assert.Equal(conversation.Id, created.ConversationId);
             Assert.Equal("queued", created.Status);
@@ -514,7 +511,7 @@ public sealed class FeatureEndpointTests
             Assert.Null(created.Error);
 
             using var duplicate = await client.PostAsJsonAsync(
-                $"/api/conversations/{conversation.Id}/runs", new { });
+                $"/api/conversations/{conversation.Id}/turns", new { content = "Duplicate work" });
             Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
 
             var listed = await client.GetFromJsonAsync<RunResponse[]>(
@@ -541,10 +538,7 @@ public sealed class FeatureEndpointTests
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
 
-            using var runResponse = await client.PostAsJsonAsync(
-                $"/api/conversations/{conversation.Id}/runs", new { });
-            Assert.Equal(HttpStatusCode.Accepted, runResponse.StatusCode);
-            var run = (await runResponse.Content.ReadFromJsonAsync<RunResponse>())!;
+            var run = (await CreateTurn(client, conversation.Id, "Initial work")).Run;
 
             await AssertActiveRunMessageConflict(client, conversation.Id, "Rejected while queued");
 
@@ -562,7 +556,7 @@ public sealed class FeatureEndpointTests
     }
 
     [PostgreSqlFact]
-    public async Task ConcurrentMessageAndRun_AreSerializedWithoutAcceptingMessageAfterRunWins()
+    public async Task ConcurrentMessageAndTurn_AreSerializedWithoutAcceptingMessageAfterTurnWins()
     {
         var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
         var applicationName = $"harness-race-{Guid.NewGuid():N}";
@@ -592,8 +586,8 @@ public sealed class FeatureEndpointTests
                 await blocker.ExecuteScalarAsync();
             }
 
-            var runRequest = client.PostAsJsonAsync(
-                $"/api/conversations/{conversation.Id}/runs", new { });
+            var turnRequest = client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/turns", new { content = "Racing turn" });
             await WaitForLockWaiters(administrativeConnectionString, applicationName, 1);
 
             var messageRequest = client.PostAsJsonAsync(
@@ -602,17 +596,18 @@ public sealed class FeatureEndpointTests
 
             await blockerTransaction.CommitAsync();
 
-            using var runResponse = await runRequest.WaitAsync(TimeSpan.FromSeconds(10));
+            using var turnResponse = await turnRequest.WaitAsync(TimeSpan.FromSeconds(10));
             using var messageResponse = await messageRequest.WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.Equal(HttpStatusCode.Accepted, runResponse.StatusCode);
+            Assert.Equal(HttpStatusCode.Accepted, turnResponse.StatusCode);
             Assert.Equal(HttpStatusCode.Conflict, messageResponse.StatusCode);
 
             await using var verifyConnection = new NpgsqlConnection(administrativeConnectionString);
             await verifyConnection.OpenAsync();
             await using var verify = new NpgsqlCommand("""
-                SELECT count(*)
+                SELECT count(*) FILTER (WHERE content = 'Racing turn'),
+                       count(*) FILTER (WHERE content = 'Racing message')
                 FROM messages
-                WHERE conversation_id = @conversation_id AND content = 'Racing message';
+                WHERE conversation_id = @conversation_id;
 
                 SELECT count(*)
                 FROM runs
@@ -622,7 +617,8 @@ public sealed class FeatureEndpointTests
             verify.Parameters.AddWithValue("conversation_id", conversation.Id);
             await using var reader = await verify.ExecuteReaderAsync();
             await reader.ReadAsync();
-            Assert.Equal(0, reader.GetInt64(0));
+            Assert.Equal(1, reader.GetInt64(0));
+            Assert.Equal(0, reader.GetInt64(1));
             await reader.NextResultAsync();
             await reader.ReadAsync();
             Assert.Equal(1, reader.GetInt64(0));
@@ -640,6 +636,14 @@ public sealed class FeatureEndpointTests
             $"/api/conversations/{conversationId}/messages", new { content });
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         return (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
+    }
+
+    private static async Task<TurnResponse> CreateTurn(HttpClient client, Guid conversationId, string content)
+    {
+        using var response = await client.PostAsJsonAsync(
+            $"/api/conversations/{conversationId}/turns", new { content });
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<TurnResponse>())!;
     }
 
     private static async Task AssertActiveRunMessageConflict(
