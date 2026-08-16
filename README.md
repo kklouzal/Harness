@@ -14,7 +14,7 @@ This vertical slice provides:
 - one concrete, streaming llama.cpp OpenAI-compatible provider/tool/provider loop with one native `exec` function tool;
 - stable UUID-derived per-agent workspaces in a Compose-persisted volume;
 - durable, ownership-scoped tool execution audit rows;
-- a React command center with first-class Chat and Agents views for creating, selecting, and editing agents, creating/selecting/renaming/deleting conversations, sending atomic user turns, cancelling active runs, and showing actionable run status, per-message provider usage, messages, and live tool activity through REST plus ownership-scoped Server-Sent Events (SSE);
+- a React command center with first-class Chat, Agents, and Settings views for runtime completion-reserve control, creating, selecting, and editing agents, creating/selecting/renaming/deleting conversations, sending atomic user turns, cancelling active runs, and showing actionable run status, per-message provider usage, messages, and live tool activity through REST plus ownership-scoped Server-Sent Events (SSE);
 - liveness, PostgreSQL readiness, current-user status, configured llama.cpp model/reachability visibility, authoritative live context metadata, and exact provider-native prompt estimates; and
 - NGINX static hosting/API proxying plus a three-service Docker Compose stack.
 
@@ -39,7 +39,9 @@ JSON properties use camel case. Agent/conversation/message creates return `201`;
 | Method and path | Request | Response |
 | --- | --- | --- |
 | `GET /api/me` | — | `{ id, displayName }` |
-| `GET /api/provider/status` | — | `{ provider: "llama.cpp", model, status, contextMaximum, contextCapabilityStatus, exactPromptCountingStatus: "not_probed" }`; context maximum is nullable and never inferred from training context; status reads do not run exact-count requests |
+| `GET /api/provider/status` | — | `{ provider: "llama.cpp", model, status, contextMaximum, contextCapabilityStatus, compatibilityStatus, reservedCompletionTokens, exactPromptCountingStatus: "not_probed" }`; context maximum is nullable and never inferred from training context; status reads do not run exact-count requests |
+| `GET /api/settings` | — | durable singleton `{ reservedCompletionTokens, revision }`; the configured reserve seeds the first row only |
+| `PUT /api/settings` | `{ reservedCompletionTokens, expectedRevision }` | atomically updates the reserve for new provider calls; validates 1–131072 and, when available, less than live context; stale revisions return `409` |
 | `GET /api/agents` | — | owned `[{ id, ownerUserId, name, systemPrompt }]`, ordered by name then ID |
 | `POST /api/agents` | `{ name, systemPrompt }` | created agent; name is trimmed, 1–100 chars; system prompt is required and 0–10,000 chars |
 | `PUT /api/agents/{agentId}` | `{ name, systemPrompt }` | fully replaces the owned agent's editable fields using the same validation as create |
@@ -83,7 +85,7 @@ Required server settings use normal ASP.NET Core configuration keys:
 | `LlamaCpp:BaseUrl` | `HARNESS_LLAMACPP_BASE_URL` | absolute HTTP(S) base URL; a trailing slash is normalized; no query/fragment |
 | `LlamaCpp:Model` | `HARNESS_LLAMACPP_MODEL` | model string sent to llama.cpp |
 | `LlamaCpp:RequestTimeoutSeconds` | `HARNESS_LLAMACPP_TIMEOUT_SECONDS` | request timeout, integer 1–600 |
-| `LlamaCpp:ReservedCompletionTokens` | `HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS` | completion tokens reserved in every admitted provider context, integer 1–131072 (default 4096) |
+| `LlamaCpp:ReservedCompletionTokens` | `HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS` | initial durable completion reserve, integer 1–131072 (default 4096); later Settings saves persist in PostgreSQL |
 | `Compaction:BaseUrl` | `HARNESS_COMPACTION_BASE_URL` | independent absolute HTTP(S) base URL for the generation-capable llama.cpp compaction provider |
 | `Compaction:Model` | `HARNESS_COMPACTION_MODEL` | exact compaction model ID corroborated against `/v1/models` and sent for summaries |
 | `Compaction:RequestTimeoutSeconds` | `HARNESS_COMPACTION_TIMEOUT_SECONDS` | per-request compaction-provider timeout, integer 1–600 |

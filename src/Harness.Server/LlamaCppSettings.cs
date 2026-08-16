@@ -2,8 +2,12 @@ internal sealed record LlamaCppSettings(
     Uri BaseUrl,
     string Model,
     TimeSpan RequestTimeout,
-    int ReservedCompletionTokens = 4_096)
+    int ReservedCompletionTokens = LlamaCppSettings.DefaultReservedCompletionTokens)
 {
+    internal const int MinimumReservedCompletionTokens = 1;
+    internal const int MaximumReservedCompletionTokens = 131_072;
+    internal const int DefaultReservedCompletionTokens = 4_096;
+
     internal static LlamaCppSettings FromConfiguration(IConfiguration configuration)
     {
         var baseUrlValue = Required(configuration["LlamaCpp:BaseUrl"], "LlamaCpp:BaseUrl");
@@ -36,13 +40,7 @@ internal sealed record LlamaCppSettings(
                 "Required configuration 'LlamaCpp:RequestTimeoutSeconds' must be an integer from 1 to 600.");
         }
 
-        var reservedCompletionValue = configuration["LlamaCpp:ReservedCompletionTokens"] ?? "4096";
-        if (!int.TryParse(reservedCompletionValue, out var reservedCompletionTokens)
-            || reservedCompletionTokens is < 1 or > 131_072)
-        {
-            throw new InvalidOperationException(
-                "Configuration 'LlamaCpp:ReservedCompletionTokens' must be an integer from 1 to 131072.");
-        }
+        var reservedCompletionTokens = ReservedCompletionTokensFromConfiguration(configuration);
 
         return new LlamaCppSettings(
             baseUrl,
@@ -50,6 +48,23 @@ internal sealed record LlamaCppSettings(
             TimeSpan.FromSeconds(timeoutSeconds),
             reservedCompletionTokens);
     }
+
+    internal static int ReservedCompletionTokensFromConfiguration(IConfiguration configuration)
+    {
+        var reservedCompletionValue = configuration["LlamaCpp:ReservedCompletionTokens"]
+            ?? DefaultReservedCompletionTokens.ToString();
+        if (!int.TryParse(reservedCompletionValue, out var reservedCompletionTokens)
+            || !IsValidReservedCompletionTokens(reservedCompletionTokens))
+        {
+            throw new InvalidOperationException(
+                "Configuration 'LlamaCpp:ReservedCompletionTokens' must be an integer from 1 to 131072.");
+        }
+
+        return reservedCompletionTokens;
+    }
+
+    internal static bool IsValidReservedCompletionTokens(int value) =>
+        value is >= MinimumReservedCompletionTokens and <= MaximumReservedCompletionTokens;
 
     private static string Required(string? value, string name)
     {

@@ -787,3 +787,28 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
   .agents-view .agent-field-card-heading { gap: 0.5rem; }
   .agents-view .agent-field-card-heading > span { font-size: 0.6rem; }
 }
+
+/* Runtime settings workspace. */
+.settings-view { width: min(72rem, 100%); min-height: 0; margin: 0 auto; padding: clamp(1rem, 3vw, 2rem); overflow-y: auto; flex: 1 1 0; border: 1px solid #263a36; border-radius: .9rem; background: #101b19; box-shadow: 0 1.5rem 4rem rgba(0,0,0,.25); }
+.settings-view > header { max-width: 45rem; margin-bottom: 1.5rem; }
+.settings-view > header > p:last-child { margin: .4rem 0 0; color: #94a8a3; }
+.settings-grid { display: grid; grid-template-columns: minmax(0,.8fr) minmax(20rem,1.2fr); gap: 1rem; align-items: start; }
+.settings-card { min-width: 0; padding: 1rem; border: 1px solid #2d4640; border-radius: .75rem; background: #0d1715; }
+.settings-card h3 { margin: 0; color: #e8efed; font-size: 1rem; letter-spacing: 0; text-transform: none; }
+.settings-card > div > p:last-child { margin: .35rem 0 0; color: #80938e; font-size: .75rem; line-height: 1.5; }
+.settings-card dl { margin: 1rem 0 0; }
+.settings-card dl div { padding: .65rem 0; border-top: 1px solid #263a36; }
+.settings-card dt { color: #80938e; font-size: .68rem; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
+.settings-card dd { margin: .2rem 0 0; overflow-wrap: anywhere; color: #dce7e4; font-weight: 700; }
+.settings-form label { display: block; margin: 1rem 0 .35rem; color: #b8c9c5; font-size: .75rem; font-weight: 800; }
+.settings-form input { width: 100%; min-height: 2.75rem; padding: .55rem .65rem; border: 1px solid #315148; border-radius: .45rem; color: #e8efed; background: #09100f; }
+.settings-form small { display: block; margin-top: .35rem; color: #80938e; line-height: 1.4; }
+.settings-input-suffix { display: flex; align-items: stretch; }
+.settings-input-suffix input { border-radius: .45rem 0 0 .45rem; }
+.settings-input-suffix span { display: grid; min-width: 2.75rem; place-items: center; border: 1px solid #315148; border-left: 0; border-radius: 0 .45rem .45rem 0; color: #83ead6; background: #142521; font-weight: 800; }
+.settings-conversion { margin: .75rem 0; padding: .65rem; border-radius: .45rem; color: #94a8a3; background: #142521; font-size: .75rem; }
+.settings-conversion strong { color: #83ead6; }
+.settings-form > button { width: 100%; min-height: 2.75rem; margin-top: .5rem; border: 1px solid #46cdb3; border-radius: .5rem; color: #06110f; background: #5dd7c1; font-weight: 900; }
+.settings-form > button:disabled { cursor: not-allowed; opacity: .5; }
+.settings-success { padding: .65rem; border: 1px solid #397f72; border-radius: .45rem; color: #86efac; background: #10251f; }
+@media (max-width: 700px) { .settings-grid { grid-template-columns: 1fr; } .settings-view { padding: .75rem; } }

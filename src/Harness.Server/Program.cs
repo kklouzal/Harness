@@ -8,6 +8,9 @@ builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRe
 builder.Services.AddSingleton(sp => CompactionSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddHttpClient("llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddHttpClient("compaction.llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
+builder.Services.AddSingleton<RuntimeSettingsStore>();
+builder.Services.AddSingleton<IRuntimeSettingsStore>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
+builder.Services.AddSingleton<IRuntimeSettingsAccessor>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
 builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<LlamaCppContextService>();
 builder.Services.AddSingleton<LlamaCppCompactionService>();
@@ -54,11 +57,13 @@ app.MapGet("/api/provider/status", async (
     ProviderStatusProbe probe,
     LlamaCppContextService contextService,
     LlamaCppSettings settings,
+    IRuntimeSettingsAccessor runtimeSettingsStore,
     CancellationToken cancellationToken) =>
 {
     var statusTask = probe.GetStatusAsync(cancellationToken);
     var metadataTask = contextService.GetMetadataAsync(cancellationToken);
-    await Task.WhenAll(statusTask, metadataTask);
+    var runtimeSettingsTask = runtimeSettingsStore.GetAsync(cancellationToken);
+    await Task.WhenAll(statusTask, metadataTask, runtimeSettingsTask);
     var metadata = await metadataTask;
     var capability = metadata.Capability;
     var compatibility = metadata.Compatibility;
@@ -70,15 +75,56 @@ app.MapGet("/api/provider/status", async (
         contextMaximum = capability.ContextMaximum,
         contextCapabilityStatus = capability.Status,
         compatibilityStatus = compatibility.Status,
-        reservedCompletionTokens = settings.ReservedCompletionTokens,
+        reservedCompletionTokens = (await runtimeSettingsTask).ReservedCompletionTokens,
         exactPromptCountingStatus = "not_probed"
     });
 });
 
 app.MapGet("/api/me", (CurrentIdentity currentIdentity) => Results.Ok(currentIdentity.User));
 
+app.MapGet("/api/settings", async (
+    IRuntimeSettingsStore store,
+    CancellationToken cancellationToken) =>
+    Results.Ok(await store.GetAsync(cancellationToken)));
+
+app.MapPut("/api/settings", async (
+    UpdateRuntimeSettingsRequest request,
+    IRuntimeSettingsStore store,
+    LlamaCppContextService contextService,
+    CancellationToken cancellationToken) =>
+{
+    if (!LlamaCppSettings.IsValidReservedCompletionTokens(request.ReservedCompletionTokens))
+    {
+        return Results.BadRequest(new { error = "Reserved completion tokens must be from 1 to 131072." });
+    }
+    if (request.ExpectedRevision < 0)
+    {
+        return Results.BadRequest(new { error = "Expected revision must be non-negative." });
+    }
+
+    var capability = await contextService.GetCapabilityAsync(cancellationToken);
+    if (capability.ContextMaximum is int contextMaximum
+        && request.ReservedCompletionTokens >= contextMaximum)
+    {
+        return Results.BadRequest(new
+        {
+            error = $"Reserved completion tokens must be less than the provider context maximum of {contextMaximum}."
+        });
+    }
+
+    var updated = await store.UpdateAsync(
+        request.ReservedCompletionTokens,
+        request.ExpectedRevision,
+        cancellationToken);
+    return updated is null
+        ? Results.Conflict(new { error = "Settings changed since they were loaded. Refresh and try again." })
+        : Results.Ok(updated);
+});
+
 app.MapHarnessFeatures();
 
 app.Run();
+
+internal sealed record UpdateRuntimeSettingsRequest(int ReservedCompletionTokens, long ExpectedRevision);
 
 public partial class Program;

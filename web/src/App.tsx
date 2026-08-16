@@ -63,6 +63,7 @@ import { messageUsageLabel } from './messageUsage.ts'
 import { conciseTerminalRunStatus } from './runStatus.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
 import { agentDraftIsDirty, agentPromptPreview } from './agentView.ts'
+import { reservePercentage, tokensFromPercentage, validateReservedCompletionTokens } from './runtimeSettings.ts'
 import {
   acquireRequest,
   conversationSelectionMatches,
@@ -93,6 +94,7 @@ type ProviderStatus = {
   exactPromptCountingStatus: string
 }
 type CurrentUser = { id: string; displayName: string }
+type RuntimeSettings = { reservedCompletionTokens: number; revision: number }
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
 type Conversation = { id: string; ownerUserId: string; agentId: string; title: string }
 type Message = { id: string; conversationId: string; runId: string | null; runSequence: number | null; role: 'user' | 'assistant'; content: string; createdAt: string }
@@ -202,7 +204,14 @@ export function App() {
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
-  const [activeView, setActiveView] = useState<'chat' | 'agents'>('chat')
+  const [activeView, setActiveView] = useState<'chat' | 'agents' | 'settings'>('chat')
+  const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
+  const [settingsTokens, setSettingsTokens] = useState('')
+  const [settingsPercentage, setSettingsPercentage] = useState('')
+  const [settingsLoading, setSettingsLoading] = useState(false)
+  const [settingsSaving, setSettingsSaving] = useState(false)
+  const [settingsError, setSettingsError] = useState<string | null>(null)
+  const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null)
@@ -1193,10 +1202,61 @@ export function App() {
     setSelectedConversationId(conversationId)
   }
 
-  function selectView(view: 'chat' | 'agents') {
+  async function loadRuntimeSettings() {
+    setSettingsLoading(true)
+    setSettingsError(null)
+    try {
+      const loaded = await api<RuntimeSettings>('/api/settings')
+      setRuntimeSettings(loaded)
+      setSettingsTokens(String(loaded.reservedCompletionTokens))
+      const percentage = reservePercentage(loaded.reservedCompletionTokens, providerStatus?.contextMaximum ?? null)
+      setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, ''))
+    } catch (error) {
+      setSettingsError(error instanceof Error ? error.message : 'Settings could not be loaded.')
+    } finally {
+      setSettingsLoading(false)
+    }
+  }
+
+  async function saveRuntimeSettings(event: FormEvent) {
+    event.preventDefault()
+    if (!runtimeSettings) return
+    const tokens = Number(settingsTokens)
+    const validation = validateReservedCompletionTokens(tokens, providerStatus?.contextMaximum ?? null)
+    if (validation) { setSettingsError(validation); return }
+    setSettingsSaving(true)
+    setSettingsError(null)
+    setSettingsStatus(null)
+    try {
+      const saved = await api<RuntimeSettings>('/api/settings', jsonRequest({
+        reservedCompletionTokens: tokens,
+        expectedRevision: runtimeSettings.revision,
+      }, 'PUT'))
+      setRuntimeSettings(saved)
+      setSettingsTokens(String(saved.reservedCompletionTokens))
+      setSettingsStatus('Saved. New provider calls will use this reserve.')
+      const status = await api<ProviderStatus>('/api/provider/status')
+      setProviderStatus(status)
+    } catch (error) {
+      setSettingsError(error instanceof Error ? error.message : 'Settings could not be saved.')
+    } finally {
+      setSettingsSaving(false)
+    }
+  }
+
+  function updateSettingsPercentage(value: string) {
+    setSettingsPercentage(value)
+    setSettingsStatus(null)
+    const percentage = Number(value)
+    const maximum = providerStatus?.contextMaximum
+    if (maximum && Number.isFinite(percentage)) setSettingsTokens(String(tokensFromPercentage(percentage, maximum)))
+  }
+
+  function selectView(view: 'chat' | 'agents' | 'settings') {
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
     setActiveView(view)
+    if (view === 'settings') void loadRuntimeSettings()
   }
 
   function openUnsentWork(conversationId: string, agentId: string | null) {
@@ -1272,6 +1332,7 @@ export function App() {
         <nav className="primary-navigation" aria-label="Primary navigation">
           <button aria-current={activeView === 'chat' ? 'page' : undefined} onClick={() => selectView('chat')} type="button">Chat</button>
           <button aria-current={activeView === 'agents' ? 'page' : undefined} onClick={() => selectView('agents')} type="button">Agents</button>
+          <button aria-current={activeView === 'settings' ? 'page' : undefined} onClick={() => selectView('settings')} type="button">Settings</button>
         </nav>
         <details className="system-status">
           <summary>
@@ -1334,7 +1395,36 @@ export function App() {
         </nav>
       )}
 
-      {activeView === 'agents' ? (
+      {activeView === 'settings' ? (
+        <section className="settings-view" aria-labelledby="settings-title">
+          <header><p className="eyebrow">Workspace</p><h2 id="settings-title">Settings</h2><p>Runtime controls for the selected llama.cpp provider.</p></header>
+          <div className="settings-grid">
+            <section className="settings-card" aria-labelledby="provider-settings-title">
+              <div><p className="eyebrow">Live provider</p><h3 id="provider-settings-title">{providerStatus?.provider ?? 'llama.cpp'}</h3></div>
+              <dl>
+                <div><dt>Model</dt><dd>{providerStatus?.model ?? 'Unavailable'}</dd></div>
+                <div><dt>Maximum context</dt><dd>{providerStatus?.contextMaximum?.toLocaleString() ?? providerStatus?.contextCapabilityStatus ?? 'Unavailable'}</dd></div>
+                <div><dt>Status</dt><dd>{providerStatus?.status ?? 'checking'}</dd></div>
+              </dl>
+            </section>
+            <form className="settings-card settings-form" onSubmit={saveRuntimeSettings}>
+              <div><p className="eyebrow">Generation capacity</p><h3>Completion reserve</h3><p>Held back from the context window for each new assistant response.</p></div>
+              {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
+              {settingsError && <p className="error" role="alert">{settingsError}</p>}
+              {!settingsLoading && runtimeSettings && <>
+                <label htmlFor="settings-reserve-percentage">Reserve percentage</label>
+                <div className="settings-input-suffix"><input disabled={!providerStatus?.contextMaximum} id="settings-reserve-percentage" min="0.01" max="99.99" step="0.01" type="number" value={settingsPercentage} onChange={(event) => updateSettingsPercentage(event.target.value)} /><span>%</span></div>
+                {!providerStatus?.contextMaximum && <small>Percentage editing requires a live context maximum. Exact tokens remain editable.</small>}
+                <label htmlFor="settings-reserve-tokens">Exact token reserve</label>
+                <input id="settings-reserve-tokens" min="1" max="131072" step="1" type="number" value={settingsTokens} onChange={(event) => { setSettingsTokens(event.target.value); setSettingsStatus(null); const percentage = reservePercentage(Number(event.target.value), providerStatus?.contextMaximum ?? null); setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, '')) }} />
+                <p className="settings-conversion"><strong>{Number(settingsTokens || 0).toLocaleString()} tokens</strong>{providerStatus?.contextMaximum ? ` of ${providerStatus.contextMaximum.toLocaleString()} (${reservePercentage(Number(settingsTokens), providerStatus.contextMaximum)?.toFixed(2)}%)` : ' · live percentage unavailable'}</p>
+                {settingsStatus && <p className="settings-success" role="status">{settingsStatus}</p>}
+                <button disabled={settingsSaving || validateReservedCompletionTokens(Number(settingsTokens), providerStatus?.contextMaximum ?? null) !== null} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime setting'}</button>
+              </>}
+            </form>
+          </div>
+        </section>
+      ) : activeView === 'agents' ? (
         <section className="agents-view" aria-labelledby="agents-title">
           <aside className="agent-directory" aria-label="Agent directory">
             <div className="agent-directory-heading">

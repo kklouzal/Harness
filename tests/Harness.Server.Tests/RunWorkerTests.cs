@@ -41,6 +41,38 @@ public sealed class LlamaCppSettingsTests
         Assert.Equal(TimeSpan.FromSeconds(45), settings.RequestTimeout);
     }
 
+    [Fact]
+    public void ReservedCompletionTokensFromConfiguration_DoesNotRequireProviderMetadata()
+    {
+        var empty = new ConfigurationBuilder().Build();
+        var configured = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["LlamaCpp:ReservedCompletionTokens"] = "2048"
+            }).Build();
+
+        Assert.Equal(4096, LlamaCppSettings.ReservedCompletionTokensFromConfiguration(empty));
+        Assert.Equal(2048, LlamaCppSettings.ReservedCompletionTokensFromConfiguration(configured));
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("131073")]
+    [InlineData("not-an-integer")]
+    public void ReservedCompletionTokensFromConfiguration_RejectsInvalidValue(string value)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["LlamaCpp:ReservedCompletionTokens"] = value
+            }).Build();
+
+        var exception = Assert.Throws<InvalidOperationException>(() =>
+            LlamaCppSettings.ReservedCompletionTokensFromConfiguration(configuration));
+
+        Assert.Contains("1 to 131072", exception.Message, StringComparison.Ordinal);
+    }
+
     private static IConfiguration Configuration(string url, string model, string timeout) =>
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {

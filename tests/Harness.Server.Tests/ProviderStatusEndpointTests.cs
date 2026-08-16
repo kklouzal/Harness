@@ -137,6 +137,8 @@ public sealed class ProviderStatusEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
+                services.RemoveAll<IRuntimeSettingsAccessor>();
+                services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
                 services.AddHttpClient("llama.cpp").ConfigurePrimaryHttpMessageHandler(() => handler);
             });
         }

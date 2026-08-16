@@ -3,7 +3,8 @@ using System.Text.Json;
 
 internal sealed class LlamaCppContextService(
     IHttpClientFactory httpClientFactory,
-    LlamaCppSettings settings)
+    LlamaCppSettings settings,
+    IRuntimeSettingsAccessor runtimeSettingsStore)
 {
     internal const int MaxMetadataResponseBytes = 262_144;
     internal const int MaxTemplateResponseBytes = RunWorker.MaxProviderResponseBytes;
@@ -52,15 +53,16 @@ internal sealed class LlamaCppContextService(
         }
 
         var promptTokens = await CountPromptTokensAsync(messages, cancellationToken);
+        var reservedCompletionTokens = (await runtimeSettingsStore.GetAsync(cancellationToken)).ReservedCompletionTokens;
         var availableCompletionTokens = contextMaximum - promptTokens;
-        if (availableCompletionTokens < settings.ReservedCompletionTokens)
+        if (availableCompletionTokens < reservedCompletionTokens)
         {
             throw new InvalidOperationException(
                 $"Provider prompt requires {promptTokens} tokens, leaving {Math.Max(0, availableCompletionTokens)} for completion; " +
-                $"{settings.ReservedCompletionTokens} are required.");
+                $"{reservedCompletionTokens} are required.");
         }
 
-        return new(contextMaximum, promptTokens, settings.ReservedCompletionTokens);
+        return new(contextMaximum, promptTokens, reservedCompletionTokens);
     }
 
     internal async Task<int> CountPromptTokensAsync(

@@ -12,6 +12,17 @@ internal sealed class DatabaseInitializer(
             display_name text NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS runtime_settings (
+            singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+            reserved_completion_tokens integer NOT NULL CHECK (reserved_completion_tokens BETWEEN 1 AND 131072),
+            revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
+        );
+
+        INSERT INTO runtime_settings (singleton, reserved_completion_tokens)
+        VALUES (TRUE, @default_reserved_completion_tokens)
+        ON CONFLICT (singleton) DO NOTHING;
+
         CREATE TABLE IF NOT EXISTS agents (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -793,6 +804,9 @@ internal sealed class DatabaseInitializer(
         command.Parameters.AddWithValue("id", Guid.NewGuid());
         command.Parameters.AddWithValue("identity_key", identityKey);
         command.Parameters.AddWithValue("display_name", displayName);
+        command.Parameters.AddWithValue(
+            "default_reserved_completion_tokens",
+            LlamaCppSettings.ReservedCompletionTokensFromConfiguration(configuration));
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))

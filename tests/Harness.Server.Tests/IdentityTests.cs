@@ -121,6 +121,46 @@ public sealed class DatabaseInitializerTests
     }
 
     [PostgreSqlFact]
+    public async Task Initialize_RuntimeSettingsUsesConfiguredReserveWithoutProviderMetadata()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var identityKey = $"runtime-settings-initialize-{Guid.NewGuid():N}";
+        var configuration = new ConfigurationBuilder()
+            .AddConfiguration(Configuration(connectionString, identityKey, "Runtime Settings Initialize"))
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["LlamaCpp:ReservedCompletionTokens"] = "2048"
+            })
+            .Build();
+
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using (var reset = new NpgsqlCommand("DROP TABLE IF EXISTS runtime_settings", connection))
+        {
+            await reset.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            await DatabaseInitializer.InitializeAsync(configuration);
+
+            await using var command = new NpgsqlCommand(
+                "SELECT reserved_completion_tokens FROM runtime_settings WHERE singleton = TRUE",
+                connection);
+            Assert.Equal(2048, (int?)await command.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var cleanup = new NpgsqlCommand("""
+                DELETE FROM users WHERE trusted_lan_identity_key = @identity_key;
+                DELETE FROM runtime_settings;
+                """, connection);
+            cleanup.Parameters.AddWithValue("identity_key", identityKey);
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task Initialize_UpgradesVersion2RoleConstraintAndPreservesExistingMessage()
     {
         var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;

@@ -128,6 +128,29 @@ public sealed class LlamaCppContextServiceTests
     }
 
     [Fact]
+    public async Task Admission_UsesCurrentRuntimeCompletionReserve()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => Json("""
+                {"default_generation_settings":{"n_ctx":5000},"chat_template_caps":{
+                  "supports_tools":true,"supports_tool_calls":true,"supports_parallel_tool_calls":false,
+                  "supports_tool_responses":true,"supports_system_role":true}}
+                """),
+            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"meta\":{\"n_ctx_train\":5000}}]}"),
+            "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+            "/prefix/tokenize" => Json("{\"tokens\":[1,2,3]}"),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+
+        var admission = await CreateService(handler, reservedCompletionTokens: 1024).GetAdmissionAsync(
+            LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+            CancellationToken.None);
+
+        Assert.Equal(new ProviderAdmission(5000, 3, 1024), admission);
+    }
+
+    [Fact]
     public async Task Admission_RejectsPromptThatWouldConsumeCompletionReserve()
     {
         var tokens = string.Join(',', Enumerable.Range(1, 905));
@@ -320,12 +343,14 @@ public sealed class LlamaCppContextServiceTests
 
     private static LlamaCppContextService CreateService(
         HttpMessageHandler handler,
-        string model = "selected") => new(
+        string model = "selected",
+        int reservedCompletionTokens = 4096) => new(
         new StubHttpClientFactory(handler),
         new LlamaCppSettings(
             new Uri("http://provider.invalid/prefix/"),
             model,
-            TimeSpan.FromSeconds(120)));
+            TimeSpan.FromSeconds(120)),
+        new StaticRuntimeSettingsAccessor(reservedCompletionTokens));
 
     private static HttpResponseMessage Json(
         string content,
