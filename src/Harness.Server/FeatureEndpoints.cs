@@ -23,6 +23,7 @@ internal static class FeatureEndpoints
         app.MapPost("/api/conversations/{conversationId:guid}/turns", CreateTurnAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/tool-executions", ListConversationToolExecutionsAsync);
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);
         app.MapPost("/api/runs/{runId:guid}/cancel", CancelRunAsync);
         app.MapGet("/api/runs/{runId:guid}/tool-executions", ListToolExecutionsAsync);
@@ -275,7 +276,7 @@ internal static class FeatureEndpoints
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             );
 
-            SELECT m.id, m.conversation_id, m.run_id, m.role, m.content, m.created_at
+            SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id AND c.owner_user_id = @owner_user_id
@@ -302,9 +303,10 @@ internal static class FeatureEndpoints
                 reader.GetGuid(0),
                 reader.GetGuid(1),
                 reader.IsDBNull(2) ? null : reader.GetGuid(2),
-                reader.GetString(3),
+                reader.IsDBNull(3) ? null : reader.GetInt32(3),
                 reader.GetString(4),
-                reader.GetDateTime(5)));
+                reader.GetString(5),
+                reader.GetDateTime(6)));
         }
 
         return Results.Ok(messages);
@@ -483,6 +485,7 @@ internal static class FeatureEndpoints
                 reader.GetGuid(0),
                 reader.GetGuid(1),
                 reader.IsDBNull(2) ? null : reader.GetGuid(2),
+                null,
                 reader.GetString(3),
                 reader.GetString(4),
                 reader.GetDateTime(5));
@@ -547,7 +550,7 @@ internal static class FeatureEndpoints
 
         const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
-        const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 'user', @content) RETURNING id, conversation_id, run_id, role, content, created_at";
+        const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content) RETURNING id, conversation_id, run_id, run_sequence, role, content, created_at";
         const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@id, @owner_user_id, @conversation_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens";
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -589,7 +592,7 @@ internal static class FeatureEndpoints
                 command.Parameters.AddWithValue("content", request.Content!);
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 await reader.ReadAsync(cancellationToken);
-                message = new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2), reader.GetString(3), reader.GetString(4), reader.GetDateTime(5));
+                message = new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2), reader.GetInt32(3), reader.GetString(4), reader.GetString(5), reader.GetDateTime(6));
             }
             await transaction.CommitAsync(cancellationToken);
             return Results.Json(new TurnResponse(message, run), statusCode: StatusCodes.Status202Accepted);
@@ -636,11 +639,11 @@ internal static class FeatureEndpoints
             );
 
             SELECT id, owner_user_id, agent_id, conversation_id, run_id,
-                   sequence, provider_call_id, command, status, stdout, stderr,
+                   sequence, run_sequence, provider_call_id, command, status, stdout, stderr,
                    error, exit_code, started_at, completed_at
             FROM tool_executions
             WHERE run_id = @run_id AND owner_user_id = @owner_user_id
-            ORDER BY sequence, id;
+            ORDER BY run_sequence, id;
             """;
 
         var executions = new List<ToolExecutionResponse>();
@@ -666,17 +669,84 @@ internal static class FeatureEndpoints
                 reader.GetGuid(3),
                 reader.GetGuid(4),
                 reader.GetInt32(5),
-                reader.GetString(6),
-                reader.IsDBNull(7) ? null : reader.GetString(7),
-                reader.GetString(8),
+                reader.GetInt32(6),
+                reader.GetString(7),
+                reader.IsDBNull(8) ? null : reader.GetString(8),
                 reader.GetString(9),
                 reader.GetString(10),
-                reader.IsDBNull(11) ? null : reader.GetString(11),
-                reader.IsDBNull(12) ? null : reader.GetInt32(12),
-                reader.GetDateTime(13),
-                reader.IsDBNull(14) ? null : reader.GetDateTime(14)));
+                reader.GetString(11),
+                reader.IsDBNull(12) ? null : reader.GetString(12),
+                reader.IsDBNull(13) ? null : reader.GetInt32(13),
+                reader.GetDateTime(14),
+                reader.IsDBNull(15) ? null : reader.GetDateTime(15)));
         }
 
+        return Results.Ok(executions);
+    }
+
+    private static async Task<IResult> ListConversationToolExecutionsAsync(
+        Guid conversationId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT EXISTS (
+                SELECT 1 FROM conversations
+                WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            );
+
+            SELECT te.id, te.owner_user_id, te.agent_id, te.conversation_id, te.run_id,
+                   te.sequence, te.run_sequence, te.provider_call_id, te.command, te.status,
+                   te.stdout, te.stderr, te.error, te.exit_code, te.started_at, te.completed_at
+            FROM runs recent_runs
+            CROSS JOIN LATERAL (
+                SELECT id, owner_user_id, agent_id, conversation_id, run_id,
+                       sequence, run_sequence, provider_call_id, command, status, stdout, stderr,
+                       error, exit_code, started_at, completed_at
+                FROM tool_executions
+                WHERE run_id = recent_runs.id
+                  AND owner_user_id = @owner_user_id
+                  AND conversation_id = @conversation_id
+                ORDER BY run_sequence, id
+                LIMIT 8
+            ) te
+            WHERE recent_runs.conversation_id = @conversation_id
+              AND recent_runs.owner_user_id = @owner_user_id
+            ORDER BY recent_runs.created_at, recent_runs.id, te.run_sequence, te.id;
+            """;
+
+        var executions = new List<ToolExecutionResponse>();
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return Results.NotFound();
+
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            executions.Add(new ToolExecutionResponse(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                reader.GetGuid(2),
+                reader.GetGuid(3),
+                reader.GetGuid(4),
+                reader.GetInt32(5),
+                reader.GetInt32(6),
+                reader.GetString(7),
+                reader.IsDBNull(8) ? null : reader.GetString(8),
+                reader.GetString(9),
+                reader.GetString(10),
+                reader.GetString(11),
+                reader.IsDBNull(12) ? null : reader.GetString(12),
+                reader.IsDBNull(13) ? null : reader.GetInt32(13),
+                reader.GetDateTime(14),
+                reader.IsDBNull(15) ? null : reader.GetDateTime(15)));
+        }
         return Results.Ok(executions);
     }
 
@@ -768,7 +838,7 @@ internal static class FeatureEndpoints
     private sealed record ContextEstimateRequest(string? CandidateMessage);
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
-    private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, string Role, string Content, DateTime CreatedAt);
+    private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
     private sealed record RunResponse(
         Guid Id,
@@ -790,6 +860,7 @@ internal static class FeatureEndpoints
         Guid ConversationId,
         Guid RunId,
         int Sequence,
+        int RunSequence,
         string ProviderCallId,
         string? Command,
         string Status,

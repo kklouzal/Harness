@@ -79,7 +79,7 @@ internal sealed class PostgreSqlFactAttribute : FactAttribute
 
 internal sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
 internal sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
-internal sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, string Role, string Content, DateTime CreatedAt);
+internal sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
 internal sealed record RunResponse(
     Guid Id,
     Guid OwnerUserId,
@@ -100,6 +100,7 @@ internal sealed record ToolExecutionResponse(
     Guid ConversationId,
     Guid RunId,
     int Sequence,
+    int RunSequence,
     string ProviderCallId,
     string? Command,
     string Status,

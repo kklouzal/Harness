@@ -9,7 +9,7 @@ internal static class ConversationEvents
     internal const int MaxSnapshotBytes = 16 * 1024 * 1024;
     private const int MaxMessages = 50;
     private const int MaxRuns = 100;
-    private const int MaxLatestRunToolExecutions = 8;
+    internal const int MaxToolExecutionsPerRun = 8;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     internal static async Task StreamAsync(
@@ -182,9 +182,9 @@ internal static class ConversationEvents
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             );
 
-            SELECT id, conversation_id, run_id, role, content, created_at
+            SELECT id, conversation_id, run_id, run_sequence, role, content, created_at
             FROM (
-                SELECT m.id, m.conversation_id, m.run_id, m.role, m.content, m.created_at
+                SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at
                 FROM messages m
                 WHERE m.conversation_id = @conversation_id
                   AND EXISTS (
@@ -207,24 +207,33 @@ internal static class ConversationEvents
             ) recent_runs
             ORDER BY created_at, id;
 
-            SELECT id, owner_user_id, agent_id, conversation_id, run_id,
-                   sequence, provider_call_id, command, status, stdout, stderr,
-                   error, exit_code, started_at, completed_at
-            FROM tool_executions
-            WHERE owner_user_id = @owner_user_id
-              AND conversation_id = @conversation_id
-              AND run_id = (
-                  SELECT id FROM runs
-                  WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
-                  ORDER BY created_at DESC, id DESC
-                  LIMIT 1)
-            ORDER BY sequence, id
-            LIMIT 8;
+            SELECT te.id, te.owner_user_id, te.agent_id, te.conversation_id, te.run_id,
+                   te.sequence, te.run_sequence, te.provider_call_id, te.command, te.status,
+                   te.stdout, te.stderr, te.error, te.exit_code, te.started_at, te.completed_at
+            FROM (
+                SELECT id, created_at
+                FROM runs
+                WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+                ORDER BY created_at DESC, id DESC
+                LIMIT 100
+            ) recent_runs
+            CROSS JOIN LATERAL (
+                SELECT id, owner_user_id, agent_id, conversation_id, run_id,
+                       sequence, run_sequence, provider_call_id, command, status, stdout, stderr,
+                       error, exit_code, started_at, completed_at
+                FROM tool_executions
+                WHERE run_id = recent_runs.id
+                  AND owner_user_id = @owner_user_id
+                  AND conversation_id = @conversation_id
+                ORDER BY run_sequence, id
+                LIMIT 8
+            ) te
+            ORDER BY recent_runs.created_at, recent_runs.id, te.run_sequence, te.id;
             """;
 
         var messages = new List<MessageState>(MaxMessages);
         var runs = new List<RunState>(MaxRuns);
-        var tools = new List<ToolExecutionState>(MaxLatestRunToolExecutions);
+        var tools = new List<ToolExecutionState>(MaxRuns * MaxToolExecutionsPerRun);
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
@@ -244,9 +253,10 @@ internal static class ConversationEvents
                 reader.GetGuid(0),
                 reader.GetGuid(1),
                 reader.IsDBNull(2) ? null : reader.GetGuid(2),
-                reader.GetString(3),
+                reader.IsDBNull(3) ? null : reader.GetInt32(3),
                 reader.GetString(4),
-                reader.GetDateTime(5)));
+                reader.GetString(5),
+                reader.GetDateTime(6)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -277,15 +287,16 @@ internal static class ConversationEvents
                 reader.GetGuid(3),
                 reader.GetGuid(4),
                 reader.GetInt32(5),
-                reader.GetString(6),
-                reader.IsDBNull(7) ? null : reader.GetString(7),
-                reader.GetString(8),
+                reader.GetInt32(6),
+                reader.GetString(7),
+                reader.IsDBNull(8) ? null : reader.GetString(8),
                 reader.GetString(9),
                 reader.GetString(10),
-                reader.IsDBNull(11) ? null : reader.GetString(11),
-                reader.IsDBNull(12) ? null : reader.GetInt32(12),
-                reader.GetDateTime(13),
-                reader.IsDBNull(14) ? null : reader.GetDateTime(14)));
+                reader.GetString(11),
+                reader.IsDBNull(12) ? null : reader.GetString(12),
+                reader.IsDBNull(13) ? null : reader.GetInt32(13),
+                reader.GetDateTime(14),
+                reader.IsDBNull(15) ? null : reader.GetDateTime(15)));
         }
 
         return new ConversationStateSnapshot(conversationId, messages, runs, tools);
@@ -301,6 +312,7 @@ internal static class ConversationEvents
         Guid Id,
         Guid ConversationId,
         Guid? RunId,
+        int? RunSequence,
         string Role,
         string Content,
         DateTime CreatedAt);
@@ -326,6 +338,7 @@ internal static class ConversationEvents
         Guid ConversationId,
         Guid RunId,
         int Sequence,
+        int RunSequence,
         string ProviderCallId,
         string? Command,
         string Status,

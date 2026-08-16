@@ -86,9 +86,13 @@ public sealed class ConversationEventsTests
                     .Select(run => run.GetProperty("id").GetGuid()).ToArray());
             Assert.False(initial.TryGetProperty("latestRunId", out _));
             Assert.Equal(
-                [1, 2],
+                [1, 1, 2],
                 initial.GetProperty("toolExecutions").EnumerateArray()
                     .Select(tool => tool.GetProperty("sequence").GetInt32()).ToArray());
+            Assert.Equal(
+                [fixture.OlderRunId, fixture.ActiveRunId, fixture.ActiveRunId],
+                initial.GetProperty("toolExecutions").EnumerateArray()
+                    .Select(tool => tool.GetProperty("runId").GetGuid()).ToArray());
 
             var newMessageId = await PersistUpdate(connectionString, conversation.Id, fixture.ActiveRunId);
             var updated = await ReadStateEvent(reader, requestCancellation.Token);
@@ -106,7 +110,7 @@ public sealed class ConversationEventsTests
             var latestRun = updated.GetProperty("runs")[1];
             Assert.Equal("succeeded", latestRun.GetProperty("status").GetString());
             Assert.Equal(
-                ["succeeded", "failed"],
+                ["succeeded", "succeeded", "failed"],
                 updated.GetProperty("toolExecutions").EnumerateArray()
                     .Select(tool => tool.GetProperty("status").GetString()!).ToArray());
         }
@@ -269,12 +273,15 @@ public sealed class ConversationEventsTests
                 (@older_run, @owner, @conversation, 'succeeded', '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00');
 
             INSERT INTO tool_executions (
-                id, owner_user_id, agent_id, conversation_id, run_id, sequence,
+                id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
                 provider_call_id, command, status, stdout, stderr, exit_code, started_at, completed_at)
             VALUES
-                (@second_tool, @owner, @agent, @conversation, @latest_run, 2,
+                (@older_tool, @owner, @agent, @conversation, @older_run, 1, 1,
+                 'call_old', 'printf old', 'succeeded', 'old', '', 0,
+                 '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00'),
+                (@second_tool, @owner, @agent, @conversation, @latest_run, 2, 2,
                  'call_2', 'exit 7', 'running', '', '', NULL, '2026-01-01 00:00:07+00', NULL),
-                (@first_tool, @owner, @agent, @conversation, @latest_run, 1,
+                (@first_tool, @owner, @agent, @conversation, @latest_run, 1, 1,
                  'call_1', 'printf hello', 'succeeded', 'hello', '', 0,
                  '2026-01-01 00:00:06+00', '2026-01-01 00:00:06+00');
             """, connection);
@@ -287,6 +294,7 @@ public sealed class ConversationEventsTests
         command.Parameters.AddWithValue("agent", conversation.AgentId);
         command.Parameters.AddWithValue("older_run", olderRunId);
         command.Parameters.AddWithValue("latest_run", activeRunId);
+        command.Parameters.AddWithValue("older_tool", Guid.NewGuid());
         command.Parameters.AddWithValue("first_tool", Guid.NewGuid());
         command.Parameters.AddWithValue("second_tool", Guid.NewGuid());
         await command.ExecuteNonQueryAsync();
@@ -303,8 +311,8 @@ public sealed class ConversationEventsTests
             UPDATE tool_executions
             SET status = 'failed', exit_code = 7, completed_at = clock_timestamp()
             WHERE run_id = @run_id AND sequence = 2;
-            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content)
-            SELECT @message_id, owner_user_id, conversation_id, id, 'assistant', 'assistant done'
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+            SELECT @message_id, owner_user_id, conversation_id, id, 4, 'assistant', 'assistant done'
             FROM runs
             WHERE id = @run_id AND conversation_id = @conversation_id;
             UPDATE runs

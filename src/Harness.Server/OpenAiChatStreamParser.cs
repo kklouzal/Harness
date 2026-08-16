@@ -69,7 +69,6 @@ internal static class OpenAiChatStreamParser
 
         var hasContent = content.Length != 0;
         var hasCalls = calls.Count != 0;
-        if (hasContent && hasCalls) throw Protocol("mixed terminal assistant content with tool calls.");
         if (hasCalls && state.FinishReason != "tool_calls")
             throw Protocol("returned a finish reason inconsistent with tool calls.");
         if (!hasCalls && state.FinishReason != "stop")
@@ -86,7 +85,7 @@ internal static class OpenAiChatStreamParser
             if (!ids.Add(call.Id)) throw Protocol($"returned duplicate tool-call ID '{Bound(call.Id)}'.");
             result.Add(new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
         }
-        return new ProviderTurn(null, result, state.Usage);
+        return new ProviderTurn(hasContent ? content.ToString() : null, result, state.Usage);
     }
 
     private static string DecodeLine(List<byte> bytes)
@@ -194,8 +193,6 @@ internal static class OpenAiChatStreamParser
                 var value = contentValue.GetString()!;
                 if (content.Length + value.Length > RunWorker.MaxAssistantContentLength)
                     throw Protocol($"assistant content exceeded {RunWorker.MaxAssistantContentLength} characters.");
-                if (calls.Count != 0 && value.Length != 0)
-                    throw Protocol("mixed terminal assistant content with tool calls.");
                 content.Append(value);
                 if (value.Length != 0 && onContentDelta is not null)
                     await onContentDelta(value, cancellationToken);
@@ -205,7 +202,6 @@ internal static class OpenAiChatStreamParser
             {
                 if (toolCalls.ValueKind != JsonValueKind.Array || toolCalls.GetArrayLength() == 0)
                     throw Protocol("returned an invalid streaming tool_calls delta.");
-                if (content.Length != 0) throw Protocol("mixed terminal assistant content with tool calls.");
                 foreach (var item in toolCalls.EnumerateArray()) ParseToolCallDelta(item, calls);
             }
 

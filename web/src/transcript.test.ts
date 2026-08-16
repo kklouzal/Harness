@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { orderedTranscriptItems } from './transcript.ts'
+
+test('orders mixed assistant text and tool executions by durable run sequence', () => {
+  const messages = [
+    { id: 'final', runId: 'run-a', runSequence: 4, createdAt: '2026-01-01T00:00:01Z' },
+    { id: 'intro', runId: 'run-a', runSequence: 0, createdAt: '2026-01-01T00:00:04Z' },
+  ]
+  const tools = [
+    { id: 'second-tool', runId: 'run-a', runSequence: 3, startedAt: '2026-01-01T00:00:02Z' },
+    { id: 'first-tool', runId: 'run-a', runSequence: 1, startedAt: '2026-01-01T00:00:03Z' },
+  ]
+
+  assert.deepEqual(
+    orderedTranscriptItems(messages, tools).map((item) => item.kind === 'message' ? item.message.id : item.tool.id),
+    ['intro', 'first-tool', 'second-tool', 'final'],
+  )
+})
+
+test('preserves tool bubbles from an older run after a later run is present', () => {
+  const messages = [
+    { id: 'older-final', runId: 'run-a', runSequence: 2, createdAt: '2026-01-01T00:00:02Z' },
+    { id: 'later-user', runId: 'run-b', runSequence: 0, createdAt: '2026-01-01T00:00:03Z' },
+  ]
+  const tools = [
+    { id: 'older-tool', runId: 'run-a', runSequence: 1, startedAt: '2026-01-01T00:00:01Z' },
+  ]
+
+  assert.deepEqual(
+    orderedTranscriptItems(messages, tools).map((item) => item.kind === 'message' ? item.message.id : item.tool.id),
+    ['older-tool', 'older-final', 'later-user'],
+  )
+})
+
+test('falls back to durable timestamps for unrelated runs and unsequenced messages', () => {
+  const messages = [
+    { id: 'later', runId: null, runSequence: null, createdAt: '2026-01-01T00:00:02Z' },
+    { id: 'earlier', runId: null, runSequence: null, createdAt: '2026-01-01T00:00:01Z' },
+  ]
+
+  assert.deepEqual(
+    orderedTranscriptItems(messages, []).map((item) => item.kind === 'message' && item.message.id),
+    ['earlier', 'later'],
+  )
+})

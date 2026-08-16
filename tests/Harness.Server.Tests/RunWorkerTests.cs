@@ -232,6 +232,62 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AssistantContentBeforeToolCallPersistsInTranscriptSequence()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream(
+                        "call_1", "exec", "{\"command\":\"true\"}", assistantContent: "I will inspect it."))
+                    : Sse(HttpStatusCode.OK, TextStream("Inspection complete."));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim);
+
+            var followupAssistant = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray()[^2];
+            Assert.Equal("I will inspect it.", followupAssistant.GetProperty("content").GetString());
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT 'message', run_sequence, content
+                FROM messages
+                WHERE run_id = @run_id AND role = 'assistant'
+                UNION ALL
+                SELECT 'tool', run_sequence, command
+                FROM tool_executions
+                WHERE run_id = @run_id
+                ORDER BY run_sequence;
+                """, connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            var transcript = new List<(string Kind, int Sequence, string Content)>();
+            while (await reader.ReadAsync())
+                transcript.Add((reader.GetString(0), reader.GetInt32(1), reader.GetString(2)));
+
+            Assert.Equal(
+                [("message", 1, "I will inspect it."), ("tool", 2, "true"), ("message", 3, "Inspection complete.")],
+                transcript);
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task MissingUsageOnAnyCompletedProviderCallLeavesTotalsUnknown()
     {
         var fixture = await CreateFixture();
@@ -452,10 +508,10 @@ public sealed class RunWorkerPostgreSqlTests
 
                     INSERT INTO tool_executions (
                         id, owner_user_id, agent_id, conversation_id, run_id,
-                        sequence, provider_call_id, command, status, started_at)
+                        sequence, run_sequence, provider_call_id, command, status, started_at)
                     VALUES (
                         @tool, @owner, @agent, @conversation, @run,
-                        1, 'future_started', 'sleep 30', 'running',
+                        1, 1, 'future_started', 'sleep 30', 'running',
                         clock_timestamp() + interval '1 hour');
                     """, connection);
                 command.Parameters.AddWithValue("tool", toolId);
@@ -560,10 +616,10 @@ public sealed class RunWorkerPostgreSqlTests
             VALUES (@conversation_id, @user_id, @agent_id, 'Conversation');
             INSERT INTO runs (id, owner_user_id, conversation_id, status)
             VALUES (@run_id, @user_id, @conversation_id, 'queued');
-            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content, created_at) VALUES
-              (@message_a, @user_id, @conversation_id, NULL, 'user', 'First user', '2026-01-01T00:00:01Z'),
-              (@message_b, @user_id, @conversation_id, NULL, 'assistant', 'Earlier assistant', '2026-01-01T00:00:02Z'),
-              (@message_c, @user_id, @conversation_id, @run_id, 'user', 'Second user', '2026-01-01T00:00:03Z');
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at) VALUES
+              (@message_a, @user_id, @conversation_id, NULL, NULL, 'user', 'First user', '2026-01-01T00:00:01Z'),
+              (@message_b, @user_id, @conversation_id, NULL, NULL, 'assistant', 'Earlier assistant', '2026-01-01T00:00:02Z'),
+              (@message_c, @user_id, @conversation_id, @run_id, 0, 'user', 'Second user', '2026-01-01T00:00:03Z');
             """;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -705,10 +761,10 @@ public sealed class RunWorkerPostgreSqlTests
         + UsageChunk(promptTokens, completionTokens, cachedPromptTokens)
         + "data: [DONE]\n\n";
 
-    private static string ToolStream(string id, string name, string arguments, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null) =>
+    private static string ToolStream(string id, string name, string arguments, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null, string? assistantContent = null) =>
         "data: " + JsonSerializer.Serialize(new
         {
-            choices = new[] { new { index = 0, delta = new { role = "assistant", tool_calls = new[] { new { index = 0, id, type = "function", function = new { name, arguments } } } }, finish_reason = (string?)null } }
+            choices = new[] { new { index = 0, delta = new { role = "assistant", content = assistantContent, tool_calls = new[] { new { index = 0, id, type = "function", function = new { name, arguments } } } }, finish_reason = (string?)null } }
         }) + "\n\n"
         + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
         + UsageChunk(promptTokens, completionTokens, cachedPromptTokens)

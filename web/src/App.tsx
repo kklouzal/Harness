@@ -23,6 +23,7 @@ import {
   type QueuedTurn,
 } from './composerQueue.ts'
 import { composerDraft, removeComposerDraft, setComposerDraft } from './composerDrafts.ts'
+import { orderedTranscriptItems } from './transcript.ts'
 import {
   COMPOSER_SESSION_KEY,
   createQueueItemId,
@@ -94,7 +95,7 @@ type ProviderStatus = {
 type CurrentUser = { id: string; displayName: string }
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
 type Conversation = { id: string; ownerUserId: string; agentId: string; title: string }
-type Message = { id: string; conversationId: string; runId: string | null; role: 'user' | 'assistant'; content: string; createdAt: string }
+type Message = { id: string; conversationId: string; runId: string | null; runSequence: number | null; role: 'user' | 'assistant'; content: string; createdAt: string }
 type Run = {
   id: string
   ownerUserId: string
@@ -114,6 +115,7 @@ type ToolExecution = {
   id: string
   runId: string
   sequence: number
+  runSequence: number
   providerCallId: string
   command: string | null
   status: 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
@@ -123,6 +125,23 @@ type ToolExecution = {
   exitCode: number | null
   startedAt: string
   completedAt: string | null
+}
+
+function ToolBubble({ tool }: { tool: ToolExecution }) {
+  return (
+    <article className="tool-bubble" aria-label={`exec tool ${tool.status}`}>
+      <details open={tool.status !== 'succeeded'}>
+        <summary>
+          <code>exec</code> · {tool.status}
+          {tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}
+          {tool.command ? ` · ${tool.command}` : ''}
+        </summary>
+        {tool.stdout && <pre><strong>stdout</strong>{'\n'}{tool.stdout}</pre>}
+        {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
+        {tool.error && <p className="tool-error">{tool.error}</p>}
+      </details>
+    </article>
+  )
 }
 type ConversationState = {
   conversationId: string
@@ -565,7 +584,12 @@ export function App() {
     const applySnapshot = (snapshot: ConversationState, merge: boolean) => {
       setMessages((current) => merge ? mergeOrdered(current, snapshot.messages) : snapshot.messages)
       setRuns((current) => merge ? mergeOrdered(current, snapshot.runs) : snapshot.runs)
-      setToolExecutions(snapshot.toolExecutions)
+      setToolExecutions((current) => merge
+        ? mergeOrdered(
+            current.map((tool) => ({ ...tool, createdAt: tool.startedAt })),
+            snapshot.toolExecutions.map((tool) => ({ ...tool, createdAt: tool.startedAt })),
+          ).map(({ createdAt: _createdAt, ...tool }) => tool)
+        : snapshot.toolExecutions)
     }
     const setupFailureTimer = window.setTimeout(() => {
       if (!receivedSnapshot && isCurrentLifecycle()) {
@@ -639,20 +663,17 @@ export function App() {
 
     const loadInitialState = async () => {
       try {
-        const [loadedMessages, loadedRuns] = await Promise.all([
+        const [loadedMessages, loadedRuns, loadedTools] = await Promise.all([
           api<Message[]>(`/api/conversations/${conversationId}/messages`, {
             signal: controller.signal,
           }),
           api<Run[]>(`/api/conversations/${conversationId}/runs`, {
             signal: controller.signal,
           }),
+          api<ToolExecution[]>(`/api/conversations/${conversationId}/tool-executions`, {
+            signal: controller.signal,
+          }),
         ])
-        const loadedTools = loadedRuns.length === 0
-          ? []
-          : await api<ToolExecution[]>(
-              `/api/runs/${loadedRuns[loadedRuns.length - 1].id}/tool-executions`,
-              { signal: controller.signal },
-            )
         if (isCurrentLifecycle()) {
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
           loadState = transition.state
@@ -1519,23 +1540,6 @@ export function App() {
               Prompt cache · {latestRun.cachedPromptTokens.toLocaleString()} cached token{latestRun.cachedPromptTokens === 1 ? '' : 's'}
             </p>
           )}
-          {selectedConversation && latestRun && toolExecutions.length > 0 && (
-            <section className="tool-activity" aria-label="Latest run tool activity">
-              <h3>Tool activity <span>{toolExecutions.length}</span></h3>
-              {toolExecutions.map((tool) => (
-                <details key={tool.id} open={tool.status !== 'succeeded'}>
-                  <summary>
-                    <code>exec</code> · {tool.status}
-                    {tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}
-                    {tool.command ? ` · ${tool.command}` : ''}
-                  </summary>
-                  {tool.stdout && <pre><strong>stdout</strong>{'\n'}{tool.stdout}</pre>}
-                  {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
-                  {tool.error && <p className="tool-error">{tool.error}</p>}
-                </details>
-              ))}
-            </section>
-          )}
           <div
             className="messages"
             aria-live="polite"
@@ -1558,7 +1562,9 @@ export function App() {
               {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
               {selectedConversation && loadingMessages && <p className="muted">Loading messages…</p>}
               {selectedConversation && !loadingMessages && messages.length === 0 && <p className="muted">No messages yet.</p>}
-              {messages.map((message) => {
+              {orderedTranscriptItems(messages, toolExecutions).map((item) => {
+                if (item.kind === 'tool') return <ToolBubble key={item.tool.id} tool={item.tool} />
+                const message = item.message
                 const usage = messageUsageLabel(message, runs)
                 return (
                   <article key={message.id}>

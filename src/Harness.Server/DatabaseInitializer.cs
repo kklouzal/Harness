@@ -240,6 +240,7 @@ internal sealed class DatabaseInitializer(
         $migration$;
 
         ALTER TABLE messages ADD COLUMN IF NOT EXISTS run_id uuid;
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS run_sequence integer;
 
         DO $migration$
         DECLARE
@@ -417,6 +418,7 @@ internal sealed class DatabaseInitializer(
             conversation_id uuid NOT NULL,
             run_id uuid NOT NULL,
             sequence integer NOT NULL CHECK (sequence > 0),
+            run_sequence integer NOT NULL CHECK (run_sequence >= 0),
             provider_call_id text NOT NULL
                 CHECK (provider_call_id = btrim(provider_call_id)
                        AND char_length(provider_call_id) BETWEEN 1 AND 200),
@@ -448,8 +450,115 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT tool_executions_error_terminal_status_check
                 CHECK ((status IN ('malformed_arguments', 'execution_failed')) = (error IS NOT NULL)),
             UNIQUE (run_id, sequence),
+            UNIQUE (run_id, run_sequence),
             UNIQUE (run_id, provider_call_id)
         );
+
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS run_sequence integer;
+        UPDATE tool_executions
+        SET run_sequence = sequence
+        WHERE run_sequence IS NULL;
+        ALTER TABLE tool_executions ALTER COLUMN run_sequence SET NOT NULL;
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'tool_executions'::regclass
+                  AND conname = 'tool_executions_run_sequence_check'
+            ) THEN
+                ALTER TABLE tool_executions
+                    ADD CONSTRAINT tool_executions_run_sequence_check CHECK (run_sequence >= 0);
+            END IF;
+        END
+        $migration$;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS tool_executions_run_sequence_idx
+            ON tool_executions (run_id, run_sequence);
+
+        UPDATE messages
+        SET run_sequence = 0
+        WHERE run_id IS NOT NULL AND role = 'user' AND run_sequence IS NULL;
+
+        WITH legacy_final_assistants AS (
+            SELECT m.id, m.run_id
+            FROM messages m
+            INNER JOIN runs r ON r.id = m.run_id
+            WHERE m.role = 'assistant'
+              AND r.status = 'succeeded'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM messages other
+                  WHERE other.run_id = m.run_id
+                    AND other.role = 'assistant'
+                    AND other.id <> m.id
+              )
+              AND m.run_sequence <= COALESCE((
+                  SELECT MAX(te.run_sequence)
+                  FROM tool_executions te
+                  WHERE te.run_id = m.run_id
+              ), -1)
+        )
+        UPDATE messages m
+        SET run_sequence = COALESCE((
+            SELECT MAX(te.run_sequence)
+            FROM tool_executions te
+            WHERE te.run_id = legacy.run_id
+        ), 0) + 1
+        FROM legacy_final_assistants legacy
+        WHERE m.id = legacy.id;
+
+        WITH unsequenced_assistants AS (
+            SELECT m.id, m.run_id, m.created_at
+            FROM messages m
+            WHERE m.role = 'assistant' AND m.run_sequence IS NULL
+        ),
+        assistant_bases AS (
+            SELECT candidates.run_id,
+                   GREATEST(
+                       COALESCE(MAX(te.run_sequence), 0),
+                       COALESCE(MAX(existing.run_sequence), 0)
+                   ) AS base_sequence
+            FROM (SELECT DISTINCT run_id FROM unsequenced_assistants) candidates
+            LEFT JOIN tool_executions te ON te.run_id = candidates.run_id
+            LEFT JOIN messages existing
+              ON existing.run_id = candidates.run_id
+             AND existing.role = 'assistant'
+             AND existing.run_sequence IS NOT NULL
+            GROUP BY candidates.run_id
+        ),
+        assistant_sequences AS (
+            SELECT candidate.id,
+                   base.base_sequence + ROW_NUMBER() OVER (
+                       PARTITION BY candidate.run_id
+                       ORDER BY candidate.created_at, candidate.id
+                   ) AS run_sequence
+            FROM unsequenced_assistants candidate
+            INNER JOIN assistant_bases base ON base.run_id = candidate.run_id
+        )
+        UPDATE messages m
+        SET run_sequence = sequence.run_sequence
+        FROM assistant_sequences sequence
+        WHERE m.id = sequence.id;
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'messages'::regclass
+                  AND conname = 'messages_run_sequence_check'
+            ) THEN
+                ALTER TABLE messages
+                    ADD CONSTRAINT messages_run_sequence_check
+                    CHECK ((run_id IS NULL AND run_sequence IS NULL) OR
+                           (run_id IS NOT NULL AND run_sequence IS NOT NULL AND run_sequence >= 0));
+            END IF;
+        END
+        $migration$;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS messages_run_sequence_idx
+            ON messages (run_id, run_sequence)
+            WHERE run_id IS NOT NULL AND role = 'assistant';
 
         DO $migration$
         BEGIN

@@ -57,6 +57,18 @@ public sealed class OpenAiChatStreamParserTests
     }
 
     [Fact]
+    public async Task AcceptsAssistantContentWithNativeToolCall()
+    {
+        var turn = await Parse(
+            Chunk("{\"content\":\"I will inspect it.\",\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}}]}", "tool_calls") + Done);
+
+        Assert.Equal("I will inspect it.", turn.Content);
+        var call = Assert.Single(turn.ToolCalls);
+        Assert.Equal("call-a", call.Id);
+        Assert.Equal("{\"command\":\"pwd\"}", call.ArgumentsJson);
+    }
+
+    [Fact]
     public async Task AcceptsFinishAndDoneInOneReadWithoutTrailingBytes()
     {
         var turn = await Parse(Chunk("{\"content\":\"complete\"}", "stop") + Done);
@@ -164,7 +176,7 @@ public sealed class OpenAiChatStreamParserTests
     }
 
     [Fact]
-    public async Task RejectsInconsistentIdsNamesIndexesFinishAndMixedOutput()
+    public async Task RejectsInconsistentIdsNamesIndexesAndFinishReasons()
     {
         await Reject(
             Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{}\"}}]}")
@@ -174,7 +186,6 @@ public sealed class OpenAiChatStreamParserTests
             + Chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"other\"}}]}", "tool_calls") + Done, "changed");
         await Reject(Chunk("{\"tool_calls\":[{\"index\":1}]}", "tool_calls") + Done, "out-of-order");
         await Reject(Chunk("{\"content\":\"x\"}", "tool_calls") + Done, "finish reason");
-        await Reject(Chunk("{\"content\":\"x\",\"tool_calls\":[{\"index\":0}]}", "tool_calls") + Done, "mixed");
     }
 
     [Fact]

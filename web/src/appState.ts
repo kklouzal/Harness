@@ -142,6 +142,7 @@ export type SnapshotMessage = {
   id: string
   conversationId: string
   runId: string | null
+  runSequence: number | null
   role: 'user' | 'assistant'
   content: string
   createdAt: string
@@ -167,6 +168,7 @@ export type SnapshotToolExecution = {
   conversationId: string
   runId: string
   sequence: number
+  runSequence: number
   providerCallId: string
   command: string | null
   status: 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
@@ -207,6 +209,9 @@ export function isConversationState(
   const messagesValid = value.messages.every((message) => isRecord(message) &&
     isId(message.id) && message.conversationId === conversationId &&
     (message.runId === null || isId(message.runId)) &&
+    isNullableInteger(message.runSequence) &&
+    ((message.runId === null && message.runSequence === null) ||
+      (message.runId !== null && typeof message.runSequence === 'number' && message.runSequence >= 0)) &&
     (message.role === 'user' || message.role === 'assistant') &&
     typeof message.content === 'string' && typeof message.createdAt === 'string')
   const runsValid = value.runs.every((run) => isRecord(run) && isId(run.id) &&
@@ -229,13 +234,13 @@ export function isConversationState(
   const runs = value.runs as SnapshotRun[]
   if (new Set(runs.map((run) => run.ownerUserId)).size > 1) return false
   const runById = new Map(runs.map((run) => [run.id, run]))
-  const latestRunId = runs.at(-1)?.id
   let toolAgentId: string | null = null
   return value.toolExecutions.every((tool) => {
     if (!isRecord(tool) || !isId(tool.id) || !isId(tool.ownerUserId) ||
         !isId(tool.agentId) || tool.conversationId !== conversationId ||
-        !isId(tool.runId) || tool.runId !== latestRunId ||
+        !isId(tool.runId) ||
         typeof tool.sequence !== 'number' || !Number.isInteger(tool.sequence) ||
+        typeof tool.runSequence !== 'number' || !Number.isInteger(tool.runSequence) || tool.runSequence < 0 ||
         !isId(tool.providerCallId) || !isNullableString(tool.command) ||
         typeof tool.status !== 'string' || !toolStatuses.has(tool.status) ||
         typeof tool.stdout !== 'string' || typeof tool.stderr !== 'string' ||

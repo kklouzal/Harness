@@ -104,6 +104,7 @@ const representativeConversationState = () => ({
     id: 'message-a',
     conversationId: 'conversation-a',
     runId: 'run-a',
+    runSequence: 0,
     role: 'assistant',
     content: 'Done.',
     createdAt: '2026-01-01T00:00:00Z',
@@ -129,6 +130,7 @@ const representativeConversationState = () => ({
     conversationId: 'conversation-a',
     runId: 'run-a',
     sequence: 0,
+    runSequence: 1,
     providerCallId: 'call-a',
     command: 'printf ok',
     status: 'succeeded',
@@ -158,11 +160,19 @@ test('conversation-state validation accepts a complete representative payload', 
   assert.equal(isConversationState(representativeConversationState(), 'conversation-a'), true)
 })
 
+test('conversation-state validation accepts tool executions from prior included runs', () => {
+  const state = representativeConversationState()
+  state.runs.unshift({ ...state.runs[0], id: 'run-older', createdAt: '2025-12-31T23:59:00Z' })
+  state.toolExecutions.unshift({ ...state.toolExecutions[0], id: 'tool-older', runId: 'run-older' })
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+})
+
 test('conversation-state validation rejects malformed rendered message fields', () => {
   assert.equal(isConversationState(withMessage('content', { text: 'unsafe' }), 'conversation-a'), false)
   assert.equal(isConversationState(withMessage('role', ['assistant']), 'conversation-a'), false)
   assert.equal(isConversationState(withMessage('role', 'system'), 'conversation-a'), false)
   assert.equal(isConversationState(withMessage('runId', 42), 'conversation-a'), false)
+  assert.equal(isConversationState(withMessage('runSequence', -1), 'conversation-a'), false)
 })
 
 test('conversation-state validation rejects malformed run status and error fields', () => {
@@ -172,6 +182,7 @@ test('conversation-state validation rejects malformed run status and error field
 })
 
 test('conversation-state validation rejects malformed rendered tool fields', () => {
+  assert.equal(isConversationState(withTool('runSequence', -1), 'conversation-a'), false)
   for (const field of ['command', 'stdout', 'stderr', 'error']) {
     assert.equal(isConversationState(withTool(field, { value: 'unsafe' }), 'conversation-a'), false)
   }

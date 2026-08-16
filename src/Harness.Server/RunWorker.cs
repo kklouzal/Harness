@@ -159,6 +159,7 @@ internal sealed class RunWorker(
         var messages = context.Messages;
         var seenProviderCallIds = new HashSet<string>(StringComparer.Ordinal);
         var toolSequence = 0;
+        var runSequence = 1;
         long promptTokens = 0;
         long completionTokens = 0;
         long cachedPromptTokens = 0;
@@ -230,7 +231,7 @@ internal sealed class RunWorker(
                         $"llama.cpp assistant content exceeded {MaxAssistantContentLength} characters.");
                 }
 
-                await PersistSuccessAsync(connectionString, claim, turn.Content, cancellationToken);
+                await PersistSuccessAsync(connectionString, claim, runSequence, turn.Content, cancellationToken);
                 return;
             }
 
@@ -272,6 +273,7 @@ internal sealed class RunWorker(
                         claim,
                         context.AgentId,
                         toolSequence + index + 1,
+                        runSequence + index,
                         toolCall.Id,
                         argumentError!,
                         cancellationToken);
@@ -281,10 +283,16 @@ internal sealed class RunWorker(
                 parsedCalls.Add((toolCall, command!));
             }
 
+            if (!string.IsNullOrWhiteSpace(turn.Content))
+            {
+                await PersistAssistantPartAsync(
+                    connectionString, claim, runSequence++, turn.Content, cancellationToken);
+            }
+
             messages.Add(new Dictionary<string, object?>
             {
                 ["role"] = "assistant",
-                ["content"] = null,
+                ["content"] = turn.Content,
                 ["tool_calls"] = turn.ToolCalls.Select(call => new
                 {
                     id = call.Id,
@@ -301,6 +309,7 @@ internal sealed class RunWorker(
                     claim,
                     context.AgentId,
                     toolSequence,
+                    runSequence++,
                     parsedCall.Call.Id,
                     parsedCall.Command,
                     cancellationToken);
@@ -484,6 +493,7 @@ internal sealed class RunWorker(
         RunClaim claim,
         Guid agentId,
         int sequence,
+        int runSequence,
         string providerCallId,
         string commandText,
         CancellationToken cancellationToken)
@@ -491,9 +501,9 @@ internal sealed class RunWorker(
         const string sql = """
             INSERT INTO tool_executions (
                 id, owner_user_id, agent_id, conversation_id, run_id,
-                sequence, provider_call_id, command, status)
+                sequence, run_sequence, provider_call_id, command, status)
             SELECT @id, @owner_user_id, @agent_id, @conversation_id, @run_id,
-                   @sequence, @provider_call_id, @command, 'running'
+                   @sequence, @run_sequence, @provider_call_id, @command, 'running'
             FROM runs
             WHERE id = @run_id
               AND owner_user_id = @owner_user_id
@@ -504,7 +514,7 @@ internal sealed class RunWorker(
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        AddToolIdentityParameters(command, id, claim, agentId, sequence, providerCallId);
+        AddToolIdentityParameters(command, id, claim, agentId, sequence, runSequence, providerCallId);
         command.Parameters.AddWithValue("command", commandText);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
         {
@@ -519,6 +529,7 @@ internal sealed class RunWorker(
         RunClaim claim,
         Guid agentId,
         int sequence,
+        int runSequence,
         string providerCallId,
         string error,
         CancellationToken cancellationToken)
@@ -527,9 +538,9 @@ internal sealed class RunWorker(
             WITH terminal_time AS (SELECT clock_timestamp() AS at)
             INSERT INTO tool_executions (
                 id, owner_user_id, agent_id, conversation_id, run_id,
-                sequence, provider_call_id, command, status, error, started_at, completed_at)
+                sequence, run_sequence, provider_call_id, command, status, error, started_at, completed_at)
             SELECT @id, @owner_user_id, @agent_id, @conversation_id, @run_id,
-                   @sequence, @provider_call_id, NULL, 'malformed_arguments', @error,
+                   @sequence, @run_sequence, @provider_call_id, NULL, 'malformed_arguments', @error,
                    terminal_time.at, terminal_time.at
             FROM runs, terminal_time
             WHERE id = @run_id
@@ -540,7 +551,7 @@ internal sealed class RunWorker(
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        AddToolIdentityParameters(command, Guid.NewGuid(), claim, agentId, sequence, providerCallId);
+        AddToolIdentityParameters(command, Guid.NewGuid(), claim, agentId, sequence, runSequence, providerCallId);
         command.Parameters.AddWithValue("error", Bound(error, ExecTool.MaxErrorLength));
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
         {
@@ -591,6 +602,7 @@ internal sealed class RunWorker(
         RunClaim claim,
         Guid agentId,
         int sequence,
+        int runSequence,
         string providerCallId)
     {
         command.Parameters.AddWithValue("id", id);
@@ -599,18 +611,47 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("sequence", sequence);
+        command.Parameters.AddWithValue("run_sequence", runSequence);
         command.Parameters.AddWithValue("provider_call_id", providerCallId);
+    }
+
+    private static async Task PersistAssistantPartAsync(
+        string connectionString,
+        RunClaim claim,
+        int runSequence,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+            SELECT @message_id, owner_user_id, conversation_id, id, @run_sequence, 'assistant', @content
+            FROM runs
+            WHERE id = @run_id AND owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id AND status = 'running';
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("message_id", Guid.NewGuid());
+        command.Parameters.AddWithValue("run_sequence", runSequence);
+        command.Parameters.AddWithValue("content", content);
+        command.Parameters.AddWithValue("run_id", claim.Id);
+        command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Run was no longer active while saving assistant content.");
     }
 
     private static async Task PersistSuccessAsync(
         string connectionString,
         RunClaim claim,
+        int runSequence,
         string content,
         CancellationToken cancellationToken)
     {
         const string insertSql = """
-            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content)
-            SELECT @message_id, owner_user_id, conversation_id, id, 'assistant', @content
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+            SELECT @message_id, owner_user_id, conversation_id, id, @run_sequence, 'assistant', @content
             FROM runs
             WHERE id = @run_id
               AND owner_user_id = @owner_user_id
@@ -630,6 +671,7 @@ internal sealed class RunWorker(
         {
             insert.Parameters.AddWithValue("message_id", Guid.NewGuid());
             insert.Parameters.AddWithValue("content", content);
+            insert.Parameters.AddWithValue("run_sequence", runSequence);
             insert.Parameters.AddWithValue("run_id", claim.Id);
             insert.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
             insert.Parameters.AddWithValue("conversation_id", claim.ConversationId);

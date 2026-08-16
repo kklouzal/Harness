@@ -16,24 +16,24 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   outline-offset: 2px;
 }
 
-.error-list, .agents-panel, .conversations-panel, .item-list, .tool-activity,
-.tool-activity pre, .messages, .assistant-message-body pre, .topbar, .command-center {
+.error-list, .agents-panel, .conversations-panel, .item-list,
+.tool-bubble pre, .messages, .assistant-message-body pre, .topbar, .command-center {
   scrollbar-color: #397f72 #0a1412;
   scrollbar-width: thin;
 }
 .error-list::-webkit-scrollbar, .agents-panel::-webkit-scrollbar,
 .conversations-panel::-webkit-scrollbar, .item-list::-webkit-scrollbar,
-.tool-activity::-webkit-scrollbar, .tool-activity pre::-webkit-scrollbar,
+.tool-bubble pre::-webkit-scrollbar,
 .messages::-webkit-scrollbar, .assistant-message-body pre::-webkit-scrollbar,
 .topbar::-webkit-scrollbar, .command-center::-webkit-scrollbar { width: 0.7rem; height: 0.7rem; }
 .error-list::-webkit-scrollbar-track, .agents-panel::-webkit-scrollbar-track,
 .conversations-panel::-webkit-scrollbar-track, .item-list::-webkit-scrollbar-track,
-.tool-activity::-webkit-scrollbar-track, .tool-activity pre::-webkit-scrollbar-track,
+.tool-bubble pre::-webkit-scrollbar-track,
 .messages::-webkit-scrollbar-track, .assistant-message-body pre::-webkit-scrollbar-track,
 .topbar::-webkit-scrollbar-track, .command-center::-webkit-scrollbar-track { background: #0a1412; }
 .error-list::-webkit-scrollbar-thumb, .agents-panel::-webkit-scrollbar-thumb,
 .conversations-panel::-webkit-scrollbar-thumb, .item-list::-webkit-scrollbar-thumb,
-.tool-activity::-webkit-scrollbar-thumb, .tool-activity pre::-webkit-scrollbar-thumb,
+.tool-bubble pre::-webkit-scrollbar-thumb,
 .messages::-webkit-scrollbar-thumb, .assistant-message-body pre::-webkit-scrollbar-thumb,
 .topbar::-webkit-scrollbar-thumb, .command-center::-webkit-scrollbar-thumb {
   border: 2px solid #0a1412;
@@ -42,7 +42,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 .error-list::-webkit-scrollbar-thumb:hover, .agents-panel::-webkit-scrollbar-thumb:hover,
 .conversations-panel::-webkit-scrollbar-thumb:hover, .item-list::-webkit-scrollbar-thumb:hover,
-.tool-activity::-webkit-scrollbar-thumb:hover, .tool-activity pre::-webkit-scrollbar-thumb:hover,
+.tool-bubble pre::-webkit-scrollbar-thumb:hover,
 .messages::-webkit-scrollbar-thumb:hover, .assistant-message-body pre::-webkit-scrollbar-thumb:hover,
 .topbar::-webkit-scrollbar-thumb:hover, .command-center::-webkit-scrollbar-thumb:hover { background: #4fa894; }
 
@@ -299,13 +299,6 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
 .run-status.failed { color: #fda4af; }
 .run-status.cancelled { color: #cbd5e1; }
 .cache-status { margin: 0; padding: 0.3rem 0.75rem; border-bottom: 1px solid #263a36; color: #7dd3fc; font-size: 0.68rem; background: #0b1517; }
-.tool-activity { max-height: min(28%, 11rem); padding: 0.5rem 0.75rem; overflow-y: auto; border-bottom: 1px solid #263a36; flex: none; overscroll-behavior: contain; background: #0a1412; }
-.tool-activity h3 { margin-bottom: 0.5rem; }
-.tool-activity h3 span { color: #80938e; font-weight: 500; }
-.tool-activity details { margin-top: 0.4rem; padding: 0.5rem 0.65rem; border: 1px solid #28423c; border-radius: 0.45rem; background: #101b19; }
-.tool-activity summary { cursor: pointer; overflow-wrap: anywhere; color: #b8c9c5; font-size: 0.78rem; }
-.tool-activity summary code { color: #68dac5; }
-.tool-activity pre { max-height: 10rem; margin: 0.6rem 0 0; padding: 0.6rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #c7d5d1; background: #07100e; font-size: 0.72rem; }
 .tool-error { margin: 0.55rem 0 0; color: #fda4af; font-size: 0.75rem; }
 .messages { min-height: 0; padding: 0.55rem 0.75rem; overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; }
 .messages article { max-width: 72rem; margin: 0 0 0.5rem; padding: 0.62rem 0.75rem; border: 1px solid #28423c; border-radius: 0.5rem; background: #142521; }
@@ -314,6 +307,10 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
 .messages article .message-header .message-label { display: flex; align-items: baseline; gap: 0.45rem; }
 .messages article .message-header .message-label strong { color: #68dac5; text-transform: uppercase; }
 .messages article.partial-assistant { border-style: dashed; border-color: #46cdb3; background: #102d27; }
+.messages article.tool-bubble { margin-left: 1.5rem; border-color: #635b3b; background: #211f16; }
+.tool-bubble summary { cursor: pointer; overflow-wrap: anywhere; color: #d6c98b; font-size: 0.78rem; }
+.tool-bubble summary code { color: #f1d66f; }
+.tool-bubble pre { max-height: 10rem; margin: 0.6rem 0 0; padding: 0.6rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #100f09; font-size: 0.72rem; }
 .messages article .plain-message-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.48; }
 .assistant-message-body { min-width: 0; overflow-wrap: anywhere; line-height: 1.48; }
 .assistant-message-body > :first-child { margin-top: 0; }

@@ -224,6 +224,111 @@ public sealed class DatabaseInitializerTests
     }
 
     [PostgreSqlFact]
+    public async Task Initialize_BackfillsLegacyRunTranscriptWithoutSequenceCollisions()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"run_sequence_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var configuration = Configuration(schemaConnectionString, "run-sequence-user", "Run Sequence User");
+        var agentId = Guid.NewGuid();
+        var conversationId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+        var userMessageId = Guid.NewGuid();
+        var assistantMessageId = Guid.NewGuid();
+        var firstToolId = Guid.NewGuid();
+        var secondToolId = Guid.NewGuid();
+
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            var user = await DatabaseInitializer.InitializeAsync(configuration);
+            await using (var legacyConnection = new NpgsqlConnection(schemaConnectionString))
+            {
+                await legacyConnection.OpenAsync();
+                await using var seedLegacyRows = new NpgsqlCommand("""
+                    INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                    VALUES (@agent_id, @user_id, 'Existing agent', 'Existing prompt');
+                    INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                    VALUES (@conversation_id, @user_id, @agent_id, 'Existing conversation');
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                    VALUES (@run_id, @user_id, @conversation_id, 'succeeded');
+                    ALTER TABLE messages DROP COLUMN run_sequence CASCADE;
+                    ALTER TABLE tool_executions DROP COLUMN run_sequence CASCADE;
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content)
+                    VALUES
+                        (@user_message_id, @user_id, @conversation_id, @run_id, 'user', 'Existing request'),
+                        (@assistant_message_id, @user_id, @conversation_id, @run_id, 'assistant', 'Existing result');
+                    INSERT INTO tool_executions (
+                        id, owner_user_id, agent_id, conversation_id, run_id, sequence,
+                        provider_call_id, command, status, exit_code, started_at, completed_at)
+                    VALUES
+                        (@first_tool_id, @user_id, @agent_id, @conversation_id, @run_id, 1,
+                         'legacy-call-1', 'first', 'succeeded', 0,
+                         TIMESTAMPTZ '2026-01-01 00:00:00+00', TIMESTAMPTZ '2026-01-01 00:00:00+00'),
+                        (@second_tool_id, @user_id, @agent_id, @conversation_id, @run_id, 2,
+                         'legacy-call-2', 'second', 'succeeded', 0,
+                         TIMESTAMPTZ '2026-01-01 00:00:00+00', TIMESTAMPTZ '2026-01-01 00:00:00+00');
+                    """, legacyConnection);
+                seedLegacyRows.Parameters.AddWithValue("agent_id", agentId);
+                seedLegacyRows.Parameters.AddWithValue("user_id", user.Id);
+                seedLegacyRows.Parameters.AddWithValue("conversation_id", conversationId);
+                seedLegacyRows.Parameters.AddWithValue("run_id", runId);
+                seedLegacyRows.Parameters.AddWithValue("user_message_id", userMessageId);
+                seedLegacyRows.Parameters.AddWithValue("assistant_message_id", assistantMessageId);
+                seedLegacyRows.Parameters.AddWithValue("first_tool_id", firstToolId);
+                seedLegacyRows.Parameters.AddWithValue("second_tool_id", secondToolId);
+                await seedLegacyRows.ExecuteNonQueryAsync();
+            }
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await DatabaseInitializer.InitializeAsync(configuration);
+
+            await using var upgradedConnection = new NpgsqlConnection(schemaConnectionString);
+            await upgradedConnection.OpenAsync();
+            await using var verify = new NpgsqlCommand("""
+                SELECT kind, run_sequence, value
+                FROM (
+                    SELECT 'message' AS kind, run_sequence, content AS value
+                    FROM messages
+                    WHERE run_id = @run_id
+                    UNION ALL
+                    SELECT 'tool' AS kind, run_sequence, command AS value
+                    FROM tool_executions
+                    WHERE run_id = @run_id
+                ) transcript
+                ORDER BY run_sequence, kind, value;
+                """, upgradedConnection);
+            verify.Parameters.AddWithValue("run_id", runId);
+            await using var reader = await verify.ExecuteReaderAsync();
+            var transcript = new List<(string Kind, int Sequence, string Value)>();
+            while (await reader.ReadAsync())
+                transcript.Add((reader.GetString(0), reader.GetInt32(1), reader.GetString(2)));
+
+            Assert.Equal(
+                [
+                    ("message", 0, "Existing request"),
+                    ("tool", 1, "first"),
+                    ("tool", 2, "second"),
+                    ("message", 3, "Existing result")
+                ],
+                transcript);
+            Assert.Equal(transcript.Count, transcript.Select(item => item.Sequence).Distinct().Count());
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand($"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task Initialize_ValidatesCanonicalNotValidChecksAndPreservesUnrelatedChecks()
     {
         var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;

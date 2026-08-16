@@ -93,8 +93,10 @@ public sealed class FeatureEndpointTests
                 await using var command = new NpgsqlCommand("""
                     INSERT INTO runs (id, owner_user_id, conversation_id, status)
                     VALUES (@run_id, @owner_user_id, @conversation_id, 'succeeded');
-                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content)
-                    VALUES (gen_random_uuid(), @owner_user_id, @conversation_id, @run_id, 'assistant', 'Run result');
+                    INSERT INTO messages (
+                        id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                    VALUES (
+                        gen_random_uuid(), @owner_user_id, @conversation_id, @run_id, 1, 'assistant', 'Run result');
                     """, connection);
                 command.Parameters.AddWithValue("run_id", runId);
                 command.Parameters.AddWithValue("owner_user_id", owner.Id);
@@ -109,6 +111,7 @@ public sealed class FeatureEndpointTests
             Assert.Equal("assistant", message.Role);
             Assert.Equal("Run result", message.Content);
             Assert.Equal(runId, message.RunId);
+            Assert.Equal(1, message.RunSequence);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
@@ -396,6 +399,7 @@ public sealed class FeatureEndpointTests
             await AssertNotFound(secondClient.PostAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/messages", new { content = "Intrusion" }));
             await AssertNotFound(secondClient.GetAsync($"/api/conversations/{conversation.Id}/runs"));
+            await AssertNotFound(secondClient.GetAsync($"/api/conversations/{conversation.Id}/tool-executions"));
             await AssertNotFound(secondClient.PostAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/turns", new { content = "Intrusion" }));
 
@@ -475,6 +479,37 @@ public sealed class FeatureEndpointTests
                     Assert.Equal(7, second.ExitCode);
                 });
             await AssertNotFound(client.GetAsync($"/api/runs/{Guid.NewGuid()}/tool-executions"));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ConversationToolExecutions_KeepPriorRunsVisibleInTranscriptOrder()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(connectionString, $"conversation-tools-{Guid.NewGuid():N}", "Tool User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var olderRun = (await CreateTurn(client, conversation.Id, "Older run")).Run;
+            await SetRunStatus(connectionString, olderRun.Id, "succeeded");
+            await InsertToolExecutions(connectionString, user.Id, conversation, olderRun.Id);
+            var laterRun = (await CreateTurn(client, conversation.Id, "Later run")).Run;
+            await InsertToolExecutions(connectionString, user.Id, conversation, laterRun.Id);
+
+            var rows = await client.GetFromJsonAsync<ToolExecutionResponse[]>(
+                $"/api/conversations/{conversation.Id}/tool-executions");
+
+            Assert.Equal(4, rows!.Length);
+            Assert.Equal([olderRun.Id, olderRun.Id, laterRun.Id, laterRun.Id], rows.Select(row => row.RunId));
+            Assert.Equal([1, 2, 1, 2], rows.Select(row => row.RunSequence));
+            await AssertNotFound(client.GetAsync($"/api/conversations/{Guid.NewGuid()}/tool-executions"));
         }
         finally
         {
@@ -686,12 +721,12 @@ public sealed class FeatureEndpointTests
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
             INSERT INTO tool_executions (
-                id, owner_user_id, agent_id, conversation_id, run_id, sequence,
+                id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
                 provider_call_id, command, status, stdout, stderr, exit_code, completed_at)
             VALUES
-                (@first, @owner, @agent, @conversation, @run, 1,
+                (@first, @owner, @agent, @conversation, @run, 1, 1,
                  'call_a', 'printf hello', 'succeeded', 'hello', '', 0, clock_timestamp() + interval '1 millisecond'),
-                (@second, @owner, @agent, @conversation, @run, 2,
+                (@second, @owner, @agent, @conversation, @run, 2, 2,
                  'call_b', 'exit 7', 'failed', '', '', 7, clock_timestamp() + interval '1 millisecond');
             """, connection);
         command.Parameters.AddWithValue("first", Guid.NewGuid());
