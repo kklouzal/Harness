@@ -167,12 +167,22 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS prompt_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS completion_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS total_tokens bigint;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS cached_prompt_tokens bigint;
         DO $migration$
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_token_usage_check') THEN
                 ALTER TABLE runs ADD CONSTRAINT runs_token_usage_check CHECK (
                     (prompt_tokens IS NULL AND completion_tokens IS NULL AND total_tokens IS NULL) OR
                     (prompt_tokens >= 0 AND completion_tokens >= 0 AND total_tokens = prompt_tokens + completion_tokens));
+            END IF;
+        END
+        $migration$;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_cached_prompt_tokens_check') THEN
+                ALTER TABLE runs ADD CONSTRAINT runs_cached_prompt_tokens_check CHECK (
+                    cached_prompt_tokens IS NULL OR
+                    (cached_prompt_tokens >= 0 AND prompt_tokens IS NOT NULL AND cached_prompt_tokens <= prompt_tokens));
             END IF;
         END
         $migration$;

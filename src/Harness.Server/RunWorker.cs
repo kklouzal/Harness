@@ -7,6 +7,7 @@ using NpgsqlTypes;
 internal sealed class RunWorker(
     IConfiguration configuration,
     LlamaCppSettings settings,
+    LlamaCppContextService providerContextService,
     WorkspaceSettings workspaceSettings,
     IHttpClientFactory httpClientFactory,
     AssistantDeltaBroadcaster deltaBroadcaster,
@@ -57,6 +58,7 @@ internal sealed class RunWorker(
                             client,
                             claim,
                             deltaBroadcaster,
+                            providerContextService,
                             cancellation.Token);
                     }
                     finally
@@ -148,6 +150,7 @@ internal sealed class RunWorker(
         HttpClient client,
         RunClaim claim,
         AssistantDeltaBroadcaster? deltaBroadcaster = null,
+        LlamaCppContextService? providerContextService = null,
         CancellationToken cancellationToken = default)
     {
         var context = await LoadContextAsync(connectionString, claim, cancellationToken);
@@ -158,10 +161,19 @@ internal sealed class RunWorker(
         var toolSequence = 0;
         long promptTokens = 0;
         long completionTokens = 0;
+        long cachedPromptTokens = 0;
+        var cachedUsageKnown = true;
         var usageKnown = true;
 
         for (var providerCall = 1; providerCall <= MaxProviderCalls; providerCall++)
         {
+            var maxCompletionTokens = settings.ReservedCompletionTokens;
+            if (providerContextService is not null)
+            {
+                maxCompletionTokens = (await providerContextService.GetAdmissionAsync(
+                    messages,
+                    cancellationToken)).CompletionTokens;
+            }
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(settings.RequestTimeout);
             var turn = await CallProviderAsync(
@@ -169,6 +181,7 @@ internal sealed class RunWorker(
                 endpoint,
                 settings.Model,
                 messages,
+                maxCompletionTokens,
                 delta =>
                 {
                     deltaBroadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
@@ -181,18 +194,28 @@ internal sealed class RunWorker(
                 {
                     promptTokens = checked(promptTokens + turn.Usage.PromptTokens);
                     completionTokens = checked(completionTokens + turn.Usage.CompletionTokens);
+                    if (cachedUsageKnown && turn.Usage.CachedPromptTokens is long cached)
+                        cachedPromptTokens = checked(cachedPromptTokens + cached);
+                    else
+                        cachedUsageKnown = false;
                     _ = checked(promptTokens + completionTokens);
                 }
                 catch (OverflowException exception)
                 {
                     throw new InvalidOperationException("llama.cpp cumulative token usage overflowed.", exception);
                 }
-                await PersistUsageAsync(connectionString, claim, promptTokens, completionTokens, cancellationToken);
+                await PersistUsageAsync(
+                    connectionString,
+                    claim,
+                    promptTokens,
+                    completionTokens,
+                    cachedUsageKnown ? cachedPromptTokens : null,
+                    cancellationToken);
             }
             else if (usageKnown)
             {
                 usageKnown = false;
-                await PersistUsageAsync(connectionString, claim, null, null, cancellationToken);
+                await PersistUsageAsync(connectionString, claim, null, null, null, cancellationToken);
             }
             if (turn.ToolCalls.Count == 0)
             {
@@ -315,10 +338,15 @@ internal sealed class RunWorker(
         Uri endpoint,
         string model,
         IReadOnlyList<object> messages,
+        int maxCompletionTokens,
         Func<string, ValueTask> onContentDelta,
         CancellationToken cancellationToken)
     {
-        var requestBytes = LlamaCppRequestBuilder.SerializeChatRequest(model, messages, stream: true);
+        var requestBytes = LlamaCppRequestBuilder.SerializeChatRequest(
+            model,
+            messages,
+            stream: true,
+            maxCompletionTokens);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
@@ -628,12 +656,14 @@ internal sealed class RunWorker(
         RunClaim claim,
         long? promptTokens,
         long? completionTokens,
+        long? cachedPromptTokens,
         CancellationToken cancellationToken)
     {
         const string sql = """
             UPDATE runs SET prompt_tokens = @prompt_tokens,
                 completion_tokens = @completion_tokens,
-                total_tokens = CASE WHEN @prompt_tokens IS NULL THEN NULL ELSE @prompt_tokens + @completion_tokens END
+                total_tokens = CASE WHEN @prompt_tokens IS NULL THEN NULL ELSE @prompt_tokens + @completion_tokens END,
+                cached_prompt_tokens = @cached_prompt_tokens
             WHERE id = @id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running';
             """;
@@ -645,6 +675,7 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
         command.Parameters.AddWithValue("prompt_tokens", NpgsqlDbType.Bigint, (object?)promptTokens ?? DBNull.Value);
         command.Parameters.AddWithValue("completion_tokens", NpgsqlDbType.Bigint, (object?)completionTokens ?? DBNull.Value);
+        command.Parameters.AddWithValue("cached_prompt_tokens", NpgsqlDbType.Bigint, (object?)cachedPromptTokens ?? DBNull.Value);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
             throw new InvalidOperationException("Run was no longer active while saving token usage.");
     }

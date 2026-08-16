@@ -91,7 +91,8 @@ internal sealed record RunResponse(
     string? Error,
     long? PromptTokens,
     long? CompletionTokens,
-    long? TotalTokens);
+    long? TotalTokens,
+    long? CachedPromptTokens);
 internal sealed record ToolExecutionResponse(
     Guid Id,
     Guid OwnerUserId,

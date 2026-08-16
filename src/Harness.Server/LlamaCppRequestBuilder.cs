@@ -32,10 +32,12 @@ internal static class LlamaCppRequestBuilder
     internal static byte[] SerializeChatRequest(
         string model,
         IReadOnlyList<object> messages,
-        bool stream) => SerializeAndBound(new
+        bool stream,
+        int maxCompletionTokens) => SerializeAndBound(new
         {
             model,
             stream,
+            max_tokens = maxCompletionTokens,
             stream_options = stream ? new { include_usage = true } : null,
             messages,
             tools = new[] { ExecTool.Definition },

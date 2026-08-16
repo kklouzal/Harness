@@ -21,6 +21,7 @@ services:
       LlamaCpp__BaseUrl: ${HARNESS_LLAMACPP_BASE_URL:-http://host.docker.internal:8081/}
       LlamaCpp__Model: ${HARNESS_LLAMACPP_MODEL:-local-model}
       LlamaCpp__RequestTimeoutSeconds: ${HARNESS_LLAMACPP_TIMEOUT_SECONDS:-120}
+      LlamaCpp__ReservedCompletionTokens: ${HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS:-4096}
       Workspaces__RootPath: /var/lib/harness/workspaces
     volumes:
       - workspace-data:/var/lib/harness/workspaces

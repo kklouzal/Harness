@@ -114,6 +114,8 @@ spec:
               value: /models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
             - name: LlamaCpp__RequestTimeoutSeconds
               value: "120"
+            - name: LlamaCpp__ReservedCompletionTokens
+              value: "4096"
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
           ports:

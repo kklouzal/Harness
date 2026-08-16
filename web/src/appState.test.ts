@@ -120,6 +120,7 @@ const representativeConversationState = () => ({
     promptTokens: 10,
     completionTokens: 2,
     totalTokens: 12,
+    cachedPromptTokens: 4,
   }],
   toolExecutions: [{
     id: 'tool-a',

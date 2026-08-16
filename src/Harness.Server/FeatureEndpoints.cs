@@ -505,7 +505,7 @@ internal static class FeatureEndpoints
             );
 
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
             FROM runs
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             ORDER BY created_at, id;
@@ -548,7 +548,7 @@ internal static class FeatureEndpoints
         const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
         const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 'user', @content) RETURNING id, conversation_id, run_id, role, content, created_at";
-        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@id, @owner_user_id, @conversation_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens";
+        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@id, @owner_user_id, @conversation_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens";
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
@@ -609,7 +609,7 @@ internal static class FeatureEndpoints
     {
         const string sql = """
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -700,11 +700,11 @@ internal static class FeatureEndpoints
             SET status = 'cancelled', completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)), error = NULL
             WHERE id = @id AND owner_user_id = @owner_user_id AND status IN ('queued', 'running')
             RETURNING id, owner_user_id, conversation_id, status,
-                      created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens;
+                      created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens;
             """;
         const string existingSql = """
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -757,7 +757,8 @@ internal static class FeatureEndpoints
         reader.IsDBNull(7) ? null : reader.GetString(7),
         reader.IsDBNull(8) ? null : reader.GetInt64(8),
         reader.IsDBNull(9) ? null : reader.GetInt64(9),
-        reader.IsDBNull(10) ? null : reader.GetInt64(10));
+        reader.IsDBNull(10) ? null : reader.GetInt64(10),
+        reader.IsDBNull(11) ? null : reader.GetInt64(11));
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
@@ -780,7 +781,8 @@ internal static class FeatureEndpoints
         string? Error,
         long? PromptTokens,
         long? CompletionTokens,
-        long? TotalTokens);
+        long? TotalTokens,
+        long? CachedPromptTokens);
     private sealed record ToolExecutionResponse(
         Guid Id,
         Guid OwnerUserId,

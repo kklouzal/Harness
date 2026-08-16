@@ -64,6 +64,94 @@ public sealed class LlamaCppContextServiceTests
     }
 
     [Fact]
+    public async Task Metadata_RequiresAdvertisedChatAndToolCapabilities()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => Json("""
+                {"default_generation_settings":{"n_ctx":8192},"chat_template_caps":{
+                  "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
+                """),
+            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":8192}]}"),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+
+        var metadata = await CreateService(handler).GetMetadataAsync(CancellationToken.None);
+
+        Assert.Equal("available", metadata.Capability.Status);
+        Assert.Equal(8192, metadata.Capability.ContextMaximum);
+        Assert.Equal("compatible", metadata.Compatibility.Status);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task Metadata_FailsClosedWhenRequiredCapabilityIsMissing()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => Json("""
+                {"default_generation_settings":{"n_ctx":8192},"chat_template_caps":{
+                  "supports_tools":true,"supports_tool_calls":false,"supports_system_role":true}}
+                """),
+            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":8192}]}"),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+
+        var metadata = await CreateService(handler).GetMetadataAsync(CancellationToken.None);
+
+        Assert.Equal("incompatible", metadata.Compatibility.Status);
+    }
+
+    [Fact]
+    public async Task Admission_ReservesCompletionBudgetAfterExactPromptCount()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => Json("""
+                {"default_generation_settings":{"n_ctx":5000},"chat_template_caps":{
+                  "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
+                """),
+            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":5000}]}"),
+            "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+            "/prefix/tokenize" => Json("{\"tokens\":[1,2,3]}"),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+
+        var admission = await CreateService(handler).GetAdmissionAsync(
+            LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+            CancellationToken.None);
+
+        Assert.Equal(new ProviderAdmission(5000, 3, 4096), admission);
+        Assert.Equal(
+            ["/prefix/props", "/prefix/v1/models", "/prefix/apply-template", "/prefix/tokenize"],
+            handler.Requests.Select(x => x.Path));
+    }
+
+    [Fact]
+    public async Task Admission_RejectsPromptThatWouldConsumeCompletionReserve()
+    {
+        var tokens = string.Join(',', Enumerable.Range(1, 905));
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => Json("""
+                {"default_generation_settings":{"n_ctx":5000},"chat_template_caps":{
+                  "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
+                """),
+            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":5000}]}"),
+            "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+            "/prefix/tokenize" => Json($"{{\"tokens\":[{tokens}]}}"),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CreateService(handler).GetAdmissionAsync(
+                LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+                CancellationToken.None));
+
+        Assert.Contains("4096 are required", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Capability_MatchesOnlyExactConfiguredLiveModel_AndIgnoresTrainingContext()
     {
         var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
@@ -216,7 +304,8 @@ public sealed class LlamaCppContextServiceTests
     {
         var messages = LlamaCppRequestBuilder.CreateInitialMessages("system", []);
         using var generation = JsonDocument.Parse(
-            LlamaCppRequestBuilder.SerializeChatRequest("selected", messages, stream: true));
+            LlamaCppRequestBuilder.SerializeChatRequest(
+                "selected", messages, stream: true, maxCompletionTokens: 512));
         using var template = JsonDocument.Parse(
             LlamaCppRequestBuilder.SerializeApplyTemplateRequest(messages));
 
@@ -226,6 +315,7 @@ public sealed class LlamaCppContextServiceTests
         Assert.Equal(
             generation.RootElement.GetProperty("tool_choice").GetRawText(),
             template.RootElement.GetProperty("tool_choice").GetRawText());
+        Assert.Equal(512, generation.RootElement.GetProperty("max_tokens").GetInt32());
     }
 
     private static LlamaCppContextService CreateService(

@@ -10,22 +10,57 @@ internal sealed class LlamaCppContextService(
     private static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
 
     internal async Task<ProviderContextCapability> GetCapabilityAsync(CancellationToken cancellationToken)
+        => (await GetMetadataAsync(cancellationToken)).Capability;
+
+    internal async Task<ProviderMetadata> GetMetadataAsync(CancellationToken cancellationToken)
     {
-        var propsTask = TryGetPropsContextAsync(cancellationToken);
+        var propsTask = TryGetPropsMetadataAsync(cancellationToken);
         var modelsTask = TryGetModelContextAsync(cancellationToken);
         await Task.WhenAll(propsTask, modelsTask);
         var props = await propsTask;
         var model = await modelsTask;
+        var capability = props?.ContextMaximum is int propsContext && model is int modelContext
+            && propsContext != modelContext
+                ? new ProviderContextCapability("inconsistent", null)
+                : (props?.ContextMaximum ?? model) is int maximum
+                    ? new ProviderContextCapability("available", maximum)
+                    : new ProviderContextCapability("unavailable", null);
+        return new(capability, props?.Compatibility
+            ?? new ProviderCompatibility("unavailable", "llama.cpp compatibility metadata was unavailable."));
+    }
 
-        if (props is not null && model is not null && props != model)
+    internal async Task<ProviderCompatibility> GetCompatibilityAsync(CancellationToken cancellationToken)
+        => (await GetMetadataAsync(cancellationToken)).Compatibility;
+
+    internal async Task<ProviderAdmission> GetAdmissionAsync(
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken)
+    {
+        var metadata = await GetMetadataAsync(cancellationToken);
+        var capability = metadata.Capability;
+        var compatibility = metadata.Compatibility;
+        if (compatibility.Status != "compatible")
         {
-            return new("inconsistent", null);
+            throw new ProviderContextUnavailableException(compatibility.Detail!);
+        }
+        if (capability.ContextMaximum is not int contextMaximum)
+        {
+            throw new ProviderContextUnavailableException(
+                capability.Status == "inconsistent"
+                    ? "llama.cpp context metadata was inconsistent."
+                    : "llama.cpp context metadata was unavailable.");
         }
 
-        var maximum = props ?? model;
-        return maximum is null
-            ? new("unavailable", null)
-            : new("available", maximum);
+        var promptTokens = await CountPromptTokensAsync(messages, cancellationToken);
+        var availableCompletionTokens = contextMaximum - promptTokens;
+        if (availableCompletionTokens < settings.ReservedCompletionTokens)
+        {
+            throw new InvalidOperationException(
+                $"Provider prompt requires {promptTokens} tokens, leaving {Math.Max(0, availableCompletionTokens)} for completion; " +
+                $"{settings.ReservedCompletionTokens} are required.");
+        }
+
+        return new(contextMaximum, promptTokens, settings.ReservedCompletionTokens);
     }
 
     internal async Task<int> CountPromptTokensAsync(
@@ -57,7 +92,7 @@ internal sealed class LlamaCppContextService(
         }
     }
 
-    private async Task<int?> TryGetPropsContextAsync(CancellationToken cancellationToken)
+    private async Task<PropsMetadata?> TryGetPropsMetadataAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -65,14 +100,22 @@ internal sealed class LlamaCppContextService(
             timeout.CancelAfter(CapabilityTimeout);
             using var document = await GetJsonAsync("props", MaxMetadataResponseBytes, timeout.Token);
             var root = document.RootElement;
-            if (!root.TryGetProperty("default_generation_settings", out var defaults)
-                || defaults.ValueKind != JsonValueKind.Object
-                || !defaults.TryGetProperty("n_ctx", out var context))
+            int? context = null;
+            if (root.TryGetProperty("default_generation_settings", out var defaults)
+                && defaults.ValueKind == JsonValueKind.Object
+                && defaults.TryGetProperty("n_ctx", out var contextElement))
             {
-                return null;
+                context = PositiveInt32(contextElement);
             }
 
-            return PositiveInt32(context);
+            var compatible = root.TryGetProperty("chat_template_caps", out var caps)
+                && caps.ValueKind == JsonValueKind.Object
+                && TryGetTrue(caps, "supports_tools")
+                && TryGetTrue(caps, "supports_tool_calls")
+                && TryGetTrue(caps, "supports_system_role");
+            return new(context, compatible
+                ? new ProviderCompatibility("compatible", null)
+                : new ProviderCompatibility("incompatible", "The configured llama.cpp model does not advertise required chat/tool capabilities."));
         }
         catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
         {
@@ -234,6 +277,10 @@ internal sealed class LlamaCppContextService(
             ? value
             : null;
 
+    private static bool TryGetTrue(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value)
+        && value.ValueKind is JsonValueKind.True;
+
     private static bool TryGetRuntimeContext(JsonElement model, out int context)
     {
         if (model.TryGetProperty("n_ctx", out var direct)
@@ -301,7 +348,12 @@ internal sealed class LlamaCppContextService(
     }
 
     private sealed class ResponseTooLargeException : Exception;
+    private sealed record PropsMetadata(int? ContextMaximum, ProviderCompatibility Compatibility);
 }
+
+internal sealed record ProviderCompatibility(string Status, string? Detail);
+internal sealed record ProviderMetadata(ProviderContextCapability Capability, ProviderCompatibility Compatibility);
+internal sealed record ProviderAdmission(int ContextMaximum, int PromptTokens, int CompletionTokens);
 
 internal sealed record ProviderContextCapability(
     string Status,

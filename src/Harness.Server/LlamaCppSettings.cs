@@ -1,4 +1,8 @@
-internal sealed record LlamaCppSettings(Uri BaseUrl, string Model, TimeSpan RequestTimeout)
+internal sealed record LlamaCppSettings(
+    Uri BaseUrl,
+    string Model,
+    TimeSpan RequestTimeout,
+    int ReservedCompletionTokens = 4_096)
 {
     internal static LlamaCppSettings FromConfiguration(IConfiguration configuration)
     {
@@ -32,7 +36,19 @@ internal sealed record LlamaCppSettings(Uri BaseUrl, string Model, TimeSpan Requ
                 "Required configuration 'LlamaCpp:RequestTimeoutSeconds' must be an integer from 1 to 600.");
         }
 
-        return new LlamaCppSettings(baseUrl, model, TimeSpan.FromSeconds(timeoutSeconds));
+        var reservedCompletionValue = configuration["LlamaCpp:ReservedCompletionTokens"] ?? "4096";
+        if (!int.TryParse(reservedCompletionValue, out var reservedCompletionTokens)
+            || reservedCompletionTokens is < 1 or > 131_072)
+        {
+            throw new InvalidOperationException(
+                "Configuration 'LlamaCpp:ReservedCompletionTokens' must be an integer from 1 to 131072.");
+        }
+
+        return new LlamaCppSettings(
+            baseUrl,
+            model,
+            TimeSpan.FromSeconds(timeoutSeconds),
+            reservedCompletionTokens);
     }
 
     private static string Required(string? value, string name)

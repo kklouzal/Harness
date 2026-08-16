@@ -87,6 +87,8 @@ type ProviderStatus = {
   status: 'reachable' | 'unavailable'
   contextMaximum: number | null
   contextCapabilityStatus: string
+  compatibilityStatus: string
+  reservedCompletionTokens: number
   exactPromptCountingStatus: string
 }
 type CurrentUser = { id: string; displayName: string }
@@ -105,6 +107,7 @@ type Run = {
   promptTokens: number | null
   completionTokens: number | null
   totalTokens: number | null
+  cachedPromptTokens: number | null
 }
 type Turn = { message: Message; run: Run }
 type ToolExecution = {
@@ -473,6 +476,8 @@ export function App() {
           status: 'unavailable',
           contextMaximum: null,
           contextCapabilityStatus: 'unavailable',
+          compatibilityStatus: 'unavailable',
+          reservedCompletionTokens: 4096,
           exactPromptCountingStatus: 'not_probed',
         }),
       )
@@ -1264,6 +1269,8 @@ export function App() {
                 ? providerStatus.contextCapabilityStatus
                 : `${providerStatus.contextMaximum.toLocaleString()} · ${providerStatus.contextCapabilityStatus}`
               : 'checking'}</dd></div>
+            <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus ?? 'checking'}</dd></div>
+            <div><dt>Completion reserve</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
             <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
             <div><dt>User</dt><dd>{currentUser?.displayName ?? 'checking'}</dd></div>
           </dl>
@@ -1505,6 +1512,11 @@ export function App() {
               role={latestRun?.status === 'failed' ? 'alert' : 'status'}
             >
               {conciseLatestRunStatus}
+            </p>
+          )}
+          {selectedConversation && latestRun?.cachedPromptTokens !== null && latestRun?.cachedPromptTokens !== undefined && (
+            <p className="cache-status" role="status">
+              Prompt cache · {latestRun.cachedPromptTokens.toLocaleString()} cached token{latestRun.cachedPromptTokens === 1 ? '' : 's'}
             </p>
           )}
           {selectedConversation && latestRun && toolExecutions.length > 0 && (

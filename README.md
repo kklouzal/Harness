@@ -80,6 +80,7 @@ Required server settings use normal ASP.NET Core configuration keys:
 | `LlamaCpp:BaseUrl` | `HARNESS_LLAMACPP_BASE_URL` | absolute HTTP(S) base URL; a trailing slash is normalized; no query/fragment |
 | `LlamaCpp:Model` | `HARNESS_LLAMACPP_MODEL` | model string sent to llama.cpp |
 | `LlamaCpp:RequestTimeoutSeconds` | `HARNESS_LLAMACPP_TIMEOUT_SECONDS` | request timeout, integer 1–600 |
+| `LlamaCpp:ReservedCompletionTokens` | `HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS` | completion tokens reserved in every admitted provider context, integer 1–131072 (default 4096) |
 | `Workspaces:RootPath` | fixed to `/var/lib/harness/workspaces` in Compose | required absolute, non-filesystem-root directory; symlinked paths are accepted and are not an isolation boundary |
 
 The concrete endpoint must accept OpenAI-compatible `POST /v1/chat/completions`, strict function-tool definitions, assistant `tool_calls`, and follow-up `tool` messages, and return OpenAI-compatible `text/event-stream` chunks terminated by `[DONE]`. Harness requests `stream_options.include_usage: true`. Validated nonnegative usage from each fully parsed provider call is accumulated with checked arithmetic and saved on the run. Totals remain null if a completed call omits usage; if a later call fails, complete totals from prior calls remain available. These totals are provider work, not context occupancy, composer estimates, cost, or per-tool allocation. The UI shows the run's whole provider prompt usage as `N TOKENS IN` immediately beside the atomic-turn `USER` label and its completion usage as `N TOKENS OUT` immediately beside the generated `ASSISTANT` label; unknown or unlinked usage shows no number. In Compose, a provider on the Docker host can use `http://host.docker.internal:8081/` (the default).
@@ -108,6 +109,7 @@ HARNESS_TRUSTED_LAN_DISPLAY_NAME='Workstation User' \
 HARNESS_LLAMACPP_BASE_URL='http://host.docker.internal:18080/' \
 HARNESS_LLAMACPP_MODEL='loaded-model' \
 HARNESS_LLAMACPP_TIMEOUT_SECONDS=60 \
+HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS=4096 \
   docker compose up --build -d
 ```
 
@@ -159,6 +161,7 @@ TrustedLan__DisplayName='Local User' \
 LlamaCpp__BaseUrl='http://localhost:8081/' \
 LlamaCpp__Model='local-model' \
 LlamaCpp__RequestTimeoutSeconds=120 \
+LlamaCpp__ReservedCompletionTokens=4096 \
 Workspaces__RootPath='/tmp/harness-workspaces' \
   dotnet run --project src/Harness.Server --urls http://localhost:5080
 

@@ -228,7 +228,17 @@ internal static class OpenAiChatStreamParser
         try { expected = checked(prompt + completion); }
         catch (OverflowException exception) { throw Protocol("returned overflowing token usage.", exception); }
         if (total != expected) throw Protocol("returned inconsistent token usage.");
-        return new ProviderUsage(prompt, completion, total);
+        long? cachedPrompt = null;
+        if (usage.TryGetProperty("prompt_tokens_details", out var details)
+            && details.ValueKind is not JsonValueKind.Null)
+        {
+            if (details.ValueKind != JsonValueKind.Object
+                || !TryReadTokenCount(details, "cached_tokens", out var cached)
+                || cached > prompt)
+                throw Protocol("returned invalid cached token usage.");
+            cachedPrompt = cached;
+        }
+        return new ProviderUsage(prompt, completion, total, cachedPrompt);
     }
 
     private static bool TryReadTokenCount(JsonElement usage, string name, out long value)
@@ -304,6 +314,10 @@ internal static class OpenAiChatStreamParser
     }
 
     internal sealed record ProviderTurn(string? Content, IReadOnlyList<ProviderToolCall> ToolCalls, ProviderUsage? Usage);
-    internal sealed record ProviderUsage(long PromptTokens, long CompletionTokens, long TotalTokens);
+    internal sealed record ProviderUsage(
+        long PromptTokens,
+        long CompletionTokens,
+        long TotalTokens,
+        long? CachedPromptTokens = null);
     internal sealed record ProviderToolCall(string Id, string Name, string ArgumentsJson);
 }

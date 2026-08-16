@@ -77,7 +77,20 @@ public sealed class OpenAiChatStreamParserTests
         var turn = await Parse(Chunk("{\"content\":\"complete\"}", "stop")
             + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":7}}}\n\n" + Done);
 
-        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(12, 3, 15), turn.Usage);
+        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(12, 3, 15, 7), turn.Usage);
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("13")]
+    [InlineData("1.5")]
+    [InlineData("\"7\"")]
+    public async Task RejectsInvalidCachedPromptUsage(string cached)
+    {
+        await Reject(Chunk("{\"content\":\"complete\"}", "stop")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":"
+            + cached + "}}}\n\n" + Done,
+            "cached token usage");
     }
 
     [Fact]

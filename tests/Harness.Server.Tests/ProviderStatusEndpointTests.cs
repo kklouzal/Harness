@@ -24,7 +24,7 @@ public sealed class ProviderStatusEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(
-            ["contextCapabilityStatus", "contextMaximum", "exactPromptCountingStatus", "model", "provider", "status"],
+            ["compatibilityStatus", "contextCapabilityStatus", "contextMaximum", "exactPromptCountingStatus", "model", "provider", "reservedCompletionTokens", "status"],
             body.RootElement.EnumerateObject().Select(x => x.Name).Order());
         Assert.Equal("llama.cpp", body.RootElement.GetProperty("provider").GetString());
         Assert.Equal("test-model", body.RootElement.GetProperty("model").GetString());
@@ -32,6 +32,8 @@ public sealed class ProviderStatusEndpointTests
         Assert.Equal("unavailable", body.RootElement.GetProperty("contextCapabilityStatus").GetString());
         Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("contextMaximum").ValueKind);
         Assert.Equal("not_probed", body.RootElement.GetProperty("exactPromptCountingStatus").GetString());
+        Assert.Equal("unavailable", body.RootElement.GetProperty("compatibilityStatus").GetString());
+        Assert.Equal(4096, body.RootElement.GetProperty("reservedCompletionTokens").GetInt32());
         Assert.Equal(3, handler.Requests.Count);
         Assert.All(handler.Requests, item => Assert.Equal(HttpMethod.Get, item.Method));
         Assert.Equal(

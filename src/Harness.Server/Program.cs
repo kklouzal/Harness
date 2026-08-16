@@ -54,9 +54,11 @@ app.MapGet("/api/provider/status", async (
     CancellationToken cancellationToken) =>
 {
     var statusTask = probe.GetStatusAsync(cancellationToken);
-    var capabilityTask = contextService.GetCapabilityAsync(cancellationToken);
-    await Task.WhenAll(statusTask, capabilityTask);
-    var capability = await capabilityTask;
+    var metadataTask = contextService.GetMetadataAsync(cancellationToken);
+    await Task.WhenAll(statusTask, metadataTask);
+    var metadata = await metadataTask;
+    var capability = metadata.Capability;
+    var compatibility = metadata.Compatibility;
     return Results.Ok(new
     {
         provider = "llama.cpp",
@@ -64,6 +66,8 @@ app.MapGet("/api/provider/status", async (
         status = await statusTask,
         contextMaximum = capability.ContextMaximum,
         contextCapabilityStatus = capability.Status,
+        compatibilityStatus = compatibility.Status,
+        reservedCompletionTokens = settings.ReservedCompletionTokens,
         exactPromptCountingStatus = "not_probed"
     });
 });
