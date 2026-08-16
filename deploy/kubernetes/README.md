@@ -1,10 +1,10 @@
 # Kubernetes deployment
 
-These manifests deploy source commit `db0994571011e9953f51f34e67ab00c7413d3dfe` as one Harness server and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
+These manifests deploy source commit `73bc21e69af5a0e9812d59da193b52f5e0e5e397` as one Harness server and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
 
 ## Assumptions
 
-- `harness-server:db09945` and `harness-web:db09945` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
+- `harness-server:73bc21e` and `harness-web:73bc21e` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
 - PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value.
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
 - Compaction uses its own `Compaction__*` settings even when their current values match `LlamaCpp__*`. `Compaction__BaseUrl` must point to a generation-capable llama.cpp endpoint (currently port `18080`), never the embeddings endpoint on port `18081`.
