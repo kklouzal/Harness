@@ -23,7 +23,7 @@ import {
   type QueuedTurn,
 } from './composerQueue.ts'
 import { composerDraft, removeComposerDraft, setComposerDraft } from './composerDrafts.ts'
-import { orderedTranscriptItems } from './transcript.ts'
+import { transcriptNodes } from './transcriptView.ts'
 import {
   COMPOSER_SESSION_KEY,
   createQueueItemId,
@@ -1562,20 +1562,23 @@ export function App() {
               {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
               {selectedConversation && loadingMessages && <p className="muted">Loading messages…</p>}
               {selectedConversation && !loadingMessages && messages.length === 0 && <p className="muted">No messages yet.</p>}
-              {orderedTranscriptItems(messages, toolExecutions).map((item) => {
-                if (item.kind === 'tool') return <ToolBubble key={item.tool.id} tool={item.tool} />
-                const message = item.message
-                const usage = messageUsageLabel(message, runs)
-                return (
-                  <article key={message.id}>
-                    <div className="message-header">
-                      <span className="message-label"><strong>{message.role}</strong>{usage && <span>{usage}</span>}</span>
-                      <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
-                    </div>
-                    <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
-                  </article>
-                )
-              })}
+              {transcriptNodes(
+                messages,
+                toolExecutions,
+                (message) => {
+                  const usage = messageUsageLabel(message, runs)
+                  return (
+                    <article>
+                      <div className="message-header">
+                        <span className="message-label"><strong>{message.role}</strong>{usage && <span>{usage}</span>}</span>
+                        <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
+                      </div>
+                      <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
+                    </article>
+                  )
+                },
+                (tool) => <ToolBubble tool={tool} />,
+              )}
               {visiblePartialAssistant && !visiblePartialAssistant.suppressed && visiblePartialAssistant.content && (
                 <article className="partial-assistant" aria-label="Assistant response in progress">
                   <div className="message-header"><strong>assistant</strong><span>responding…</span></div>
