@@ -1,4 +1,4 @@
-import { FormEvent, KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { FormEvent, KeyboardEvent, ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   applyAssistantDelta,
   reconcilePartialAssistant,
@@ -64,6 +64,7 @@ import { conciseTerminalRunStatus } from './runStatus.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
 import { agentDraftIsDirty, agentPromptPreview } from './agentView.ts'
 import { reservePercentage, tokensFromPercentage, validateReservedCompletionTokens } from './runtimeSettings.ts'
+import { workspaceClasses, workspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
 import {
   acquireRequest,
   conversationSelectionMatches,
@@ -127,6 +128,54 @@ type ToolExecution = {
   exitCode: number | null
   startedAt: string
   completedAt: string | null
+}
+
+function WorkspaceFrame({
+  view,
+  labelledBy,
+  rail,
+  children,
+}: {
+  view: WorkspaceViewId
+  labelledBy: string
+  rail: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <section
+      aria-labelledby={labelledBy}
+      className={workspaceClasses.frame}
+      data-view={view}
+    >
+      {rail}
+      {children}
+    </section>
+  )
+}
+
+function WorkspaceHeader({
+  title,
+  titleId,
+  eyebrow,
+  meta,
+  actions,
+}: {
+  title: ReactNode
+  titleId?: string
+  eyebrow?: ReactNode
+  meta?: ReactNode
+  actions?: ReactNode
+}) {
+  return (
+    <header className={workspaceClasses.header}>
+      <div className="workspace-heading-copy">
+        {eyebrow && <p className="eyebrow">{eyebrow}</p>}
+        <h2 id={titleId}>{title}</h2>
+        {meta && <p className="workspace-header-meta">{meta}</p>}
+      </div>
+      {actions && <div className={workspaceClasses.toolbar}>{actions}</div>}
+    </header>
+  )
 }
 
 function ToolBubble({ tool }: { tool: ToolExecution }) {
@@ -204,7 +253,7 @@ export function App() {
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
-  const [activeView, setActiveView] = useState<'chat' | 'agents' | 'settings'>('chat')
+  const [activeView, setActiveView] = useState<WorkspaceViewId>('chat')
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
   const [settingsTokens, setSettingsTokens] = useState('')
   const [settingsPercentage, setSettingsPercentage] = useState('')
@@ -1252,7 +1301,7 @@ export function App() {
     if (maximum && Number.isFinite(percentage)) setSettingsTokens(String(tokensFromPercentage(percentage, maximum)))
   }
 
-  function selectView(view: 'chat' | 'agents' | 'settings') {
+  function selectView(view: WorkspaceViewId) {
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
     setActiveView(view)
@@ -1330,9 +1379,16 @@ export function App() {
           <span>Local command center</span>
         </div>
         <nav className="primary-navigation" aria-label="Primary navigation">
-          <button aria-current={activeView === 'chat' ? 'page' : undefined} onClick={() => selectView('chat')} type="button">Chat</button>
-          <button aria-current={activeView === 'agents' ? 'page' : undefined} onClick={() => selectView('agents')} type="button">Agents</button>
-          <button aria-current={activeView === 'settings' ? 'page' : undefined} onClick={() => selectView('settings')} type="button">Settings</button>
+          {workspaceViewIds.map((viewId) => (
+            <button
+              aria-current={activeView === viewId ? 'page' : undefined}
+              key={viewId}
+              onClick={() => selectView(viewId)}
+              type="button"
+            >
+              {workspaceViews[viewId].label}
+            </button>
+          ))}
         </nav>
         <details className="system-status">
           <summary>
@@ -1396,19 +1452,34 @@ export function App() {
       )}
 
       {activeView === 'settings' ? (
-        <section className="settings-view" aria-labelledby="settings-title">
-          <header><p className="eyebrow">Workspace</p><h2 id="settings-title">Settings</h2><p>Runtime controls for the selected llama.cpp provider.</p></header>
-          <div className="settings-grid">
-            <section className="settings-card" aria-labelledby="provider-settings-title">
-              <div><p className="eyebrow">Live provider</p><h3 id="provider-settings-title">{providerStatus?.provider ?? 'llama.cpp'}</h3></div>
-              <dl>
-                <div><dt>Model</dt><dd>{providerStatus?.model ?? 'Unavailable'}</dd></div>
-                <div><dt>Maximum context</dt><dd>{providerStatus?.contextMaximum?.toLocaleString() ?? providerStatus?.contextCapabilityStatus ?? 'Unavailable'}</dd></div>
-                <div><dt>Status</dt><dd>{providerStatus?.status ?? 'checking'}</dd></div>
-              </dl>
-            </section>
-            <form className="settings-card settings-form" onSubmit={saveRuntimeSettings}>
-              <div><p className="eyebrow">Generation capacity</p><h3>Completion reserve</h3><p>Held back from the context window for each new assistant response.</p></div>
+        <WorkspaceFrame
+          labelledBy="settings-title"
+          view="settings"
+          rail={(
+            <aside className={`${workspaceClasses.pane} ${workspaceClasses.rail}`}>
+              <WorkspaceHeader eyebrow="Workspace" title="Settings" titleId="settings-title" />
+              <section className="provider-summary" aria-labelledby="provider-settings-title">
+                <div className="surface-header">
+                  <div><p className="eyebrow">Live provider</p><h3 id="provider-settings-title">{providerStatus?.provider ?? 'llama.cpp'}</h3></div>
+                  <span className={`status-chip ${providerStatus?.status ?? 'checking'}`}>{providerStatus?.status ?? 'checking'}</span>
+                </div>
+                <dl className="definition-list">
+                  <div><dt>Model</dt><dd>{providerStatus?.model ?? 'Unavailable'}</dd></div>
+                  <div><dt>Maximum context</dt><dd>{providerStatus?.contextMaximum?.toLocaleString() ?? providerStatus?.contextCapabilityStatus ?? 'Unavailable'}</dd></div>
+                </dl>
+              </section>
+            </aside>
+          )}
+        >
+          <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-labelledby="completion-reserve-title">
+            <WorkspaceHeader
+              eyebrow="Generation capacity"
+              meta="Held back from the context window for each new assistant response."
+              title="Completion reserve"
+              titleId="completion-reserve-title"
+            />
+            <div className="workspace-body settings-body">
+            <form className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} onSubmit={saveRuntimeSettings}>
               {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
               {settingsError && <p className="error" role="alert">{settingsError}</p>}
               {!settingsLoading && runtimeSettings && <>
@@ -1422,40 +1493,43 @@ export function App() {
                 <button disabled={settingsSaving || validateReservedCompletionTokens(Number(settingsTokens), providerStatus?.contextMaximum ?? null) !== null} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime setting'}</button>
               </>}
             </form>
-          </div>
-        </section>
-      ) : activeView === 'agents' ? (
-        <section className="agents-view" aria-labelledby="agents-title">
-          <aside className="agent-directory" aria-label="Agent directory">
-            <div className="agent-directory-heading">
-              <div>
-                <p className="agent-kicker">Workspace</p>
-                <h2 id="agents-title">Agents</h2>
-              </div>
-              <span aria-label={`${agents.length} agents`}>{agents.length}</span>
             </div>
+          </section>
+        </WorkspaceFrame>
+      ) : activeView === 'agents' ? (
+        <WorkspaceFrame
+          labelledBy="agents-title"
+          view="agents"
+          rail={(
+          <aside className={`${workspaceClasses.pane} ${workspaceClasses.rail}`} aria-label="Agent directory">
+            <WorkspaceHeader
+              actions={<span className="count-badge" aria-label={`${agents.length} agents`}>{agents.length}</span>}
+              eyebrow="Workspace"
+              title="Agents"
+              titleId="agents-title"
+            />
             <button
               aria-controls="agent-create-panel"
               aria-expanded={createAgentOpen}
-              className="agent-create-toggle"
+              className="rail-action"
               onClick={() => setCreateAgentOpen((open) => !open)}
               type="button"
             >
-              <span aria-hidden="true">+</span>
+              <span className="rail-action-icon" aria-hidden="true">+</span>
               <span><strong>Create agent</strong><small>Define a new assistant</small></span>
-              <span aria-hidden="true">{createAgentOpen ? '−' : '›'}</span>
+              <span className="row-arrow" aria-hidden="true">{createAgentOpen ? '−' : '›'}</span>
             </button>
-            <div className="agent-create-panel" hidden={!createAgentOpen} id="agent-create-panel">
-              <div className="agent-create-heading">
+            <div className="rail-form" hidden={!createAgentOpen} id="agent-create-panel">
+              <div className="surface-header">
                 <div><strong>New agent</strong><small>Start with a name; instructions are optional.</small></div>
-                <button aria-label="Close new agent form" onClick={() => setCreateAgentOpen(false)} type="button">×</button>
+                <button className="icon-button" aria-label="Close new agent form" onClick={() => setCreateAgentOpen(false)} type="button">×</button>
               </div>
-              <form aria-label="Create agent" onSubmit={createAgent}>
+              <form aria-label="Create agent" className={workspaceClasses.form} onSubmit={createAgent}>
                 <label htmlFor="new-agent-name">Name <span className="agent-required">required</span></label>
                 <input autoComplete="off" id="new-agent-name" maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} />
                 <label htmlFor="new-agent-prompt">System prompt <span className="agent-field-hint">optional</span></label>
                 <textarea id="new-agent-prompt" maxLength={10000} rows={4} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} />
-                <div className="agent-create-actions">
+                <div className={workspaceClasses.toolbar}>
                   <small>{systemPrompt.length.toLocaleString()} / 10,000</small>
                   <button disabled={creatingAgent || deletingAgentId !== null} type="submit">
                     {creatingAgent ? 'Creating…' : 'Create agent'}
@@ -1463,57 +1537,58 @@ export function App() {
                 </div>
               </form>
             </div>
-            <div className="agent-list" aria-busy={loadingAgents}>
+            <div className={workspaceClasses.list} aria-busy={loadingAgents}>
               {loadingAgents && <p className="muted" role="status">Loading agents…</p>}
               {!loadingAgents && agents.length === 0 && <p className="agent-list-empty">No agents yet. Use the create form above to add your first.</p>}
               {agents.map((agent) => (
                 <button
                   aria-current={agent.id === selectedAgentId ? 'true' : undefined}
+                  className={workspaceClasses.row}
                   key={agent.id}
                   onClick={() => selectAgent(agent.id)}
                   type="button"
                 >
                   <span className="agent-avatar" aria-hidden="true">{agent.name.trim().charAt(0).toUpperCase() || 'A'}</span>
                   <span className="agent-list-copy"><strong>{agent.name}</strong><small>{agentPromptPreview(agent.systemPrompt)}</small></span>
-                  <span className="agent-list-arrow" aria-hidden="true">›</span>
+                  <span className="row-arrow" aria-hidden="true">›</span>
                 </button>
               ))}
             </div>
-            <p className="agent-directory-footer">Select an agent to edit its identity and instructions.</p>
           </aside>
-
-          <div className="agent-editor">
+          )}
+        >
+          <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`}>
             {selectedAgent ? (
               <>
-                <form aria-labelledby="agent-editor-title" className="agent-edit-form" onSubmit={updateAgent}>
-                  <div className="agent-editor-heading">
-                    <div className="agent-editor-identity">
-                      <span className="agent-avatar" aria-hidden="true">{selectedAgent.name.trim().charAt(0).toUpperCase() || 'A'}</span>
-                      <div>
-                        <p>Agent configuration</p>
-                        <h2 id="agent-editor-title">{selectedAgent.name}</h2>
-                      </div>
-                    </div>
-                    <div className="agent-save-bar">
+                <form aria-labelledby="agent-editor-title" className="content-form" onSubmit={updateAgent}>
+                  <WorkspaceHeader
+                    titleId="agent-editor-title"
+                    title={selectedAgent.name}
+                    eyebrow="Agent configuration"
+                    actions={<>
                       <span className={selectedAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
                         {savingAgentId === selectedAgent.id ? 'Saving…' : agentEditStatus ?? (selectedAgentDirty ? 'Unsaved changes' : 'Up to date')}
                       </span>
                       <button disabled={selectedAgentMutating || !selectedAgentDirty} type="submit">
                         {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
                       </button>
-                    </div>
+                    </>}
+                  />
+                  <div className="agent-identity-strip">
+                      <span className="agent-avatar" aria-hidden="true">{selectedAgent.name.trim().charAt(0).toUpperCase() || 'A'}</span>
+                      <span>Identity and instructions</span>
                   </div>
-                  <div className="agent-editor-body">
-                    <section className="agent-field-card agent-identity-card" aria-labelledby="agent-identity-title">
-                      <div className="agent-field-card-heading">
-                        <div><h3 id="agent-identity-title">Identity</h3><p>The display name used throughout Harness.</p></div>
+                  <div className="workspace-body agent-editor-body">
+                    <section className={`${workspaceClasses.surface} agent-identity-surface`} aria-labelledby="agent-identity-title">
+                      <div className="surface-header">
+                        <div><h3 id="agent-identity-title">Identity</h3><small>The display name used throughout Harness.</small></div>
                       </div>
                       <label htmlFor="edit-agent-name">Agent name <span className="agent-required">required</span></label>
                       <input autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
                     </section>
-                    <section className="agent-field-card agent-prompt-card" aria-labelledby="agent-prompt-title">
-                      <div className="agent-field-card-heading">
-                        <div><h3 id="agent-prompt-title">System prompt</h3><p>Core instructions applied to every conversation with this agent.</p></div>
+                    <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
+                      <div className="surface-header">
+                        <div><h3 id="agent-prompt-title">System prompt</h3><small>Core instructions applied to every conversation with this agent.</small></div>
                         <span>{editSystemPrompt.length.toLocaleString()} / 10,000</span>
                       </div>
                       <label className="agent-visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
@@ -1532,20 +1607,24 @@ export function App() {
                 </details>
               </>
             ) : (
-              <div className="agent-editor-empty">
+              <div className="workspace-empty">
                 <h2>{loadingAgents ? 'Loading agents…' : 'No agent selected'}</h2>
                 <p className="muted">{loadingAgents ? 'The editor will be ready shortly.' : 'Select an agent or create a new one.'}</p>
               </div>
             )}
-          </div>
-        </section>
+          </section>
+        </WorkspaceFrame>
       ) : (
-      <section className="command-center">
-        <aside className="panel conversations-panel" aria-labelledby="conversations-title">
-          <div className="panel-heading">
-            <h2 id="conversations-title">Conversations</h2>
-            <span>{conversations.length}</span>
-          </div>
+      <WorkspaceFrame
+        labelledBy="conversations-title"
+        view="chat"
+        rail={(
+        <aside className={`${workspaceClasses.pane} ${workspaceClasses.rail}`} aria-labelledby="conversations-title">
+          <WorkspaceHeader
+            actions={<span className="count-badge">{conversations.length}</span>}
+            title="Conversations"
+            titleId="conversations-title"
+          />
           {!selectedAgent && (
             <div className="empty-state padded">
               <p className="muted">No agent is available for chat.</p>
@@ -1555,12 +1634,13 @@ export function App() {
           {selectedAgent && (
             <>
               <p className="context-label">For {selectedAgent.name}</p>
-              <div className="item-list">
+              <div className={workspaceClasses.list}>
                 {loadingConversations && <p className="muted">Loading conversations…</p>}
                 {!loadingConversations && conversations.length === 0 && <p className="muted">No conversations yet.</p>}
                 {conversations.map((conversation) => (
                   <button
-                    className={conversation.id === selectedConversationId ? 'selected' : ''}
+                    aria-current={conversation.id === selectedConversationId ? 'true' : undefined}
+                    className={workspaceClasses.row}
                     key={conversation.id}
                     onClick={() => selectConversation(conversation.id)}
                     type="button"
@@ -1604,19 +1684,19 @@ export function App() {
             </>
           )}
         </aside>
-
-        <section className="panel messages-panel" aria-labelledby="messages-title">
-          <div className="panel-heading">
-            <div>
-              <p className="eyebrow">Messages</p>
-              <h2 id="messages-title">{selectedConversation?.title ?? 'No conversation selected'}</h2>
-            </div>
-            {selectedConversation && activeRun && (
+        )}
+      >
+        <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-labelledby="messages-title">
+          <WorkspaceHeader
+            eyebrow="Messages"
+            title={selectedConversation?.title ?? 'No conversation selected'}
+            titleId="messages-title"
+            actions={selectedConversation && activeRun ? (
               <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
                 {cancellingRunId === activeRun.id ? 'Cancelling…' : 'Cancel run'}
               </button>
-            )}
-          </div>
+            ) : undefined}
+          />
           {selectedConversation && conciseLatestRunStatus && (
             <p
               className={`run-status ${latestRun?.status ?? ''}`}
@@ -1746,7 +1826,7 @@ export function App() {
             </form>
           )}
         </section>
-      </section>
+      </WorkspaceFrame>
       )}
     </main>
   )

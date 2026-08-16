@@ -1,0 +1,27 @@
+export const workspaceViewIds = ['chat', 'agents', 'settings'] as const
+
+export type WorkspaceViewId = typeof workspaceViewIds[number]
+
+export type WorkspaceViewDefinition = {
+  label: string
+  frame: 'rail-content'
+}
+
+export const workspaceViews: Record<WorkspaceViewId, WorkspaceViewDefinition> = {
+  chat: { label: 'Chat', frame: 'rail-content' },
+  agents: { label: 'Agents', frame: 'rail-content' },
+  settings: { label: 'Settings', frame: 'rail-content' },
+}
+
+export const workspaceClasses = {
+  frame: 'workspace-frame',
+  pane: 'workspace-pane',
+  rail: 'workspace-rail',
+  content: 'workspace-content',
+  header: 'workspace-header',
+  surface: 'workspace-surface',
+  list: 'workspace-list',
+  row: 'workspace-row',
+  form: 'workspace-form',
+  toolbar: 'workspace-toolbar',
+} as const
