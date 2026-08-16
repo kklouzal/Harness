@@ -64,7 +64,13 @@ import { conciseTerminalRunStatus } from './runStatus.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
 import { agentDraftIsDirty, agentPromptPreview } from './agentView.ts'
 import { reservePercentage, tokensFromPercentage, validateReservedCompletionTokens } from './runtimeSettings.ts'
-import { workspaceClasses, workspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
+import {
+  renderWorkspaceView,
+  workspaceClasses,
+  workspaceViewIds,
+  workspaceViews,
+  type WorkspaceViewId,
+} from './viewArchitecture.ts'
 import {
   acquireRequest,
   conversationSelectionMatches,
@@ -1451,8 +1457,9 @@ export function App() {
         </nav>
       )}
 
-      {activeView === 'settings' ? (
-        <WorkspaceFrame
+      {renderWorkspaceView(activeView, {
+        settings: () => (
+          <WorkspaceFrame
           labelledBy="settings-title"
           view="settings"
           rail={(
@@ -1496,8 +1503,9 @@ export function App() {
             </div>
           </section>
         </WorkspaceFrame>
-      ) : activeView === 'agents' ? (
-        <WorkspaceFrame
+        ),
+        agents: () => (
+          <WorkspaceFrame
           labelledBy="agents-title"
           view="agents"
           rail={(
@@ -1614,8 +1622,9 @@ export function App() {
             )}
           </section>
         </WorkspaceFrame>
-      ) : (
-      <WorkspaceFrame
+        ),
+        chat: () => (
+          <WorkspaceFrame
         labelledBy="conversations-title"
         view="chat"
         rail={(
@@ -1827,7 +1836,8 @@ export function App() {
           )}
         </section>
       </WorkspaceFrame>
-      )}
+        ),
+      })}
     </main>
   )
 }

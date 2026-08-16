@@ -25,3 +25,12 @@ export const workspaceClasses = {
   form: 'workspace-form',
   toolbar: 'workspace-toolbar',
 } as const
+
+export type WorkspaceViewRenderers<T> = Record<WorkspaceViewId, () => T>
+
+export function renderWorkspaceView<T>(
+  view: WorkspaceViewId,
+  renderers: WorkspaceViewRenderers<T>,
+): T {
+  return renderers[view]()
+}

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { workspaceClasses, workspaceViewIds, workspaceViews } from './viewArchitecture.ts'
+import {
+  renderWorkspaceView,
+  workspaceClasses,
+  workspaceViewIds,
+  workspaceViews,
+  type WorkspaceViewRenderers,
+} from './viewArchitecture.ts'
 
 test('every current view follows the canonical rail-content workspace frame', () => {
   assert.deepEqual(workspaceViewIds, ['chat', 'agents', 'settings'])
@@ -24,4 +30,16 @@ test('shared workspace primitives have one stable class contract for future view
     toolbar: 'workspace-toolbar',
   })
   assert.equal(new Set(Object.values(workspaceClasses)).size, Object.keys(workspaceClasses).length)
+})
+
+test('the canonical view renderer is exhaustive and evaluates only the active workspace', () => {
+  const rendered: string[] = []
+  const renderers: WorkspaceViewRenderers<string> = {
+    chat: () => { rendered.push('chat'); return 'Chat workspace' },
+    agents: () => { rendered.push('agents'); return 'Agents workspace' },
+    settings: () => { rendered.push('settings'); return 'Settings workspace' },
+  }
+
+  assert.equal(renderWorkspaceView('agents', renderers), 'Agents workspace')
+  assert.deepEqual(rendered, ['agents'])
 })
