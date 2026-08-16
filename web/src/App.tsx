@@ -1535,11 +1535,6 @@ export function App() {
               {conciseLatestRunStatus}
             </p>
           )}
-          {selectedConversation && latestRun?.cachedPromptTokens !== null && latestRun?.cachedPromptTokens !== undefined && (
-            <p className="cache-status" role="status">
-              Prompt cache · {latestRun.cachedPromptTokens.toLocaleString()} cached token{latestRun.cachedPromptTokens === 1 ? '' : 's'}
-            </p>
-          )}
           <div
             className="messages"
             aria-live="polite"
@@ -1614,14 +1609,15 @@ export function App() {
                   event.currentTarget.form?.requestSubmit()
                 }}
               />
-              <div
-                aria-atomic="true"
-                aria-live="polite"
-                className="queue-status"
-                id="message-queue-status"
-                role="status"
-              >
-                <span className="composer-status-text">{contextStatus}</span>
+              <div className="queue-status" id="message-queue-status">
+                <span aria-atomic="true" aria-live="polite" className="composer-status-text" role="status">
+                  {contextStatus}
+                </span>
+                {latestRun?.cachedPromptTokens !== null && latestRun?.cachedPromptTokens !== undefined && (
+                  <span className="cache-status" role="status">
+                    Prompt cache · {latestRun.cachedPromptTokens.toLocaleString()} cached token{latestRun.cachedPromptTokens === 1 ? '' : 's'}
+                  </span>
+                )}
                 {failedQueuedTurn && (
                   <span className="queue-actions">
                     <button className="queue-retry" onClick={retryFailedQueuedTurn} type="button">

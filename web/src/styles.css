@@ -298,7 +298,6 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
 .run-status.succeeded { color: #86efac; }
 .run-status.failed { color: #fda4af; }
 .run-status.cancelled { color: #cbd5e1; }
-.cache-status { margin: 0; padding: 0.3rem 0.75rem; border-bottom: 1px solid #263a36; color: #7dd3fc; font-size: 0.68rem; background: #0b1517; }
 .tool-error { margin: 0.55rem 0 0; color: #fda4af; font-size: 0.75rem; }
 .messages { min-height: 0; padding: 0.55rem 0.75rem; overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; }
 .messages article { max-width: 72rem; margin: 0 0 0.5rem; padding: 0.62rem 0.75rem; border: 1px solid #28423c; border-radius: 0.5rem; background: #142521; }
@@ -341,6 +340,7 @@ form button:disabled, .run-button:disabled { cursor: not-allowed; opacity: 0.55;
   font-size: 0.78rem;
 }
 .queue-status .composer-status-text { min-width: 0; overflow-wrap: anywhere; line-height: 1.35; }
+.queue-status .cache-status { min-width: 0; color: #7dd3fc; font-size: 0.72rem; overflow-wrap: anywhere; line-height: 1.35; }
 .queue-status .queue-actions { display: flex; flex: none; gap: 0.35rem; overflow: visible; }
 .message-form .queue-retry, .message-form .queue-discard {
   padding: 0.25rem 0.45rem;
