@@ -32,7 +32,7 @@ spec:
       enableServiceLinks: false
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:ce68007
+          image: harness-server:2afde84
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -66,7 +66,7 @@ spec:
               mountPath: /var/lib/harness/workspaces
       containers:
         - name: server
-          image: harness-server:ce68007
+          image: harness-server:2afde84
           imagePullPolicy: IfNotPresent
           env:
             - name: ASPNETCORE_URLS
