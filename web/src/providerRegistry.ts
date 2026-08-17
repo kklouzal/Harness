@@ -1,0 +1,140 @@
+export type ProviderRecord = {
+  id: string
+  name: string
+  type: 'llama.cpp'
+  baseUrl: string
+  model: string
+  requestTimeoutSeconds: number
+  enabled: boolean
+  displayOrder: number
+  isDefaultChat: boolean
+  isDefaultCompaction: boolean
+}
+
+export type ProviderDraft = {
+  name: string
+  type: 'llama.cpp'
+  baseUrl: string
+  model: string
+  requestTimeoutSeconds: string
+  enabled: boolean
+}
+
+export type ProviderDraftErrors = Partial<Record<keyof ProviderDraft, string>>
+
+export type ProviderStatusRequestIdentity = {
+  generation: number
+  providerId: string
+}
+
+export function providerStatusRequestIsCurrent(
+  request: ProviderStatusRequestIdentity,
+  currentRequest: ProviderStatusRequestIdentity | null,
+  selectedProviderId: string | null,
+): boolean {
+  return currentRequest !== null
+    && request.generation === currentRequest.generation
+    && request.providerId === currentRequest.providerId
+    && request.providerId === selectedProviderId
+}
+
+const requireString = (value: unknown, field: string) => {
+  if (typeof value !== 'string' || value.length === 0) throw new Error(`Provider ${field} is invalid.`)
+  return value
+}
+
+export function decodeProviders(value: unknown): ProviderRecord[] {
+  if (!Array.isArray(value)) throw new Error('Provider registry returned an invalid response.')
+  const providers = value.map((item): ProviderRecord => {
+    if (!item || typeof item !== 'object') throw new Error('Provider registry returned an invalid record.')
+    const record = item as Record<string, unknown>
+    const type = requireString(record.type, 'type')
+    if (type !== 'llama.cpp') throw new Error('Provider registry returned an unsupported type.')
+    const requestTimeoutSeconds = record.requestTimeoutSeconds
+    const displayOrder = record.displayOrder
+    if (!Number.isInteger(requestTimeoutSeconds) || (requestTimeoutSeconds as number) < 1
+        || (requestTimeoutSeconds as number) > 600) {
+      throw new Error('Provider timeout is invalid.')
+    }
+    if (!Number.isInteger(displayOrder) || (displayOrder as number) < 0) {
+      throw new Error('Provider order is invalid.')
+    }
+    if (typeof record.enabled !== 'boolean' || typeof record.isDefaultChat !== 'boolean'
+        || typeof record.isDefaultCompaction !== 'boolean') {
+      throw new Error('Provider state is invalid.')
+    }
+    return {
+      id: requireString(record.id, 'id'),
+      name: requireString(record.name, 'name'),
+      type,
+      baseUrl: requireString(record.baseUrl, 'base URL'),
+      model: requireString(record.model, 'model'),
+      requestTimeoutSeconds: requestTimeoutSeconds as number,
+      enabled: record.enabled,
+      displayOrder: displayOrder as number,
+      isDefaultChat: record.isDefaultChat,
+      isDefaultCompaction: record.isDefaultCompaction,
+    }
+  })
+  return providers.sort((left, right) => left.displayOrder - right.displayOrder || left.id.localeCompare(right.id))
+}
+
+export function providerDraft(provider?: ProviderRecord): ProviderDraft {
+  return provider ? {
+    name: provider.name,
+    type: provider.type,
+    baseUrl: provider.baseUrl,
+    model: provider.model,
+    requestTimeoutSeconds: String(provider.requestTimeoutSeconds),
+    enabled: provider.enabled,
+  } : {
+    name: '',
+    type: 'llama.cpp',
+    baseUrl: '',
+    model: '',
+    requestTimeoutSeconds: '120',
+    enabled: true,
+  }
+}
+
+export function validateProviderDraft(draft: ProviderDraft): ProviderDraftErrors {
+  const errors: ProviderDraftErrors = {}
+  const name = draft.name.trim()
+  if (name.length < 1 || name.length > 100) errors.name = 'Enter 1–100 characters.'
+  if (draft.type !== 'llama.cpp') errors.type = 'Only llama.cpp is supported.'
+  const model = draft.model.trim()
+  if (model.length < 1 || model.length > 500) errors.model = 'Enter 1–500 characters.'
+  const timeout = Number(draft.requestTimeoutSeconds)
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 600) {
+    errors.requestTimeoutSeconds = 'Enter a whole number from 1 to 600.'
+  }
+  try {
+    const url = new URL(draft.baseUrl.trim())
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
+        || url.search || url.hash) throw new Error()
+  } catch {
+    errors.baseUrl = 'Enter an absolute HTTP(S) URL without credentials, query, or fragment.'
+  }
+  return errors
+}
+
+export function providerRequest(draft: ProviderDraft, displayOrder: number) {
+  return {
+    name: draft.name.trim(),
+    type: draft.type,
+    baseUrl: draft.baseUrl.trim(),
+    model: draft.model.trim(),
+    requestTimeoutSeconds: Number(draft.requestTimeoutSeconds),
+    enabled: draft.enabled,
+    displayOrder,
+  }
+}
+
+export function reorderedProviderIds(providers: ProviderRecord[], providerId: string, direction: -1 | 1): string[] | null {
+  const ids = providers.map((provider) => provider.id)
+  const index = ids.indexOf(providerId)
+  const destination = index + direction
+  if (index < 0 || destination < 0 || destination >= ids.length) return null
+  ;[ids[index], ids[destination]] = [ids[destination], ids[index]]
+  return ids
+}

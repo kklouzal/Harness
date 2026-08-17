@@ -65,6 +65,18 @@ import { compactModelName, shellHealthLabel } from './shellStatus.ts'
 import { agentDraftIsDirty, agentPromptPreview } from './agentView.ts'
 import { reservePercentage, tokensFromPercentage, validateReservedCompletionTokens } from './runtimeSettings.ts'
 import {
+  decodeProviders,
+  providerDraft,
+  providerRequest,
+  providerStatusRequestIsCurrent,
+  reorderedProviderIds,
+  validateProviderDraft,
+  type ProviderDraft,
+  type ProviderDraftErrors,
+  type ProviderRecord,
+  type ProviderStatusRequestIdentity,
+} from './providerRegistry.ts'
+import {
   renderWorkspaceView,
   workspaceClasses,
   workspaceViewIds,
@@ -103,7 +115,7 @@ type ProviderStatus = {
 type CurrentUser = { id: string; displayName: string }
 type RuntimeSettings = { reservedCompletionTokens: number; revision: number }
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
-type Conversation = { id: string; ownerUserId: string; agentId: string; title: string }
+type Conversation = { id: string; ownerUserId: string; agentId: string; title: string; providerId: string; providerName: string }
 type Message = { id: string; conversationId: string; runId: string | null; runSequence: number | null; role: 'user' | 'assistant'; content: string; createdAt: string }
 type Run = {
   id: string
@@ -118,6 +130,14 @@ type Run = {
   completionTokens: number | null
   totalTokens: number | null
   cachedPromptTokens: number | null
+}
+type RegistryProviderStatus = {
+  providerId: string
+  status: 'reachable' | 'unavailable'
+  metadata: {
+    capability: { status: string; contextMaximum: number | null }
+    compatibility: { status: string; detail: string | null }
+  }
 }
 type Turn = { message: Message; run: Run }
 type ToolExecution = {
@@ -267,6 +287,26 @@ export function App() {
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
+  const [providers, setProviders] = useState<ProviderRecord[]>([])
+  const [providersLoading, setProvidersLoading] = useState(false)
+  const [providerMutation, setProviderMutation] = useState<string | null>(null)
+  const [providerError, setProviderError] = useState<string | null>(null)
+  const [providerNotice, setProviderNotice] = useState<string | null>(null)
+  const [providerFormMode, setProviderFormMode] = useState<'closed' | 'add' | 'edit'>('closed')
+  const [editingProviderId, setEditingProviderId] = useState<string | null>(null)
+  const [providerForm, setProviderForm] = useState<ProviderDraft>(() => providerDraft())
+  const [providerFormErrors, setProviderFormErrors] = useState<ProviderDraftErrors>({})
+  const [selectedStatusProviderId, setSelectedStatusProviderId] = useState<string | null>(null)
+  const [registryProviderStatus, setRegistryProviderStatus] = useState<RegistryProviderStatus | null>(null)
+  const [registryStatusLoading, setRegistryStatusLoading] = useState(false)
+  const [registryStatusRefreshRevision, setRegistryStatusRefreshRevision] = useState(0)
+  const registryStatusRequestGenerationRef = useRef(0)
+  const registryStatusRequestRef = useRef<ProviderStatusRequestIdentity | null>(null)
+  const registryStatusAbortRef = useRef<AbortController | null>(null)
+  const selectedStatusProviderIdRef = useRef(selectedStatusProviderId)
+  selectedStatusProviderIdRef.current = selectedStatusProviderId
+  const [switchingProvider, setSwitchingProvider] = useState(false)
+  const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null)
@@ -355,6 +395,7 @@ export function App() {
   const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
+  const enabledProviders = providers.filter((provider) => provider.enabled)
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
   const visiblePartialAssistant = reconcilePartialAssistant(partialAssistant, messages, runs)
@@ -532,7 +573,24 @@ export function App() {
     const conversation = conversations.find((item) => item.id === selectedConversationId)
     setEditConversationTitle(conversation?.title ?? '')
     setConversationEditStatus(null)
+    setConversationProviderError(null)
   }, [selectedAgentId, selectedConversationId])
+
+  async function loadProviders(signal?: AbortSignal) {
+    setProvidersLoading(true)
+    setProviderError(null)
+    try {
+      const loaded = decodeProviders(await api<unknown>('/api/providers', { signal }))
+      setProviders(loaded)
+      setSelectedStatusProviderId((current) => loaded.some((provider) => provider.id === current)
+        ? current
+        : loaded.find((provider) => provider.isDefaultChat)?.id ?? loaded[0]?.id ?? null)
+    } catch (error) {
+      if (!signal?.aborted) setProviderError(error instanceof Error ? error.message : 'Providers could not be loaded.')
+    } finally {
+      if (!signal?.aborted) setProvidersLoading(false)
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -579,8 +637,67 @@ export function App() {
         setChannelError('bootstrap', reason.message))
       .finally(() => !controller.signal.aborted && setLoadingAgents(false))
 
+    void loadProviders(controller.signal)
+
     return () => controller.abort()
   }, [])
+
+  useEffect(() => {
+    if (activeView !== 'settings' || !selectedStatusProviderId) {
+      registryStatusAbortRef.current?.abort()
+      registryStatusAbortRef.current = null
+      registryStatusRequestRef.current = null
+      setRegistryProviderStatus(null)
+      setRegistryStatusLoading(false)
+      return
+    }
+    const request = {
+      generation: ++registryStatusRequestGenerationRef.current,
+      providerId: selectedStatusProviderId,
+    }
+    const controller = new AbortController()
+    registryStatusRequestRef.current = request
+    registryStatusAbortRef.current = controller
+    setRegistryStatusLoading(true)
+    setRegistryProviderStatus(null)
+    setProviderError(null)
+    api<RegistryProviderStatus>(`/api/providers/${selectedStatusProviderId}/status`, { signal: controller.signal })
+      .then((status) => {
+        if (!providerStatusRequestIsCurrent(
+          request,
+          registryStatusRequestRef.current,
+          selectedStatusProviderIdRef.current,
+        )) return
+        if (status.providerId !== request.providerId) {
+          setProviderError('Provider status returned for an unexpected provider.')
+          return
+        }
+        setRegistryProviderStatus(status)
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || !providerStatusRequestIsCurrent(
+          request,
+          registryStatusRequestRef.current,
+          selectedStatusProviderIdRef.current,
+        )) return
+        setProviderError(error instanceof Error ? error.message : 'Provider status could not be loaded.')
+      })
+      .finally(() => {
+        if (!providerStatusRequestIsCurrent(
+          request,
+          registryStatusRequestRef.current,
+          selectedStatusProviderIdRef.current,
+        )) return
+        setRegistryStatusLoading(false)
+      })
+    return () => {
+      controller.abort()
+      if (registryStatusRequestRef.current?.generation === request.generation) {
+        registryStatusRequestRef.current = null
+      }
+      if (registryStatusAbortRef.current === controller) registryStatusAbortRef.current = null
+    }
+  }, [activeView, selectedStatusProviderId, registryStatusRefreshRevision])
 
   useEffect(() => {
     const loadGeneration = ++conversationListGenerationRef.current
@@ -1307,11 +1424,153 @@ export function App() {
     if (maximum && Number.isFinite(percentage)) setSettingsTokens(String(tokensFromPercentage(percentage, maximum)))
   }
 
+  function openProviderForm(provider?: ProviderRecord) {
+    setEditingProviderId(provider?.id ?? null)
+    setProviderForm(providerDraft(provider))
+    setProviderFormErrors({})
+    setProviderError(null)
+    setProviderNotice(null)
+    setProviderFormMode(provider ? 'edit' : 'add')
+  }
+
+  function closeProviderForm() {
+    setProviderFormMode('closed')
+    setEditingProviderId(null)
+    setProviderFormErrors({})
+  }
+
+  async function saveProvider(event: FormEvent) {
+    event.preventDefault()
+    const validation = validateProviderDraft(providerForm)
+    setProviderFormErrors(validation)
+    if (Object.keys(validation).length > 0) return
+    const editing = providers.find((provider) => provider.id === editingProviderId)
+    const operation = editing ? `edit:${editing.id}` : 'add'
+    setProviderMutation(operation)
+    setProviderError(null)
+    setProviderNotice(null)
+    try {
+      if (editing) {
+        await api<void>(`/api/providers/${editing.id}`, jsonRequest(
+          providerRequest(providerForm, editing.displayOrder), 'PUT',
+        ))
+      } else {
+        await api<unknown>('/api/providers', jsonRequest(providerRequest(providerForm, providers.length)))
+      }
+      await loadProviders()
+      closeProviderForm()
+      setProviderNotice(editing ? 'Provider saved.' : 'Provider added.')
+    } catch (error) {
+      setProviderError(error instanceof Error ? error.message : 'Provider could not be saved.')
+    } finally {
+      setProviderMutation(null)
+    }
+  }
+
+  async function mutateProvider(path: string, method: 'PUT' | 'DELETE', operation: string, success: string) {
+    setProviderMutation(operation)
+    setProviderError(null)
+    setProviderNotice(null)
+    try {
+      await api<void>(path, { method })
+      await loadProviders()
+      if (method === 'PUT' && operation.startsWith('default-chat:')) {
+        try {
+          setProviderStatus(await api<ProviderStatus>('/api/provider/status'))
+        } catch {
+          // The registry change succeeded; the global status summary is informational.
+        }
+      }
+      setProviderNotice(success)
+    } catch (error) {
+      setProviderError(error instanceof Error ? error.message : 'Provider change failed.')
+    } finally {
+      setProviderMutation(null)
+    }
+  }
+
+  async function toggleProvider(provider: ProviderRecord) {
+    setProviderMutation(`toggle:${provider.id}`)
+    setProviderError(null)
+    setProviderNotice(null)
+    try {
+      await api<void>(`/api/providers/${provider.id}`, jsonRequest(
+        { ...providerRequest(providerDraft(provider), provider.displayOrder), enabled: !provider.enabled },
+        'PUT',
+      ))
+      await loadProviders()
+      setProviderNotice(`${provider.name} ${provider.enabled ? 'disabled' : 'enabled'}.`)
+    } catch (error) {
+      setProviderError(error instanceof Error ? error.message : 'Provider state could not be changed.')
+    } finally {
+      setProviderMutation(null)
+    }
+  }
+
+  async function deleteProvider(provider: ProviderRecord) {
+    if (!window.confirm(`Permanently delete provider “${provider.name}”? Referenced providers and defaults cannot be deleted. This cannot be undone.`)) return
+    await mutateProvider(`/api/providers/${provider.id}`, 'DELETE', `delete:${provider.id}`, 'Provider deleted.')
+  }
+
+  async function reorderProvider(providerId: string, direction: -1 | 1) {
+    const providerIds = reorderedProviderIds(providers, providerId, direction)
+    if (!providerIds) return
+    setProviderMutation(`reorder:${providerId}`)
+    setProviderError(null)
+    setProviderNotice(null)
+    try {
+      await api<void>('/api/providers/reorder', jsonRequest({ providerIds }, 'PUT'))
+      await loadProviders()
+      setProviderNotice('Provider order saved.')
+    } catch (error) {
+      setProviderError(error instanceof Error ? error.message : 'Provider order could not be saved.')
+    } finally {
+      setProviderMutation(null)
+    }
+  }
+
+  async function switchConversationProvider(providerId: string) {
+    if (!selectedConversation || providerId === selectedConversation.providerId || activeRun || queuedTurns.length > 0) return
+    const conversationId = selectedConversation.id
+    const provider = enabledProviders.find((item) => item.id === providerId)
+    if (!provider) return
+    setSwitchingProvider(true)
+    setConversationProviderError(null)
+    try {
+      await api<void>(`/api/conversations/${conversationId}/provider/${providerId}`, { method: 'PUT' })
+      setConversations((current) => current.map((conversation) => conversation.id === conversationId
+        ? { ...conversation, providerId, providerName: provider.name }
+        : conversation))
+      setContextEstimate(null)
+    } catch (error) {
+      if (selectedConversationIdRef.current === conversationId) {
+        setConversationProviderError(error instanceof Error ? error.message : 'Provider could not be switched.')
+      }
+    } finally {
+      setSwitchingProvider(false)
+    }
+  }
+
+  function refreshRegistryProviderStatus(providerId: string) {
+    registryStatusAbortRef.current?.abort()
+    registryStatusAbortRef.current = null
+    registryStatusRequestRef.current = null
+    selectedStatusProviderIdRef.current = providerId
+    setSelectedStatusProviderId(providerId)
+    setRegistryStatusLoading(true)
+    setRegistryProviderStatus(null)
+    setProviderError(null)
+    setRegistryStatusRefreshRevision((current) => current + 1)
+  }
+
   function selectView(view: WorkspaceViewId) {
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
     setActiveView(view)
-    if (view === 'settings') void loadRuntimeSettings()
+    if (view === 'settings') {
+      void loadRuntimeSettings()
+      void loadProviders()
+    }
   }
 
   function openUnsentWork(conversationId: string, agentId: string | null) {
@@ -1464,29 +1723,108 @@ export function App() {
           view="settings"
           rail={(
             <aside className={`${workspaceClasses.pane} ${workspaceClasses.rail}`}>
-              <WorkspaceHeader eyebrow="Workspace" title="Settings" titleId="settings-title" />
-              <section className="provider-summary" aria-labelledby="provider-settings-title">
-                <div className="surface-header">
-                  <div><p className="eyebrow">Live provider</p><h3 id="provider-settings-title">{providerStatus?.provider ?? 'llama.cpp'}</h3></div>
-                  <span className={`status-chip ${providerStatus?.status ?? 'checking'}`}>{providerStatus?.status ?? 'checking'}</span>
-                </div>
-                <dl className="definition-list">
-                  <div><dt>Model</dt><dd>{providerStatus?.model ?? 'Unavailable'}</dd></div>
-                  <div><dt>Maximum context</dt><dd>{providerStatus?.contextMaximum?.toLocaleString() ?? providerStatus?.contextCapabilityStatus ?? 'Unavailable'}</dd></div>
-                </dl>
-              </section>
+              <WorkspaceHeader
+                actions={<span className="count-badge" aria-label={`${providers.length} providers`}>{providers.length}</span>}
+                eyebrow="Workspace"
+                title="Settings"
+                titleId="settings-title"
+              />
+              <button className="rail-action" onClick={() => openProviderForm()} type="button">
+                <span className="rail-action-icon" aria-hidden="true">+</span>
+                <span><strong>Add provider</strong><small>Register llama.cpp</small></span>
+                <span className="row-arrow" aria-hidden="true">›</span>
+              </button>
+              <div className="provider-rail-list" aria-busy={providersLoading}>
+                {providersLoading && <p className="muted" role="status">Loading providers…</p>}
+                {!providersLoading && providers.length === 0 && <p className="muted">No providers registered.</p>}
+                {providers.map((provider, index) => (
+                  <article className={`provider-rail-card ${selectedStatusProviderId === provider.id ? 'selected' : ''}`} key={provider.id}>
+                    <button className="provider-card-select" onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">
+                      <span><strong>{provider.name}</strong><small>{provider.model}</small></span>
+                      <span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>
+                    </button>
+                    <div className="provider-badges">
+                      <span>{provider.type}</span>
+                      {provider.isDefaultChat && <span>Chat default</span>}
+                      {provider.isDefaultCompaction && <span>Compaction default</span>}
+                    </div>
+                    <div className="provider-row-actions">
+                      <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
+                      <button aria-label={`Move ${provider.name} down`} disabled={index === providers.length - 1 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, 1)} type="button">↓</button>
+                      <button disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
+                    </div>
+                  </article>
+                ))}
+              </div>
             </aside>
           )}
         >
-          <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-labelledby="completion-reserve-title">
+          <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-labelledby="provider-management-title">
             <WorkspaceHeader
-              eyebrow="Generation capacity"
-              meta="Held back from the context window for each new assistant response."
-              title="Completion reserve"
-              titleId="completion-reserve-title"
+              eyebrow="Provider registry"
+              meta="Manage ordered llama.cpp endpoints and defaults."
+              title="Providers"
+              titleId="provider-management-title"
             />
-            <div className="workspace-body settings-body">
-            <form className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} onSubmit={saveRuntimeSettings}>
+            <div className="workspace-body provider-settings-body">
+              {providerError && <p className="error" role="alert">{providerError}</p>}
+              {providerNotice && <p className="settings-success" role="status">{providerNotice}</p>}
+              {providerFormMode !== 'closed' && (
+                <form className={`${workspaceClasses.surface} ${workspaceClasses.form} provider-form`} onSubmit={saveProvider}>
+                  <div className="surface-header">
+                    <div><strong>{providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}</strong><small>Only concrete llama.cpp providers are supported.</small></div>
+                    <button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>
+                  </div>
+                  <div className="provider-form-grid">
+                    <label>Name<input aria-invalid={Boolean(providerFormErrors.name)} maxLength={100} required value={providerForm.name} onChange={(event) => setProviderForm({ ...providerForm, name: event.target.value })} />{providerFormErrors.name && <small className="field-error">{providerFormErrors.name}</small>}</label>
+                    <label>Type<select disabled value={providerForm.type}><option value="llama.cpp">llama.cpp</option></select></label>
+                    <label className="provider-wide-field">Base URL<input aria-invalid={Boolean(providerFormErrors.baseUrl)} inputMode="url" required value={providerForm.baseUrl} onChange={(event) => setProviderForm({ ...providerForm, baseUrl: event.target.value })} />{providerFormErrors.baseUrl && <small className="field-error">{providerFormErrors.baseUrl}</small>}</label>
+                    <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
+                    <label>Timeout (seconds)<input aria-invalid={Boolean(providerFormErrors.requestTimeoutSeconds)} min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{providerFormErrors.requestTimeoutSeconds && <small className="field-error">{providerFormErrors.requestTimeoutSeconds}</small>}</label>
+                  </div>
+                  <label className="provider-checkbox"><input checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
+                  <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
+                </form>
+              )}
+              {providers.map((provider) => (
+                <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
+                  <div className="surface-header">
+                    <div><strong>{provider.name}</strong><small>{provider.baseUrl}</small></div>
+                    <span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>
+                  </div>
+                  <dl className="provider-detail-grid">
+                    <div><dt>Type</dt><dd>{provider.type}</dd></div><div><dt>Model</dt><dd>{provider.model}</dd></div>
+                    <div><dt>Timeout</dt><dd>{provider.requestTimeoutSeconds} seconds</dd></div><div><dt>Order</dt><dd>{provider.displayOrder + 1}</dd></div>
+                    <div className="provider-detail-wide"><dt>Normalized base URL</dt><dd>{provider.baseUrl}</dd></div>
+                  </dl>
+                  <div className="provider-badges provider-detail-badges">
+                    {provider.isDefaultChat && <span>Default chat</span>}
+                    {provider.isDefaultCompaction && <span>Default compaction</span>}
+                  </div>
+                  {selectedStatusProviderId === provider.id && (
+                    <div className="provider-live-status" aria-live="polite">
+                      <strong>Live status</strong>
+                      {registryStatusLoading && <span>Checking…</span>}
+                      {!registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status} · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status} · compatibility {registryProviderStatus.metadata.compatibility.status}</span>}
+                    </div>
+                  )}
+                  <div className="provider-detail-actions">
+                    <button disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>
+                    <button disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
+                    <button disabled={providerMutation !== null} onClick={() => void toggleProvider(provider)} type="button">{provider.enabled ? 'Disable' : 'Enable'}</button>
+                    <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${provider.id}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>
+                    <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${provider.id}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>
+                    <button className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
+                  </div>
+                </article>
+              ))}
+              <section className={`${workspaceClasses.surface} compaction-defaults`}>
+                <div><strong>Compaction provider</strong><p>When no explicit compaction provider is selected, compaction falls back to the chat default.</p></div>
+                <button disabled={!providers.some((provider) => provider.isDefaultCompaction) || providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Explicit compaction default cleared.')} type="button">Clear explicit default</button>
+              </section>
+              <section aria-labelledby="completion-reserve-title">
+                <WorkspaceHeader eyebrow="Generation capacity" meta="Held back from the context window for each new assistant response." title="Completion reserve" titleId="completion-reserve-title" />
+                <form className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} onSubmit={saveRuntimeSettings}>
               {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
               {settingsError && <p className="error" role="alert">{settingsError}</p>}
               {!settingsLoading && runtimeSettings && <>
@@ -1499,7 +1837,8 @@ export function App() {
                 {settingsStatus && <p className="settings-success" role="status">{settingsStatus}</p>}
                 <button disabled={settingsSaving || validateReservedCompletionTokens(Number(settingsTokens), providerStatus?.contextMaximum ?? null) !== null} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime setting'}</button>
               </>}
-            </form>
+                </form>
+              </section>
             </div>
           </section>
         </WorkspaceFrame>
@@ -1700,12 +2039,28 @@ export function App() {
             eyebrow="Messages"
             title={selectedConversation?.title ?? 'No conversation selected'}
             titleId="messages-title"
-            actions={selectedConversation && activeRun ? (
-              <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
+            actions={selectedConversation ? (<>
+              <label className="conversation-provider-select" htmlFor="conversation-provider">
+                <span>Provider</span>
+                <select
+                  aria-describedby={conversationProviderError ? 'conversation-provider-error' : undefined}
+                  aria-label={`Provider: ${selectedConversation.providerName}`}
+                  disabled={switchingProvider || Boolean(activeRun) || queuedTurns.length > 0 || enabledProviders.length === 0}
+                  id="conversation-provider"
+                  onChange={(event) => void switchConversationProvider(event.target.value)}
+                  value={selectedConversation.providerId}
+                >
+                  {!enabledProviders.some((provider) => provider.id === selectedConversation.providerId) && <option value={selectedConversation.providerId}>{selectedConversation.providerName} (disabled)</option>}
+                  {enabledProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+                </select>
+              </label>
+              {activeRun && <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
                 {cancellingRunId === activeRun.id ? 'Cancelling…' : 'Cancel run'}
-              </button>
-            ) : undefined}
+              </button>}
+            </>) : undefined}
           />
+          {conversationProviderError && <p className="provider-switch-error" id="conversation-provider-error" role="alert">{conversationProviderError}</p>}
+          {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note">Provider switching is locked while queued or running work exists.</p>}
           {selectedConversation && conciseLatestRunStatus && (
             <p
               className={`run-status ${latestRun?.status ?? ''}`}
