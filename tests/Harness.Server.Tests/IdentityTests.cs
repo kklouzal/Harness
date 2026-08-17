@@ -569,6 +569,187 @@ public sealed class DatabaseInitializerTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task Initialize_ReconcilesMalformedReasoningMessagesStructure()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"reasoning_reconcile_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var configuration = Configuration(
+            schemaConnectionString, "reasoning-reconcile-user", "Reasoning Reconcile User");
+
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var other = await DatabaseInitializer.InitializeAsync(Configuration(
+                schemaConnectionString, "reasoning-reconcile-other", "Other User"));
+            var ownerAgentId = Guid.NewGuid();
+            var otherAgentId = Guid.NewGuid();
+            var ownerConversationId = Guid.NewGuid();
+            var otherConversationId = Guid.NewGuid();
+            var ownerRunId = Guid.NewGuid();
+            var otherRunId = Guid.NewGuid();
+
+            await using var connection = new NpgsqlConnection(schemaConnectionString);
+            await connection.OpenAsync();
+            await using (var createMalformedTable = new NpgsqlCommand("""
+                DROP TABLE reasoning_messages;
+                CREATE TABLE reasoning_messages (
+                    id uuid,
+                    owner_user_id uuid,
+                    conversation_id uuid,
+                    run_id uuid,
+                    run_sequence integer CONSTRAINT reasoning_messages_run_sequence_check
+                        CHECK (run_sequence >= -100),
+                    content text CONSTRAINT reasoning_messages_content_check
+                        CHECK (char_length(content) <= 100000),
+                    created_at timestamp with time zone,
+                    CONSTRAINT reasoning_messages_pkey PRIMARY KEY (run_id),
+                    CONSTRAINT reasoning_messages_owner_user_fkey
+                        FOREIGN KEY (owner_user_id) REFERENCES users (id),
+                    CONSTRAINT reasoning_messages_owner_conversation_fkey
+                        FOREIGN KEY (conversation_id) REFERENCES conversations (id),
+                    CONSTRAINT reasoning_messages_run_identity_fkey
+                        FOREIGN KEY (run_id) REFERENCES runs (id),
+                    CONSTRAINT reasoning_messages_run_id_run_sequence_key UNIQUE (run_sequence)
+                );
+                CREATE INDEX reasoning_messages_conversation_order_idx
+                    ON reasoning_messages (created_at, conversation_id);
+
+                INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                VALUES
+                    (@owner_agent_id, @owner_id, 'Owner agent', ''),
+                    (@other_agent_id, @other_id, 'Other agent', '');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES
+                    (@owner_conversation_id, @owner_id, @owner_agent_id, 'Owner conversation'),
+                    (@other_conversation_id, @other_id, @other_agent_id, 'Other conversation');
+                INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                VALUES
+                    (@owner_run_id, @owner_id, @owner_conversation_id, 'succeeded'),
+                    (@other_run_id, @other_id, @other_conversation_id, 'succeeded');
+                """, connection))
+            {
+                createMalformedTable.Parameters.AddWithValue("owner_agent_id", ownerAgentId);
+                createMalformedTable.Parameters.AddWithValue("other_agent_id", otherAgentId);
+                createMalformedTable.Parameters.AddWithValue("owner_id", owner.Id);
+                createMalformedTable.Parameters.AddWithValue("other_id", other.Id);
+                createMalformedTable.Parameters.AddWithValue("owner_conversation_id", ownerConversationId);
+                createMalformedTable.Parameters.AddWithValue("other_conversation_id", otherConversationId);
+                createMalformedTable.Parameters.AddWithValue("owner_run_id", ownerRunId);
+                createMalformedTable.Parameters.AddWithValue("other_run_id", otherRunId);
+                await createMalformedTable.ExecuteNonQueryAsync();
+            }
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await DatabaseInitializer.InitializeAsync(configuration);
+
+            var reasoningId = Guid.NewGuid();
+            await using (var insertValid = new NpgsqlCommand("""
+                INSERT INTO reasoning_messages (
+                    id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                VALUES (@id, @owner_id, @conversation_id, @run_id, 1, 'Durable reasoning');
+                """, connection))
+            {
+                insertValid.Parameters.AddWithValue("id", reasoningId);
+                insertValid.Parameters.AddWithValue("owner_id", owner.Id);
+                insertValid.Parameters.AddWithValue("conversation_id", ownerConversationId);
+                insertValid.Parameters.AddWithValue("run_id", ownerRunId);
+                await insertValid.ExecuteNonQueryAsync();
+            }
+
+            async Task<PostgresException> Reject(string sql, params (string Name, object Value)[] parameters)
+            {
+                await using var command = new NpgsqlCommand(sql, connection);
+                foreach (var parameter in parameters) command.Parameters.AddWithValue(parameter.Name, parameter.Value);
+                return await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync());
+            }
+
+            var negativeSequence = await Reject("""
+                INSERT INTO reasoning_messages
+                    (id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                VALUES (@id, @owner_id, @conversation_id, @run_id, -1, 'Invalid sequence')
+                """,
+                ("id", Guid.NewGuid()), ("owner_id", owner.Id),
+                ("conversation_id", ownerConversationId), ("run_id", ownerRunId));
+            Assert.Equal("reasoning_messages_run_sequence_check", negativeSequence.ConstraintName);
+
+            var emptyContent = await Reject("""
+                INSERT INTO reasoning_messages
+                    (id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                VALUES (@id, @owner_id, @conversation_id, @run_id, 2, '')
+                """,
+                ("id", Guid.NewGuid()), ("owner_id", owner.Id),
+                ("conversation_id", ownerConversationId), ("run_id", ownerRunId));
+            Assert.Equal("reasoning_messages_content_check", emptyContent.ConstraintName);
+
+            var excessiveContent = await Reject("""
+                INSERT INTO reasoning_messages
+                    (id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                VALUES (@id, @owner_id, @conversation_id, @run_id, 2, @content)
+                """,
+                ("id", Guid.NewGuid()), ("owner_id", owner.Id),
+                ("conversation_id", ownerConversationId), ("run_id", ownerRunId),
+                ("content", new string('x', 20001)));
+            Assert.Equal("reasoning_messages_content_check", excessiveContent.ConstraintName);
+
+            var wrongOwner = await Reject("""
+                INSERT INTO reasoning_messages
+                    (id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                VALUES (@id, @other_id, @owner_conversation_id, @owner_run_id, 2, 'Wrong owner')
+                """,
+                ("id", Guid.NewGuid()), ("other_id", other.Id),
+                ("owner_conversation_id", ownerConversationId), ("owner_run_id", ownerRunId));
+            Assert.Contains(
+                wrongOwner.ConstraintName,
+                new[] { "reasoning_messages_owner_conversation_fkey", "reasoning_messages_run_identity_fkey" });
+
+            var wrongRun = await Reject("""
+                INSERT INTO reasoning_messages
+                    (id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                VALUES (@id, @owner_id, @owner_conversation_id, @other_run_id, 2, 'Wrong run')
+                """,
+                ("id", Guid.NewGuid()), ("owner_id", owner.Id),
+                ("owner_conversation_id", ownerConversationId), ("other_run_id", otherRunId));
+            Assert.Equal("reasoning_messages_run_identity_fkey", wrongRun.ConstraintName);
+
+            var duplicateSequence = await Reject("""
+                INSERT INTO reasoning_messages
+                    (id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                VALUES (@id, @owner_id, @conversation_id, @run_id, 1, 'Duplicate sequence')
+                """,
+                ("id", Guid.NewGuid()), ("owner_id", owner.Id),
+                ("conversation_id", ownerConversationId), ("run_id", ownerRunId));
+            Assert.Equal("reasoning_messages_run_id_run_sequence_key", duplicateSequence.ConstraintName);
+
+            await using var verifyStructure = new NpgsqlCommand("""
+                SELECT indexdef
+                FROM pg_indexes
+                WHERE schemaname = current_schema()
+                  AND tablename = 'reasoning_messages'
+                  AND indexname = 'reasoning_messages_conversation_order_idx';
+                """, connection);
+            Assert.Contains(
+                "(conversation_id, created_at, id)",
+                (string)(await verifyStructure.ExecuteScalarAsync())!,
+                StringComparison.Ordinal);
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand(
+                $"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
     private static async Task<StructureItem[]> ReadInitializerStructure(NpgsqlConnection connection)
     {
         await using var command = new NpgsqlCommand("""

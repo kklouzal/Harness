@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { orderedTranscriptItems } from './transcript.ts'
+import { orderedTranscriptItems, orderedTranscriptItemsWithReasoning } from './transcript.ts'
+
+test('orders durable reasoning independently in its run sequence', () => {
+  const items = orderedTranscriptItemsWithReasoning(
+    [{ id: 'answer', runId: 'run-a', runSequence: 3, createdAt: '2026-01-01T00:00:01Z' }],
+    [{ id: 'tool', runId: 'run-a', runSequence: 2, startedAt: '2026-01-01T00:00:02Z' }],
+    [{ id: 'reasoning', runId: 'run-a', runSequence: 1, createdAt: '2026-01-01T00:00:03Z' }],
+  )
+  assert.deepEqual(items.map((item) => item.kind), ['reasoning', 'tool', 'message'])
+})
 
 test('orders mixed assistant text and tool executions by durable run sequence', () => {
   const messages = [

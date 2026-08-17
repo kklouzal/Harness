@@ -5,6 +5,7 @@ export type AssistantDelta = {
   text: string | null
   reset: boolean
   complete: boolean
+  reasoning?: boolean
 }
 
 export type PartialAssistant = {

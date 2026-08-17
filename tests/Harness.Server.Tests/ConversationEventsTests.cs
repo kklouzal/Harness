@@ -81,6 +81,14 @@ public sealed class ConversationEventsTests
                 initial.GetProperty("messages").EnumerateArray(),
                 message => message.GetProperty("content").GetString() == "other secret");
             Assert.Equal(
+                ["initial reasoning"],
+                initial.GetProperty("reasoningMessages").EnumerateArray()
+                    .Select(message => message.GetProperty("content").GetString()!).ToArray());
+            Assert.Equal(3, initial.GetProperty("reasoningMessages")[0].GetProperty("runSequence").GetInt32());
+            Assert.DoesNotContain(
+                initial.GetProperty("reasoningMessages").EnumerateArray(),
+                message => message.GetProperty("content").GetString() == "other reasoning secret");
+            Assert.Equal(
                 [fixture.OlderRunId, fixture.ActiveRunId],
                 initial.GetProperty("runs").EnumerateArray()
                     .Select(run => run.GetProperty("id").GetGuid()).ToArray());
@@ -107,6 +115,14 @@ public sealed class ConversationEventsTests
             Assert.Equal(
                 fixture.ActiveRunId,
                 updated.GetProperty("messages")[2].GetProperty("runId").GetGuid());
+            Assert.Equal(
+                ["initial reasoning", "final reasoning"],
+                updated.GetProperty("reasoningMessages").EnumerateArray()
+                    .Select(message => message.GetProperty("content").GetString()!).ToArray());
+            Assert.Equal(
+                [3, 4],
+                updated.GetProperty("reasoningMessages").EnumerateArray()
+                    .Select(message => message.GetProperty("runSequence").GetInt32()).ToArray());
             var latestRun = updated.GetProperty("runs")[1];
             Assert.Equal("succeeded", latestRun.GetProperty("status").GetString());
             Assert.Equal(
@@ -260,6 +276,7 @@ public sealed class ConversationEventsTests
         var otherMessageId = Guid.NewGuid();
         var olderRunId = Guid.NewGuid();
         var activeRunId = Guid.NewGuid();
+        var otherRunId = Guid.NewGuid();
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
@@ -270,7 +287,14 @@ public sealed class ConversationEventsTests
 
             INSERT INTO runs (id, owner_user_id, conversation_id, status, created_at, started_at, completed_at) VALUES
                 (@latest_run, @owner, @conversation, 'running', '2026-01-01 00:00:04+00', '2026-01-01 00:00:05+00', NULL),
-                (@older_run, @owner, @conversation, 'succeeded', '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00');
+                (@older_run, @owner, @conversation, 'succeeded', '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00'),
+                (@other_run, @owner, @other_conversation, 'succeeded', '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00');
+
+            INSERT INTO reasoning_messages (
+                id, owner_user_id, conversation_id, run_id, run_sequence, content, created_at)
+            VALUES
+                (@reasoning, @owner, @conversation, @latest_run, 3, 'initial reasoning', '2026-01-01 00:00:06.5+00'),
+                (@other_reasoning, @owner, @other_conversation, @other_run, 1, 'other reasoning secret', '2026-01-01 00:00:06.5+00');
 
             INSERT INTO tool_executions (
                 id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
@@ -294,6 +318,9 @@ public sealed class ConversationEventsTests
         command.Parameters.AddWithValue("agent", conversation.AgentId);
         command.Parameters.AddWithValue("older_run", olderRunId);
         command.Parameters.AddWithValue("latest_run", activeRunId);
+        command.Parameters.AddWithValue("other_run", otherRunId);
+        command.Parameters.AddWithValue("reasoning", Guid.NewGuid());
+        command.Parameters.AddWithValue("other_reasoning", Guid.NewGuid());
         command.Parameters.AddWithValue("older_tool", Guid.NewGuid());
         command.Parameters.AddWithValue("first_tool", Guid.NewGuid());
         command.Parameters.AddWithValue("second_tool", Guid.NewGuid());
@@ -311,8 +338,13 @@ public sealed class ConversationEventsTests
             UPDATE tool_executions
             SET status = 'failed', exit_code = 7, completed_at = clock_timestamp()
             WHERE run_id = @run_id AND sequence = 2;
+            INSERT INTO reasoning_messages (
+                id, owner_user_id, conversation_id, run_id, run_sequence, content)
+            SELECT gen_random_uuid(), owner_user_id, conversation_id, id, 4, 'final reasoning'
+            FROM runs
+            WHERE id = @run_id AND conversation_id = @conversation_id;
             INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-            SELECT @message_id, owner_user_id, conversation_id, id, 4, 'assistant', 'assistant done'
+            SELECT @message_id, owner_user_id, conversation_id, id, 5, 'assistant', 'assistant done'
             FROM runs
             WHERE id = @run_id AND conversation_id = @conversation_id;
             UPDATE runs

@@ -195,6 +195,16 @@ internal static class ConversationEvents
             ) recent_messages
             ORDER BY created_at, id;
 
+            SELECT id, conversation_id, run_id, run_sequence, content, created_at
+            FROM (
+                SELECT id, conversation_id, run_id, run_sequence, content, created_at
+                FROM reasoning_messages
+                WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+                ORDER BY created_at DESC, id DESC
+                LIMIT 50
+            ) recent_reasoning
+            ORDER BY created_at, id;
+
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
             FROM (
@@ -232,6 +242,7 @@ internal static class ConversationEvents
             """;
 
         var messages = new List<MessageState>(MaxMessages);
+        var reasoningMessages = new List<ReasoningMessageState>(MaxMessages);
         var runs = new List<RunState>(MaxRuns);
         var tools = new List<ToolExecutionState>(MaxRuns * MaxToolExecutionsPerRun);
         await using var connection = new NpgsqlConnection(connectionString);
@@ -257,6 +268,14 @@ internal static class ConversationEvents
                 reader.GetString(4),
                 reader.GetString(5),
                 reader.GetDateTime(6)));
+        }
+
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            reasoningMessages.Add(new ReasoningMessageState(
+                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
+                reader.GetString(4), reader.GetDateTime(5)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -299,12 +318,13 @@ internal static class ConversationEvents
                 reader.IsDBNull(15) ? null : reader.GetDateTime(15)));
         }
 
-        return new ConversationStateSnapshot(conversationId, messages, runs, tools);
+        return new ConversationStateSnapshot(conversationId, messages, reasoningMessages, runs, tools);
     }
 
     private sealed record ConversationStateSnapshot(
         Guid ConversationId,
         IReadOnlyList<MessageState> Messages,
+        IReadOnlyList<ReasoningMessageState> ReasoningMessages,
         IReadOnlyList<RunState> Runs,
         IReadOnlyList<ToolExecutionState> ToolExecutions);
 
@@ -314,6 +334,14 @@ internal static class ConversationEvents
         Guid? RunId,
         int? RunSequence,
         string Role,
+        string Content,
+        DateTime CreatedAt);
+
+    private sealed record ReasoningMessageState(
+        Guid Id,
+        Guid ConversationId,
+        Guid RunId,
+        int RunSequence,
         string Content,
         DateTime CreatedAt);
 

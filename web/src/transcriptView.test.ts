@@ -25,3 +25,33 @@ test('renders tool bubbles inside chat history at their durable run-sequence pos
   assert.ok(html.indexOf('data-tool-id="tool"') < html.indexOf('data-message-id="terminal"'))
   assert.doesNotMatch(html, /tool-activity|Tool activity/i)
 })
+
+test('renders durable reasoning at its run-sequence position and collapsed by default', () => {
+  const messages = [
+    { id: 'request', runId: 'run-a', runSequence: 0, createdAt: '2026-01-01T00:00:00Z', content: 'Solve it.' },
+    { id: 'answer', runId: 'run-a', runSequence: 2, createdAt: '2026-01-01T00:00:02Z', content: 'Done.' },
+  ]
+  const reasoning = [
+    { id: 'thought', runId: 'run-a', runSequence: 1, createdAt: '2026-01-01T00:00:01Z', content: 'Work carefully.' },
+  ]
+
+  const html = renderToStaticMarkup(transcriptNodes(
+    messages,
+    [],
+    (message) => createElement('article', { 'data-message-id': message.id }, message.content),
+    () => null,
+    reasoning,
+    (item) => createElement(
+      'article',
+      { className: 'reasoning-bubble', 'data-reasoning-id': item.id },
+      createElement('details', null,
+        createElement('summary', null, 'Reasoning'),
+        createElement('p', null, item.content)),
+    ),
+  ))
+
+  assert.ok(html.indexOf('data-message-id="request"') < html.indexOf('data-reasoning-id="thought"'))
+  assert.ok(html.indexOf('data-reasoning-id="thought"') < html.indexOf('data-message-id="answer"'))
+  assert.match(html, /<article class="reasoning-bubble" data-reasoning-id="thought"><details><summary>Reasoning<\/summary>/)
+  assert.doesNotMatch(html, /<details open=""/)
+})

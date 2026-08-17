@@ -22,6 +22,34 @@ public sealed class OpenAiChatStreamParserTests
     }
 
     [Fact]
+    public async Task KeepsReasoningSeparateAndPublishesItsExactDeltas()
+    {
+        var reasoningDeltas = new List<string>();
+        var answerDeltas = new List<string>();
+        var stream = Chunk("{\"reasoning_content\":\"inspect \"}")
+            + Chunk("{\"reasoning_content\":\"state\",\"content\":\"Answer\"}", "stop") + Done;
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+            (delta, _) => { answerDeltas.Add(delta); return ValueTask.CompletedTask; },
+            (delta, _) => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; });
+
+        Assert.Equal("inspect state", turn.ReasoningContent);
+        Assert.Equal("Answer", turn.Content);
+        Assert.Equal(["inspect ", "state"], reasoningDeltas);
+        Assert.Equal(["Answer"], answerDeltas);
+    }
+
+    [Fact]
+    public async Task RejectsInvalidAndOversizedReasoningContent()
+    {
+        await Reject(Chunk("{\"reasoning_content\":{}}", "stop") + Done, "reasoning content");
+        var reasoning = new string('x', RunWorker.MaxReasoningContentLength + 1);
+        await Reject(Chunk("{\"reasoning_content\":" + System.Text.Json.JsonSerializer.Serialize(reasoning) + "}", "stop") + Done,
+            "reasoning content exceeded");
+    }
+
+    [Fact]
     public async Task AssemblesFragmentedAndMultipleToolCallsByOrderedIndex()
     {
         var stream =

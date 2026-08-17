@@ -361,6 +361,11 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .messages article .message-header .message-label { display: flex; align-items: baseline; gap: var(--space-2); }
 .messages article .message-header .message-label strong { color: #68dac5; text-transform: uppercase; }
 .messages article.partial-assistant { border-style: dashed; border-color: #46cdb3; background: #102d27; }
+.messages article.reasoning-bubble { border-color: #514b6b; background: #1b1926; }
+.messages article.reasoning-bubble summary { cursor: pointer; color: #b9ace8; font-weight: 700; }
+.messages article.reasoning-bubble summary span { color: var(--color-muted); font-weight: 400; margin-left: var(--space-2); }
+.messages article.reasoning-bubble details[open] summary { margin-bottom: 0.5rem; }
+.messages article.partial-reasoning { border-style: dashed; }
 .messages article.tool-bubble { margin-left: 1.5rem; border-color: #635b3b; background: #211f16; }
 .tool-bubble summary { cursor: pointer; overflow-wrap: anywhere; color: #d6c98b; font-size: 0.78rem; }
 .tool-bubble summary code { color: #f1d66f; }

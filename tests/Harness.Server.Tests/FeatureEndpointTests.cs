@@ -117,6 +117,57 @@ public sealed class FeatureEndpointTests
     }
 
     [PostgreSqlFact]
+    public async Task ListReasoningMessages_IsOwnershipSafeAndPreservesRunSequenceOrder()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"reasoning-owner-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"reasoning-other-{Guid.NewGuid():N}", "Other"));
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var runId = Guid.NewGuid();
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                    VALUES (@run_id, @owner_user_id, @conversation_id, 'succeeded');
+                    INSERT INTO reasoning_messages (
+                        id, owner_user_id, conversation_id, run_id, run_sequence, content, created_at)
+                    VALUES
+                        (gen_random_uuid(), @owner_user_id, @conversation_id, @run_id, 3, 'later', '2026-01-01 00:00:03+00'),
+                        (gen_random_uuid(), @owner_user_id, @conversation_id, @run_id, 1, 'earlier', '2026-01-01 00:00:01+00');
+                    """, connection);
+                command.Parameters.AddWithValue("run_id", runId);
+                command.Parameters.AddWithValue("owner_user_id", owner.Id);
+                command.Parameters.AddWithValue("conversation_id", conversation.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var messages = await client.GetFromJsonAsync<ReasoningMessageResponse[]>(
+                $"/api/conversations/{conversation.Id}/reasoning-messages");
+            Assert.Equal(["earlier", "later"], messages!.Select(message => message.Content));
+            Assert.Equal([1, 3], messages!.Select(message => message.RunSequence));
+            Assert.All(messages!, message => Assert.Equal(runId, message.RunId));
+
+            using var hidden = await otherClient.GetAsync(
+                $"/api/conversations/{conversation.Id}/reasoning-messages");
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+            using var missing = await client.GetAsync(
+                $"/api/conversations/{Guid.NewGuid()}/reasoning-messages");
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task CreateAndList_ValidatesParentsAndPreservesMessageOrder()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

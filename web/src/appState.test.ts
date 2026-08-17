@@ -109,6 +109,7 @@ const representativeConversationState = () => ({
     content: 'Done.',
     createdAt: '2026-01-01T00:00:00Z',
   }],
+  reasoningMessages: [],
   runs: [{
     id: 'run-a',
     ownerUserId: 'owner-a',

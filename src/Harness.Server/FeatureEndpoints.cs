@@ -18,6 +18,7 @@ internal static class FeatureEndpoints
         app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
         app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/context-estimate", EstimateContextAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/turns", CreateTurnAsync);
@@ -614,6 +615,40 @@ internal static class FeatureEndpoints
         return Results.Ok(messages);
     }
 
+    private static async Task<IResult> ListReasoningMessagesAsync(
+        Guid conversationId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT EXISTS (
+                SELECT 1 FROM conversations
+                WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            );
+
+            SELECT id, conversation_id, run_id, run_sequence, content, created_at
+            FROM reasoning_messages
+            WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+            ORDER BY created_at, id;
+            """;
+        var messages = new List<ReasoningMessageResponse>();
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return Results.NotFound();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            messages.Add(new ReasoningMessageResponse(
+                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
+                reader.GetString(4), reader.GetDateTime(5)));
+        return Results.Ok(messages);
+    }
+
     private static async Task<IResult> EstimateContextAsync(
         Guid conversationId,
         ContextEstimateRequest request,
@@ -1164,6 +1199,7 @@ internal static class FeatureEndpoints
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title, Guid ProviderId, string ProviderName);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
+    private sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Guid RunId, int RunSequence, string Content, DateTime CreatedAt);
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
     private sealed record RunResponse(
         Guid Id,

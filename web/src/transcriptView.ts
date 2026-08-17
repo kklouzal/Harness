@@ -1,20 +1,25 @@
 import { createElement, Fragment, type ReactNode } from 'react'
-import { orderedTranscriptItems, type SequencedMessage, type SequencedTool } from './transcript.ts'
+import { orderedTranscriptItemsWithReasoning, type SequencedMessage, type SequencedReasoning, type SequencedTool } from './transcript.ts'
 
 export function transcriptNodes<
   Message extends SequencedMessage & { id: string },
   Tool extends SequencedTool & { id: string },
+  Reasoning extends SequencedReasoning & { id: string },
 >(
   messages: Message[],
   tools: Tool[],
   renderMessage: (message: Message) => ReactNode,
   renderTool: (tool: Tool) => ReactNode,
+  reasoning: Reasoning[] = [],
+  renderReasoning: (reasoning: Reasoning) => ReactNode = () => null,
 ): ReactNode {
   return createElement(
     'div',
     { className: 'chat-history', 'data-transcript-history': true, role: 'log' },
-    orderedTranscriptItems(messages, tools).map((item) => item.kind === 'message'
+    orderedTranscriptItemsWithReasoning(messages, tools, reasoning).map((item) => item.kind === 'message'
       ? createElement(Fragment, { key: `message:${item.message.id}` }, renderMessage(item.message))
-      : createElement(Fragment, { key: `tool:${item.tool.id}` }, renderTool(item.tool))),
+      : item.kind === 'tool'
+        ? createElement(Fragment, { key: `tool:${item.tool.id}` }, renderTool(item.tool))
+        : createElement(Fragment, { key: `reasoning:${item.reasoning.id}` }, renderReasoning(item.reasoning))),
   )
 }

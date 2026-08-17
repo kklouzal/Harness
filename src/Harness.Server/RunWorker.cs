@@ -15,6 +15,7 @@ internal sealed class RunWorker(
     ILogger<RunWorker> logger) : BackgroundService
 {
     internal const int MaxAssistantContentLength = 20_000;
+    internal const int MaxReasoningContentLength = 20_000;
     internal const int MaxAggregateContextContentBytes = 1_048_576;
     internal const int MaxProviderResponseBytes = 1_048_576;
     internal const int MaxProviderRequestBytes = 4_194_304;
@@ -191,6 +192,11 @@ internal sealed class RunWorker(
                     deltaBroadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
                     return ValueTask.CompletedTask;
                 },
+                delta =>
+                {
+                    deltaBroadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
+                    return ValueTask.CompletedTask;
+                },
                 providerTimeout.Token);
             if (usageKnown && turn.Usage is not null)
             {
@@ -234,6 +240,11 @@ internal sealed class RunWorker(
                         $"llama.cpp assistant content exceeded {MaxAssistantContentLength} characters.");
                 }
 
+                if (!string.IsNullOrWhiteSpace(turn.ReasoningContent))
+                {
+                    await PersistReasoningAsync(
+                        connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
+                }
                 await PersistSuccessAsync(connectionString, claim, runSequence, turn.Content, cancellationToken);
                 return;
             }
@@ -284,6 +295,12 @@ internal sealed class RunWorker(
                 }
 
                 parsedCalls.Add((toolCall, command!));
+            }
+
+            if (!string.IsNullOrWhiteSpace(turn.ReasoningContent))
+            {
+                await PersistReasoningAsync(
+                    connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
             }
 
             if (!string.IsNullOrWhiteSpace(turn.Content))
@@ -352,6 +369,7 @@ internal sealed class RunWorker(
         IReadOnlyList<object> messages,
         int maxCompletionTokens,
         Func<string, ValueTask> onContentDelta,
+        Func<string, ValueTask> onReasoningDelta,
         CancellationToken cancellationToken)
     {
         var requestBytes = LlamaCppRequestBuilder.SerializeChatRequest(
@@ -387,6 +405,7 @@ internal sealed class RunWorker(
         return await OpenAiChatStreamParser.ParseAsync(
             responseStream,
             (delta, _) => onContentDelta(delta),
+            (delta, _) => onReasoningDelta(delta),
             cancellationToken);
     }
 
@@ -643,6 +662,34 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
             throw new InvalidOperationException("Run was no longer active while saving assistant content.");
+    }
+
+    private static async Task PersistReasoningAsync(
+        string connectionString,
+        RunClaim claim,
+        int runSequence,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            INSERT INTO reasoning_messages (
+                id, owner_user_id, conversation_id, run_id, run_sequence, content)
+            SELECT @id, owner_user_id, conversation_id, id, @run_sequence, @content
+            FROM runs
+            WHERE id = @run_id AND owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id AND status = 'running';
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", Guid.NewGuid());
+        command.Parameters.AddWithValue("run_sequence", runSequence);
+        command.Parameters.AddWithValue("content", content);
+        command.Parameters.AddWithValue("run_id", claim.Id);
+        command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Run was no longer active while saving reasoning content.");
     }
 
     private static async Task PersistSuccessAsync(

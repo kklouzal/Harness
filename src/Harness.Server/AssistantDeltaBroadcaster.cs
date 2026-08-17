@@ -19,11 +19,17 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     }
 
     internal void Publish(Guid ownerUserId, Guid conversationId, Guid runId, string text)
+        => Publish(ownerUserId, conversationId, runId, text, false);
+
+    internal void PublishReasoning(Guid ownerUserId, Guid conversationId, Guid runId, string text)
+        => Publish(ownerUserId, conversationId, runId, text, true);
+
+    private void Publish(Guid ownerUserId, Guid conversationId, Guid runId, string text, bool reasoning)
     {
         if (string.IsNullOrEmpty(text)) return;
         if (System.Text.Encoding.UTF8.GetByteCount(text) > MaxDeltaBytes)
             throw new InvalidOperationException($"Assistant delta exceeded the {MaxDeltaBytes}-byte fan-out limit.");
-        if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub)) hub.Publish(runId, text);
+        if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub)) hub.Publish(runId, text, reasoning);
     }
 
     internal Subscription? Subscribe(Guid ownerUserId, Guid conversationId)
@@ -58,7 +64,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             if (_hubs.TryRemove(pair)) pair.Value.Dispose();
     }
 
-    internal sealed record DeltaEvent(Guid ConversationId, Guid RunId, long Sequence, string? Text, bool Reset, bool Complete);
+    internal sealed record DeltaEvent(Guid ConversationId, Guid RunId, long Sequence, string? Text, bool Reset, bool Complete, bool Reasoning = false);
 
     internal sealed class Subscription : IDisposable
     {
@@ -86,6 +92,8 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         private readonly Dictionary<Guid, Subscriber> _subscribers = [];
         private Guid? _runId;
         private long _sequence;
+        private long _reasoningSequence;
+        private bool _reasoningStarted;
         private bool _disposed;
 
         internal bool IsIdle
@@ -100,6 +108,8 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 if (_disposed || _runId is not null) return false;
                 _runId = runId;
                 _sequence = 0;
+                _reasoningSequence = 0;
+                _reasoningStarted = false;
                 Broadcast(new DeltaEvent(key.ConversationId, runId, 0, null, true, false));
                 return true;
             }
@@ -120,23 +130,32 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 });
                 _subscribers.Add(id, new Subscriber(channel));
                 if (_runId is Guid runId)
+                {
                     channel.Writer.TryWrite(new DeltaEvent(key.ConversationId, runId, _sequence, null, true, false));
+                    if (_reasoningStarted)
+                        channel.Writer.TryWrite(new DeltaEvent(key.ConversationId, runId, _reasoningSequence, null, true, false, true));
+                }
                 return new Subscription(this, id, channel.Reader);
             }
         }
 
-        internal void Publish(Guid runId, string text)
+        internal void Publish(Guid runId, string text, bool reasoning)
         {
             lock (_gate)
             {
                 if (_disposed || _runId != runId) return;
-                var item = new DeltaEvent(key.ConversationId, runId, ++_sequence, text, false, false);
+                if (reasoning && !_reasoningStarted)
+                {
+                    _reasoningStarted = true;
+                    Broadcast(new DeltaEvent(key.ConversationId, runId, 0, null, true, false, true));
+                }
+                var sequence = reasoning ? ++_reasoningSequence : ++_sequence;
+                var item = new DeltaEvent(key.ConversationId, runId, sequence, text, false, false, reasoning);
                 foreach (var subscriber in _subscribers.Values)
                 {
                     if (subscriber.Dropped)
                     {
-                        if (subscriber.Channel.Writer.TryWrite(new DeltaEvent(key.ConversationId, runId, item.Sequence, null, true, false)))
-                            subscriber.Dropped = false;
+                        ResetDroppedSubscriber(subscriber, runId);
                         continue;
                     }
                     if (!subscriber.Channel.Writer.TryWrite(item)) subscriber.Dropped = true;
@@ -149,9 +168,15 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             lock (_gate)
             {
                 if (_disposed || _runId != runId) return;
-                BroadcastCompletion(new DeltaEvent(key.ConversationId, runId, ++_sequence, null, true, true));
+                DeltaEvent? reasoningCompletion = _reasoningStarted
+                    ? new DeltaEvent(key.ConversationId, runId, ++_reasoningSequence, null, true, true, true)
+                    : null;
+                var answerCompletion = new DeltaEvent(key.ConversationId, runId, ++_sequence, null, true, true);
+                BroadcastCompletion(reasoningCompletion, answerCompletion);
                 _runId = null;
                 _sequence = 0;
+                _reasoningSequence = 0;
+                _reasoningStarted = false;
             }
         }
 
@@ -161,18 +186,34 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 if (!subscriber.Channel.Writer.TryWrite(item)) subscriber.Dropped = true;
         }
 
-        private void BroadcastCompletion(DeltaEvent item)
+        private void ResetDroppedSubscriber(Subscriber subscriber, Guid runId)
+        {
+            while (subscriber.Channel.Reader.TryRead(out _)) { }
+            WriteReset(subscriber, new DeltaEvent(key.ConversationId, runId, _sequence, null, true, false));
+            if (_reasoningStarted)
+                WriteReset(subscriber, new DeltaEvent(key.ConversationId, runId, _reasoningSequence, null, true, false, true));
+            subscriber.Dropped = false;
+        }
+
+        private void BroadcastCompletion(DeltaEvent? reasoningCompletion, DeltaEvent answerCompletion)
         {
             foreach (var subscriber in _subscribers.Values)
             {
-                if (!subscriber.Channel.Writer.TryWrite(item))
+                var reasoningDelivered = reasoningCompletion is null || subscriber.Channel.Writer.TryWrite(reasoningCompletion);
+                if (subscriber.Dropped || !reasoningDelivered || !subscriber.Channel.Writer.TryWrite(answerCompletion))
                 {
                     while (subscriber.Channel.Reader.TryRead(out _)) { }
-                    if (!subscriber.Channel.Writer.TryWrite(item))
-                        throw new InvalidOperationException("Could not deliver the assistant completion reset.");
+                    if (reasoningCompletion is not null) WriteReset(subscriber, reasoningCompletion);
+                    WriteReset(subscriber, answerCompletion);
                 }
                 subscriber.Dropped = false;
             }
+        }
+
+        private static void WriteReset(Subscriber subscriber, DeltaEvent item)
+        {
+            if (!subscriber.Channel.Writer.TryWrite(item))
+                throw new InvalidOperationException("Could not deliver the assistant stream reset.");
         }
 
         internal void Unsubscribe(Guid id)

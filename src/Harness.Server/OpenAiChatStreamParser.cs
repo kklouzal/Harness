@@ -13,9 +13,11 @@ internal static class OpenAiChatStreamParser
     internal static async Task<ProviderTurn> ParseAsync(
         Stream stream,
         Func<string, CancellationToken, ValueTask>? onContentDelta = null,
+        Func<string, CancellationToken, ValueTask>? onReasoningDelta = null,
         CancellationToken cancellationToken = default)
     {
         var content = new StringBuilder();
+        var reasoning = new StringBuilder();
         var calls = new List<ToolCallBuilder>();
         var frame = new StringBuilder();
         var lineBytes = new List<byte>(1024);
@@ -30,7 +32,7 @@ internal static class OpenAiChatStreamParser
             {
                 if (!state.SawDone && lineBytes.Count != 0)
                 {
-                    await ProcessLine(DecodeLine(lineBytes), frame, state, content, calls, onContentDelta, cancellationToken);
+                    await ProcessLine(DecodeLine(lineBytes), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken);
                 }
                 break;
             }
@@ -52,7 +54,7 @@ internal static class OpenAiChatStreamParser
                 {
                     var line = DecodeLine(lineBytes);
                     lineBytes.Clear();
-                    await ProcessLine(line, frame, state, content, calls, onContentDelta, cancellationToken);
+                    await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken);
                 }
                 else
                 {
@@ -74,7 +76,8 @@ internal static class OpenAiChatStreamParser
         if (!hasCalls && state.FinishReason != "stop")
             throw Protocol("returned a finish reason inconsistent with terminal content.");
 
-        if (!hasCalls) return new ProviderTurn(content.ToString(), [], state.Usage);
+        var reasoningContent = reasoning.Length == 0 ? null : reasoning.ToString();
+        if (!hasCalls) return new ProviderTurn(content.ToString(), reasoningContent, [], state.Usage);
 
         var result = new List<ProviderToolCall>(calls.Count);
         var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -85,7 +88,7 @@ internal static class OpenAiChatStreamParser
             if (!ids.Add(call.Id)) throw Protocol($"returned duplicate tool-call ID '{Bound(call.Id)}'.");
             result.Add(new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
         }
-        return new ProviderTurn(hasContent ? content.ToString() : null, result, state.Usage);
+        return new ProviderTurn(hasContent ? content.ToString() : null, reasoningContent, result, state.Usage);
     }
 
     private static string DecodeLine(List<byte> bytes)
@@ -100,8 +103,10 @@ internal static class OpenAiChatStreamParser
         StringBuilder frame,
         ParserState state,
         StringBuilder content,
+        StringBuilder reasoning,
         List<ToolCallBuilder> calls,
         Func<string, CancellationToken, ValueTask>? onContentDelta,
+        Func<string, CancellationToken, ValueTask>? onReasoningDelta,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -121,7 +126,7 @@ internal static class OpenAiChatStreamParser
                 state.SawDone = true;
                 return;
             }
-            await ParseChunk(data, state, content, calls, onContentDelta, cancellationToken);
+            await ParseChunk(data, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken);
             return;
         }
 
@@ -139,8 +144,10 @@ internal static class OpenAiChatStreamParser
         string json,
         ParserState state,
         StringBuilder content,
+        StringBuilder reasoning,
         List<ToolCallBuilder> calls,
         Func<string, CancellationToken, ValueTask>? onContentDelta,
+        Func<string, CancellationToken, ValueTask>? onReasoningDelta,
         CancellationToken cancellationToken)
     {
         JsonDocument document;
@@ -196,6 +203,19 @@ internal static class OpenAiChatStreamParser
                 content.Append(value);
                 if (value.Length != 0 && onContentDelta is not null)
                     await onContentDelta(value, cancellationToken);
+            }
+
+            if (delta.TryGetProperty("reasoning_content", out var reasoningValue)
+                && reasoningValue.ValueKind != JsonValueKind.Null)
+            {
+                if (reasoningValue.ValueKind != JsonValueKind.String)
+                    throw Protocol("returned invalid streaming reasoning content.");
+                var value = reasoningValue.GetString()!;
+                if (reasoning.Length + value.Length > RunWorker.MaxReasoningContentLength)
+                    throw Protocol($"reasoning content exceeded {RunWorker.MaxReasoningContentLength} characters.");
+                reasoning.Append(value);
+                if (value.Length != 0 && onReasoningDelta is not null)
+                    await onReasoningDelta(value, cancellationToken);
             }
 
             if (delta.TryGetProperty("tool_calls", out var toolCalls))
@@ -309,7 +329,11 @@ internal static class OpenAiChatStreamParser
         internal StringBuilder Arguments { get; } = new();
     }
 
-    internal sealed record ProviderTurn(string? Content, IReadOnlyList<ProviderToolCall> ToolCalls, ProviderUsage? Usage);
+    internal sealed record ProviderTurn(
+        string? Content,
+        string? ReasoningContent,
+        IReadOnlyList<ProviderToolCall> ToolCalls,
+        ProviderUsage? Usage);
     internal sealed record ProviderUsage(
         long PromptTokens,
         long CompletionTokens,

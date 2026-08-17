@@ -493,6 +493,464 @@ internal sealed class DatabaseInitializer(
             ON messages (run_id)
             WHERE run_id IS NOT NULL AND role = 'user';
 
+        CREATE TABLE IF NOT EXISTS reasoning_messages (
+            id uuid CONSTRAINT reasoning_messages_pkey PRIMARY KEY,
+            owner_user_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            run_id uuid NOT NULL,
+            run_sequence integer NOT NULL
+                CONSTRAINT reasoning_messages_run_sequence_check CHECK (run_sequence >= 0),
+            content text NOT NULL
+                CONSTRAINT reasoning_messages_content_check CHECK (char_length(content) BETWEEN 1 AND 20000),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            CONSTRAINT reasoning_messages_owner_user_fkey
+                FOREIGN KEY (owner_user_id) REFERENCES users (id) ON DELETE CASCADE,
+            CONSTRAINT reasoning_messages_owner_conversation_fkey
+                FOREIGN KEY (conversation_id, owner_user_id)
+                REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE,
+            CONSTRAINT reasoning_messages_run_identity_fkey
+                FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            CONSTRAINT reasoning_messages_run_id_run_sequence_key UNIQUE (run_id, run_sequence)
+        );
+
+        DO $migration$
+        DECLARE
+            incompatible_columns text;
+        BEGIN
+            SELECT string_agg(expected.name, ', ' ORDER BY expected.name)
+            INTO incompatible_columns
+            FROM (VALUES
+                ('id', 'uuid'::regtype),
+                ('owner_user_id', 'uuid'::regtype),
+                ('conversation_id', 'uuid'::regtype),
+                ('run_id', 'uuid'::regtype),
+                ('run_sequence', 'integer'::regtype),
+                ('content', 'text'::regtype),
+                ('created_at', 'timestamp with time zone'::regtype)
+            ) expected(name, type_oid)
+            LEFT JOIN pg_attribute actual
+              ON actual.attrelid = 'reasoning_messages'::regclass
+             AND actual.attname = expected.name
+             AND NOT actual.attisdropped
+            WHERE actual.attnum IS NULL OR actual.atttypid <> expected.type_oid;
+
+            IF incompatible_columns IS NOT NULL THEN
+                RAISE EXCEPTION 'reasoning_messages has missing or incompatible canonical columns: %',
+                    incompatible_columns;
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            canonical_names text[] := ARRAY[
+                'reasoning_messages_pkey',
+                'reasoning_messages_owner_user_fkey',
+                'reasoning_messages_owner_conversation_fkey',
+                'reasoning_messages_run_identity_fkey',
+                'reasoning_messages_run_sequence_check',
+                'reasoning_messages_content_check',
+                'reasoning_messages_run_id_run_sequence_key'
+            ];
+            conflicting_name text;
+        BEGIN
+            SELECT conname INTO conflicting_name
+            FROM pg_constraint
+            WHERE conname = ANY(canonical_names)
+              AND conrelid <> 'reasoning_messages'::regclass
+              AND connamespace = current_schema()::regnamespace
+            ORDER BY conname
+            LIMIT 1;
+
+            IF conflicting_name IS NOT NULL THEN
+                RAISE EXCEPTION 'reserved reasoning constraint name exists on another table: %',
+                    conflicting_name;
+            END IF;
+        END
+        $migration$;
+
+        ALTER TABLE reasoning_messages ALTER COLUMN id SET NOT NULL;
+        ALTER TABLE reasoning_messages ALTER COLUMN owner_user_id SET NOT NULL;
+        ALTER TABLE reasoning_messages ALTER COLUMN conversation_id SET NOT NULL;
+        ALTER TABLE reasoning_messages ALTER COLUMN run_id SET NOT NULL;
+        ALTER TABLE reasoning_messages ALTER COLUMN run_sequence SET NOT NULL;
+        ALTER TABLE reasoning_messages ALTER COLUMN content SET NOT NULL;
+        ALTER TABLE reasoning_messages ALTER COLUMN created_at SET NOT NULL;
+        ALTER TABLE reasoning_messages ALTER COLUMN created_at SET DEFAULT clock_timestamp();
+
+        DO $migration$
+        DECLARE
+            actual record;
+            id_column smallint;
+        BEGIN
+            SELECT attnum INTO STRICT id_column
+            FROM pg_attribute
+            WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'id';
+
+            SELECT oid, contype, conkey
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'reasoning_messages'::regclass
+              AND conname = 'reasoning_messages_pkey';
+
+            IF actual.oid IS NOT NULL
+               AND (actual.contype <> 'p' OR actual.conkey <> ARRAY[id_column]::smallint[]) THEN
+                ALTER TABLE reasoning_messages DROP CONSTRAINT reasoning_messages_pkey;
+                actual.oid := NULL;
+            END IF;
+
+            IF actual.oid IS NULL THEN
+                ALTER TABLE reasoning_messages
+                    ADD CONSTRAINT reasoning_messages_pkey PRIMARY KEY (id);
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            local_columns smallint[];
+            referenced_columns smallint[];
+        BEGIN
+            SELECT ARRAY[(SELECT attnum FROM pg_attribute
+                          WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'owner_user_id')]
+                ::smallint[] INTO local_columns;
+            SELECT ARRAY[(SELECT attnum FROM pg_attribute
+                          WHERE attrelid = 'users'::regclass AND attname = 'id')]
+                ::smallint[] INTO referenced_columns;
+
+            SELECT oid, contype, conkey, confrelid, confkey, confupdtype, confdeltype,
+                   confmatchtype, condeferrable, condeferred, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'reasoning_messages'::regclass
+              AND conname = 'reasoning_messages_owner_user_fkey';
+
+            IF actual.oid IS NOT NULL
+               AND (actual.contype <> 'f'
+                    OR actual.conkey <> local_columns
+                    OR actual.confrelid <> 'users'::regclass
+                    OR actual.confkey <> referenced_columns
+                    OR actual.confupdtype <> 'a'
+                    OR actual.confdeltype <> 'c'
+                    OR actual.confmatchtype <> 's'
+                    OR actual.condeferrable
+                    OR actual.condeferred) THEN
+                ALTER TABLE reasoning_messages
+                    DROP CONSTRAINT reasoning_messages_owner_user_fkey;
+                actual.oid := NULL;
+            END IF;
+
+            IF actual.oid IS NULL THEN
+                ALTER TABLE reasoning_messages
+                    ADD CONSTRAINT reasoning_messages_owner_user_fkey
+                    FOREIGN KEY (owner_user_id) REFERENCES users (id) ON DELETE CASCADE;
+            ELSIF NOT actual.convalidated THEN
+                ALTER TABLE reasoning_messages
+                    VALIDATE CONSTRAINT reasoning_messages_owner_user_fkey;
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            local_columns smallint[];
+            referenced_columns smallint[];
+        BEGIN
+            SELECT ARRAY[
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'conversation_id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'owner_user_id')
+            ]::smallint[] INTO local_columns;
+            SELECT ARRAY[
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'conversations'::regclass AND attname = 'id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'conversations'::regclass AND attname = 'owner_user_id')
+            ]::smallint[] INTO referenced_columns;
+
+            SELECT oid, contype, conkey, confrelid, confkey, confupdtype, confdeltype,
+                   confmatchtype, condeferrable, condeferred, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'reasoning_messages'::regclass
+              AND conname = 'reasoning_messages_owner_conversation_fkey';
+
+            IF actual.oid IS NOT NULL
+               AND (actual.contype <> 'f'
+                    OR actual.conkey <> local_columns
+                    OR actual.confrelid <> 'conversations'::regclass
+                    OR actual.confkey <> referenced_columns
+                    OR actual.confupdtype <> 'a'
+                    OR actual.confdeltype <> 'c'
+                    OR actual.confmatchtype <> 's'
+                    OR actual.condeferrable
+                    OR actual.condeferred) THEN
+                ALTER TABLE reasoning_messages
+                    DROP CONSTRAINT reasoning_messages_owner_conversation_fkey;
+                actual.oid := NULL;
+            END IF;
+
+            IF actual.oid IS NULL THEN
+                ALTER TABLE reasoning_messages
+                    ADD CONSTRAINT reasoning_messages_owner_conversation_fkey
+                    FOREIGN KEY (conversation_id, owner_user_id)
+                    REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE;
+            ELSIF NOT actual.convalidated THEN
+                ALTER TABLE reasoning_messages
+                    VALIDATE CONSTRAINT reasoning_messages_owner_conversation_fkey;
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            local_columns smallint[];
+            referenced_columns smallint[];
+        BEGIN
+            SELECT ARRAY[
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'run_id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'owner_user_id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'conversation_id')
+            ]::smallint[] INTO local_columns;
+            SELECT ARRAY[
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'owner_user_id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'conversation_id')
+            ]::smallint[] INTO referenced_columns;
+
+            SELECT oid, contype, conkey, confrelid, confkey, confupdtype, confdeltype,
+                   confmatchtype, condeferrable, condeferred, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'reasoning_messages'::regclass
+              AND conname = 'reasoning_messages_run_identity_fkey';
+
+            IF actual.oid IS NOT NULL
+               AND (actual.contype <> 'f'
+                    OR actual.conkey <> local_columns
+                    OR actual.confrelid <> 'runs'::regclass
+                    OR actual.confkey <> referenced_columns
+                    OR actual.confupdtype <> 'a'
+                    OR actual.confdeltype <> 'c'
+                    OR actual.confmatchtype <> 's'
+                    OR actual.condeferrable
+                    OR actual.condeferred) THEN
+                ALTER TABLE reasoning_messages
+                    DROP CONSTRAINT reasoning_messages_run_identity_fkey;
+                actual.oid := NULL;
+            END IF;
+
+            IF actual.oid IS NULL THEN
+                ALTER TABLE reasoning_messages
+                    ADD CONSTRAINT reasoning_messages_run_identity_fkey
+                    FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                    REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE;
+            ELSIF NOT actual.convalidated THEN
+                ALTER TABLE reasoning_messages
+                    VALIDATE CONSTRAINT reasoning_messages_run_identity_fkey;
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'reasoning_messages'::regclass
+                  AND conname = '__harness_expected_reasoning_run_sequence_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on reasoning_messages';
+            END IF;
+
+            ALTER TABLE reasoning_messages
+                ADD CONSTRAINT __harness_expected_reasoning_run_sequence_check
+                CHECK (run_sequence >= 0) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'reasoning_messages'::regclass
+              AND conname = 'reasoning_messages_run_sequence_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'reasoning_messages'::regclass
+              AND conname = '__harness_expected_reasoning_run_sequence_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE reasoning_messages
+                    DROP CONSTRAINT __harness_expected_reasoning_run_sequence_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE reasoning_messages
+                        VALIDATE CONSTRAINT reasoning_messages_run_sequence_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE reasoning_messages
+                        DROP CONSTRAINT reasoning_messages_run_sequence_check;
+                END IF;
+                ALTER TABLE reasoning_messages
+                    RENAME CONSTRAINT __harness_expected_reasoning_run_sequence_check
+                    TO reasoning_messages_run_sequence_check;
+                ALTER TABLE reasoning_messages
+                    VALIDATE CONSTRAINT reasoning_messages_run_sequence_check;
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'reasoning_messages'::regclass
+                  AND conname = '__harness_expected_reasoning_content_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on reasoning_messages';
+            END IF;
+
+            ALTER TABLE reasoning_messages
+                ADD CONSTRAINT __harness_expected_reasoning_content_check
+                CHECK (char_length(content) BETWEEN 1 AND 20000) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'reasoning_messages'::regclass
+              AND conname = 'reasoning_messages_content_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'reasoning_messages'::regclass
+              AND conname = '__harness_expected_reasoning_content_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE reasoning_messages
+                    DROP CONSTRAINT __harness_expected_reasoning_content_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE reasoning_messages
+                        VALIDATE CONSTRAINT reasoning_messages_content_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE reasoning_messages
+                        DROP CONSTRAINT reasoning_messages_content_check;
+                END IF;
+                ALTER TABLE reasoning_messages
+                    RENAME CONSTRAINT __harness_expected_reasoning_content_check
+                    TO reasoning_messages_content_check;
+                ALTER TABLE reasoning_messages
+                    VALIDATE CONSTRAINT reasoning_messages_content_check;
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            key_columns smallint[];
+        BEGIN
+            SELECT ARRAY[
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'run_id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'run_sequence')
+            ]::smallint[] INTO key_columns;
+
+            SELECT oid, contype, conkey
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'reasoning_messages'::regclass
+              AND conname = 'reasoning_messages_run_id_run_sequence_key';
+
+            IF actual.oid IS NOT NULL
+               AND (actual.contype <> 'u' OR actual.conkey <> key_columns) THEN
+                ALTER TABLE reasoning_messages
+                    DROP CONSTRAINT reasoning_messages_run_id_run_sequence_key;
+                actual.oid := NULL;
+            END IF;
+
+            IF actual.oid IS NULL THEN
+                ALTER TABLE reasoning_messages
+                    ADD CONSTRAINT reasoning_messages_run_id_run_sequence_key
+                    UNIQUE (run_id, run_sequence);
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            key_columns smallint[];
+        BEGIN
+            SELECT ARRAY[
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'conversation_id'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'created_at'),
+                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'id')
+            ]::smallint[] INTO key_columns;
+
+            SELECT indexrelid, indisunique, indisvalid, indisready, indnkeyatts, indnatts,
+                   indkey::smallint[] AS indkey, indexprs, indpred, am.amname
+            INTO actual
+            FROM pg_index index_definition
+            INNER JOIN pg_class index_class ON index_class.oid = index_definition.indexrelid
+            INNER JOIN pg_am am ON am.oid = index_class.relam
+            WHERE index_definition.indrelid = 'reasoning_messages'::regclass
+              AND index_class.relname = 'reasoning_messages_conversation_order_idx'
+              AND index_class.relnamespace = current_schema()::regnamespace;
+
+            IF actual.indexrelid IS NOT NULL
+               AND (actual.indisunique
+                    OR NOT actual.indisvalid
+                    OR NOT actual.indisready
+                    OR actual.indnkeyatts <> 3
+                    OR actual.indnatts <> 3
+                    OR actual.indkey <> key_columns
+                    OR actual.indexprs IS NOT NULL
+                    OR actual.indpred IS NOT NULL
+                    OR actual.amname <> 'btree') THEN
+                DROP INDEX reasoning_messages_conversation_order_idx;
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            conflicting_index regclass;
+        BEGIN
+            SELECT index_class.oid::regclass INTO conflicting_index
+            FROM pg_class index_class
+            WHERE index_class.relkind = 'i'
+              AND index_class.relname = 'reasoning_messages_conversation_order_idx'
+              AND index_class.relnamespace = current_schema()::regnamespace
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_index
+                  WHERE indexrelid = index_class.oid
+                    AND indrelid = 'reasoning_messages'::regclass
+              );
+
+            IF conflicting_index IS NOT NULL THEN
+                RAISE EXCEPTION 'reserved reasoning index name is attached to another table: %',
+                    conflicting_index;
+            END IF;
+        END
+        $migration$;
+
+        CREATE INDEX IF NOT EXISTS reasoning_messages_conversation_order_idx
+            ON reasoning_messages (conversation_id, created_at, id);
+
         CREATE TABLE IF NOT EXISTS tool_executions (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,

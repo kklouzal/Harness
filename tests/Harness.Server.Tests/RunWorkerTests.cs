@@ -264,6 +264,75 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ReasoningPersistsInRunSequenceButIsExcludedFromProviderFollowupContext()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream(
+                        "call_1", "exec", "{\"command\":\"true\"}",
+                        reasoningContent: "private analysis", assistantContent: "I will inspect it."))
+                    : Sse(HttpStatusCode.OK, TextStream(
+                        "Inspection complete.", reasoningContent: "private conclusion"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim);
+
+            var followup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            Assert.DoesNotContain(followup, message =>
+                message.TryGetProperty("content", out var content)
+                && content.ValueKind == JsonValueKind.String
+                && content.GetString()!.Contains("private analysis", StringComparison.Ordinal));
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT kind, run_sequence, content
+                FROM (
+                    SELECT 'reasoning' AS kind, run_sequence, content FROM reasoning_messages WHERE run_id = @run_id
+                    UNION ALL
+                    SELECT 'message', run_sequence, content FROM messages
+                    WHERE run_id = @run_id AND role = 'assistant'
+                    UNION ALL
+                    SELECT 'tool', run_sequence, command FROM tool_executions WHERE run_id = @run_id
+                ) transcript
+                ORDER BY run_sequence;
+                """, connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            var transcript = new List<(string Kind, int Sequence, string Content)>();
+            while (await reader.ReadAsync())
+                transcript.Add((reader.GetString(0), reader.GetInt32(1), reader.GetString(2)));
+
+            Assert.Equal(
+                [
+                    ("reasoning", 1, "private analysis"),
+                    ("message", 2, "I will inspect it."),
+                    ("tool", 3, "true"),
+                    ("reasoning", 4, "private conclusion"),
+                    ("message", 5, "Inspection complete.")
+                ],
+                transcript);
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task AssistantContentBeforeToolCallPersistsInTranscriptSequence()
     {
         var fixture = await CreateFixture();
@@ -784,19 +853,19 @@ public sealed class RunWorkerPostgreSqlTests
         }
     }
 
-    private static string TextStream(string content, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null) =>
+    private static string TextStream(string content, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null, string? reasoningContent = null) =>
         "data: " + JsonSerializer.Serialize(new
         {
-            choices = new[] { new { index = 0, delta = new { role = "assistant", content }, finish_reason = (string?)null } }
+            choices = new[] { new { index = 0, delta = new { role = "assistant", reasoning_content = reasoningContent, content }, finish_reason = (string?)null } }
         }) + "\n\n"
         + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
         + UsageChunk(promptTokens, completionTokens, cachedPromptTokens)
         + "data: [DONE]\n\n";
 
-    private static string ToolStream(string id, string name, string arguments, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null, string? assistantContent = null) =>
+    private static string ToolStream(string id, string name, string arguments, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null, string? assistantContent = null, string? reasoningContent = null) =>
         "data: " + JsonSerializer.Serialize(new
         {
-            choices = new[] { new { index = 0, delta = new { role = "assistant", content = assistantContent, tool_calls = new[] { new { index = 0, id, type = "function", function = new { name, arguments } } } }, finish_reason = (string?)null } }
+            choices = new[] { new { index = 0, delta = new { role = "assistant", reasoning_content = reasoningContent, content = assistantContent, tool_calls = new[] { new { index = 0, id, type = "function", function = new { name, arguments } } } }, finish_reason = (string?)null } }
         }) + "\n\n"
         + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
         + UsageChunk(promptTokens, completionTokens, cachedPromptTokens)

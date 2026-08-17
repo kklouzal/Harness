@@ -117,6 +117,7 @@ type RuntimeSettings = { reservedCompletionTokens: number; revision: number }
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
 type Conversation = { id: string; ownerUserId: string; agentId: string; title: string; providerId: string; providerName: string }
 type Message = { id: string; conversationId: string; runId: string | null; runSequence: number | null; role: 'user' | 'assistant'; content: string; createdAt: string }
+type ReasoningMessage = { id: string; conversationId: string; runId: string; runSequence: number; content: string; createdAt: string }
 type Run = {
   id: string
   ownerUserId: string
@@ -223,6 +224,7 @@ function ToolBubble({ tool }: { tool: ToolExecution }) {
 type ConversationState = {
   conversationId: string
   messages: Message[]
+  reasoningMessages: ReasoningMessage[]
   runs: Run[]
   toolExecutions: ToolExecution[]
 }
@@ -311,9 +313,11 @@ export function App() {
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
+  const [reasoningMessages, setReasoningMessages] = useState<ReasoningMessage[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
+  const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
     () => recoveredComposerSession.current!.queues,
   )
@@ -399,6 +403,11 @@ export function App() {
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
   const visiblePartialAssistant = reconcilePartialAssistant(partialAssistant, messages, runs)
+  const visiblePartialReasoning = reconcilePartialAssistant(
+    partialReasoning,
+    reasoningMessages.map((message) => ({ role: 'assistant' as const, runId: message.runId })),
+    runs,
+  )
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? []
     : []
@@ -707,9 +716,11 @@ export function App() {
     setConversations([])
     setSelectedConversationId(null)
     setMessages([])
+    setReasoningMessages([])
     setRuns([])
     setToolExecutions([])
     setPartialAssistant(null)
+    setPartialReasoning(null)
     if (!selectedAgentId) return
 
     const controller = new AbortController()
@@ -747,9 +758,11 @@ export function App() {
   useEffect(() => {
     conversationReloadingRef.current = false
     setMessages([])
+    setReasoningMessages([])
     setRuns([])
     setToolExecutions([])
     setPartialAssistant(null)
+    setPartialReasoning(null)
     if (!selectedConversationId) return
 
     const conversationId = selectedConversationId
@@ -764,6 +777,9 @@ export function App() {
     let reportedSetupFailure = false
     const applySnapshot = (snapshot: ConversationState, merge: boolean) => {
       setMessages((current) => merge ? mergeOrdered(current, snapshot.messages) : snapshot.messages)
+      setReasoningMessages((current) => merge
+        ? mergeOrdered(current, snapshot.reasoningMessages)
+        : snapshot.reasoningMessages)
       setRuns((current) => merge ? mergeOrdered(current, snapshot.runs) : snapshot.runs)
       setToolExecutions((current) => merge
         ? mergeOrdered(
@@ -819,7 +835,7 @@ export function App() {
     })
 
     const resetPartial = () => {
-      if (isCurrentLifecycle()) setPartialAssistant(null)
+      if (isCurrentLifecycle()) { setPartialAssistant(null); setPartialReasoning(null) }
     }
     const consumeDelta = (event: MessageEvent, reset: boolean) => {
       let delta: AssistantDelta
@@ -831,7 +847,10 @@ export function App() {
       }
       if (delta.conversationId !== conversationId || !isCurrentLifecycle()
           || !Number.isSafeInteger(delta.sequence) || delta.sequence < 0) return
-      setPartialAssistant((partial) => applyAssistantDelta(partial, delta, reset))
+      if (delta.reasoning)
+        setPartialReasoning((partial) => applyAssistantDelta(partial, delta, reset))
+      else
+        setPartialAssistant((partial) => applyAssistantDelta(partial, delta, reset))
     }
     events.addEventListener('assistant-delta', (event) => consumeDelta(event as MessageEvent, false))
     events.addEventListener('assistant-reset', (event) => consumeDelta(event as MessageEvent, true))
@@ -844,8 +863,11 @@ export function App() {
 
     const loadInitialState = async () => {
       try {
-        const [loadedMessages, loadedRuns, loadedTools] = await Promise.all([
+        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools] = await Promise.all([
           api<Message[]>(`/api/conversations/${conversationId}/messages`, {
+            signal: controller.signal,
+          }),
+          api<ReasoningMessage[]>(`/api/conversations/${conversationId}/reasoning-messages`, {
             signal: controller.signal,
           }),
           api<Run[]>(`/api/conversations/${conversationId}/runs`, {
@@ -859,6 +881,7 @@ export function App() {
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
           loadState = transition.state
           setMessages(loadedMessages)
+          setReasoningMessages(loadedReasoning)
           setRuns(loadedRuns)
           setToolExecutions(loadedTools)
           if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
@@ -945,6 +968,7 @@ export function App() {
     if (!selectedConversationId || conversationReloadingRef.current) return
     conversationReloadingRef.current = true
     setPartialAssistant(null)
+    setPartialReasoning(null)
     setConversationReload((current) => current + 1)
   }
 
@@ -1142,8 +1166,8 @@ export function App() {
         return remaining
       })
       if (selectedAgentIdRef.current === agentId) {
-        setConversations([]); setSelectedConversationId(null); setMessages([]); setRuns([])
-        setToolExecutions([]); setPartialAssistant(null)
+        setConversations([]); setSelectedConversationId(null); setMessages([]); setReasoningMessages([]); setRuns([])
+        setToolExecutions([]); setPartialAssistant(null); setPartialReasoning(null)
       }
     } catch (reason) {
       if (selectedAgentIdRef.current === agentId)
@@ -1197,7 +1221,8 @@ export function App() {
         setConversations((current) => current.filter((item) => item.id !== conversationId))
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
         setSelectedConversationId(null)
-        setMessages([]); setRuns([]); setToolExecutions([]); setPartialAssistant(null)
+        setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([])
+        setPartialAssistant(null); setPartialReasoning(null)
       }
     } catch (reason) {
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId)
@@ -1260,6 +1285,7 @@ export function App() {
       }))
       if (selectedConversationIdRef.current === conversationId) {
         setPartialAssistant(null)
+        setPartialReasoning(null)
         setMessages((current) => mergeOrdered(current, [created.message]))
         setRuns((current) => mergeOrdered(current, [created.run]))
         setChannelError('mutation', null)
@@ -1621,6 +1647,7 @@ export function App() {
       const cancelled = await api<Run>(`/api/runs/${runId}/cancel`, { method: 'POST' })
       if (selectedConversationIdRef.current === conversationId) {
         setPartialAssistant(null)
+        setPartialReasoning(null)
         setRuns((current) => mergeOrdered(current, [cancelled]))
       }
     } catch (reason) {
@@ -2090,7 +2117,9 @@ export function App() {
             <div ref={messagesContentRef}>
               {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
               {selectedConversation && loadingMessages && <p className="muted">Loading messages…</p>}
-              {selectedConversation && !loadingMessages && messages.length === 0 && <p className="muted">No messages yet.</p>}
+              {selectedConversation && !loadingMessages && messages.length === 0
+                && reasoningMessages.length === 0 && toolExecutions.length === 0
+                && <p className="muted">No messages yet.</p>}
               {transcriptNodes(
                 messages,
                 toolExecutions,
@@ -2107,6 +2136,23 @@ export function App() {
                   )
                 },
                 (tool) => <ToolBubble tool={tool} />,
+                reasoningMessages,
+                (reasoning) => (
+                  <article className="reasoning-bubble">
+                    <details>
+                      <summary>Reasoning</summary>
+                      <MessageBody content={reasoning.content} kind="plain" />
+                    </details>
+                  </article>
+                ),
+              )}
+              {visiblePartialReasoning && !visiblePartialReasoning.suppressed && visiblePartialReasoning.content && (
+                <article className="reasoning-bubble partial-reasoning" aria-label="Reasoning in progress">
+                  <details>
+                    <summary>Reasoning <span>thinking…</span></summary>
+                    <MessageBody content={visiblePartialReasoning.content} kind="plain" />
+                  </details>
+                </article>
               )}
               {visiblePartialAssistant && !visiblePartialAssistant.suppressed && visiblePartialAssistant.content && (
                 <article className="partial-assistant" aria-label="Assistant response in progress">

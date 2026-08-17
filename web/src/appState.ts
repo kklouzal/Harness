@@ -161,6 +161,14 @@ export type SnapshotRun = {
   totalTokens: number | null
   cachedPromptTokens: number | null
 }
+export type SnapshotReasoningMessage = {
+  id: string
+  conversationId: string
+  runId: string
+  runSequence: number
+  content: string
+  createdAt: string
+}
 export type SnapshotToolExecution = {
   id: string
   ownerUserId: string
@@ -182,6 +190,7 @@ export type SnapshotToolExecution = {
 export type ValidConversationState = {
   conversationId: string
   messages: SnapshotMessage[]
+  reasoningMessages: SnapshotReasoningMessage[]
   runs: SnapshotRun[]
   toolExecutions: SnapshotToolExecution[]
 }
@@ -204,7 +213,7 @@ export function isConversationState(
 ): value is ValidConversationState {
   if (!isRecord(value) || value.conversationId !== conversationId ||
       !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
-      !Array.isArray(value.toolExecutions)) return false
+      !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions)) return false
 
   const messagesValid = value.messages.every((message) => isRecord(message) &&
     isId(message.id) && message.conversationId === conversationId &&
@@ -229,7 +238,12 @@ export function isConversationState(
     (run.cachedPromptTokens === null ||
       (typeof run.cachedPromptTokens === 'number' && run.cachedPromptTokens >= 0 &&
        typeof run.promptTokens === 'number' && run.cachedPromptTokens <= run.promptTokens)))
-  if (!messagesValid || !runsValid) return false
+  const reasoningValid = value.reasoningMessages.every((message) => isRecord(message) &&
+    isId(message.id) && message.conversationId === conversationId && isId(message.runId) &&
+    typeof message.runSequence === 'number' && Number.isInteger(message.runSequence) &&
+    message.runSequence >= 0 && typeof message.content === 'string' &&
+    message.content.length > 0 && typeof message.createdAt === 'string')
+  if (!messagesValid || !reasoningValid || !runsValid) return false
 
   const runs = value.runs as SnapshotRun[]
   if (new Set(runs.map((run) => run.ownerUserId)).size > 1) return false

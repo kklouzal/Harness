@@ -49,15 +49,53 @@ public sealed class AssistantDeltaBroadcasterTests
         using var subscription = broadcaster.Subscribe(owner, conversation)!;
         await subscription.Reader.ReadAsync();
 
-        for (var index = 0; index < AssistantDeltaBroadcaster.SubscriberCapacity + 5; index++)
+        for (var index = 0; index < AssistantDeltaBroadcaster.SubscriberCapacity + 1; index++)
             broadcaster.Publish(owner, conversation, run, index.ToString());
-        for (var index = 0; index < AssistantDeltaBroadcaster.SubscriberCapacity; index++)
-            await subscription.Reader.ReadAsync();
         broadcaster.Publish(owner, conversation, run, "after-drop");
 
         var reset = await subscription.Reader.ReadAsync();
         Assert.True(reset.Reset);
         Assert.Null(reset.Text);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CrossKindDropRecoveryResetsBothPartialStreams(bool droppedReasoning)
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        using var subscription = broadcaster.Subscribe(owner, conversation)!;
+        await subscription.Reader.ReadAsync();
+
+        broadcaster.PublishReasoning(owner, conversation, run, "reasoning-started");
+        Assert.True((await subscription.Reader.ReadAsync()).Reset);
+        await subscription.Reader.ReadAsync();
+
+        for (var index = 0; index < AssistantDeltaBroadcaster.SubscriberCapacity + 1; index++)
+        {
+            if (droppedReasoning) broadcaster.PublishReasoning(owner, conversation, run, $"r{index}");
+            else broadcaster.Publish(owner, conversation, run, $"a{index}");
+        }
+        if (droppedReasoning) broadcaster.Publish(owner, conversation, run, "answer-after-drop");
+        else broadcaster.PublishReasoning(owner, conversation, run, "reasoning-after-drop");
+
+        var resets = new[]
+        {
+            await subscription.Reader.ReadAsync(),
+            await subscription.Reader.ReadAsync()
+        };
+        Assert.All(resets, reset =>
+        {
+            Assert.True(reset.Reset);
+            Assert.False(reset.Complete);
+            Assert.Null(reset.Text);
+        });
+        Assert.Equal([false, true], resets.Select(reset => reset.Reasoning));
+        Assert.False(subscription.Reader.TryRead(out _));
     }
 
     [Fact]
@@ -120,5 +158,25 @@ public sealed class AssistantDeltaBroadcasterTests
         Assert.Throws<InvalidOperationException>(() => broadcaster.Publish(
             owner, conversation, run, new string('x', AssistantDeltaBroadcaster.MaxDeltaBytes + 1)));
         foreach (var subscription in subscriptions) subscription!.Dispose();
+    }
+
+    [Fact]
+    public async Task ReasoningHasAnIndependentResetAndSequence()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        using var subscription = broadcaster.Subscribe(owner, conversation)!;
+        await subscription.Reader.ReadAsync();
+
+        broadcaster.PublishReasoning(owner, conversation, run, "thought");
+        broadcaster.Publish(owner, conversation, run, "answer");
+
+        var reasoningReset = await subscription.Reader.ReadAsync();
+        var reasoning = await subscription.Reader.ReadAsync();
+        var answer = await subscription.Reader.ReadAsync();
+        Assert.True(reasoningReset.Reset && reasoningReset.Reasoning);
+        Assert.Equal((1L, true, "thought"), (reasoning.Sequence, reasoning.Reasoning, reasoning.Text));
+        Assert.Equal((1L, false, "answer"), (answer.Sequence, answer.Reasoning, answer.Text));
     }
 }
