@@ -13,10 +13,16 @@ internal sealed class LlamaCppContextService(
     internal async Task<ProviderContextCapability> GetCapabilityAsync(CancellationToken cancellationToken)
         => (await GetMetadataAsync(cancellationToken)).Capability;
 
-    internal async Task<ProviderMetadata> GetMetadataAsync(CancellationToken cancellationToken)
+    internal Task<ProviderMetadata> GetMetadataAsync(CancellationToken cancellationToken) =>
+        GetMetadataAsync(settings, cancellationToken);
+
+    internal Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+        GetMetadataAsync(new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout), cancellationToken);
+
+    private async Task<ProviderMetadata> GetMetadataAsync(LlamaCppSettings provider, CancellationToken cancellationToken)
     {
-        var propsTask = TryGetPropsMetadataAsync(cancellationToken);
-        var modelsTask = TryGetModelContextAsync(cancellationToken);
+        var propsTask = TryGetPropsMetadataAsync(provider, cancellationToken);
+        var modelsTask = TryGetModelContextAsync(provider, cancellationToken);
         await Task.WhenAll(propsTask, modelsTask);
         var props = await propsTask;
         var model = await modelsTask;
@@ -35,9 +41,20 @@ internal sealed class LlamaCppContextService(
 
     internal async Task<ProviderAdmission> GetAdmissionAsync(
         IReadOnlyList<object> messages,
+        CancellationToken cancellationToken) => await GetAdmissionAsync(settings, messages, cancellationToken);
+
+    internal async Task<ProviderAdmission> GetAdmissionAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken) => await GetAdmissionAsync(
+            new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout), messages, cancellationToken);
+
+    internal async Task<ProviderAdmission> GetAdmissionAsync(
+        LlamaCppSettings provider,
+        IReadOnlyList<object> messages,
         CancellationToken cancellationToken)
     {
-        var metadata = await GetMetadataAsync(cancellationToken);
+        var metadata = await GetMetadataAsync(provider, cancellationToken);
         var capability = metadata.Capability;
         var compatibility = metadata.Compatibility;
         if (compatibility.Status != "compatible")
@@ -52,7 +69,7 @@ internal sealed class LlamaCppContextService(
                     : "llama.cpp context metadata was unavailable.");
         }
 
-        var promptTokens = await CountPromptTokensAsync(messages, cancellationToken);
+        var promptTokens = await CountPromptTokensAsync(provider, messages, cancellationToken);
         var reservedCompletionTokens = (await runtimeSettingsStore.GetAsync(cancellationToken)).ReservedCompletionTokens;
         var availableCompletionTokens = contextMaximum - promptTokens;
         if (availableCompletionTokens < reservedCompletionTokens)
@@ -67,16 +84,27 @@ internal sealed class LlamaCppContextService(
 
     internal async Task<int> CountPromptTokensAsync(
         IReadOnlyList<object> messages,
+        CancellationToken cancellationToken) => await CountPromptTokensAsync(settings, messages, cancellationToken);
+
+    internal async Task<int> CountPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken) => await CountPromptTokensAsync(
+            new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout), messages, cancellationToken);
+
+    private async Task<int> CountPromptTokensAsync(
+        LlamaCppSettings provider,
+        IReadOnlyList<object> messages,
         CancellationToken cancellationToken)
     {
         try
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             templateTimeout.CancelAfter(CapabilityTimeout);
-            var rendered = await ApplyTemplateAsync(messages, templateTimeout.Token);
+            var rendered = await ApplyTemplateAsync(provider, messages, templateTimeout.Token);
             using var tokenizeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             tokenizeTimeout.CancelAfter(CapabilityTimeout);
-            return await TokenizeAsync(rendered, tokenizeTimeout.Token);
+            return await TokenizeAsync(provider, rendered, tokenizeTimeout.Token);
         }
         catch (ProviderContextUnavailableException)
         {
@@ -94,13 +122,13 @@ internal sealed class LlamaCppContextService(
         }
     }
 
-    private async Task<PropsMetadata?> TryGetPropsMetadataAsync(CancellationToken cancellationToken)
+    private async Task<PropsMetadata?> TryGetPropsMetadataAsync(LlamaCppSettings provider, CancellationToken cancellationToken)
     {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(CapabilityTimeout);
-            using var document = await GetJsonAsync("props", MaxMetadataResponseBytes, timeout.Token);
+            using var document = await GetJsonAsync(provider, "props", MaxMetadataResponseBytes, timeout.Token);
             var root = document.RootElement;
             int? context = null;
             if (root.TryGetProperty("default_generation_settings", out var defaults)
@@ -125,13 +153,13 @@ internal sealed class LlamaCppContextService(
         }
     }
 
-    private async Task<int?> TryGetModelContextAsync(CancellationToken cancellationToken)
+    private async Task<int?> TryGetModelContextAsync(LlamaCppSettings provider, CancellationToken cancellationToken)
     {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(CapabilityTimeout);
-            using var document = await GetJsonAsync("v1/models", MaxMetadataResponseBytes, timeout.Token);
+            using var document = await GetJsonAsync(provider, "v1/models", MaxMetadataResponseBytes, timeout.Token);
             var root = document.RootElement;
             if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
             {
@@ -143,7 +171,7 @@ internal sealed class LlamaCppContextService(
                 if (item.ValueKind != JsonValueKind.Object
                     || !item.TryGetProperty("id", out var id)
                     || id.ValueKind != JsonValueKind.String
-                    || !string.Equals(id.GetString(), settings.Model, StringComparison.Ordinal))
+                    || !string.Equals(id.GetString(), provider.Model, StringComparison.Ordinal))
                 {
                     continue;
                 }
@@ -163,11 +191,13 @@ internal sealed class LlamaCppContextService(
     }
 
     private async Task<string> ApplyTemplateAsync(
+        LlamaCppSettings provider,
         IReadOnlyList<object> messages,
         CancellationToken cancellationToken)
     {
         var requestBytes = LlamaCppRequestBuilder.SerializeApplyTemplateRequest(messages);
         using var document = await SendJsonAsync(
+            provider,
             HttpMethod.Post,
             "apply-template",
             requestBytes,
@@ -182,7 +212,7 @@ internal sealed class LlamaCppContextService(
         return prompt.GetString()!;
     }
 
-    private async Task<int> TokenizeAsync(string content, CancellationToken cancellationToken)
+    private async Task<int> TokenizeAsync(LlamaCppSettings provider, string content, CancellationToken cancellationToken)
     {
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new { content, add_special = true });
         if (requestBytes.Length > RunWorker.MaxProviderRequestBytes)
@@ -191,6 +221,7 @@ internal sealed class LlamaCppContextService(
         }
 
         using var document = await SendJsonAsync(
+            provider,
             HttpMethod.Post,
             "tokenize",
             requestBytes,
@@ -217,19 +248,21 @@ internal sealed class LlamaCppContextService(
     }
 
     private Task<JsonDocument> GetJsonAsync(
+        LlamaCppSettings provider,
         string endpoint,
         int maxBytes,
         CancellationToken cancellationToken) =>
-        SendJsonAsync(HttpMethod.Get, endpoint, null, maxBytes, cancellationToken);
+        SendJsonAsync(provider, HttpMethod.Get, endpoint, null, maxBytes, cancellationToken);
 
     private async Task<JsonDocument> SendJsonAsync(
+        LlamaCppSettings provider,
         HttpMethod method,
         string endpoint,
         byte[]? requestBytes,
         int maxBytes,
         CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(method, new Uri(settings.BaseUrl, endpoint));
+        using var request = new HttpRequestMessage(method, new Uri(provider.BaseUrl, endpoint));
         if (requestBytes is not null)
         {
             request.Content = new ByteArrayContent(requestBytes);

@@ -137,11 +137,37 @@ public sealed class ProviderStatusEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
+                services.RemoveAll<CurrentIdentity>();
+                services.RemoveAll<IProviderRegistryReader>();
                 services.RemoveAll<IRuntimeSettingsAccessor>();
+                services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
+                services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader(
+                    new ProviderConfig(
+                        Guid.Parse("324691ef-c96e-4375-a08d-215189fb6964"),
+                        TestApplicationFactory.User.Id,
+                        "Default chat",
+                        "llama.cpp",
+                        new Uri("http://provider.invalid/prefix/"),
+                        "test-model",
+                        TimeSpan.FromSeconds(120),
+                        true,
+                        0)));
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
                 services.AddHttpClient("llama.cpp").ConfigurePrimaryHttpMessageHandler(() => handler);
             });
         }
+    }
+
+    private sealed class StaticProviderRegistryReader(ProviderConfig provider) : IProviderRegistryReader
+    {
+        public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(provider);
+
+        public Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(provider);
+
+        public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(provider);
     }
 
     private sealed class StubHandler : HttpMessageHandler

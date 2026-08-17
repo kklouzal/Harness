@@ -1,17 +1,37 @@
-internal sealed class ProviderStatusProbe(
-    IHttpClientFactory httpClientFactory,
-    LlamaCppSettings settings)
+internal sealed class ProviderStatusProbe
 {
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly LlamaCppSettings? _legacySettings;
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(2);
 
-    internal async Task<string> GetStatusAsync(CancellationToken cancellationToken)
+    public ProviderStatusProbe(IHttpClientFactory httpClientFactory)
+    {
+        _httpClientFactory = httpClientFactory;
+    }
+
+    internal ProviderStatusProbe(IHttpClientFactory httpClientFactory, LlamaCppSettings settings)
+        : this(httpClientFactory)
+    {
+        _legacySettings = settings;
+    }
+
+    internal Task<string> GetStatusAsync(CancellationToken cancellationToken) =>
+        GetStatusAsync(
+            _legacySettings?.BaseUrl
+                ?? throw new InvalidOperationException("A provider must be supplied for the status probe."),
+            cancellationToken);
+
+    internal async Task<string> GetStatusAsync(ProviderConfig provider, CancellationToken cancellationToken)
+        => await GetStatusAsync(provider.BaseUrl, cancellationToken);
+
+    private async Task<string> GetStatusAsync(Uri baseUrl, CancellationToken cancellationToken)
     {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(ProbeTimeout);
-            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(settings.BaseUrl, "health"));
-            using var client = httpClientFactory.CreateClient("llama.cpp");
+            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUrl, "health"));
+            using var client = _httpClientFactory.CreateClient("llama.cpp");
             using var response = await client.SendAsync(
                 request,
                 HttpCompletionOption.ResponseHeadersRead,

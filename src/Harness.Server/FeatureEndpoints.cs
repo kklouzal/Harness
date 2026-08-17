@@ -27,7 +27,295 @@ internal static class FeatureEndpoints
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);
         app.MapPost("/api/runs/{runId:guid}/cancel", CancelRunAsync);
         app.MapGet("/api/runs/{runId:guid}/tool-executions", ListToolExecutionsAsync);
+        app.MapGet("/api/providers", ListProvidersAsync);
+        app.MapPost("/api/providers", CreateProviderAsync);
+        app.MapPut("/api/providers/{providerId:guid}", UpdateProviderAsync);
+        app.MapDelete("/api/providers/{providerId:guid}", DeleteProviderAsync);
+        app.MapPut("/api/providers/reorder", ReorderProvidersAsync);
+        app.MapPut("/api/providers/default-chat/{providerId:guid}", SetDefaultChatProviderAsync);
+        app.MapPut("/api/providers/default-compaction/{providerId:guid}", SetDefaultCompactionProviderAsync);
+        app.MapDelete("/api/providers/default-compaction", ClearDefaultCompactionProviderAsync);
+        app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
+        app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
     }
+
+    private static async Task<IResult> ListProvidersAsync(IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+                   p.request_timeout_seconds, p.enabled, p.display_order,
+                   COALESCE(p.id = d.default_chat_provider_id, FALSE),
+                   COALESCE(p.id = d.default_compaction_provider_id, FALSE)
+            FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
+            WHERE p.owner_user_id = @owner ORDER BY p.display_order, p.id;
+            """;
+        var result = new List<ProviderResponse>();
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) result.Add(ReadProviderResponse(reader));
+        return Results.Ok(result);
+    }
+
+    private static async Task<IResult> CreateProviderAsync(ProviderMutationRequest request, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        if (!ProviderConfig.TryNormalize(request.Name, request.Type, request.BaseUrl, request.Model, request.RequestTimeoutSeconds,
+                request.Enabled, request.DisplayOrder, out var input, out var error)) return Invalid(error!);
+        var id = Guid.NewGuid();
+        const string sql = """
+            UPDATE providers
+            SET display_order = display_order + 1
+            WHERE owner_user_id = @owner AND display_order >= @display_order;
+
+            INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order)
+            VALUES (@id, @owner, @name, @type, @base_url, @model, @timeout, @enabled, @display_order);
+            """;
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
+        input = input! with
+        {
+            DisplayOrder = await NormalizeProviderOrderAsync(
+                connection, transaction, currentIdentity.User.Id, input.DisplayOrder, false, cancellationToken)
+        };
+        await using var command = ProviderCommand(sql, connection, transaction, id, currentIdentity.User.Id, input);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return Results.Created($"/api/providers/{id}", new ProviderResponse(id, currentIdentity.User.Id, input.Name, input.Type,
+            input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder, false, false));
+    }
+
+    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        if (!ProviderConfig.TryNormalize(request.Name, request.Type, request.BaseUrl, request.Model, request.RequestTimeoutSeconds,
+                request.Enabled, request.DisplayOrder, out var input, out var error)) return Invalid(error!);
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
+        const string stateSql = """
+            SELECT p.display_order,
+                   p.id = d.default_chat_provider_id OR COALESCE(p.id = d.default_compaction_provider_id, FALSE)
+            FROM providers p
+            LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
+            WHERE p.id = @id AND p.owner_user_id = @owner;
+            """;
+        int oldOrder;
+        bool isDefault;
+        await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
+        {
+            state.Parameters.AddWithValue("id", providerId);
+            state.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            await using var reader = await state.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            oldOrder = reader.GetInt32(0);
+            isDefault = reader.GetBoolean(1);
+        }
+        if (!input!.Enabled && isDefault)
+            return Results.Conflict(new { error = "A current default provider cannot be disabled." });
+
+        var newOrder = await NormalizeProviderOrderAsync(
+            connection, transaction, currentIdentity.User.Id, input.DisplayOrder, true, cancellationToken);
+        const string moveSql = """
+            UPDATE providers SET display_order = display_order - 1
+            WHERE owner_user_id = @owner AND @new_order > @old_order
+              AND display_order > @old_order AND display_order <= @new_order;
+            UPDATE providers SET display_order = display_order + 1
+            WHERE owner_user_id = @owner AND @new_order < @old_order
+              AND display_order >= @new_order AND display_order < @old_order;
+            """;
+        await using (var move = new NpgsqlCommand(moveSql, connection, transaction))
+        {
+            move.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            move.Parameters.AddWithValue("old_order", oldOrder);
+            move.Parameters.AddWithValue("new_order", newOrder);
+            await move.ExecuteNonQueryAsync(cancellationToken);
+        }
+        input = input with { DisplayOrder = newOrder };
+        const string updateSql = """
+            UPDATE providers SET name=@name, type=@type, base_url=@base_url, model=@model,
+                request_timeout_seconds=@timeout, enabled=@enabled, display_order=@display_order
+            WHERE id=@id AND owner_user_id=@owner;
+            """;
+        await using var command = ProviderCommand(updateSql, connection, transaction, providerId, currentIdentity.User.Id, input);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> DeleteProviderAsync(Guid providerId, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
+        const string stateSql = """
+            SELECT p.display_order,
+                   EXISTS (SELECT 1 FROM provider_defaults d WHERE d.owner_user_id=@owner AND (d.default_chat_provider_id=p.id OR d.default_compaction_provider_id=p.id))
+                    OR EXISTS (SELECT 1 FROM conversations c WHERE c.owner_user_id=@owner AND c.provider_id=p.id)
+                    OR EXISTS (SELECT 1 FROM runs r WHERE r.owner_user_id=@owner AND r.provider_id=p.id)
+                    OR EXISTS (SELECT 1 FROM conversation_compactions cc WHERE cc.owner_user_id=@owner AND cc.provider_id=p.id)
+            FROM providers p WHERE p.id=@id AND p.owner_user_id=@owner;
+            """;
+        int oldOrder;
+        await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
+        {
+            state.Parameters.AddWithValue("id", providerId);
+            state.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            await using var reader = await state.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            oldOrder = reader.GetInt32(0);
+            if (reader.GetBoolean(1)) return Results.Conflict(new { error = "Provider is referenced and cannot be deleted." });
+        }
+        await using (var command = new NpgsqlCommand("DELETE FROM providers WHERE id=@id AND owner_user_id=@owner", connection, transaction))
+        {
+            command.Parameters.AddWithValue("id", providerId);
+            command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await using (var compact = new NpgsqlCommand("UPDATE providers SET display_order=display_order-1 WHERE owner_user_id=@owner AND display_order>@old_order", connection, transaction))
+        {
+            compact.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            compact.Parameters.AddWithValue("old_order", oldOrder);
+            await compact.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> ReorderProvidersAsync(ReorderProvidersRequest request, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        if (request.ProviderIds is null || request.ProviderIds.Count == 0 || request.ProviderIds.Distinct().Count() != request.ProviderIds.Count)
+            return Invalid("Provider ids must be a non-empty list without duplicates.");
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken); await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
+        await using var count = new NpgsqlCommand("SELECT count(*), count(*) FILTER (WHERE id=ANY(@ids)) FROM providers WHERE owner_user_id=@owner", connection, transaction);
+        count.Parameters.AddWithValue("owner", currentIdentity.User.Id); count.Parameters.AddWithValue("ids", request.ProviderIds.ToArray());
+        await using (var reader = await count.ExecuteReaderAsync(cancellationToken))
+        {
+            await reader.ReadAsync(cancellationToken);
+            var total = reader.GetInt64(0);
+            var ownedRequested = reader.GetInt64(1);
+            if (ownedRequested != request.ProviderIds.Count) return Results.NotFound();
+            if (total != request.ProviderIds.Count) return Invalid("Provider ids must contain the complete provider set.");
+        }
+        const string sql = "UPDATE providers p SET display_order=x.ord-1 FROM unnest(@ids::uuid[]) WITH ORDINALITY x(id,ord) WHERE p.id=x.id AND p.owner_user_id=@owner";
+        await using var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("ids", request.ProviderIds.ToArray()); command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        await command.ExecuteNonQueryAsync(cancellationToken); await transaction.CommitAsync(cancellationToken); return Results.NoContent();
+    }
+
+    private static Task<IResult> SetDefaultChatProviderAsync(Guid providerId, IConfiguration c, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, false, c, i, t);
+    private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, true, c, i, t);
+    private static async Task<IResult> SetDefaultAsync(Guid providerId, bool compaction, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        var column = compaction ? "default_compaction_provider_id" : "default_chat_provider_id";
+        var sql = $"UPDATE provider_defaults SET {column}=@id WHERE owner_user_id=@owner";
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
+        await using (var state = new NpgsqlCommand("SELECT enabled FROM providers WHERE id=@id AND owner_user_id=@owner", connection, transaction))
+        {
+            state.Parameters.AddWithValue("id", providerId);
+            state.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            var enabled = await state.ExecuteScalarAsync(cancellationToken);
+            if (enabled is null) return Results.NotFound();
+            if (!(bool)enabled) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
+        }
+        await using var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("id", providerId); command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> ClearDefaultCompactionProviderAsync(IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("UPDATE provider_defaults SET default_compaction_provider_id=NULL WHERE owner_user_id=@owner", connection);
+        command.Parameters.AddWithValue("owner", currentIdentity.User.Id); await command.ExecuteNonQueryAsync(cancellationToken); return Results.NoContent();
+    }
+
+    private static async Task<IResult> GetProviderStatusAsync(Guid providerId, IProviderRegistryReader store, ProviderStatusProbe probe, LlamaCppContextService contextService, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
+        if (provider is null) return Results.NotFound();
+        var statusTask = probe.GetStatusAsync(provider, cancellationToken); var metadataTask = contextService.GetMetadataAsync(provider, cancellationToken);
+        await Task.WhenAll(statusTask, metadataTask); return Results.Ok(new { providerId, status = await statusTask, metadata = await metadataTask });
+    }
+
+    private static async Task<IResult> SwitchConversationProviderAsync(Guid conversationId, Guid providerId, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
+        await using (var conversation = new NpgsqlCommand("SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE", connection, transaction))
+        {
+            conversation.Parameters.AddWithValue("conversation", conversationId);
+            conversation.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            if (await conversation.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+        }
+        await using (var active = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running'))", connection, transaction))
+        {
+            active.Parameters.AddWithValue("conversation", conversationId);
+            active.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            if ((bool)(await active.ExecuteScalarAsync(cancellationToken))!)
+                return Results.Conflict(new { error = "Conversation has queued or running work." });
+        }
+        await using (var provider = new NpgsqlCommand("SELECT enabled FROM providers WHERE id=@provider AND owner_user_id=@owner FOR SHARE", connection, transaction))
+        {
+            provider.Parameters.AddWithValue("provider", providerId);
+            provider.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            var enabled = await provider.ExecuteScalarAsync(cancellationToken);
+            if (enabled is null) return Results.NotFound();
+            if (!(bool)enabled) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
+        }
+        await using (var command = new NpgsqlCommand("UPDATE conversations SET provider_id=@provider WHERE id=@conversation AND owner_user_id=@owner", connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            command.Parameters.AddWithValue("provider", providerId);
+            command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static NpgsqlCommand ProviderCommand(string sql, NpgsqlConnection connection, NpgsqlTransaction transaction, Guid id, Guid owner, ProviderConfigInput input)
+    {
+        var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("name", input.Name); command.Parameters.AddWithValue("type", input.Type); command.Parameters.AddWithValue("base_url", input.BaseUrl);
+        command.Parameters.AddWithValue("model", input.Model); command.Parameters.AddWithValue("timeout", input.RequestTimeoutSeconds); command.Parameters.AddWithValue("enabled", input.Enabled); command.Parameters.AddWithValue("display_order", input.DisplayOrder); return command;
+    }
+
+    private static async Task LockProviderRegistryAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("SELECT 1 FROM provider_defaults WHERE owner_user_id=@owner FOR UPDATE", connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await command.ExecuteScalarAsync(cancellationToken);
+    }
+
+    private static async Task<int> NormalizeProviderOrderAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        int requestedOrder,
+        bool updating,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("SELECT count(*) FROM providers WHERE owner_user_id=@owner", connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        var count = checked((int)(long)(await command.ExecuteScalarAsync(cancellationToken))!);
+        return Math.Min(requestedOrder, updating ? count - 1 : count);
+    }
+
+    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r) => new(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetInt32(6), r.GetBoolean(7), r.GetInt32(8), r.GetBoolean(9), r.GetBoolean(10));
 
     private static async Task<IResult> ListAgentsAsync(
         IConfiguration configuration,
@@ -153,9 +441,9 @@ internal static class FeatureEndpoints
                 WHERE id = @agent_id AND owner_user_id = @owner_user_id
             );
 
-            SELECT id, owner_user_id, agent_id, title
-            FROM conversations
-            WHERE agent_id = @agent_id AND owner_user_id = @owner_user_id
+            SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name
+            FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id
             ORDER BY title, id;
             """;
 
@@ -179,7 +467,7 @@ internal static class FeatureEndpoints
                 reader.GetGuid(0),
                 reader.GetGuid(1),
                 reader.GetGuid(2),
-                reader.GetString(3)));
+                reader.GetString(3), reader.GetGuid(4), reader.GetString(5)));
         }
 
         return Results.Ok(conversations);
@@ -241,7 +529,8 @@ internal static class FeatureEndpoints
             SELECT @id, @owner_user_id, id, @title
             FROM agents
             WHERE id = @agent_id AND owner_user_id = @owner_user_id
-            RETURNING id, owner_user_id, agent_id, title;
+            RETURNING id, owner_user_id, agent_id, title, provider_id,
+                (SELECT name FROM providers WHERE providers.id=conversations.provider_id);
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -261,7 +550,7 @@ internal static class FeatureEndpoints
             reader.GetGuid(0),
             reader.GetGuid(1),
             reader.GetGuid(2),
-            reader.GetString(3)), statusCode: StatusCodes.Status201Created);
+            reader.GetString(3), reader.GetGuid(4), reader.GetString(5)), statusCode: StatusCodes.Status201Created);
     }
 
     private static async Task<IResult> ListMessagesAsync(
@@ -365,7 +654,8 @@ internal static class FeatureEndpoints
             UPDATE conversations
             SET title = @title
             WHERE id = @id AND owner_user_id = @owner_user_id
-            RETURNING id, owner_user_id, agent_id, title;
+            RETURNING id, owner_user_id, agent_id, title, provider_id,
+                (SELECT name FROM providers WHERE providers.id=conversations.provider_id);
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -381,7 +671,7 @@ internal static class FeatureEndpoints
         }
 
         return Results.Ok(new ConversationResponse(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3)));
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3), reader.GetGuid(4), reader.GetString(5)));
     }
 
     private static async Task<IResult> DeleteConversationAsync(
@@ -508,7 +798,7 @@ internal static class FeatureEndpoints
             );
 
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name
             FROM runs
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             ORDER BY created_at, id;
@@ -548,19 +838,37 @@ internal static class FeatureEndpoints
             return Invalid($"Content must contain 1 to {MaxMessageLength} characters.");
         }
 
-        const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
+        const string lockSql = """
+            SELECT p.enabled
+            FROM conversations c
+            INNER JOIN providers p
+                ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+            WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id
+            FOR UPDATE OF c;
+            """;
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
         const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content) RETURNING id, conversation_id, run_id, run_sequence, role, content, created_at";
-        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@id, @owner_user_id, @conversation_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens";
+        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@id, @owner_user_id, @conversation_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name";
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // Provider-registry mutations take this owner lock before touching provider or
+        // conversation rows. Taking it first here makes the enabled check and run
+        // snapshot one linearizable operation without introducing a lock inversion.
+        await LockProviderRegistryAsync(
+            connection,
+            transaction,
+            currentIdentity.User.Id,
+            cancellationToken);
         await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-            if (await command.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+            var enabled = await command.ExecuteScalarAsync(cancellationToken);
+            if (enabled is null) return Results.NotFound();
+            if (!(bool)enabled)
+                return Results.Conflict(new { error = "The selected provider is disabled." });
         }
         await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
         {
@@ -612,7 +920,7 @@ internal static class FeatureEndpoints
     {
         const string sql = """
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -770,11 +1078,11 @@ internal static class FeatureEndpoints
             SET status = 'cancelled', completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)), error = NULL
             WHERE id = @id AND owner_user_id = @owner_user_id AND status IN ('queued', 'running')
             RETURNING id, owner_user_id, conversation_id, status,
-                      created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens;
+                      created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name;
             """;
         const string existingSql = """
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -828,7 +1136,8 @@ internal static class FeatureEndpoints
         reader.IsDBNull(8) ? null : reader.GetInt64(8),
         reader.IsDBNull(9) ? null : reader.GetInt64(9),
         reader.IsDBNull(10) ? null : reader.GetInt64(10),
-        reader.IsDBNull(11) ? null : reader.GetInt64(11));
+        reader.IsDBNull(11) ? null : reader.GetInt64(11),
+        reader.GetGuid(12), reader.GetString(13));
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
@@ -836,8 +1145,11 @@ internal static class FeatureEndpoints
     private sealed record CreateConversationRequest(string? Title);
     private sealed record CreateMessageRequest(string? Content);
     private sealed record ContextEstimateRequest(string? CandidateMessage);
+    private sealed record ProviderMutationRequest(string? Name, string? Type, string? BaseUrl, string? Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder);
+    private sealed record ReorderProvidersRequest(IReadOnlyList<Guid>? ProviderIds);
+    private sealed record ProviderResponse(Guid Id, Guid OwnerUserId, string Name, string Type, string BaseUrl, string Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, bool IsDefaultChat, bool IsDefaultCompaction);
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
-    private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
+    private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title, Guid ProviderId, string ProviderName);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
     private sealed record RunResponse(
@@ -852,7 +1164,9 @@ internal static class FeatureEndpoints
         long? PromptTokens,
         long? CompletionTokens,
         long? TotalTokens,
-        long? CachedPromptTokens);
+        long? CachedPromptTokens,
+        Guid ProviderId,
+        string ProviderName);
     private sealed record ToolExecutionResponse(
         Guid Id,
         Guid OwnerUserId,

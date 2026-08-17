@@ -1,0 +1,310 @@
+using Npgsql;
+
+internal static class ProviderTypes
+{
+    internal const string LlamaCpp = "llama.cpp";
+    internal static bool IsSupported(string? value) => value == LlamaCpp;
+}
+
+internal sealed record ProviderConfig(
+    Guid Id,
+    Guid OwnerUserId,
+    string Name,
+    string Type,
+    Uri BaseUrl,
+    string Model,
+    TimeSpan RequestTimeout,
+    bool Enabled,
+    int DisplayOrder)
+{
+    internal static bool TryNormalize(
+        string? name,
+        string? type,
+        string? baseUrlValue,
+        string? model,
+        int requestTimeoutSeconds,
+        bool enabled,
+        int displayOrder,
+        out ProviderConfigInput? input,
+        out string? error)
+    {
+        var cleanName = name?.Trim();
+        if (string.IsNullOrEmpty(cleanName) || cleanName.Length > 100)
+        {
+            input = null; error = "Name must contain 1 to 100 characters after trimming."; return false;
+        }
+        if (!ProviderTypes.IsSupported(type))
+        {
+            input = null; error = "Type must be 'llama.cpp'."; return false;
+        }
+        if (!TryNormalizeBaseUrl(baseUrlValue, out var baseUrl))
+        {
+            input = null; error = "Base URL must be an absolute HTTP(S) URL without query, fragment, or user information."; return false;
+        }
+        var cleanModel = model?.Trim();
+        if (string.IsNullOrEmpty(cleanModel) || cleanModel.Length > 500)
+        {
+            input = null; error = "Model must contain 1 to 500 characters after trimming."; return false;
+        }
+        if (requestTimeoutSeconds is < 1 or > 600)
+        {
+            input = null; error = "Request timeout seconds must be from 1 to 600."; return false;
+        }
+        if (displayOrder < 0)
+        {
+            input = null; error = "Display order must be non-negative."; return false;
+        }
+        input = new(cleanName, type!, baseUrl!.AbsoluteUri, cleanModel, requestTimeoutSeconds, enabled, displayOrder);
+        error = null;
+        return true;
+    }
+
+    internal static bool TryNormalizeBaseUrl(string? value, out Uri? normalized)
+    {
+        normalized = null;
+        if (!Uri.TryCreate(value?.Trim(), UriKind.Absolute, out var parsed)
+            || (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps)
+            || !string.IsNullOrEmpty(parsed.Query)
+            || !string.IsNullOrEmpty(parsed.Fragment)
+            || !string.IsNullOrEmpty(parsed.UserInfo)) return false;
+        if (!parsed.AbsolutePath.EndsWith('/'))
+            parsed = new UriBuilder(parsed) { Path = parsed.AbsolutePath + "/" }.Uri;
+        normalized = parsed;
+        return true;
+    }
+
+    internal static ProviderConfig Read(NpgsqlDataReader reader, int offset = 0) => new(
+        reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetString(offset + 2),
+        reader.GetString(offset + 3), new Uri(reader.GetString(offset + 4)), reader.GetString(offset + 5),
+        TimeSpan.FromSeconds(reader.GetInt32(offset + 6)), reader.GetBoolean(offset + 7), reader.GetInt32(offset + 8));
+}
+
+internal sealed record ProviderConfigInput(
+    string Name, string Type, string BaseUrl, string Model,
+    int RequestTimeoutSeconds, bool Enabled, int DisplayOrder);
+
+internal sealed record ProviderDefaults(Guid DefaultChatProviderId, Guid? DefaultCompactionProviderId);
+
+internal interface IProviderRegistryReader
+{
+    Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken);
+    Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken);
+    Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken);
+}
+
+internal sealed class ProviderRegistryStore(IConfiguration configuration) : IProviderRegistryReader
+{
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    internal async Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order
+            FROM providers WHERE id = @id AND owner_user_id = @owner_user_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", providerId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
+    }
+
+    internal async Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+                   p.request_timeout_seconds, p.enabled, p.display_order
+            FROM provider_defaults d
+            INNER JOIN providers p ON p.id = d.default_chat_provider_id AND p.owner_user_id = d.owner_user_id
+            WHERE d.owner_user_id = @owner_user_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
+    }
+
+    internal async Task<ProviderConfig?> GetDefaultCompactionAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+                   p.request_timeout_seconds, p.enabled, p.display_order
+            FROM provider_defaults d
+            INNER JOIN providers p
+                ON p.id = COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)
+               AND p.owner_user_id = d.owner_user_id
+            WHERE d.owner_user_id = @owner_user_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
+    }
+
+    Task<ProviderConfig?> IProviderRegistryReader.GetAsync(
+        Guid ownerUserId,
+        Guid providerId,
+        CancellationToken cancellationToken) => GetAsync(ownerUserId, providerId, cancellationToken);
+
+    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultChatAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => GetDefaultChatAsync(ownerUserId, cancellationToken);
+
+    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultCompactionAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => GetDefaultCompactionAsync(ownerUserId, cancellationToken);
+
+    internal static async Task BootstrapAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        IConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        if (!HasCompleteConfiguration(configuration, "LlamaCpp"))
+        {
+            return;
+        }
+
+        var chat = LlamaCppSettings.FromConfiguration(configuration);
+        var compaction = HasCompleteConfiguration(configuration, "Compaction")
+            ? CompactionSettings.FromConfiguration(configuration)
+            : new CompactionSettings(chat.BaseUrl, chat.Model, chat.RequestTimeout);
+        var chatUrl = chat.BaseUrl.AbsoluteUri;
+        var compactionUrl = compaction.BaseUrl.AbsoluteUri;
+        var distinctCompaction = chatUrl != compactionUrl
+            || chat.Model != compaction.Model
+            || chat.RequestTimeout != compaction.RequestTimeout;
+
+        const string importSql = """
+            WITH owners AS (
+                SELECT u.id
+                FROM users u
+                WHERE NOT EXISTS (SELECT 1 FROM provider_registry_imports i WHERE i.owner_user_id = u.id)
+            ), chat_insert AS (
+                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order)
+                SELECT gen_random_uuid(), id, 'Default llama.cpp', 'llama.cpp', @chat_url, @chat_model, @chat_timeout, TRUE, 0
+                FROM owners
+                RETURNING id, owner_user_id
+            ), compaction_insert AS (
+                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order)
+                SELECT gen_random_uuid(), owner_user_id, 'Compaction llama.cpp', 'llama.cpp', @compaction_url, @compaction_model, @compaction_timeout, TRUE, 1
+                FROM chat_insert
+                WHERE @distinct_compaction
+                RETURNING id, owner_user_id
+            ), defaults_insert AS (
+                INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id, default_compaction_provider_id)
+                SELECT chat_insert.owner_user_id, chat_insert.id,
+                       CASE WHEN @distinct_compaction THEN compaction_insert.id ELSE chat_insert.id END
+                FROM chat_insert
+                LEFT JOIN compaction_insert ON compaction_insert.owner_user_id = chat_insert.owner_user_id
+                RETURNING owner_user_id, default_chat_provider_id
+            )
+            INSERT INTO provider_registry_imports (owner_user_id)
+            SELECT owner_user_id FROM defaults_insert;
+            """;
+        await using (var command = new NpgsqlCommand(importSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("chat_url", chatUrl);
+            command.Parameters.AddWithValue("chat_model", chat.Model);
+            command.Parameters.AddWithValue("chat_timeout", (int)chat.RequestTimeout.TotalSeconds);
+            command.Parameters.AddWithValue("compaction_url", compactionUrl);
+            command.Parameters.AddWithValue("compaction_model", compaction.Model);
+            command.Parameters.AddWithValue("compaction_timeout", (int)compaction.RequestTimeout.TotalSeconds);
+            command.Parameters.AddWithValue("distinct_compaction", distinctCompaction);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        const string backfillSql = """
+            DROP TRIGGER IF EXISTS conversation_compactions_success_immutable
+                ON conversation_compactions;
+
+            UPDATE conversations c
+            SET provider_id = d.default_chat_provider_id
+            FROM provider_defaults d
+            WHERE c.owner_user_id = d.owner_user_id
+              AND c.provider_id IS NULL;
+
+            UPDATE runs r
+            SET provider_id = p.id,
+                provider_name = p.name,
+                provider_type = p.type,
+                provider_base_url = p.base_url,
+                provider_model = p.model,
+                provider_request_timeout_seconds = p.request_timeout_seconds
+            FROM conversations c
+            INNER JOIN providers p
+                ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+            WHERE r.conversation_id = c.id
+              AND r.owner_user_id = c.owner_user_id
+              AND (r.provider_id IS NULL
+                   OR r.provider_name IS NULL
+                   OR r.provider_type IS NULL
+                   OR r.provider_base_url IS NULL
+                   OR r.provider_model IS NULL
+                   OR r.provider_request_timeout_seconds IS NULL);
+
+            UPDATE conversation_compactions cc
+            SET provider_id = p.id,
+                provider_name = p.name,
+                provider_type = p.type,
+                provider_base_url = p.base_url,
+                provider_model = cc.model,
+                provider_request_timeout_seconds = p.request_timeout_seconds
+            FROM provider_defaults d
+            INNER JOIN providers p
+                ON p.id = COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)
+               AND p.owner_user_id = d.owner_user_id
+            WHERE cc.owner_user_id = d.owner_user_id
+              AND (cc.provider_id IS NULL
+                   OR cc.provider_name IS NULL
+                   OR cc.provider_type IS NULL
+                   OR cc.provider_base_url IS NULL
+                   OR cc.provider_model IS NULL
+                   OR cc.provider_request_timeout_seconds IS NULL);
+
+            CREATE TRIGGER conversation_compactions_success_immutable
+                BEFORE UPDATE OR DELETE ON conversation_compactions
+                FOR EACH ROW
+                EXECUTE FUNCTION harness_reject_successful_compaction_mutation();
+            """;
+        await using (var backfill = new NpgsqlCommand(backfillSql, connection, transaction))
+        {
+            await backfill.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        const string constraintsSql = """
+            ALTER TABLE runs VALIDATE CONSTRAINT runs_provider_snapshot_check;
+            ALTER TABLE conversation_compactions
+                VALIDATE CONSTRAINT conversation_compactions_provider_snapshot_check;
+            ALTER TABLE conversations ALTER COLUMN provider_id SET NOT NULL;
+            ALTER TABLE runs ALTER COLUMN provider_id SET NOT NULL;
+            ALTER TABLE runs ALTER COLUMN provider_name SET NOT NULL;
+            ALTER TABLE runs ALTER COLUMN provider_type SET NOT NULL;
+            ALTER TABLE runs ALTER COLUMN provider_base_url SET NOT NULL;
+            ALTER TABLE runs ALTER COLUMN provider_model SET NOT NULL;
+            ALTER TABLE runs ALTER COLUMN provider_request_timeout_seconds SET NOT NULL;
+            ALTER TABLE conversation_compactions ALTER COLUMN provider_id SET NOT NULL;
+            ALTER TABLE conversation_compactions ALTER COLUMN provider_name SET NOT NULL;
+            ALTER TABLE conversation_compactions ALTER COLUMN provider_type SET NOT NULL;
+            ALTER TABLE conversation_compactions ALTER COLUMN provider_base_url SET NOT NULL;
+            ALTER TABLE conversation_compactions ALTER COLUMN provider_model SET NOT NULL;
+            ALTER TABLE conversation_compactions ALTER COLUMN provider_request_timeout_seconds SET NOT NULL;
+            """;
+        await using var constraints = new NpgsqlCommand(constraintsSql, connection, transaction);
+        await constraints.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static bool HasCompleteConfiguration(IConfiguration configuration, string section) =>
+        !string.IsNullOrWhiteSpace(configuration[$"{section}:BaseUrl"])
+        && !string.IsNullOrWhiteSpace(configuration[$"{section}:Model"])
+        && !string.IsNullOrWhiteSpace(configuration[$"{section}:RequestTimeoutSeconds"]);
+}

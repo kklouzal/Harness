@@ -23,6 +23,38 @@ internal sealed class DatabaseInitializer(
         VALUES (TRUE, @default_reserved_completion_tokens)
         ON CONFLICT (singleton) DO NOTHING;
 
+        CREATE TABLE IF NOT EXISTS providers (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            name text NOT NULL CHECK (name = btrim(name) AND char_length(name) BETWEEN 1 AND 100),
+            type text NOT NULL CHECK (type IN ('llama.cpp')),
+            base_url text NOT NULL CHECK (
+                base_url = btrim(base_url) AND char_length(base_url) BETWEEN 1 AND 2000),
+            model text NOT NULL CHECK (model = btrim(model) AND char_length(model) BETWEEN 1 AND 500),
+            request_timeout_seconds integer NOT NULL CHECK (request_timeout_seconds BETWEEN 1 AND 600),
+            enabled boolean NOT NULL DEFAULT TRUE,
+            display_order integer NOT NULL CHECK (display_order >= 0),
+            UNIQUE (id, owner_user_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS providers_owner_order_idx
+            ON providers (owner_user_id, display_order, id);
+
+        CREATE TABLE IF NOT EXISTS provider_defaults (
+            owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+            default_chat_provider_id uuid NOT NULL,
+            default_compaction_provider_id uuid,
+            FOREIGN KEY (default_chat_provider_id, owner_user_id)
+                REFERENCES providers (id, owner_user_id),
+            FOREIGN KEY (default_compaction_provider_id, owner_user_id)
+                REFERENCES providers (id, owner_user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS provider_registry_imports (
+            owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+            imported_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
+        );
+
         CREATE TABLE IF NOT EXISTS agents (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -46,6 +78,22 @@ internal sealed class DatabaseInitializer(
 
         CREATE INDEX IF NOT EXISTS conversations_owner_agent_title_idx
             ON conversations (owner_user_id, agent_id, title, id);
+
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS provider_id uuid;
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'conversations'::regclass
+                  AND conname = 'conversations_provider_fkey'
+            ) THEN
+                ALTER TABLE conversations ADD CONSTRAINT conversations_provider_fkey
+                    FOREIGN KEY (provider_id, owner_user_id)
+                    REFERENCES providers (id, owner_user_id);
+            END IF;
+        END
+        $migration$;
 
         CREATE TABLE IF NOT EXISTS messages (
             id uuid PRIMARY KEY,
@@ -179,6 +227,29 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS completion_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS total_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS cached_prompt_tokens bigint;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_id uuid;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_name text;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_type text;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_base_url text;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_model text;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_provider_fkey') THEN
+                ALTER TABLE runs ADD CONSTRAINT runs_provider_fkey
+                    FOREIGN KEY (provider_id, owner_user_id) REFERENCES providers (id, owner_user_id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_provider_snapshot_check') THEN
+                ALTER TABLE runs ADD CONSTRAINT runs_provider_snapshot_check CHECK (
+                    provider_name = btrim(provider_name) AND char_length(provider_name) BETWEEN 1 AND 100 AND
+                    provider_type IN ('llama.cpp') AND
+                    provider_base_url = btrim(provider_base_url) AND char_length(provider_base_url) BETWEEN 1 AND 2000 AND
+                    provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
+                    provider_request_timeout_seconds BETWEEN 1 AND 600
+                ) NOT VALID;
+            END IF;
+        END
+        $migration$;
         DO $migration$
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_token_usage_check') THEN
@@ -657,6 +728,78 @@ internal sealed class DatabaseInitializer(
             )
         );
 
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_id uuid;
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_name text;
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_type text;
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_base_url text;
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_model text;
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversation_compactions'::regclass AND conname = 'conversation_compactions_provider_fkey') THEN
+                ALTER TABLE conversation_compactions ADD CONSTRAINT conversation_compactions_provider_fkey
+                    FOREIGN KEY (provider_id, owner_user_id) REFERENCES providers (id, owner_user_id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversation_compactions'::regclass AND conname = 'conversation_compactions_provider_snapshot_check') THEN
+                ALTER TABLE conversation_compactions ADD CONSTRAINT conversation_compactions_provider_snapshot_check CHECK (
+                    provider_name = btrim(provider_name) AND char_length(provider_name) BETWEEN 1 AND 100 AND
+                    provider_type IN ('llama.cpp') AND
+                    provider_base_url = btrim(provider_base_url) AND char_length(provider_base_url) BETWEEN 1 AND 2000 AND
+                    provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
+                    provider_request_timeout_seconds BETWEEN 1 AND 600
+                ) NOT VALID;
+            END IF;
+        END
+        $migration$;
+
+        CREATE OR REPLACE FUNCTION snapshot_conversation_provider() RETURNS trigger AS $function$
+        BEGIN
+            IF NEW.provider_id IS NULL THEN
+                SELECT default_chat_provider_id INTO NEW.provider_id
+                FROM provider_defaults WHERE owner_user_id = NEW.owner_user_id;
+            END IF;
+            RETURN NEW;
+        END
+        $function$ LANGUAGE plpgsql;
+        DROP TRIGGER IF EXISTS conversations_snapshot_provider ON conversations;
+        CREATE TRIGGER conversations_snapshot_provider BEFORE INSERT ON conversations
+            FOR EACH ROW EXECUTE FUNCTION snapshot_conversation_provider();
+
+        CREATE OR REPLACE FUNCTION snapshot_run_provider() RETURNS trigger AS $function$
+        BEGIN
+            IF NEW.provider_id IS NULL THEN
+                SELECT p.id, p.name, p.type, p.base_url, p.model, p.request_timeout_seconds
+                INTO NEW.provider_id, NEW.provider_name, NEW.provider_type, NEW.provider_base_url,
+                     NEW.provider_model, NEW.provider_request_timeout_seconds
+                FROM conversations c
+                INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+                WHERE c.id = NEW.conversation_id AND c.owner_user_id = NEW.owner_user_id;
+            END IF;
+            RETURN NEW;
+        END
+        $function$ LANGUAGE plpgsql;
+        DROP TRIGGER IF EXISTS runs_snapshot_provider ON runs;
+        CREATE TRIGGER runs_snapshot_provider BEFORE INSERT ON runs
+            FOR EACH ROW EXECUTE FUNCTION snapshot_run_provider();
+
+        CREATE OR REPLACE FUNCTION snapshot_compaction_provider() RETURNS trigger AS $function$
+        BEGIN
+            IF NEW.provider_id IS NULL THEN
+                SELECT p.id, p.name, p.type, p.base_url, p.model, p.request_timeout_seconds
+                INTO NEW.provider_id, NEW.provider_name, NEW.provider_type, NEW.provider_base_url,
+                     NEW.provider_model, NEW.provider_request_timeout_seconds
+                FROM provider_defaults d
+                INNER JOIN providers p ON p.id = COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)
+                                      AND p.owner_user_id = d.owner_user_id
+                WHERE d.owner_user_id = NEW.owner_user_id;
+            END IF;
+            RETURN NEW;
+        END
+        $function$ LANGUAGE plpgsql;
+        DROP TRIGGER IF EXISTS conversation_compactions_snapshot_provider ON conversation_compactions;
+        CREATE TRIGGER conversation_compactions_snapshot_provider BEFORE INSERT ON conversation_compactions
+            FOR EACH ROW EXECUTE FUNCTION snapshot_compaction_provider();
+
         CREATE UNIQUE INDEX IF NOT EXISTS conversation_compactions_one_pending_idx
             ON conversation_compactions (conversation_id)
             WHERE status = 'pending';
@@ -816,6 +959,7 @@ internal sealed class DatabaseInitializer(
 
         var user = new CurrentUser(reader.GetGuid(0), reader.GetString(1));
         await reader.DisposeAsync();
+        await ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return user;
     }

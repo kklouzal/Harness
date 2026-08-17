@@ -1,0 +1,595 @@
+using System.Net;
+using System.Net.Http.Json;
+using Microsoft.Extensions.Configuration;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class ProviderRegistryTests
+{
+    [PostgreSqlFact]
+    public async Task Bootstrap_ImportsCompleteConfigurationsOnly_DeduplicatesCompaction_AndPreservesEditsOnRestart()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var users = new List<Guid>();
+        try
+        {
+            var emptyConfiguration = Configuration(connectionString, $"provider-empty-{Guid.NewGuid():N}", "Empty");
+            var empty = await DatabaseInitializer.InitializeAsync(emptyConfiguration);
+            users.Add(empty.Id);
+
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                Assert.Equal(0L, await ScalarLongAsync(connection,
+                    "SELECT count(*) FROM providers WHERE owner_user_id=@owner", empty.Id));
+                Assert.Equal(0L, await ScalarLongAsync(connection,
+                    "SELECT count(*) FROM provider_defaults WHERE owner_user_id=@owner", empty.Id));
+                Assert.Equal(1L, await ScalarLongAsync(connection, "SELECT count(*) FROM runtime_settings"));
+                Assert.Equal(3L, await ScalarLongAsync(connection,
+                    "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('providers','provider_defaults','provider_registry_imports')"));
+            }
+
+            var chatConfiguration = Configuration(
+                connectionString,
+                $"provider-chat-{Guid.NewGuid():N}",
+                "Chat",
+                ("LlamaCpp:BaseUrl", "http://chat.invalid/root"),
+                ("LlamaCpp:Model", " chat-model "),
+                ("LlamaCpp:RequestTimeoutSeconds", "17"));
+            var chat = await DatabaseInitializer.InitializeAsync(chatConfiguration);
+            users.Add(chat.Id);
+
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                var imported = await ReadProvidersAsync(connection, chat.Id);
+                var provider = Assert.Single(imported);
+                Assert.Equal("http://chat.invalid/root/", provider.BaseUrl);
+                Assert.Equal("chat-model", provider.Model);
+                Assert.Equal(17, provider.RequestTimeoutSeconds);
+                var defaults = await ReadDefaultsAsync(connection, chat.Id);
+                Assert.Equal(provider.Id, defaults.Chat);
+                Assert.Equal(provider.Id, defaults.Compaction);
+
+                await using var edit = new NpgsqlCommand(
+                    "UPDATE providers SET name='Edited provider', model='edited-model', enabled=FALSE WHERE id=@id", connection);
+                edit.Parameters.AddWithValue("id", provider.Id);
+                await edit.ExecuteNonQueryAsync();
+            }
+
+            await DatabaseInitializer.InitializeAsync(chatConfiguration);
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                var provider = Assert.Single(await ReadProvidersAsync(connection, chat.Id));
+                Assert.Equal("Edited provider", provider.Name);
+                Assert.Equal("edited-model", provider.Model);
+                Assert.False(provider.Enabled);
+            }
+
+            var distinctConfiguration = Configuration(
+                connectionString,
+                $"provider-distinct-{Guid.NewGuid():N}",
+                "Distinct",
+                ("LlamaCpp:BaseUrl", "https://chat.invalid/v1/"),
+                ("LlamaCpp:Model", "chat"),
+                ("LlamaCpp:RequestTimeoutSeconds", "20"),
+                ("Compaction:BaseUrl", "https://compact.invalid/v1"),
+                ("Compaction:Model", "compact"),
+                ("Compaction:RequestTimeoutSeconds", "21"));
+            var distinct = await DatabaseInitializer.InitializeAsync(distinctConfiguration);
+            users.Add(distinct.Id);
+
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                var providers = await ReadProvidersAsync(connection, distinct.Id);
+                Assert.Equal(2, providers.Count);
+                Assert.Equal(new[] { 0, 1 }, providers.Select(provider => provider.DisplayOrder));
+                var defaults = await ReadDefaultsAsync(connection, distinct.Id);
+                Assert.Equal(providers[0].Id, defaults.Chat);
+                Assert.Equal(providers[1].Id, defaults.Compaction);
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, users.ToArray());
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ProviderContract_NormalizesValues_RejectsInvalidAndDuplicateConfigurations_AndListsInStableOrder()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "normalize-owner");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+
+            using var createdResponse = await client.PostAsJsonAsync("/api/providers", new
+            {
+                name = "  Secondary  ",
+                type = "llama.cpp",
+                baseUrl = " HTTPS://Example.INVALID/api ",
+                model = "  model-b  ",
+                requestTimeoutSeconds = 600,
+                enabled = false,
+                displayOrder = 0
+            });
+            Assert.Equal(HttpStatusCode.Created, createdResponse.StatusCode);
+            var created = (await createdResponse.Content.ReadFromJsonAsync<ProviderResponse>())!;
+            Assert.Equal("Secondary", created.Name);
+            Assert.Equal("https://example.invalid/api/", created.BaseUrl);
+            Assert.Equal("model-b", created.Model);
+            Assert.Equal(600, created.RequestTimeoutSeconds);
+            Assert.False(created.Enabled);
+            Assert.Equal(0, created.DisplayOrder);
+
+            var providers = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            Assert.Equal(2, providers.Length);
+            Assert.Equal(created.Id, providers[0].Id);
+            Assert.Equal(new[] { 0, 1 }, providers.Select(provider => provider.DisplayOrder));
+
+            foreach (var invalid in new object[]
+            {
+                new { name = " ", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
+                new { name = "x", type = "openai", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
+                new { name = "x", type = "llama.cpp", baseUrl = "ftp://invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
+                new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid?q=1", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
+                new { name = "x", type = "llama.cpp", baseUrl = "https://user@valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
+                new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = " ", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
+                new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 0, enabled = true, displayOrder = 0 },
+                new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 601, enabled = true, displayOrder = 0 },
+                new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = -1 }
+            })
+            {
+                using var invalidResponse = await client.PostAsJsonAsync("/api/providers", invalid);
+                Assert.Equal(HttpStatusCode.BadRequest, invalidResponse.StatusCode);
+            }
+
+            using var sameEndpoint = await client.PostAsJsonAsync("/api/providers", new
+            {
+                name = "Same endpoint, distinct registry entry",
+                type = "llama.cpp",
+                baseUrl = "https://example.invalid/api/",
+                model = "model-b",
+                requestTimeoutSeconds = 600,
+                enabled = true,
+                displayOrder = 2
+            });
+            Assert.Equal(HttpStatusCode.Created, sameEndpoint.StatusCode);
+            Assert.Equal(3, (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!.Length);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ProviderEndpoints_AreOwnershipScoped_EnforceDefaultsReferencesAndCompleteReordering()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "endpoint-owner");
+        var other = await InitializeConfiguredAsync(connectionString, "endpoint-other");
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var original = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var foreign = Assert.Single((await otherClient.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            Assert.DoesNotContain((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!, p => p.Id == foreign.Id);
+
+            var second = await CreateProviderAsync(client, "Second", "https://second.invalid", "second", true, 1);
+            var third = await CreateProviderAsync(client, "Third", "https://third.invalid", "third", false, 2);
+
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-chat/{Guid.NewGuid()}", null));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-chat/{foreign.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-chat/{third.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-chat/{second.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-compaction/{second.Id}", null));
+
+            var defaults = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultChat);
+            Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultCompaction);
+
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/providers/{second.Id}", Mutation(second, enabled: false)));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{second.Id}"));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.DeleteAsync($"/api/providers/{Guid.NewGuid()}"));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.DeleteAsync($"/api/providers/{foreign.Id}"));
+
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-compaction"));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-chat/{original.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{second.Id}", Mutation(second, enabled: false)));
+
+            using var agentResult = await client.PostAsJsonAsync("/api/agents", new { name = "Provider owner", systemPrompt = "" });
+            var agent = (await agentResult.Content.ReadFromJsonAsync<AgentResponse>())!;
+            using var conversationResult = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/conversations", new { title = "References default" });
+            Assert.Equal(HttpStatusCode.Created, conversationResult.StatusCode);
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{original.Id}"));
+
+            await AssertStatusAsync(HttpStatusCode.BadRequest, client.PutAsJsonAsync("/api/providers/reorder", new { providerIds = new[] { original.Id, original.Id, second.Id } }));
+            await AssertStatusAsync(HttpStatusCode.BadRequest, client.PutAsJsonAsync("/api/providers/reorder", new { providerIds = new[] { original.Id, second.Id } }));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsJsonAsync("/api/providers/reorder", new { providerIds = new[] { original.Id, second.Id, foreign.Id } }));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync("/api/providers/reorder", new { providerIds = new[] { third.Id, original.Id, second.Id } }));
+
+            var reordered = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            Assert.Equal(new[] { third.Id, original.Id, second.Id }, reordered.Select(provider => provider.Id));
+            Assert.Equal(new[] { 0, 1, 2 }, reordered.Select(provider => provider.DisplayOrder));
+            Assert.Equal(3, reordered.Select(provider => provider.DisplayOrder).Distinct().Count());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Conversations_ExposeAndSwitchProviders_WhileTurnsSnapshotImmutableProviderConfiguration()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "conversation-owner");
+        var other = await InitializeConfiguredAsync(connectionString, "conversation-other");
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var original = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var foreign = Assert.Single((await otherClient.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var selected = await CreateProviderAsync(client, "Selected", "https://selected.invalid/root", "selected-v1", true, 1, 31);
+            var disabled = await CreateProviderAsync(client, "Disabled", "https://disabled.invalid", "disabled", false, 2);
+
+            using var agentResult = await client.PostAsJsonAsync("/api/agents", new { name = "Switcher", systemPrompt = "Snapshot exactly." });
+            var agent = (await agentResult.Content.ReadFromJsonAsync<AgentResponse>())!;
+            using var conversationResult = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/conversations", new { title = "Provider switching" });
+            var conversation = (await conversationResult.Content.ReadFromJsonAsync<ProviderConversationResponse>())!;
+            Assert.Equal(original.Id, conversation.ProviderId);
+            Assert.Equal(original.Name, conversation.ProviderName);
+
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/conversations/{Guid.NewGuid()}/provider/{selected.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{Guid.NewGuid()}", null));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{foreign.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{disabled.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{selected.Id}", null));
+
+            var listed = Assert.Single((await client.GetFromJsonAsync<ProviderConversationResponse[]>($"/api/agents/{agent.Id}/conversations"))!);
+            Assert.Equal(selected.Id, listed.ProviderId);
+            Assert.Equal("Selected", listed.ProviderName);
+
+            using var turnResult = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns", new { content = "Snapshot this provider" });
+            Assert.Equal(HttpStatusCode.Accepted, turnResult.StatusCode);
+            var turn = (await turnResult.Content.ReadFromJsonAsync<ProviderTurnResponse>())!;
+            Assert.Equal(selected.Id, turn.Run.ProviderId);
+            Assert.Equal("Selected", turn.Run.ProviderName);
+
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{original.Id}", null));
+
+            using (var cancel = await client.PostAsync($"/api/runs/{turn.Run.Id}/cancel", null))
+            {
+                Assert.Equal(HttpStatusCode.OK, cancel.StatusCode);
+            }
+
+            var changed = Mutation(selected, name: "Selected edited", model: "selected-v2", baseUrl: "https://selected.invalid/edited", timeout: 44, enabled: false);
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{selected.Id}", changed));
+
+            using var disabledTurn = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/turns",
+                new { content = "Must not queue on a disabled provider" });
+            Assert.Equal(HttpStatusCode.Conflict, disabledTurn.StatusCode);
+            Assert.Contains(
+                "disabled",
+                await disabledTurn.Content.ReadAsStringAsync(),
+                StringComparison.OrdinalIgnoreCase);
+
+            await using (var connection = await OpenAsync(connectionString))
+            await using (var command = new NpgsqlCommand("""
+                SELECT provider_id, provider_name, provider_type, provider_base_url, provider_model,
+                       provider_request_timeout_seconds
+                FROM runs WHERE id=@id
+                """, connection))
+            {
+                command.Parameters.AddWithValue("id", turn.Run.Id);
+                await using var reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal(selected.Id, reader.GetGuid(0));
+                Assert.Equal("Selected", reader.GetString(1));
+                Assert.Equal("llama.cpp", reader.GetString(2));
+                Assert.Equal("https://selected.invalid/root/", reader.GetString(3));
+                Assert.Equal("selected-v1", reader.GetString(4));
+                Assert.Equal(31, reader.GetInt32(5));
+            }
+
+            var runs = (await client.GetFromJsonAsync<ProviderRunResponse[]>($"/api/conversations/{conversation.Id}/runs"))!;
+            var snapshotted = Assert.Single(runs);
+            Assert.Equal("Selected", snapshotted.ProviderName);
+
+            await using (var connection = await OpenAsync(connectionString))
+            await using (var command = new NpgsqlCommand("UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@id", connection))
+            {
+                command.Parameters.AddWithValue("id", turn.Run.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{original.Id}", null));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task InitializeAsync_BackfillsLegacyProviderReferencesAndSnapshots_AndIsIdempotent()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var identityKey = $"provider-migration-{Guid.NewGuid():N}";
+        var configuration = Configuration(
+            connectionString,
+            identityKey,
+            "Migration",
+            ("LlamaCpp:BaseUrl", "https://migration.invalid/root"),
+            ("LlamaCpp:Model", "migration-model"),
+            ("LlamaCpp:RequestTimeoutSeconds", "37"));
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            Guid conversationId;
+            Guid runId;
+            Guid compactionId;
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                var provider = Assert.Single(await ReadProvidersAsync(connection, owner.Id));
+                var agentId = Guid.NewGuid();
+                conversationId = Guid.NewGuid();
+                runId = Guid.NewGuid();
+                compactionId = Guid.NewGuid();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                    VALUES (@agent, @owner, 'Legacy agent', '');
+                    INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                    VALUES (@conversation, @owner, @agent, 'Legacy conversation');
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                    VALUES (@run, @owner, @conversation, 'succeeded');
+                    INSERT INTO conversation_compactions (
+                        id, owner_user_id, conversation_id, status, cutoff_kind, cutoff_source_id,
+                        cutoff_created_at, source_unit_count, source_rendered_tokens, source_digest, model)
+                    VALUES (
+                        @compaction, @owner, @conversation, 'pending', 'ordinary_turn', gen_random_uuid(),
+                        clock_timestamp(), 1, 2, repeat('a', 64), 'legacy-compaction-model');
+
+                    DROP TRIGGER conversation_compactions_success_immutable ON conversation_compactions;
+                    ALTER TABLE conversations ALTER COLUMN provider_id DROP NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_id DROP NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_name DROP NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_type DROP NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_base_url DROP NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_model DROP NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_request_timeout_seconds DROP NOT NULL;
+                    ALTER TABLE conversation_compactions ALTER COLUMN provider_id DROP NOT NULL;
+                    ALTER TABLE conversation_compactions ALTER COLUMN provider_name DROP NOT NULL;
+                    ALTER TABLE conversation_compactions ALTER COLUMN provider_type DROP NOT NULL;
+                    ALTER TABLE conversation_compactions ALTER COLUMN provider_base_url DROP NOT NULL;
+                    ALTER TABLE conversation_compactions ALTER COLUMN provider_model DROP NOT NULL;
+                    ALTER TABLE conversation_compactions ALTER COLUMN provider_request_timeout_seconds DROP NOT NULL;
+                    UPDATE conversations SET provider_id=NULL WHERE id=@conversation;
+                    UPDATE runs SET provider_id=NULL, provider_name=NULL, provider_type=NULL,
+                        provider_base_url=NULL, provider_model=NULL, provider_request_timeout_seconds=NULL WHERE id=@run;
+                    UPDATE conversation_compactions SET provider_id=NULL, provider_name=NULL, provider_type=NULL,
+                        provider_base_url=NULL, provider_model=NULL, provider_request_timeout_seconds=NULL WHERE id=@compaction;
+                    """, connection);
+                command.Parameters.AddWithValue("agent", agentId);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversationId);
+                command.Parameters.AddWithValue("run", runId);
+                command.Parameters.AddWithValue("compaction", compactionId);
+                await command.ExecuteNonQueryAsync();
+                Assert.NotEqual(Guid.Empty, provider.Id);
+            }
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await DatabaseInitializer.InitializeAsync(configuration);
+
+            await using (var connection = await OpenAsync(connectionString))
+            await using (var command = new NpgsqlCommand("""
+                SELECT c.provider_id,
+                       r.provider_id, r.provider_name, r.provider_type, r.provider_base_url,
+                       r.provider_model, r.provider_request_timeout_seconds,
+                       cc.provider_id, cc.provider_name, cc.provider_type, cc.provider_base_url,
+                       cc.provider_model, cc.provider_request_timeout_seconds
+                FROM conversations c
+                INNER JOIN runs r ON r.conversation_id=c.id
+                INNER JOIN conversation_compactions cc ON cc.conversation_id=c.id
+                WHERE c.id=@conversation AND r.id=@run AND cc.id=@compaction
+                """, connection))
+            {
+                command.Parameters.AddWithValue("conversation", conversationId);
+                command.Parameters.AddWithValue("run", runId);
+                command.Parameters.AddWithValue("compaction", compactionId);
+                await using var reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                var providerId = reader.GetGuid(0);
+                Assert.Equal(providerId, reader.GetGuid(1));
+                Assert.Equal("Default llama.cpp", reader.GetString(2));
+                Assert.Equal("llama.cpp", reader.GetString(3));
+                Assert.Equal("https://migration.invalid/root/", reader.GetString(4));
+                Assert.Equal("migration-model", reader.GetString(5));
+                Assert.Equal(37, reader.GetInt32(6));
+                Assert.Equal(providerId, reader.GetGuid(7));
+                Assert.Equal("Default llama.cpp", reader.GetString(8));
+                Assert.Equal("llama.cpp", reader.GetString(9));
+                Assert.Equal("https://migration.invalid/root/", reader.GetString(10));
+                Assert.Equal("legacy-compaction-model", reader.GetString(11));
+                Assert.Equal(37, reader.GetInt32(12));
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    private static IConfiguration Configuration(
+        string connectionString,
+        string identityKey,
+        string displayName,
+        params (string Key, string Value)[] values)
+    {
+        var settings = new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = connectionString,
+            ["TrustedLan:IdentityKey"] = identityKey,
+            ["TrustedLan:DisplayName"] = displayName
+        };
+        foreach (var (key, value) in values) settings[key] = value;
+        return new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+    }
+
+    private static Task<CurrentUser> InitializeConfiguredAsync(string connectionString, string prefix) =>
+        DatabaseInitializer.InitializeAsync(Configuration(
+            connectionString,
+            $"{prefix}-{Guid.NewGuid():N}",
+            prefix,
+            ("LlamaCpp:BaseUrl", $"https://{prefix}.invalid/root"),
+            ("LlamaCpp:Model", $"{prefix}-model"),
+            ("LlamaCpp:RequestTimeoutSeconds", "30")));
+
+    private static async Task<ProviderResponse> CreateProviderAsync(
+        HttpClient client,
+        string name,
+        string baseUrl,
+        string model,
+        bool enabled,
+        int displayOrder,
+        int timeout = 30)
+    {
+        using var response = await client.PostAsJsonAsync("/api/providers", new
+        {
+            name,
+            type = "llama.cpp",
+            baseUrl,
+            model,
+            requestTimeoutSeconds = timeout,
+            enabled,
+            displayOrder
+        });
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<ProviderResponse>())!;
+    }
+
+    private static object Mutation(
+        ProviderResponse provider,
+        string? name = null,
+        string? baseUrl = null,
+        string? model = null,
+        int? timeout = null,
+        bool? enabled = null) => new
+        {
+            name = name ?? provider.Name,
+            type = provider.Type,
+            baseUrl = baseUrl ?? provider.BaseUrl,
+            model = model ?? provider.Model,
+            requestTimeoutSeconds = timeout ?? provider.RequestTimeoutSeconds,
+            enabled = enabled ?? provider.Enabled,
+            displayOrder = provider.DisplayOrder
+        };
+
+    private static async Task AssertStatusAsync(HttpStatusCode expected, Task<HttpResponseMessage> responseTask)
+    {
+        using var response = await responseTask;
+        Assert.Equal(expected, response.StatusCode);
+    }
+
+    private static async Task<NpgsqlConnection> OpenAsync(string connectionString)
+    {
+        var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        return connection;
+    }
+
+    private static async Task<long> ScalarLongAsync(NpgsqlConnection connection, string sql, Guid? owner = null)
+    {
+        await using var command = new NpgsqlCommand(sql, connection);
+        if (owner is not null) command.Parameters.AddWithValue("owner", owner.Value);
+        return (long)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<List<ProviderRow>> ReadProvidersAsync(NpgsqlConnection connection, Guid owner)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT id, name, base_url, model, request_timeout_seconds, enabled, display_order
+            FROM providers WHERE owner_user_id=@owner ORDER BY display_order, id
+            """, connection);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync();
+        var providers = new List<ProviderRow>();
+        while (await reader.ReadAsync())
+        {
+            providers.Add(new ProviderRow(
+                reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                reader.GetInt32(4), reader.GetBoolean(5), reader.GetInt32(6)));
+        }
+        return providers;
+    }
+
+    private static async Task<(Guid Chat, Guid? Compaction)> ReadDefaultsAsync(NpgsqlConnection connection, Guid owner)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT default_chat_provider_id, default_compaction_provider_id
+            FROM provider_defaults WHERE owner_user_id=@owner
+            """, connection);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return (reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1));
+    }
+
+    private sealed record ProviderRow(
+        Guid Id,
+        string Name,
+        string BaseUrl,
+        string Model,
+        int RequestTimeoutSeconds,
+        bool Enabled,
+        int DisplayOrder);
+
+    private sealed record ProviderResponse(
+        Guid Id,
+        Guid OwnerUserId,
+        string Name,
+        string Type,
+        string BaseUrl,
+        string Model,
+        int RequestTimeoutSeconds,
+        bool Enabled,
+        int DisplayOrder,
+        bool IsDefaultChat,
+        bool IsDefaultCompaction);
+
+    private sealed record ProviderConversationResponse(
+        Guid Id,
+        Guid OwnerUserId,
+        Guid AgentId,
+        string Title,
+        Guid ProviderId,
+        string ProviderName);
+
+    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
+    private sealed record ProviderTurnResponse(MessageResponse Message, ProviderRunResponse Run);
+    private sealed record ProviderRunResponse(
+        Guid Id,
+        Guid OwnerUserId,
+        Guid ConversationId,
+        string Status,
+        DateTime CreatedAt,
+        DateTime? StartedAt,
+        DateTime? CompletedAt,
+        string? Error,
+        long? PromptTokens,
+        long? CompletionTokens,
+        long? TotalTokens,
+        long? CachedPromptTokens,
+        Guid ProviderId,
+        string ProviderName);
+}

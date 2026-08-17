@@ -131,7 +131,8 @@ internal sealed class RunWorker(
             SET status = 'running', started_at = clock_timestamp()
             FROM candidate
             WHERE r.id = candidate.id
-            RETURNING r.id, r.owner_user_id, r.conversation_id;
+            RETURNING r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name,
+                      r.provider_type, r.provider_base_url, r.provider_model, r.provider_request_timeout_seconds;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -139,7 +140,9 @@ internal sealed class RunWorker(
         await using var command = new NpgsqlCommand(sql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
-            ? new RunClaim(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2))
+            ? new RunClaim(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
+                reader.GetGuid(3), reader.GetString(4), reader.GetString(5), new Uri(reader.GetString(6)),
+                reader.GetString(7), TimeSpan.FromSeconds(reader.GetInt32(8)))
             : null;
     }
 
@@ -154,8 +157,9 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken = default)
     {
         var context = await LoadContextAsync(connectionString, claim, cancellationToken);
+        var providerSettings = new LlamaCppSettings(claim.ProviderBaseUrl, claim.ProviderModel, claim.ProviderRequestTimeout);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
-        var endpoint = new Uri(settings.BaseUrl, "v1/chat/completions");
+        var endpoint = new Uri(providerSettings.BaseUrl, "v1/chat/completions");
         var messages = context.Messages;
         var seenProviderCallIds = new HashSet<string>(StringComparer.Ordinal);
         var toolSequence = 0;
@@ -172,15 +176,14 @@ internal sealed class RunWorker(
             if (providerContextService is not null)
             {
                 maxCompletionTokens = (await providerContextService.GetAdmissionAsync(
-                    messages,
-                    cancellationToken)).CompletionTokens;
+                    providerSettings, messages, cancellationToken)).CompletionTokens;
             }
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            providerTimeout.CancelAfter(settings.RequestTimeout);
+            providerTimeout.CancelAfter(providerSettings.RequestTimeout);
             var turn = await CallProviderAsync(
                 client,
                 endpoint,
-                settings.Model,
+                providerSettings.Model,
                 messages,
                 maxCompletionTokens,
                 delta =>
@@ -737,6 +740,8 @@ internal sealed class RunWorker(
     internal static void AddContextContentBytes(ref int aggregateBytes, string content) =>
         LlamaCppRequestBuilder.AddContextContentBytes(ref aggregateBytes, content);
 
-    internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId);
+    internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId,
+        Guid ProviderId, string ProviderName, string ProviderType, Uri ProviderBaseUrl,
+        string ProviderModel, TimeSpan ProviderRequestTimeout);
     private sealed record RunContext(Guid AgentId, List<object> Messages);
 }

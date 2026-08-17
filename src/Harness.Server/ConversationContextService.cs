@@ -16,7 +16,7 @@ internal sealed class ConversationContextService(
             return null;
         }
 
-        var capability = await providerContextService.GetCapabilityAsync(cancellationToken);
+        var capability = (await providerContextService.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
         if (capability.ContextMaximum is not int contextMaximum)
         {
             throw new ProviderContextUnavailableException(
@@ -29,6 +29,7 @@ internal sealed class ConversationContextService(
             loaded.SystemPrompt,
             loaded.Messages);
         var currentPromptTokens = await providerContextService.CountPromptTokensAsync(
+            loaded.Provider,
             currentMessages,
             cancellationToken);
         var promptTokens = currentPromptTokens;
@@ -39,6 +40,7 @@ internal sealed class ConversationContextService(
                 loaded.Messages,
                 candidateUserMessage);
             promptTokens = await providerContextService.CountPromptTokensAsync(
+                loaded.Provider,
                 candidateMessages,
                 cancellationToken);
         }
@@ -57,10 +59,12 @@ internal sealed class ConversationContextService(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT a.system_prompt
+            SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+                   p.request_timeout_seconds, p.enabled, p.display_order
             FROM conversations c
             INNER JOIN agents a
                 ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
+            INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.role, m.content
@@ -83,6 +87,7 @@ internal sealed class ConversationContextService(
         }
 
         var systemPrompt = reader.GetString(0);
+        var provider = ProviderConfig.Read(reader, 1);
         var messages = new List<(string Role, string Content)>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -90,11 +95,12 @@ internal sealed class ConversationContextService(
             messages.Add((reader.GetString(0), reader.GetString(1)));
         }
 
-        return new(systemPrompt, messages);
+        return new(systemPrompt, provider, messages);
     }
 
     private sealed record LoadedConversation(
         string SystemPrompt,
+        ProviderConfig Provider,
         IReadOnlyList<(string Role, string Content)> Messages);
 }
 

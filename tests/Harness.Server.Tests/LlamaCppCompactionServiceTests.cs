@@ -9,6 +9,41 @@ namespace Harness.Server.Tests;
 public sealed class LlamaCppCompactionServiceTests
 {
     [Fact]
+    public async Task Probe_ResolvesOwnerDefaultCompactionProviderSnapshot()
+    {
+        var owner = Guid.Parse("8ba321b4-b401-43e3-aa26-bae55f4f01dd");
+        var provider = new ProviderConfig(
+            Guid.Parse("313839ff-ff68-4445-93fa-c5a4553d87e4"),
+            owner,
+            "Registry compactor",
+            "llama.cpp",
+            new Uri("http://registry.invalid/selected/"),
+            "registry-model",
+            TimeSpan.FromSeconds(3),
+            true,
+            0);
+        var factory = new RecordingFactory(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/selected/health" => Json("{\"status\":\"ok\"}"),
+            "/selected/props" => Props(8192),
+            "/selected/v1/models" => Models("registry-model", 8192),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+        var service = new LlamaCppCompactionService(
+            factory,
+            Settings(),
+            new StaticProviderRegistryReader(provider),
+            new CurrentIdentity(new CurrentUser(owner, "Owner")));
+
+        var capability = await service.ProbeAsync(CancellationToken.None);
+
+        Assert.Equal(new CompactionProviderCapability("registry-model", 8192), capability);
+        Assert.Equal(
+            ["/selected/health", "/selected/props", "/selected/v1/models"],
+            factory.Requests.Select(request => request.Path));
+    }
+
+    [Fact]
     public async Task Probe_UsesIndependentClientEndpointAndConfiguredModel()
     {
         var factory = new RecordingFactory(request => request.RequestUri!.AbsolutePath switch
@@ -240,14 +275,26 @@ public sealed class LlamaCppCompactionServiceTests
 
     private static LlamaCppCompactionService CreateService(
         RecordingFactory factory,
-        TimeSpan? timeout = null) => new(
-        factory,
-        new CompactionSettings(
+        TimeSpan? timeout = null) => new(factory, Settings(timeout));
+
+    private static CompactionSettings Settings(TimeSpan? timeout = null) => new(
             new Uri("http://compactor.invalid/compact/"),
             "summary-model",
             timeout ?? TimeSpan.FromSeconds(2),
             ProtectedSuffixTokens: 4096,
-            ReservedCompletionTokens: 1024));
+            ReservedCompletionTokens: 1024);
+
+    private sealed class StaticProviderRegistryReader(ProviderConfig provider) : IProviderRegistryReader
+    {
+        public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(provider);
+
+        public Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(provider);
+
+        public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(provider);
+    }
 
     private static HttpResponseMessage Props(int context, bool generation = true) => Json(
         "{\"default_generation_settings\":{\"n_ctx\":" + context

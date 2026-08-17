@@ -19,9 +19,19 @@ public sealed class ContextEstimateEndpointTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await DatabaseInitializer.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"context-owner-{Guid.NewGuid():N}", "Owner"));
+            PostgresTestSupport.Configuration(
+                connectionString,
+                $"context-owner-{Guid.NewGuid():N}",
+                "Owner",
+                "http://provider.invalid/prefix/",
+                "/models/gemma.gguf"));
         var other = await DatabaseInitializer.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"context-other-{Guid.NewGuid():N}", "Other"));
+            PostgresTestSupport.Configuration(
+                connectionString,
+                $"context-other-{Guid.NewGuid():N}",
+                "Other",
+                "http://provider.invalid/prefix/",
+                "/models/gemma.gguf"));
         var handler = CountingHandler.Available();
         try
         {

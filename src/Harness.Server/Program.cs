@@ -12,6 +12,8 @@ builder.Services.AddSingleton<RuntimeSettingsStore>();
 builder.Services.AddSingleton<IRuntimeSettingsStore>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
 builder.Services.AddSingleton<IRuntimeSettingsAccessor>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
 builder.Services.AddSingleton<ProviderStatusProbe>();
+builder.Services.AddSingleton<ProviderRegistryStore>();
+builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
 builder.Services.AddSingleton<LlamaCppContextService>();
 builder.Services.AddSingleton<LlamaCppCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
@@ -56,12 +58,23 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
 app.MapGet("/api/provider/status", async (
     ProviderStatusProbe probe,
     LlamaCppContextService contextService,
-    LlamaCppSettings settings,
+    IProviderRegistryReader providerRegistry,
+    CurrentIdentity currentIdentity,
     IRuntimeSettingsAccessor runtimeSettingsStore,
     CancellationToken cancellationToken) =>
 {
-    var statusTask = probe.GetStatusAsync(cancellationToken);
-    var metadataTask = contextService.GetMetadataAsync(cancellationToken);
+    var provider = await providerRegistry.GetDefaultChatAsync(
+        currentIdentity.User.Id,
+        cancellationToken);
+    if (provider is null)
+    {
+        return Results.Json(
+            new { error = "The default chat provider is unavailable." },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    var statusTask = probe.GetStatusAsync(provider, cancellationToken);
+    var metadataTask = contextService.GetMetadataAsync(provider, cancellationToken);
     var runtimeSettingsTask = runtimeSettingsStore.GetAsync(cancellationToken);
     await Task.WhenAll(statusTask, metadataTask, runtimeSettingsTask);
     var metadata = await metadataTask;
@@ -69,8 +82,8 @@ app.MapGet("/api/provider/status", async (
     var compatibility = metadata.Compatibility;
     return Results.Ok(new
     {
-        provider = "llama.cpp",
-        model = settings.Model,
+        provider = provider.Type,
+        model = provider.Model,
         status = await statusTask,
         contextMaximum = capability.ContextMaximum,
         contextCapabilityStatus = capability.Status,

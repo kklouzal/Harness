@@ -15,13 +15,19 @@ internal static class PostgresTestSupport
     internal static IConfiguration Configuration(
         string connectionString,
         string identityKey,
-        string displayName) =>
+        string displayName,
+        string providerBaseUrl = "http://provider.invalid/",
+        string providerModel = "test-model",
+        string providerRequestTimeoutSeconds = "120") =>
         new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["ConnectionStrings:Postgres"] = connectionString,
                 ["TrustedLan:IdentityKey"] = identityKey,
-                ["TrustedLan:DisplayName"] = displayName
+                ["TrustedLan:DisplayName"] = displayName,
+                ["LlamaCpp:BaseUrl"] = providerBaseUrl,
+                ["LlamaCpp:Model"] = providerModel,
+                ["LlamaCpp:RequestTimeoutSeconds"] = providerRequestTimeoutSeconds
             })
             .Build();
 

@@ -629,13 +629,13 @@ public sealed class RunWorkerPostgreSqlTests
     private static async Task<Fixture> CreateFixture()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["ConnectionStrings:Postgres"] = connectionString,
-                ["TrustedLan:IdentityKey"] = $"worker-{Guid.NewGuid():N}",
-                ["TrustedLan:DisplayName"] = "Worker User"
-            }).Build());
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString,
+            $"worker-{Guid.NewGuid():N}",
+            "Worker User",
+            "http://stub/prefix/",
+            "test-model",
+            "1"));
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
         var runId = Guid.NewGuid();
