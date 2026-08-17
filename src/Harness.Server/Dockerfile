@@ -9,6 +9,9 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
 COPY --from=build /app .
 USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgssapi-krb5-2 \
+    && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /var/lib/harness/workspaces && chown -R $APP_UID:0 /var/lib/harness
 USER $APP_UID
 EXPOSE 8080
