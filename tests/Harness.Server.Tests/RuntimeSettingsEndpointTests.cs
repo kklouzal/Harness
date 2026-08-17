@@ -13,10 +13,11 @@ namespace Harness.Server.Tests;
 public sealed class RuntimeSettingsEndpointTests
 {
     [Fact]
-    public async Task GetPutRoundTripUsesRevisionAndLiveContextValidation()
+    public async Task GetPutRoundTripUsesRevisionAndOwnerDefaultProviderValidation()
     {
         var store = new MemoryRuntimeSettingsStore();
-        await using var factory = new SettingsFactory(store);
+        var handler = new MetadataHandler();
+        await using var factory = new SettingsFactory(store, handler);
         using var client = factory.CreateClient();
 
         Assert.Equal(new RuntimeSettings(4096, 0), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
@@ -44,6 +45,9 @@ public sealed class RuntimeSettingsEndpointTests
         });
         Assert.Equal(HttpStatusCode.BadRequest, impossible.StatusCode);
         Assert.Equal(new RuntimeSettings(1024, 1), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
+        Assert.NotEmpty(handler.Requests);
+        Assert.All(handler.Requests, request =>
+            Assert.StartsWith("http://durable-provider.invalid/current/", request.AbsoluteUri, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -79,13 +83,44 @@ public sealed class RuntimeSettingsEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
+                services.RemoveAll<CurrentIdentity>();
+                services.RemoveAll<IProviderRegistryReader>();
                 services.RemoveAll<IRuntimeSettingsStore>();
                 services.RemoveAll<IRuntimeSettingsAccessor>();
+                services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
+                services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader());
                 services.AddSingleton<IRuntimeSettingsStore>(store);
                 services.AddSingleton<IRuntimeSettingsAccessor>(store);
                 services.AddHttpClient("llama.cpp").ConfigurePrimaryHttpMessageHandler(() => handler ?? new MetadataHandler());
             });
         }
+    }
+
+    private sealed class StaticProviderRegistryReader : IProviderRegistryReader
+    {
+        private static readonly ProviderConfig Provider = new(
+            Guid.Parse("97b57c30-22d6-4cf2-896f-e19133d01b10"),
+            TestApplicationFactory.User.Id,
+            "Durable default",
+            ProviderTypes.LlamaCpp,
+            new Uri("http://durable-provider.invalid/current/"),
+            "durable-model",
+            TimeSpan.FromSeconds(30),
+            true,
+            0);
+
+        public Task<ProviderConfig?> GetAsync(
+            Guid ownerUserId,
+            Guid providerId,
+            CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(Provider);
+
+        public Task<ProviderConfig?> GetDefaultChatAsync(
+            Guid ownerUserId,
+            CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(Provider);
+
+        public Task<ProviderConfig?> GetDefaultCompactionAsync(
+            Guid ownerUserId,
+            CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(Provider);
     }
 
     private sealed class MemoryRuntimeSettingsStore : IRuntimeSettingsStore
@@ -107,17 +142,22 @@ public sealed class RuntimeSettingsEndpointTests
 
     private sealed class MetadataHandler : HttpMessageHandler
     {
+        private readonly object _gate = new();
         internal int RequestCount { get; private set; }
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
-            RequestCount++;
+            lock (_gate)
+            {
+                RequestCount++;
+                Requests.Add(request.RequestUri!);
+            }
             var body = request.RequestUri!.AbsolutePath switch
             {
-                "/prefix/props" => "{\"default_generation_settings\":{\"n_ctx\":5000}}",
-                "/prefix/v1/models" => "{\"data\":[{\"id\":\"test-model\",\"meta\":{\"n_ctx_train\":5000}}]}",
+                "/current/props" => "{\"default_generation_settings\":{\"n_ctx\":5000}}",
+                "/current/v1/models" => "{\"data\":[{\"id\":\"durable-model\",\"meta\":{\"n_ctx_train\":5000}}]}",
                 _ => "{}"
             };
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
@@ -125,5 +165,7 @@ public sealed class RuntimeSettingsEndpointTests
                 Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
             });
         }
+
+        internal List<Uri> Requests { get; } = [];
     }
 }

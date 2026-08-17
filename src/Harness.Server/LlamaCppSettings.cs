@@ -2,12 +2,8 @@ internal sealed record LlamaCppSettings(
     Uri BaseUrl,
     string Model,
     TimeSpan RequestTimeout,
-    int ReservedCompletionTokens = LlamaCppSettings.DefaultReservedCompletionTokens)
+    int ReservedCompletionTokens = RuntimeSettingsDefaults.DefaultReservedCompletionTokens)
 {
-    internal const int MinimumReservedCompletionTokens = 1;
-    internal const int MaximumReservedCompletionTokens = 131_072;
-    internal const int DefaultReservedCompletionTokens = 4_096;
-
     internal static LlamaCppSettings FromConfiguration(IConfiguration configuration)
     {
         var baseUrlValue = Required(configuration["LlamaCpp:BaseUrl"], "LlamaCpp:BaseUrl");
@@ -40,7 +36,7 @@ internal sealed record LlamaCppSettings(
                 "Required configuration 'LlamaCpp:RequestTimeoutSeconds' must be an integer from 1 to 600.");
         }
 
-        var reservedCompletionTokens = ReservedCompletionTokensFromConfiguration(configuration);
+        var reservedCompletionTokens = RuntimeSettingsDefaults.FromConfiguration(configuration).ReservedCompletionTokens;
 
         return new LlamaCppSettings(
             baseUrl,
@@ -48,23 +44,6 @@ internal sealed record LlamaCppSettings(
             TimeSpan.FromSeconds(timeoutSeconds),
             reservedCompletionTokens);
     }
-
-    internal static int ReservedCompletionTokensFromConfiguration(IConfiguration configuration)
-    {
-        var reservedCompletionValue = configuration["LlamaCpp:ReservedCompletionTokens"]
-            ?? DefaultReservedCompletionTokens.ToString();
-        if (!int.TryParse(reservedCompletionValue, out var reservedCompletionTokens)
-            || !IsValidReservedCompletionTokens(reservedCompletionTokens))
-        {
-            throw new InvalidOperationException(
-                "Configuration 'LlamaCpp:ReservedCompletionTokens' must be an integer from 1 to 131072.");
-        }
-
-        return reservedCompletionTokens;
-    }
-
-    internal static bool IsValidReservedCompletionTokens(int value) =>
-        value is >= MinimumReservedCompletionTokens and <= MaximumReservedCompletionTokens;
 
     private static string Required(string? value, string name)
     {

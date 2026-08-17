@@ -51,8 +51,8 @@ public sealed class LlamaCppSettingsTests
                 ["LlamaCpp:ReservedCompletionTokens"] = "2048"
             }).Build();
 
-        Assert.Equal(4096, LlamaCppSettings.ReservedCompletionTokensFromConfiguration(empty));
-        Assert.Equal(2048, LlamaCppSettings.ReservedCompletionTokensFromConfiguration(configured));
+        Assert.Equal(4096, RuntimeSettingsDefaults.FromConfiguration(empty).ReservedCompletionTokens);
+        Assert.Equal(2048, RuntimeSettingsDefaults.FromConfiguration(configured).ReservedCompletionTokens);
     }
 
     [Theory]
@@ -68,7 +68,7 @@ public sealed class LlamaCppSettingsTests
             }).Build();
 
         var exception = Assert.Throws<InvalidOperationException>(() =>
-            LlamaCppSettings.ReservedCompletionTokensFromConfiguration(configuration));
+            RuntimeSettingsDefaults.FromConfiguration(configuration));
 
         Assert.Contains("1 to 131072", exception.Message, StringComparison.Ordinal);
     }

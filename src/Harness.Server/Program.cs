@@ -3,6 +3,7 @@ using Npgsql;
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<CurrentIdentity>();
 builder.Services.AddHostedService<DatabaseInitializer>();
+builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => LlamaCppSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => CompactionSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
@@ -15,6 +16,8 @@ builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
 builder.Services.AddSingleton<LlamaCppContextService>();
+builder.Services.AddSingleton<LlamaCppProviderAdapter>();
+builder.Services.AddSingleton<ProviderAdapterCatalog>();
 builder.Services.AddSingleton<LlamaCppCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
@@ -103,10 +106,12 @@ app.MapGet("/api/settings", async (
 app.MapPut("/api/settings", async (
     UpdateRuntimeSettingsRequest request,
     IRuntimeSettingsStore store,
-    LlamaCppContextService contextService,
+    IProviderRegistryReader providerRegistry,
+    ProviderAdapterCatalog providerAdapters,
+    CurrentIdentity currentIdentity,
     CancellationToken cancellationToken) =>
 {
-    if (!LlamaCppSettings.IsValidReservedCompletionTokens(request.ReservedCompletionTokens))
+    if (!RuntimeSettingsDefaults.IsValidReservedCompletionTokens(request.ReservedCompletionTokens))
     {
         return Results.BadRequest(new { error = "Reserved completion tokens must be from 1 to 131072." });
     }
@@ -115,7 +120,26 @@ app.MapPut("/api/settings", async (
         return Results.BadRequest(new { error = "Expected revision must be non-negative." });
     }
 
-    var capability = await contextService.GetCapabilityAsync(cancellationToken);
+    var provider = await providerRegistry.GetDefaultChatAsync(currentIdentity.User.Id, cancellationToken);
+    if (provider is null)
+    {
+        return Results.Json(
+            new { error = "The default chat provider is unavailable." },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    ProviderContextCapability capability;
+    try
+    {
+        capability = (await providerAdapters.Resolve(provider.Type)
+            .GetMetadataAsync(provider, cancellationToken)).Capability;
+    }
+    catch (UnsupportedProviderTypeException)
+    {
+        return Results.Json(
+            new { error = "The default chat provider type is unsupported." },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
     if (capability.ContextMaximum is int contextMaximum
         && request.ReservedCompletionTokens >= contextMaximum)
     {

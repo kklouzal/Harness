@@ -20,8 +20,7 @@ public sealed class RuntimeSettingsTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         await EnsureSchema(connectionString);
         var configuration = PostgresTestSupport.Configuration(connectionString, "settings-test", "Settings Test");
-        var store = new RuntimeSettingsStore(configuration, new LlamaCppSettings(
-            new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(10)));
+        var store = new RuntimeSettingsStore(configuration, new RuntimeSettingsDefaults(4096));
         var original = await store.GetAsync();
         var value = original.ReservedCompletionTokens == 2048 ? 2049 : 2048;
         var updated = await store.UpdateAsync(value, original.Revision);

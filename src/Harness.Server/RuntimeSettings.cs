@@ -2,6 +2,31 @@ using Npgsql;
 
 internal sealed record RuntimeSettings(int ReservedCompletionTokens, long Revision);
 
+internal sealed record RuntimeSettingsDefaults(int ReservedCompletionTokens)
+{
+    internal const int MinimumReservedCompletionTokens = 1;
+    internal const int MaximumReservedCompletionTokens = 131_072;
+    internal const int DefaultReservedCompletionTokens = 4_096;
+
+    internal static RuntimeSettingsDefaults FromConfiguration(IConfiguration configuration)
+    {
+        // Retain the legacy key as the one-time durable-store seed during provider-registry migration.
+        var value = configuration["LlamaCpp:ReservedCompletionTokens"]
+            ?? DefaultReservedCompletionTokens.ToString();
+        if (!int.TryParse(value, out var reservedCompletionTokens)
+            || !IsValidReservedCompletionTokens(reservedCompletionTokens))
+        {
+            throw new InvalidOperationException(
+                "Configuration 'LlamaCpp:ReservedCompletionTokens' must be an integer from 1 to 131072.");
+        }
+
+        return new RuntimeSettingsDefaults(reservedCompletionTokens);
+    }
+
+    internal static bool IsValidReservedCompletionTokens(int value) =>
+        value is >= MinimumReservedCompletionTokens and <= MaximumReservedCompletionTokens;
+}
+
 internal interface IRuntimeSettingsAccessor
 {
     Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default);
@@ -15,7 +40,7 @@ internal interface IRuntimeSettingsStore : IRuntimeSettingsAccessor
         CancellationToken cancellationToken = default);
 }
 
-internal sealed class RuntimeSettingsStore(IConfiguration configuration, LlamaCppSettings defaults) : IRuntimeSettingsStore
+internal sealed class RuntimeSettingsStore(IConfiguration configuration, RuntimeSettingsDefaults defaults) : IRuntimeSettingsStore
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -72,7 +97,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, LlamaCp
 
     internal static void ValidateReservedCompletionTokens(int value)
     {
-        if (!LlamaCppSettings.IsValidReservedCompletionTokens(value))
+        if (!RuntimeSettingsDefaults.IsValidReservedCompletionTokens(value))
         {
             throw new ArgumentOutOfRangeException(nameof(value));
         }

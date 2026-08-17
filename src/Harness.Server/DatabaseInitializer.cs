@@ -949,7 +949,7 @@ internal sealed class DatabaseInitializer(
         command.Parameters.AddWithValue("display_name", displayName);
         command.Parameters.AddWithValue(
             "default_reserved_completion_tokens",
-            LlamaCppSettings.ReservedCompletionTokensFromConfiguration(configuration));
+            RuntimeSettingsDefaults.FromConfiguration(configuration).ReservedCompletionTokens);
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
