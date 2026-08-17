@@ -238,11 +238,24 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id); await command.ExecuteNonQueryAsync(cancellationToken); return Results.NoContent();
     }
 
-    private static async Task<IResult> GetProviderStatusAsync(Guid providerId, IProviderRegistryReader store, ProviderStatusProbe probe, LlamaCppContextService contextService, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static async Task<IResult> GetProviderStatusAsync(Guid providerId, IProviderRegistryReader store, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
         if (provider is null) return Results.NotFound();
-        var statusTask = probe.GetStatusAsync(provider, cancellationToken); var metadataTask = contextService.GetMetadataAsync(provider, cancellationToken);
+
+        IProviderAdapter adapter;
+        try
+        {
+            adapter = providerAdapters.Resolve(provider.Type);
+        }
+        catch (UnsupportedProviderTypeException)
+        {
+            return Results.Json(
+                new { error = "Provider type is unsupported." },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
+        var statusTask = adapter.GetStatusAsync(provider, cancellationToken); var metadataTask = adapter.GetMetadataAsync(provider, cancellationToken);
         await Task.WhenAll(statusTask, metadataTask); return Results.Ok(new { providerId, status = await statusTask, metadata = await metadataTask });
     }
 

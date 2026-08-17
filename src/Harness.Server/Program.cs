@@ -59,8 +59,7 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
 });
 
 app.MapGet("/api/provider/status", async (
-    ProviderStatusProbe probe,
-    LlamaCppContextService contextService,
+    ProviderAdapterCatalog providerAdapters,
     IProviderRegistryReader providerRegistry,
     CurrentIdentity currentIdentity,
     IRuntimeSettingsAccessor runtimeSettingsStore,
@@ -76,8 +75,20 @@ app.MapGet("/api/provider/status", async (
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
-    var statusTask = probe.GetStatusAsync(provider, cancellationToken);
-    var metadataTask = contextService.GetMetadataAsync(provider, cancellationToken);
+    IProviderAdapter adapter;
+    try
+    {
+        adapter = providerAdapters.Resolve(provider.Type);
+    }
+    catch (UnsupportedProviderTypeException)
+    {
+        return Results.Json(
+            new { error = "The default chat provider type is unsupported." },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    var statusTask = adapter.GetStatusAsync(provider, cancellationToken);
+    var metadataTask = adapter.GetMetadataAsync(provider, cancellationToken);
     var runtimeSettingsTask = runtimeSettingsStore.GetAsync(cancellationToken);
     await Task.WhenAll(statusTask, metadataTask, runtimeSettingsTask);
     var metadata = await metadataTask;

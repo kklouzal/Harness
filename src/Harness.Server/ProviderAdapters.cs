@@ -6,6 +6,10 @@ internal interface IProviderAdapter
         ProviderConfig provider,
         CancellationToken cancellationToken);
 
+    Task<string> GetStatusAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken);
+
     Task<ProviderAdmission> GetAdmissionAsync(
         ProviderConfig provider,
         IReadOnlyList<object> messages,
@@ -17,7 +21,9 @@ internal interface IProviderAdapter
         CancellationToken cancellationToken);
 }
 
-internal sealed class LlamaCppProviderAdapter(LlamaCppContextService contextService) : IProviderAdapter
+internal sealed class LlamaCppProviderAdapter(
+    LlamaCppContextService contextService,
+    ProviderStatusProbe statusProbe) : IProviderAdapter
 {
     public string ProviderType => ProviderTypes.LlamaCpp;
 
@@ -25,6 +31,11 @@ internal sealed class LlamaCppProviderAdapter(LlamaCppContextService contextServ
         ProviderConfig provider,
         CancellationToken cancellationToken) =>
         contextService.GetMetadataAsync(provider, cancellationToken);
+
+    public Task<string> GetStatusAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken) =>
+        statusProbe.GetStatusAsync(provider, cancellationToken);
 
     public Task<ProviderAdmission> GetAdmissionAsync(
         ProviderConfig provider,

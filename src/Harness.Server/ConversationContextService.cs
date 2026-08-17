@@ -2,7 +2,7 @@ using Npgsql;
 
 internal sealed class ConversationContextService(
     IConfiguration configuration,
-    LlamaCppContextService providerContextService)
+    ProviderAdapterCatalog providerAdapters)
 {
     internal async Task<ConversationContextEstimate?> EstimateAsync(
         Guid conversationId,
@@ -16,7 +16,8 @@ internal sealed class ConversationContextService(
             return null;
         }
 
-        var capability = (await providerContextService.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
+        var adapter = providerAdapters.Resolve(loaded.Provider.Type);
+        var capability = (await adapter.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
         if (capability.ContextMaximum is not int contextMaximum)
         {
             throw new ProviderContextUnavailableException(
@@ -28,7 +29,7 @@ internal sealed class ConversationContextService(
         var currentMessages = LlamaCppRequestBuilder.CreateInitialMessages(
             loaded.SystemPrompt,
             loaded.Messages);
-        var currentPromptTokens = await providerContextService.CountPromptTokensAsync(
+        var currentPromptTokens = await adapter.CountPromptTokensAsync(
             loaded.Provider,
             currentMessages,
             cancellationToken);
@@ -39,7 +40,7 @@ internal sealed class ConversationContextService(
                 loaded.SystemPrompt,
                 loaded.Messages,
                 candidateUserMessage);
-            promptTokens = await providerContextService.CountPromptTokensAsync(
+            promptTokens = await adapter.CountPromptTokensAsync(
                 loaded.Provider,
                 candidateMessages,
                 cancellationToken);

@@ -14,7 +14,9 @@ public sealed class ProviderAdapterCatalogTests
                 "legacy-model",
                 TimeSpan.FromSeconds(30)),
             new StaticRuntimeSettingsAccessor(4096));
-        var adapter = new LlamaCppProviderAdapter(contextService);
+        var adapter = new LlamaCppProviderAdapter(
+            contextService,
+            new ProviderStatusProbe(new StubHttpClientFactory()));
         var catalog = new ProviderAdapterCatalog(adapter);
 
         Assert.Same(adapter, catalog.Resolve(ProviderTypes.LlamaCpp));
@@ -34,7 +36,9 @@ public sealed class ProviderAdapterCatalogTests
                 "legacy-model",
                 TimeSpan.FromSeconds(30)),
             new StaticRuntimeSettingsAccessor(4096));
-        var catalog = new ProviderAdapterCatalog(new LlamaCppProviderAdapter(contextService));
+        var catalog = new ProviderAdapterCatalog(new LlamaCppProviderAdapter(
+            contextService,
+            new ProviderStatusProbe(new StubHttpClientFactory())));
 
         Assert.Throws<UnsupportedProviderTypeException>(() => catalog.Resolve(providerType));
     }
