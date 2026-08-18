@@ -82,6 +82,45 @@ public sealed class LlamaCppSettingsTests
         }).Build();
 }
 
+public sealed class RunWorkerFailureTextTests
+{
+    [Fact]
+    public void ProviderTimeoutWithoutPartialOutputNamesTheProviderCall()
+    {
+        var exception = ProviderTimeout(new OpenAiChatStreamParser.PartialProviderTurn(null, null));
+
+        Assert.Equal("Provider call timed out.", RunWorker.FailureText(exception));
+    }
+
+    [Fact]
+    public void ProviderTimeoutBeforeStreamNamesTheProviderCall()
+    {
+        var exception = new RunWorker.ProviderCallTimeoutException(new OperationCanceledException());
+
+        Assert.Equal("Provider call timed out.", RunWorker.FailureText(exception));
+    }
+
+    [Fact]
+    public void ExplicitCancellationIsNotRelabeledAsProviderTimeout()
+    {
+        Assert.Equal("Run was cancelled.", RunWorker.FailureText(new OperationCanceledException()));
+    }
+
+    [Theory]
+    [InlineData("partial answer", null)]
+    [InlineData(null, "partial reasoning")]
+    public void ProviderTimeoutWithPartialOutputSaysItWasSaved(string? content, string? reasoning)
+    {
+        var exception = ProviderTimeout(new OpenAiChatStreamParser.PartialProviderTurn(content, reasoning));
+
+        Assert.Equal("Provider call timed out; partial output was saved.", RunWorker.FailureText(exception));
+    }
+
+    private static OpenAiChatStreamParser.ProviderStreamCanceledException ProviderTimeout(
+        OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
+        new(partialTurn, new OperationCanceledException(), new CancellationToken(canceled: true));
+}
+
 public sealed class RunWorkerPostgreSqlTests
 {
     [Fact]
@@ -128,6 +167,69 @@ public sealed class RunWorkerPostgreSqlTests
 
             Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(5));
             Assert.Equal(Timeout.InfiniteTimeSpan, client.Timeout);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task RequestTimeoutPersistsAccumulatedReasoningAndContentAtNextRunSequences()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\"}"))
+                : new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new PrefixThenBlockingStream(Encoding.UTF8.GetBytes(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"unfinished thought\",\"content\":\"unfinished answer\"},\"finish_reason\":null}]}\n\n")))
+                    {
+                        Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
+                    }
+                }))) { Timeout = Timeout.InfiniteTimeSpan };
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamCanceledException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromMilliseconds(100)),
+                    Workspace(fixture), client, claim));
+            await RunWorker.MarkFailedAsync(
+                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+
+            Assert.Equal("unfinished thought", exception.PartialTurn.ReasoningContent);
+            Assert.Equal("unfinished answer", exception.PartialTurn.Content);
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT kind, run_sequence, content
+                FROM (
+                    SELECT 'reasoning' AS kind, run_sequence, content FROM reasoning_messages WHERE run_id = @run_id
+                    UNION ALL
+                    SELECT 'message', run_sequence, content FROM messages WHERE run_id = @run_id AND role = 'assistant'
+                    UNION ALL
+                    SELECT 'tool', run_sequence, command FROM tool_executions WHERE run_id = @run_id
+                ) transcript
+                ORDER BY run_sequence;
+                """, connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            var transcript = new List<(string Kind, int Sequence, string Content)>();
+            while (await reader.ReadAsync())
+                transcript.Add((reader.GetString(0), reader.GetInt32(1), reader.GetString(2)));
+
+            Assert.Equal(
+                [("tool", 1, "true"), ("reasoning", 2, "unfinished thought"), ("message", 3, "unfinished answer")],
+                transcript);
+            Assert.Equal("failed", (await ReadState(
+                fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            Assert.Equal(
+                "Provider call timed out; partial output was saved.",
+                await ReadRunError(fixture.ConnectionString, fixture.RunId));
         }
         finally
         {
@@ -953,6 +1055,32 @@ public sealed class RunWorkerPostgreSqlTests
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+    }
+
+    private sealed class PrefixThenBlockingStream(byte[] prefix) : Stream
+    {
+        private bool _sent;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_sent)
+            {
+                _sent = true;
+                prefix.CopyTo(buffer);
+                return prefix.Length;
+            }
             await Task.Delay(Timeout.Infinite, cancellationToken);
             return 0;
         }

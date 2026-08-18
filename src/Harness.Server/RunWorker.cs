@@ -184,23 +184,40 @@ internal sealed class RunWorker(
             }
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(providerSettings.RequestTimeout);
-            var turn = await CallProviderAsync(
-                client,
-                endpoint,
-                providerSettings.Model,
-                messages,
-                maxCompletionTokens,
-                delta =>
-                {
-                    deltaBroadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
-                    return ValueTask.CompletedTask;
-                },
-                delta =>
-                {
-                    deltaBroadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
-                    return ValueTask.CompletedTask;
-                },
-                providerTimeout.Token);
+            OpenAiChatStreamParser.ProviderTurn turn;
+            try
+            {
+                turn = await CallProviderAsync(
+                    client,
+                    endpoint,
+                    providerSettings.Model,
+                    messages,
+                    maxCompletionTokens,
+                    delta =>
+                    {
+                        deltaBroadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
+                        return ValueTask.CompletedTask;
+                    },
+                    delta =>
+                    {
+                        deltaBroadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
+                        return ValueTask.CompletedTask;
+                    },
+                    providerTimeout.Token);
+            }
+            catch (Exception exception) when (
+                exception is OpenAiChatStreamParser.IProviderStreamFailure failure
+                && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
+            {
+                runSequence = await PersistPartialProviderTurnAsync(
+                    connectionString, claim, runSequence, failure.PartialTurn, cancellationToken);
+                throw;
+            }
+            catch (OperationCanceledException exception) when (
+                providerTimeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new ProviderCallTimeoutException(exception);
+            }
             if (usageKnown && turn.Usage is not null)
             {
                 try
@@ -829,6 +846,60 @@ internal sealed class RunWorker(
             throw new InvalidOperationException("Run was no longer active while saving reasoning content.");
     }
 
+    internal static async Task<int> PersistPartialProviderTurnAsync(
+        string connectionString,
+        RunClaim claim,
+        int runSequence,
+        OpenAiChatStreamParser.PartialProviderTurn partialTurn,
+        CancellationToken cancellationToken)
+    {
+        const string reasoningSql = """
+            INSERT INTO reasoning_messages (
+                id, owner_user_id, conversation_id, run_id, run_sequence, content)
+            SELECT @id, owner_user_id, conversation_id, id, @run_sequence, @content
+            FROM runs
+            WHERE id = @run_id AND owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id AND status = 'running';
+            """;
+        const string assistantSql = """
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+            SELECT @id, owner_user_id, conversation_id, id, @run_sequence, 'assistant', @content
+            FROM runs
+            WHERE id = @run_id AND owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id AND status = 'running';
+            """;
+
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var nextSequence = runSequence;
+
+        if (partialTurn.ReasoningContent is { Length: > 0 } reasoning)
+        {
+            await InsertPartialAsync(reasoningSql, reasoning, nextSequence++);
+        }
+        if (partialTurn.Content is { Length: > 0 } content)
+        {
+            await InsertPartialAsync(assistantSql, content, nextSequence++);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return nextSequence;
+
+        async Task InsertPartialAsync(string sql, string content, int sequence)
+        {
+            await using var command = new NpgsqlCommand(sql, connection, transaction);
+            command.Parameters.AddWithValue("id", Guid.NewGuid());
+            command.Parameters.AddWithValue("run_sequence", sequence);
+            command.Parameters.AddWithValue("content", content);
+            command.Parameters.AddWithValue("run_id", claim.Id);
+            command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
+            command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
+            if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("Run was no longer active while saving partial provider output.");
+        }
+    }
+
     private static async Task PersistSuccessAsync(
         string connectionString,
         RunClaim claim,
@@ -912,14 +983,21 @@ internal sealed class RunWorker(
             throw new InvalidOperationException("Run was no longer active while saving token usage.");
     }
 
-    private static string FailureText(Exception exception) => exception switch
+    internal static string FailureText(Exception exception) => exception switch
     {
         JsonException => "llama.cpp returned invalid JSON.",
         HttpRequestException => Bound($"llama.cpp request failed: {exception.Message}", MaxErrorLength),
-        OperationCanceledException => "llama.cpp request timed out.",
+        OperationCanceledException when exception is OpenAiChatStreamParser.IProviderStreamFailure failure
+            && HasPartialOutput(failure.PartialTurn) => "Provider call timed out; partial output was saved.",
+        OpenAiChatStreamParser.ProviderStreamCanceledException or ProviderCallTimeoutException =>
+            "Provider call timed out.",
+        OperationCanceledException => "Run was cancelled.",
         InvalidOperationException => Bound(exception.Message, MaxErrorLength),
         _ => "Run failed unexpectedly."
     };
+
+    private static bool HasPartialOutput(OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
+        partialTurn.Content is { Length: > 0 } || partialTurn.ReasoningContent is { Length: > 0 };
 
     private static string Bound(string value, int length) =>
         value.Length <= length ? value : value[..length];
@@ -930,6 +1008,8 @@ internal sealed class RunWorker(
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId,
         Guid ProviderId, string ProviderName, string ProviderType, Uri ProviderBaseUrl,
         string ProviderModel, TimeSpan ProviderRequestTimeout);
+    internal sealed class ProviderCallTimeoutException(Exception innerException) : OperationCanceledException(
+        "The provider call timed out before its stream completed.", innerException);
     private sealed record RunContext(Guid AgentId, List<object> Messages);
     private sealed record ParsedToolCall(
         OpenAiChatStreamParser.ProviderToolCall Call,

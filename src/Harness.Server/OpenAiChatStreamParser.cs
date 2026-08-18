@@ -25,71 +25,85 @@ internal static class OpenAiChatStreamParser
         var totalBytes = 0;
         var state = new ParserState();
 
-        while (true)
+        try
         {
-            var read = await stream.ReadAsync(buffer, cancellationToken);
-            if (read == 0)
+            while (true)
             {
-                if (!state.SawDone && lineBytes.Count != 0)
+                var read = await stream.ReadAsync(buffer, cancellationToken);
+                if (read == 0)
                 {
-                    await ProcessLine(DecodeLine(lineBytes), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken);
+                    if (!state.SawDone && lineBytes.Count != 0)
+                    {
+                        await ProcessLine(DecodeLine(lineBytes), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken);
+                    }
+                    break;
                 }
-                break;
+
+                totalBytes += read;
+                if (totalBytes > MaxStreamBytes)
+                    throw Protocol($"response exceeded the {MaxStreamBytes}-byte stream limit.");
+
+                for (var index = 0; index < read; index++)
+                {
+                    var value = buffer[index];
+                    if (state.SawDone)
+                    {
+                        if (value is not ((byte)'\r') and not ((byte)'\n'))
+                            throw Protocol("returned bytes after [DONE].");
+                        continue;
+                    }
+                    if (value == (byte)'\n')
+                    {
+                        var line = DecodeLine(lineBytes);
+                        lineBytes.Clear();
+                        await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken);
+                    }
+                    else
+                    {
+                        lineBytes.Add(value);
+                        if (lineBytes.Count > MaxLineBytes)
+                            throw Protocol($"SSE line exceeded the {MaxLineBytes}-byte limit.");
+                    }
+                }
             }
 
-            totalBytes += read;
-            if (totalBytes > MaxStreamBytes)
-                throw Protocol($"response exceeded the {MaxStreamBytes}-byte stream limit.");
+            if (!state.SawDone) throw Protocol("stream ended without [DONE].");
+            if (!state.SawFinish) throw Protocol("stream ended without a finish reason.");
+            if (frame.Length != 0) throw Protocol("returned an unterminated SSE frame.");
 
-            for (var index = 0; index < read; index++)
+            var hasContent = content.Length != 0;
+            var hasCalls = calls.Count != 0;
+            if (hasCalls && state.FinishReason != "tool_calls")
+                throw Protocol("returned a finish reason inconsistent with tool calls.");
+            if (!hasCalls && state.FinishReason != "stop")
+                throw Protocol("returned a finish reason inconsistent with terminal content.");
+
+            var reasoningContent = reasoning.Length == 0 ? null : reasoning.ToString();
+            if (!hasCalls) return new ProviderTurn(content.ToString(), reasoningContent, [], state.Usage);
+
+            var result = new List<ProviderToolCall>(calls.Count);
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var call in calls)
             {
-                var value = buffer[index];
-                if (state.SawDone)
-                {
-                    if (value is not ((byte)'\r') and not ((byte)'\n'))
-                        throw Protocol("returned bytes after [DONE].");
-                    continue;
-                }
-                if (value == (byte)'\n')
-                {
-                    var line = DecodeLine(lineBytes);
-                    lineBytes.Clear();
-                    await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken);
-                }
-                else
-                {
-                    lineBytes.Add(value);
-                    if (lineBytes.Count > MaxLineBytes)
-                        throw Protocol($"SSE line exceeded the {MaxLineBytes}-byte limit.");
-                }
+                if (string.IsNullOrWhiteSpace(call.Id) || call.Type != "function" || string.IsNullOrWhiteSpace(call.Name))
+                    throw Protocol("returned an incomplete function tool call.");
+                if (!ids.Add(call.Id)) throw Protocol($"returned duplicate tool-call ID '{Bound(call.Id)}'.");
+                result.Add(new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
             }
+            return new ProviderTurn(hasContent ? content.ToString() : null, reasoningContent, result, state.Usage);
         }
-
-        if (!state.SawDone) throw Protocol("stream ended without [DONE].");
-        if (!state.SawFinish) throw Protocol("stream ended without a finish reason.");
-        if (frame.Length != 0) throw Protocol("returned an unterminated SSE frame.");
-
-        var hasContent = content.Length != 0;
-        var hasCalls = calls.Count != 0;
-        if (hasCalls && state.FinishReason != "tool_calls")
-            throw Protocol("returned a finish reason inconsistent with tool calls.");
-        if (!hasCalls && state.FinishReason != "stop")
-            throw Protocol("returned a finish reason inconsistent with terminal content.");
-
-        var reasoningContent = reasoning.Length == 0 ? null : reasoning.ToString();
-        if (!hasCalls) return new ProviderTurn(content.ToString(), reasoningContent, [], state.Usage);
-
-        var result = new List<ProviderToolCall>(calls.Count);
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var call in calls)
+        catch (OperationCanceledException exception)
         {
-            if (string.IsNullOrWhiteSpace(call.Id) || call.Type != "function" || string.IsNullOrWhiteSpace(call.Name))
-                throw Protocol("returned an incomplete function tool call.");
-            if (!ids.Add(call.Id)) throw Protocol($"returned duplicate tool-call ID '{Bound(call.Id)}'.");
-            result.Add(new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
+            throw new ProviderStreamCanceledException(Partial(content, reasoning), exception, cancellationToken);
         }
-        return new ProviderTurn(hasContent ? content.ToString() : null, reasoningContent, result, state.Usage);
+        catch (ProviderProtocolViolationException exception)
+        {
+            throw new ProviderStreamProtocolException(exception.Message, Partial(content, reasoning), exception);
+        }
     }
+
+    private static PartialProviderTurn Partial(StringBuilder content, StringBuilder reasoning) =>
+        new(content.Length == 0 ? null : content.ToString(), reasoning.Length == 0 ? null : reasoning.ToString());
 
     private static string DecodeLine(List<byte> bytes)
     {
@@ -308,7 +322,7 @@ internal static class OpenAiChatStreamParser
         current ??= value;
     }
 
-    private static InvalidOperationException Protocol(string detail, Exception? inner = null) =>
+    private static ProviderProtocolViolationException Protocol(string detail, Exception? inner = null) =>
         new($"llama.cpp {detail}", inner);
     private static string Bound(string value) => value.Length <= 200 ? value : value[..200];
 
@@ -329,11 +343,34 @@ internal static class OpenAiChatStreamParser
         internal StringBuilder Arguments { get; } = new();
     }
 
+    private sealed class ProviderProtocolViolationException(string message, Exception? innerException = null)
+        : InvalidOperationException(message, innerException);
+
     internal sealed record ProviderTurn(
         string? Content,
         string? ReasoningContent,
         IReadOnlyList<ProviderToolCall> ToolCalls,
         ProviderUsage? Usage);
+    internal sealed record PartialProviderTurn(string? Content, string? ReasoningContent);
+    internal interface IProviderStreamFailure
+    {
+        PartialProviderTurn PartialTurn { get; }
+    }
+    internal sealed class ProviderStreamProtocolException(
+        string message,
+        PartialProviderTurn partialTurn,
+        Exception innerException) : InvalidOperationException(message, innerException), IProviderStreamFailure
+    {
+        public PartialProviderTurn PartialTurn { get; } = partialTurn;
+    }
+    internal sealed class ProviderStreamCanceledException(
+        PartialProviderTurn partialTurn,
+        Exception innerException,
+        CancellationToken cancellationToken) : OperationCanceledException(
+            "The provider stream was cancelled before it completed.", innerException, cancellationToken), IProviderStreamFailure
+    {
+        public PartialProviderTurn PartialTurn { get; } = partialTurn;
+    }
     internal sealed record ProviderUsage(
         long PromptTokens,
         long CompletionTokens,

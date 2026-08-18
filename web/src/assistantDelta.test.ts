@@ -117,3 +117,18 @@ test('a matching failed or cancelled run clears the streamed partial', () => {
     ]), null)
   }
 })
+
+test('a failed run with durable assistant and reasoning records suppresses ephemeral output', () => {
+  const failedRun = [{ id: 'run', status: 'failed' as const }]
+  const durableAssistant = { role: 'assistant' as const, runId: 'run', content: 'saved answer' }
+  const durableReasoning = { role: 'assistant' as const, runId: 'run', content: 'saved thought' }
+  const ephemeralAssistant = { ...completedPartial, content: 'saved answer plus stale suffix' }
+  const ephemeralReasoning = { ...completedPartial, content: 'saved thought plus stale suffix' }
+
+  assert.strictEqual(reconcilePartialAssistant(ephemeralAssistant, [durableAssistant], failedRun), null)
+  assert.strictEqual(reconcilePartialAssistant(ephemeralReasoning, [durableReasoning], failedRun), null)
+  assert.deepEqual(
+    [durableReasoning.content, durableAssistant.content],
+    ['saved thought', 'saved answer'],
+  )
+})

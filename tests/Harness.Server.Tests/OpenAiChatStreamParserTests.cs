@@ -72,7 +72,7 @@ public sealed class OpenAiChatStreamParserTests
     [InlineData("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n", "without a finish reason")]
     public async Task RejectsMalformedOrUnterminatedStreams(string stream, string expected)
     {
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Parse(stream));
+        var exception = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => Parse(stream));
         Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
     }
 
@@ -172,7 +172,7 @@ public sealed class OpenAiChatStreamParserTests
     {
         var prefix = Encoding.UTF8.GetBytes(Chunk("{\"content\":\"complete\"}", "stop") + Done);
         var trailing = Encoding.UTF8.GetBytes("data: trailing\n\n");
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var exception = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
             OpenAiChatStreamParser.ParseAsync(new SegmentedStream(prefix, trailing)));
 
         Assert.Contains("after [DONE]", exception.Message, StringComparison.Ordinal);
@@ -197,7 +197,7 @@ public sealed class OpenAiChatStreamParserTests
             .Select(index => Enumerable.Repeat((byte)'\n', Math.Min(8_192, remaining - index * 8_192)).ToArray())
             .ToArray();
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var exception = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
             OpenAiChatStreamParser.ParseAsync(new SegmentedStream([prefix, .. padding])));
 
         Assert.Contains("stream limit", exception.Message, StringComparison.Ordinal);
@@ -235,12 +235,55 @@ public sealed class OpenAiChatStreamParserTests
             OpenAiChatStreamParser.ParseAsync(new BlockingStream(), cancellationToken: cancellation.Token));
     }
 
+    [Fact]
+    public async Task CancellationCarriesAccumulatedReasoningAndContent()
+    {
+        var prefix = Encoding.UTF8.GetBytes(
+            Chunk("{\"reasoning_content\":\"still thinking\",\"content\":\"partial answer\"}"));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamCanceledException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new PrefixThenBlockingStream(prefix), cancellationToken: cancellation.Token));
+
+        Assert.Equal("still thinking", exception.PartialTurn.ReasoningContent);
+        Assert.Equal("partial answer", exception.PartialTurn.Content);
+    }
+
+    [Fact]
+    public async Task ProtocolFailureCarriesAccumulatedReasoningAndContent()
+    {
+        var stream = Chunk("{\"reasoning_content\":\"still thinking\",\"content\":\"partial answer\"}")
+            + "data: nope\n\n";
+
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            Parse(stream));
+
+        Assert.Contains("invalid JSON", exception.Message, StringComparison.Ordinal);
+        Assert.Equal("still thinking", exception.PartialTurn.ReasoningContent);
+        Assert.Equal("partial answer", exception.PartialTurn.Content);
+    }
+
+    [Fact]
+    public async Task ContentDeltaCallbackFailureIsNotRelabeledAsProviderProtocolFailure()
+    {
+        var callbackFailure = new InvalidOperationException("subscriber failed");
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(Chunk("{\"content\":\"partial answer\"}") + Done)),
+                (_, _) => ValueTask.FromException(callbackFailure)));
+
+        Assert.Same(callbackFailure, exception);
+        Assert.IsNotAssignableFrom<OpenAiChatStreamParser.IProviderStreamFailure>(exception);
+    }
+
     private static Task<OpenAiChatStreamParser.ProviderTurn> Parse(string value) =>
         OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(value)));
 
     private static async Task Reject(string stream, string expected)
     {
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Parse(stream));
+        var exception = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => Parse(stream));
         Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
     }
 
@@ -305,6 +348,32 @@ public sealed class OpenAiChatStreamParserTests
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         { await Task.Delay(Timeout.Infinite, cancellationToken); return 0; }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class PrefixThenBlockingStream(byte[] prefix) : Stream
+    {
+        private bool _sent;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_sent)
+            {
+                _sent = true;
+                prefix.CopyTo(buffer);
+                return prefix.Length;
+            }
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
         public override void Flush() { }
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
