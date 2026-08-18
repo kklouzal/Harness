@@ -2150,6 +2150,16 @@ export function App() {
                     </details>
                   </article>
                 ),
+                runs.filter((run): run is Run & { status: 'failed' } => run.status === 'failed'),
+                (run) => (
+                  <article className="run-failure" role="alert">
+                    <div className="message-header">
+                      <strong>Run failed</strong>
+                      {run.completedAt && <time dateTime={run.completedAt}>{new Date(run.completedAt).toLocaleString()}</time>}
+                    </div>
+                    <p className="plain-message-body">{run.error ?? 'The run failed before it completed.'}</p>
+                  </article>
+                ),
               )}
               {visiblePartialReasoning && !visiblePartialReasoning.suppressed && visiblePartialReasoning.content && (
                 <article className="reasoning-bubble partial-reasoning" aria-label="Reasoning in progress">

@@ -31,7 +31,8 @@ internal sealed class RunWorker(
     {
         try
         {
-            await FailInterruptedRunsAsync(_connectionString, stoppingToken);
+            await FailInterruptedRunsAsync(
+                _connectionString, stoppingToken, deltaBroadcaster);
 
             while (!stoppingToken.IsCancellationRequested)
             {
@@ -42,6 +43,9 @@ internal sealed class RunWorker(
                     continue;
                 }
 
+                deltaBroadcaster.NotifyDurableStateChanged(
+                    claim.OwnerUserId, claim.ConversationId);
+
                 try
                 {
                     using var cancellation = cancellationCoordinator.Register(claim.Id, stoppingToken);
@@ -51,39 +55,42 @@ internal sealed class RunWorker(
                         throw new InvalidOperationException("Assistant delta stream could not start for the active run.");
                     }
 
-                    try
-                    {
-                        await ExecuteClaimedRunAsync(
-                            _connectionString,
-                            settings,
-                            workspaceSettings,
-                            client,
-                            claim,
-                            deltaBroadcaster,
-                            providerContextService,
-                            cancellation.Token,
-                            memoryStore);
-                    }
-                    finally
-                    {
-                        deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
-                    }
+                    await ExecuteClaimedRunAsync(
+                        _connectionString,
+                        settings,
+                        workspaceSettings,
+                        client,
+                        claim,
+                        deltaBroadcaster,
+                        providerContextService,
+                        cancellation.Token,
+                        memoryStore);
+                    deltaBroadcaster.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
+                    deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
                 }
                 catch (OperationCanceledException exception) when (!stoppingToken.IsCancellationRequested)
                 {
                     // This is either owner cancellation (already terminal, so the guarded update is a no-op)
                     // or a provider timeout, which must still become failed.
-                    await MarkFailedAsync(_connectionString, claim.Id, FailureText(exception), stoppingToken);
+                    await MarkFailedAsync(
+                        _connectionString, claim.Id, FailureText(exception), stoppingToken,
+                        deltaBroadcaster);
+                    deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    await MarkInterruptedDuringShutdownAsync(_connectionString, claim.Id);
+                    await MarkInterruptedDuringShutdownAsync(
+                        _connectionString, claim.Id, deltaBroadcaster);
                     return;
                 }
                 catch (Exception exception)
                 {
                     logger.LogWarning(exception, "Run {RunId} failed", claim.Id);
-                    await MarkFailedAsync(_connectionString, claim.Id, FailureText(exception), stoppingToken);
+                    await MarkFailedAsync(
+                        _connectionString, claim.Id, FailureText(exception), stoppingToken,
+                        deltaBroadcaster);
+                    deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
                 }
             }
         }
@@ -95,7 +102,8 @@ internal sealed class RunWorker(
 
     internal static async Task FailInterruptedRunsAsync(
         string connectionString,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AssistantDeltaBroadcaster? deltaBroadcaster = null)
     {
         const string sql = """
             UPDATE tool_executions
@@ -108,13 +116,26 @@ internal sealed class RunWorker(
             SET status = 'failed',
                 completed_at = GREATEST(clock_timestamp(), started_at),
                 error = 'Server restarted while this run was executing.'
-            WHERE status = 'running';
+            WHERE status = 'running'
+            RETURNING owner_user_id, conversation_id;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        var changed = new List<(Guid OwnerUserId, Guid ConversationId)>();
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            while (reader.FieldCount == 0 && await reader.NextResultAsync(cancellationToken))
+            {
+            }
+            while (await reader.ReadAsync(cancellationToken))
+                changed.Add((reader.GetGuid(0), reader.GetGuid(1)));
+        }
+        // Each UPDATE statement commits when ExecuteReaderAsync is disposed in autocommit
+        // mode, so publish invalidations only after the command reader has closed.
+        foreach (var (ownerUserId, conversationId) in changed)
+            deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
     }
 
     internal static async Task<RunClaim?> ClaimAsync(
@@ -184,6 +205,8 @@ internal sealed class RunWorker(
             }
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(providerSettings.RequestTimeout);
+            void ResetProviderInactivityDeadline(int _) =>
+                providerTimeout.CancelAfter(providerSettings.RequestTimeout);
             OpenAiChatStreamParser.ProviderTurn turn;
             try
             {
@@ -203,7 +226,8 @@ internal sealed class RunWorker(
                         deltaBroadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
                         return ValueTask.CompletedTask;
                     },
-                    providerTimeout.Token);
+                    providerTimeout.Token,
+                    ResetProviderInactivityDeadline);
             }
             catch (Exception exception) when (
                 exception is OpenAiChatStreamParser.IProviderStreamFailure failure
@@ -211,6 +235,8 @@ internal sealed class RunWorker(
             {
                 runSequence = await PersistPartialProviderTurnAsync(
                     connectionString, claim, runSequence, failure.PartialTurn, cancellationToken);
+                deltaBroadcaster?.NotifyDurableStateChanged(
+                    claim.OwnerUserId, claim.ConversationId);
                 throw;
             }
             catch (OperationCanceledException exception) when (
@@ -241,11 +267,15 @@ internal sealed class RunWorker(
                     completionTokens,
                     cachedUsageKnown ? cachedPromptTokens : null,
                     cancellationToken);
+                deltaBroadcaster?.NotifyDurableStateChanged(
+                    claim.OwnerUserId, claim.ConversationId);
             }
             else if (usageKnown)
             {
                 usageKnown = false;
                 await PersistUsageAsync(connectionString, claim, null, null, null, cancellationToken);
+                deltaBroadcaster?.NotifyDurableStateChanged(
+                    claim.OwnerUserId, claim.ConversationId);
             }
             if (turn.ToolCalls.Count == 0)
             {
@@ -264,6 +294,8 @@ internal sealed class RunWorker(
                 {
                     await PersistReasoningAsync(
                         connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
                 }
                 await PersistSuccessAsync(
                     connectionString, claim, runSequence, turn.Content, cancellationToken);
@@ -308,6 +340,8 @@ internal sealed class RunWorker(
                             toolCall.Id,
                             argumentError!,
                             cancellationToken);
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
                         throw new InvalidOperationException(argumentError!);
                     }
                     parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null));
@@ -326,6 +360,8 @@ internal sealed class RunWorker(
                             toolCall.Id,
                             argumentError!,
                             cancellationToken);
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
                         throw new InvalidOperationException(argumentError!);
                     }
                     parsedCalls.Add(new ParsedToolCall(toolCall, null, arguments, null));
@@ -344,6 +380,8 @@ internal sealed class RunWorker(
                             toolCall.Id,
                             argumentError!,
                             cancellationToken);
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
                         throw new InvalidOperationException(argumentError!);
                     }
                     parsedCalls.Add(new ParsedToolCall(toolCall, null, null, arguments));
@@ -359,12 +397,16 @@ internal sealed class RunWorker(
             {
                 await PersistReasoningAsync(
                     connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
+                deltaBroadcaster?.NotifyDurableStateChanged(
+                    claim.OwnerUserId, claim.ConversationId);
             }
 
             if (!string.IsNullOrWhiteSpace(turn.Content))
             {
                 await PersistAssistantPartAsync(
                     connectionString, claim, runSequence++, turn.Content, cancellationToken);
+                deltaBroadcaster?.NotifyDurableStateChanged(
+                    claim.OwnerUserId, claim.ConversationId);
             }
 
             messages.Add(new Dictionary<string, object?>
@@ -394,6 +436,8 @@ internal sealed class RunWorker(
                         parsedCall.Call.Id,
                         parsedCall.Command,
                         cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
                     var result = await ExecTool.ExecuteAsync(
                         parsedCall.Command,
                         workspace,
@@ -404,6 +448,8 @@ internal sealed class RunWorker(
                         executionId,
                         result,
                         cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
                     toolContent = JsonSerializer.Serialize(ExecTool.ToProviderPayload(result));
                 }
                 else
@@ -417,6 +463,8 @@ internal sealed class RunWorker(
                         parsedCall.Call.Id,
                         parsedCall.Call.Name,
                         cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
                     try
                     {
                         if (memoryStore is null)
@@ -481,6 +529,8 @@ internal sealed class RunWorker(
                             executionId,
                             new ExecTool.ExecResult("succeeded", toolContent, "", 0, null),
                             cancellationToken);
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
                     }
                     catch (OperationCanceledException)
                     {
@@ -496,6 +546,8 @@ internal sealed class RunWorker(
                                 "execution_failed", "", "", null,
                                 Bound(exception.Message, ExecTool.MaxErrorLength)),
                             cancellationToken);
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
                         throw;
                     }
                 }
@@ -524,7 +576,8 @@ internal sealed class RunWorker(
         int maxCompletionTokens,
         Func<string, ValueTask> onContentDelta,
         Func<string, ValueTask> onReasoningDelta,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<int> onResponseBytes)
     {
         var requestBytes = LlamaCppRequestBuilder.SerializeChatRequest(
             model,
@@ -538,6 +591,7 @@ internal sealed class RunWorker(
         };
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        onResponseBytes(0);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -560,14 +614,16 @@ internal sealed class RunWorker(
             responseStream,
             (delta, _) => onContentDelta(delta),
             (delta, _) => onReasoningDelta(delta),
-            cancellationToken);
+            cancellationToken,
+            onResponseBytes);
     }
 
     internal static async Task MarkFailedAsync(
         string connectionString,
         Guid runId,
         string error,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AssistantDeltaBroadcaster? deltaBroadcaster = null)
     {
         const string sql = """
             UPDATE tool_executions
@@ -578,7 +634,8 @@ internal sealed class RunWorker(
 
             UPDATE runs
             SET status = 'failed', completed_at = GREATEST(clock_timestamp(), started_at), error = @error
-            WHERE id = @id AND status = 'running';
+            WHERE id = @id AND status = 'running'
+            RETURNING owner_user_id, conversation_id;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -588,11 +645,30 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("error", Bound(error, MaxErrorLength));
         command.Parameters.AddWithValue("tool_error", "Run failed while this tool was executing.");
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        Guid? ownerUserId = null;
+        Guid? conversationId = null;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            while (reader.FieldCount == 0 && await reader.NextResultAsync(cancellationToken))
+            {
+            }
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                ownerUserId = reader.GetGuid(0);
+                conversationId = reader.GetGuid(1);
+            }
+        }
         await transaction.CommitAsync(cancellationToken);
+        // The invalidation is deliberately after CommitAsync: an SSE reload must never
+        // observe an event before the terminal state represented by that event is visible.
+        if (ownerUserId is Guid owner && conversationId is Guid conversation)
+            deltaBroadcaster?.NotifyDurableStateChanged(owner, conversation);
     }
 
-    private async Task MarkInterruptedDuringShutdownAsync(string connectionString, Guid runId)
+    private async Task MarkInterruptedDuringShutdownAsync(
+        string connectionString,
+        Guid runId,
+        AssistantDeltaBroadcaster deltaBroadcaster)
     {
         try
         {
@@ -601,7 +677,8 @@ internal sealed class RunWorker(
                 connectionString,
                 runId,
                 "Server stopped while this run was executing.",
-                timeout.Token);
+                timeout.Token,
+                deltaBroadcaster);
         }
         catch (Exception exception)
         {

@@ -25,6 +25,22 @@ test('a mid-run reset suppresses later suffixes', () => {
   assert.deepEqual(partial, { runId: 'run', sequence: 7, content: '', suppressed: true })
 })
 
+test('authoritative reconnect snapshots restore both streams and append without duplication', () => {
+  let assistant = applyAssistantDelta(null, event(2, 'first answer + second answer', true), true)
+  assistant = applyAssistantDelta(assistant, event(3, ' + later answer'))
+  assert.deepEqual(assistant, {
+    runId: 'run', sequence: 3, content: 'first answer + second answer + later answer', suppressed: false,
+  })
+
+  const reasoningSnapshot = { ...event(2, 'first thought + second thought', true), reasoning: true }
+  const reasoningSuffix = { ...event(3, ' + later thought'), reasoning: true }
+  let reasoning = applyAssistantDelta(null, reasoningSnapshot, true)
+  reasoning = applyAssistantDelta(reasoning, reasoningSuffix)
+  assert.deepEqual(reasoning, {
+    runId: 'run', sequence: 3, content: 'first thought + second thought + later thought', suppressed: false,
+  })
+})
+
 test('a sequence-zero reset permits complete ordered accumulation', () => {
   let partial = applyAssistantDelta(null, event(0, null, true), true)
   partial = applyAssistantDelta(partial, event(1, 'complete '))

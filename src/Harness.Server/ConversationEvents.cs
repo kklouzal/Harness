@@ -1,10 +1,10 @@
+using System.Data;
 using System.Text.Json;
 using System.Threading.Channels;
 using Npgsql;
 
 internal static class ConversationEvents
 {
-    internal const int ReconciliationIntervalMilliseconds = 1_000;
     internal const int HeartbeatIntervalSeconds = 15;
     internal const int MaxSnapshotBytes = 16 * 1024 * 1024;
     private const int MaxMessages = 50;
@@ -24,6 +24,13 @@ internal static class ConversationEvents
             context.RequestAborted,
             applicationLifetime.ApplicationStopping);
         var cancellationToken = cancellation.Token;
+
+        using var subscription = deltaBroadcaster.Subscribe(currentIdentity.User.Id, conversationId);
+        if (subscription is null)
+        {
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            return;
+        }
 
         var snapshot = await ReadSnapshotAsync(
             configuration.GetConnectionString("Postgres"),
@@ -48,69 +55,52 @@ internal static class ConversationEvents
             await context.Response.WriteAsync("retry: 2000\n", cancellationToken);
             await WriteStateEventAsync(context.Response, serialized, cancellationToken);
 
-            var lastHeartbeat = DateTime.UtcNow;
-            AssistantDeltaBroadcaster.Subscription? subscription = null;
             Task<AssistantDeltaBroadcaster.DeltaEvent?>? pendingDelta = null;
-            try
+            Task<bool>? pendingDurableStateChange = null;
+            var heartbeatDelay = Task.Delay(TimeSpan.FromSeconds(HeartbeatIntervalSeconds), cancellationToken);
+            while (!cancellationToken.IsCancellationRequested)
             {
-                while (!cancellationToken.IsCancellationRequested)
-                {
-                    subscription ??= deltaBroadcaster.Subscribe(currentIdentity.User.Id, conversationId);
-                    if (subscription is not null)
-                        pendingDelta ??= ReadDeltaAsync(subscription.Reader, cancellationToken);
-                    using var reconcileDelay = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    var delayTask = Task.Delay(ReconciliationIntervalMilliseconds, reconcileDelay.Token);
-                    if (pendingDelta is not null && await Task.WhenAny(delayTask, pendingDelta) == pendingDelta)
-                    {
-                        reconcileDelay.Cancel();
-                        var delta = await pendingDelta;
-                        pendingDelta = null;
-                        if (delta is null)
-                        {
-                            subscription?.Dispose();
-                            subscription = null;
-                        }
-                        else
-                        {
-                            await WriteDeltaEventAsync(context.Response, delta, cancellationToken);
-                            if (delta.Complete)
-                            {
-                                subscription?.Dispose();
-                                subscription = null;
-                            }
-                        }
-                        continue;
-                    }
-                    await delayTask;
+                pendingDelta ??= ReadDeltaAsync(subscription.Reader, cancellationToken);
+                pendingDurableStateChange ??= ReadDurableStateChangeAsync(
+                    subscription.DurableStateChanges, cancellationToken);
+                await Task.WhenAny(pendingDurableStateChange, pendingDelta, heartbeatDelay);
 
+                // Durable invalidation has its own coalescing channel so a continuous delta
+                // stream cannot starve authoritative state convergence.
+                if (pendingDurableStateChange.IsCompleted)
+                {
+                    if (!await pendingDurableStateChange) break;
+                    pendingDurableStateChange = null;
                     var current = await ReadSnapshotAsync(
                         configuration.GetConnectionString("Postgres"),
                         conversationId,
                         currentIdentity.User.Id,
                         cancellationToken);
-                    if (current is null)
-                    {
-                        break;
-                    }
+                    if (current is null) break;
 
                     var currentSerialized = SerializeBounded(current);
                     if (!currentSerialized.AsSpan().SequenceEqual(serialized))
                     {
                         await WriteStateEventAsync(context.Response, currentSerialized, cancellationToken);
                         serialized = currentSerialized;
-                        lastHeartbeat = DateTime.UtcNow;
                     }
-                    else if (DateTime.UtcNow - lastHeartbeat >= TimeSpan.FromSeconds(HeartbeatIntervalSeconds))
-                    {
-                        await context.Response.WriteAsync(": heartbeat\n\n", cancellationToken);
-                        await context.Response.Body.FlushAsync(cancellationToken);
-                        lastHeartbeat = DateTime.UtcNow;
-                    }
+                    continue;
                 }
-            }
-            finally
-            {
-                subscription?.Dispose();
+
+                if (pendingDelta.IsCompleted)
+                {
+                    var delta = await pendingDelta;
+                    pendingDelta = null;
+                    if (delta is null) break;
+                    await WriteDeltaEventAsync(context.Response, delta, cancellationToken);
+                    continue;
+                }
+
+                await heartbeatDelay;
+                await context.Response.WriteAsync(": heartbeat\n\n", cancellationToken);
+                await context.Response.Body.FlushAsync(cancellationToken);
+                heartbeatDelay = Task.Delay(
+                    TimeSpan.FromSeconds(HeartbeatIntervalSeconds), cancellationToken);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -168,6 +158,13 @@ internal static class ConversationEvents
         CancellationToken cancellationToken)
     {
         return await reader.WaitToReadAsync(cancellationToken) && reader.TryRead(out var item) ? item : null;
+    }
+
+    private static async Task<bool> ReadDurableStateChangeAsync(
+        ChannelReader<bool> reader,
+        CancellationToken cancellationToken)
+    {
+        return await reader.WaitToReadAsync(cancellationToken) && reader.TryRead(out _);
     }
 
     private static async Task<ConversationStateSnapshot?> ReadSnapshotAsync(
@@ -247,7 +244,9 @@ internal static class ConversationEvents
         var tools = new List<ToolExecutionState>(MaxRuns * MaxToolExecutionsPerRun);
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var transaction = await connection.BeginTransactionAsync(
+            IsolationLevel.RepeatableRead, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -318,6 +317,8 @@ internal static class ConversationEvents
                 reader.IsDBNull(15) ? null : reader.GetDateTime(15)));
         }
 
+        await reader.DisposeAsync();
+        await transaction.CommitAsync(cancellationToken);
         return new ConversationStateSnapshot(conversationId, messages, reasoningMessages, runs, tools);
     }
 

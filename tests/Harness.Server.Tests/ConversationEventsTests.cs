@@ -103,6 +103,8 @@ public sealed class ConversationEventsTests
                     .Select(tool => tool.GetProperty("runId").GetGuid()).ToArray());
 
             var newMessageId = await PersistUpdate(connectionString, conversation.Id, fixture.ActiveRunId);
+            factory.Services.GetRequiredService<AssistantDeltaBroadcaster>()
+                .NotifyDurableStateChanged(user.Id, conversation.Id);
             var updated = await ReadStateEvent(reader, requestCancellation.Token);
 
             Assert.Equal(
@@ -137,7 +139,7 @@ public sealed class ConversationEventsTests
     }
 
     [PostgreSqlFact]
-    public async Task Stream_EmitsOwnedTransientDeltaAndResetBeforeDurableReconciliation()
+    public async Task Stream_EmitsOwnedTransientDeltaAndResetBetweenDurableNotifications()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var user = await DatabaseInitializer.InitializeAsync(
@@ -173,6 +175,112 @@ public sealed class ConversationEventsTests
             broadcaster.Complete(user.Id, conversation.Id, runId);
             var completion = await ReadNamedEvent(reader, "assistant-reset", cancellation.Token);
             Assert.True(completion.GetProperty("complete").GetBoolean());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Stream_EmitsFailedTerminalStateOnlyAfterFailureCommit()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(connectionString, $"sse-failure-{Guid.NewGuid():N}", "SSE Failure User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var runId = await InsertRunningRun(connectionString, user.Id, conversation.Id);
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var response = await client.GetAsync(
+                $"/api/conversations/{conversation.Id}/events",
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellation.Token);
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+            using var reader = new StreamReader(stream);
+            var initial = await ReadStateEvent(reader, cancellation.Token);
+            Assert.Equal("running", initial.GetProperty("runs")[0].GetProperty("status").GetString());
+
+            await RunWorker.MarkFailedAsync(
+                connectionString,
+                runId,
+                "synthetic failure",
+                cancellation.Token,
+                factory.Services.GetRequiredService<AssistantDeltaBroadcaster>());
+
+            var terminal = await ReadStateEvent(reader, cancellation.Token);
+            var run = Assert.Single(terminal.GetProperty("runs").EnumerateArray());
+            Assert.Equal("failed", run.GetProperty("status").GetString());
+            Assert.Equal("synthetic failure", run.GetProperty("error").GetString());
+            Assert.NotEqual(JsonValueKind.Null, run.GetProperty("completedAt").ValueKind);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Stream_EmitsNotifiedDurableStatePromptlyWhileDeltasRemainContinuouslyActive()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(connectionString, $"sse-cadence-{Guid.NewGuid():N}", "SSE Cadence User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var runId = Guid.NewGuid();
+            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+            Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var response = await client.GetAsync(
+                $"/api/conversations/{conversation.Id}/events",
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellation.Token);
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+            using var reader = new StreamReader(stream);
+            await ReadStateEvent(reader, cancellation.Token);
+            await ReadNamedEvent(reader, "assistant-reset", cancellation.Token);
+
+            using var producerCancellation = new CancellationTokenSource();
+            var producer = Task.Run(async () =>
+            {
+                for (var index = 0; index < 150; index++)
+                {
+                    broadcaster.Publish(user.Id, conversation.Id, runId, "x");
+                    await Task.Delay(15, producerCancellation.Token);
+                }
+            }, producerCancellation.Token);
+            try
+            {
+                await Task.Delay(100, cancellation.Token);
+                var startedAt = DateTime.UtcNow;
+                var messageId = await InsertDurableMessage(connectionString, user.Id, conversation.Id);
+                broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
+                using var promptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+                promptCancellation.CancelAfter(TimeSpan.FromMilliseconds(750));
+                var reconciled = await ReadStateEvent(reader, promptCancellation.Token);
+
+                Assert.Contains(reconciled.GetProperty("messages").EnumerateArray(),
+                    message => message.GetProperty("id").GetGuid() == messageId);
+                Assert.True(DateTime.UtcNow - startedAt < TimeSpan.FromMilliseconds(750),
+                    "Durable state should follow commit notification rather than a polling cadence.");
+                Assert.False(producer.IsCompleted,
+                    "Durable notification must be handled before the sustained delta stream ends.");
+            }
+            finally
+            {
+                producerCancellation.Cancel();
+                try { await producer; }
+                catch (OperationCanceledException) { }
+            }
         }
         finally
         {
@@ -357,6 +465,44 @@ public sealed class ConversationEventsTests
         command.Parameters.AddWithValue("run_id", runId);
         await command.ExecuteNonQueryAsync();
         return messageId;
+    }
+
+    private static async Task<Guid> InsertDurableMessage(
+        string connectionString,
+        Guid ownerId,
+        Guid conversationId)
+    {
+        var messageId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
+            VALUES (@id, @owner, @conversation, 'assistant', 'durable during active deltas');
+            """, connection);
+        command.Parameters.AddWithValue("id", messageId);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await command.ExecuteNonQueryAsync();
+        return messageId;
+    }
+
+    private static async Task<Guid> InsertRunningRun(
+        string connectionString,
+        Guid ownerId,
+        Guid conversationId)
+    {
+        var runId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
+            VALUES (@id, @owner, @conversation, 'running', clock_timestamp());
+            """, connection);
+        command.Parameters.AddWithValue("id", runId);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await command.ExecuteNonQueryAsync();
+        return runId;
     }
 
     private static async Task<long> CountApplicationConnections(string connectionString, string applicationName)

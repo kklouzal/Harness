@@ -175,6 +175,44 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task RequestTimeoutIsResetByResponseHeadersAndStreamByteActivity()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var chunks = TextStream("Assistant answer")
+                .Chunk(32)
+                .Select(chunk => Encoding.UTF8.GetBytes(chunk))
+                .ToArray();
+            using var client = new HttpClient(new StubHandler(async _ =>
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(300));
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new DelayedSegmentedStream(chunks, TimeSpan.FromMilliseconds(300)))
+                    {
+                        Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
+                    }
+                };
+            })) { Timeout = Timeout.InfiniteTimeSpan };
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromMilliseconds(500)),
+                Workspace(fixture), client, claim);
+
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Contains("Assistant answer", state.Messages);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task RequestTimeoutPersistsAccumulatedReasoningAndContentAtNextRunSequences()
     {
         var fixture = await CreateFixture();
@@ -1083,6 +1121,31 @@ public sealed class RunWorkerPostgreSqlTests
             }
             await Task.Delay(Timeout.Infinite, cancellationToken);
             return 0;
+        }
+    }
+
+    private sealed class DelayedSegmentedStream(byte[][] segments, TimeSpan delay) : Stream
+    {
+        private int _index;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => segments.Sum(segment => segment.Length);
+        public override long Position { get; set; }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_index == segments.Length) return 0;
+            await Task.Delay(delay, cancellationToken);
+            var segment = segments[_index++];
+            segment.CopyTo(buffer);
+            Position += segment.Length;
+            return segment.Length;
         }
     }
 

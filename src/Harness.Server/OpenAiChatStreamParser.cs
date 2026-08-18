@@ -14,7 +14,8 @@ internal static class OpenAiChatStreamParser
         Stream stream,
         Func<string, CancellationToken, ValueTask>? onContentDelta = null,
         Func<string, CancellationToken, ValueTask>? onReasoningDelta = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<int>? onResponseBytes = null)
     {
         var content = new StringBuilder();
         var reasoning = new StringBuilder();
@@ -38,6 +39,8 @@ internal static class OpenAiChatStreamParser
                     }
                     break;
                 }
+
+                onResponseBytes?.Invoke(read);
 
                 totalBytes += read;
                 if (totalBytes > MaxStreamBytes)

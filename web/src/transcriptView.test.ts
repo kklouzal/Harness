@@ -55,3 +55,19 @@ test('renders durable reasoning at its run-sequence position and collapsed by de
   assert.match(html, /<article class="reasoning-bubble" data-reasoning-id="thought"><details><summary>Reasoning<\/summary>/)
   assert.doesNotMatch(html, /<details open=""/)
 })
+
+test('renders a failed run inline after its saved partial output', () => {
+  const html = renderToStaticMarkup(transcriptNodes(
+    [{ id: 'partial', runId: 'run-a', runSequence: 1, createdAt: '2026-01-01T00:00:01Z', content: 'Partial answer' }],
+    [],
+    (message) => createElement('article', { 'data-message-id': message.id }, message.content),
+    () => null,
+    [],
+    () => null,
+    [{ id: 'run-a', status: 'failed', createdAt: '2026-01-01T00:00:00Z', completedAt: '2026-01-01T00:00:02Z', error: 'Provider timed out' }],
+    (run) => createElement('article', { className: 'run-failure', role: 'alert' }, run.error),
+  ))
+
+  assert.ok(html.indexOf('data-message-id="partial"') < html.indexOf('class="run-failure"'))
+  assert.match(html, /<article class="run-failure" role="alert">Provider timed out<\/article>/)
+})

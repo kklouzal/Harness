@@ -11,6 +11,20 @@ test('orders durable reasoning independently in its run sequence', () => {
   assert.deepEqual(items.map((item) => item.kind), ['reasoning', 'tool', 'message'])
 })
 
+test('places a failed-run item after its last durable item and before a later run', () => {
+  const items = orderedTranscriptItemsWithReasoning(
+    [
+      { id: 'partial', runId: 'run-a', runSequence: 3, createdAt: '2026-01-01T00:00:03Z' },
+      { id: 'next', runId: 'run-b', runSequence: 0, createdAt: '2026-01-01T00:00:05Z' },
+    ],
+    [{ id: 'tool', runId: 'run-a', runSequence: 1, startedAt: '2026-01-01T00:00:01Z' }],
+    [{ id: 'reasoning', runId: 'run-a', runSequence: 2, createdAt: '2026-01-01T00:00:02Z' }],
+    [{ id: 'run-a', status: 'failed', createdAt: '2026-01-01T00:00:00Z', completedAt: '2026-01-01T00:00:04Z', error: 'timed out' }],
+  )
+
+  assert.deepEqual(items.map((item) => item.kind), ['tool', 'reasoning', 'message', 'failure', 'message'])
+})
+
 test('orders mixed assistant text and tool executions by durable run sequence', () => {
   const messages = [
     { id: 'final', runId: 'run-a', runSequence: 4, createdAt: '2026-01-01T00:00:01Z' },

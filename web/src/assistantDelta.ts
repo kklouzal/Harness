@@ -38,6 +38,14 @@ export function applyAssistantDelta(
   forceReset = false,
 ): PartialAssistant | null {
   if (forceReset || delta.reset) {
+    if (typeof delta.text === 'string') {
+      return {
+        runId: delta.runId,
+        sequence: delta.sequence,
+        content: delta.text,
+        suppressed: false,
+      }
+    }
     if (delta.complete) {
       if (!current || current.runId !== delta.runId) return null
       if (current.suppressed) return current

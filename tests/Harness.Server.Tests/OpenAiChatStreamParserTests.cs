@@ -251,6 +251,21 @@ public sealed class OpenAiChatStreamParserTests
     }
 
     [Fact]
+    public async Task ReportsActualResponseByteActivityForEachSuccessfulRead()
+    {
+        var first = Encoding.UTF8.GetBytes(Chunk("{\"content\":\"still \"}"));
+        var second = Encoding.UTF8.GetBytes(Chunk("{\"content\":\"working\"}", "stop") + Done);
+        var reads = new List<int>();
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new SegmentedStream(first, second),
+            onResponseBytes: reads.Add);
+
+        Assert.Equal("still working", turn.Content);
+        Assert.Equal([first.Length, second.Length], reads);
+    }
+
+    [Fact]
     public async Task ProtocolFailureCarriesAccumulatedReasoningAndContent()
     {
         var stream = Chunk("{\"reasoning_content\":\"still thinking\",\"content\":\"partial answer\"}")

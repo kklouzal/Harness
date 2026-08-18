@@ -55,7 +55,9 @@ public sealed class AssistantDeltaBroadcasterTests
 
         var reset = await subscription.Reader.ReadAsync();
         Assert.True(reset.Reset);
-        Assert.Null(reset.Text);
+        Assert.Equal(
+            string.Concat(Enumerable.Range(0, AssistantDeltaBroadcaster.SubscriberCapacity + 1)) + "after-drop",
+            reset.Text);
     }
 
     [Theory]
@@ -92,9 +94,19 @@ public sealed class AssistantDeltaBroadcasterTests
         {
             Assert.True(reset.Reset);
             Assert.False(reset.Complete);
-            Assert.Null(reset.Text);
         });
         Assert.Equal([false, true], resets.Select(reset => reset.Reasoning));
+        Assert.Equal(
+            droppedReasoning ? "answer-after-drop" : string.Concat(
+                Enumerable.Range(0, AssistantDeltaBroadcaster.SubscriberCapacity + 1)
+                    .Select(index => $"a{index}")),
+            resets[0].Text);
+        Assert.Equal(
+            "reasoning-started" + (droppedReasoning
+                ? string.Concat(Enumerable.Range(0, AssistantDeltaBroadcaster.SubscriberCapacity + 1)
+                    .Select(index => $"r{index}"))
+                : "reasoning-after-drop"),
+            resets[1].Text);
         Assert.False(subscription.Reader.TryRead(out _));
     }
 
@@ -117,6 +129,9 @@ public sealed class AssistantDeltaBroadcasterTests
         Assert.True(completion.Reset);
         Assert.True(completion.Complete);
         Assert.Equal(AssistantDeltaBroadcaster.SubscriberCapacity + 2, completion.Sequence);
+        Assert.Equal(
+            string.Concat(Enumerable.Range(0, AssistantDeltaBroadcaster.SubscriberCapacity + 1)),
+            completion.Text);
         Assert.False(subscription.Reader.TryRead(out _));
     }
 
@@ -178,5 +193,49 @@ public sealed class AssistantDeltaBroadcasterTests
         Assert.True(reasoningReset.Reset && reasoningReset.Reasoning);
         Assert.Equal((1L, true, "thought"), (reasoning.Sequence, reasoning.Reasoning, reasoning.Text));
         Assert.Equal((1L, false, "answer"), (answer.Sequence, answer.Reasoning, answer.Text));
+    }
+
+    [Fact]
+    public async Task ReconnectReplaysBothAccumulatedStreamsAndThenAppendsWithoutDuplication()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        broadcaster.PublishReasoning(owner, conversation, run, "first thought");
+        broadcaster.PublishReasoning(owner, conversation, run, " + second thought");
+        broadcaster.Publish(owner, conversation, run, "first answer");
+        broadcaster.Publish(owner, conversation, run, " + second answer");
+
+        using var subscription = broadcaster.Subscribe(owner, conversation)!;
+        var answerReplay = await subscription.Reader.ReadAsync();
+        var reasoningReplay = await subscription.Reader.ReadAsync();
+        Assert.Equal((2L, "first answer + second answer", false),
+            (answerReplay.Sequence, answerReplay.Text, answerReplay.Reasoning));
+        Assert.True(answerReplay.Reset);
+        Assert.Equal((2L, "first thought + second thought", true),
+            (reasoningReplay.Sequence, reasoningReplay.Text, reasoningReplay.Reasoning));
+        Assert.True(reasoningReplay.Reset);
+
+        broadcaster.PublishReasoning(owner, conversation, run, " + later thought");
+        broadcaster.Publish(owner, conversation, run, " + later answer");
+        var laterReasoning = await subscription.Reader.ReadAsync();
+        var laterAnswer = await subscription.Reader.ReadAsync();
+        Assert.Equal((3L, " + later thought"), (laterReasoning.Sequence, laterReasoning.Text));
+        Assert.Equal((3L, " + later answer"), (laterAnswer.Sequence, laterAnswer.Text));
+    }
+
+    [Fact]
+    public void ReplaySnapshotIsBoundedByParserContentLimits()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        broadcaster.Publish(owner, conversation, run, new string('x', RunWorker.MaxAssistantContentLength));
+        broadcaster.PublishReasoning(owner, conversation, run, new string('r', RunWorker.MaxReasoningContentLength));
+
+        Assert.Throws<InvalidOperationException>(() =>
+            broadcaster.Publish(owner, conversation, run, "overflow"));
+        Assert.Throws<InvalidOperationException>(() =>
+            broadcaster.PublishReasoning(owner, conversation, run, "overflow"));
     }
 }

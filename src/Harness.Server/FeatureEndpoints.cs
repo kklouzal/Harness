@@ -276,7 +276,7 @@ internal static class FeatureEndpoints
         await Task.WhenAll(statusTask, metadataTask); return Results.Ok(new { providerId, status = await statusTask, metadata = await metadataTask });
     }
 
-    private static async Task<IResult> SwitchConversationProviderAsync(Guid conversationId, Guid providerId, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static async Task<IResult> SwitchConversationProviderAsync(Guid conversationId, Guid providerId, IConfiguration configuration, CurrentIdentity currentIdentity, AssistantDeltaBroadcaster deltaBroadcaster, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -310,6 +310,7 @@ internal static class FeatureEndpoints
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
+        deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         return Results.NoContent();
     }
 
@@ -707,6 +708,7 @@ internal static class FeatureEndpoints
         CreateConversationRequest request,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
+        AssistantDeltaBroadcaster deltaBroadcaster,
         CancellationToken cancellationToken)
     {
         var title = request.Title?.Trim();
@@ -735,12 +737,19 @@ internal static class FeatureEndpoints
             return Results.NotFound();
         }
 
-        return Results.Ok(new ConversationResponse(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3), reader.GetGuid(4), reader.GetString(5)));
+        var response = new ConversationResponse(
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3), reader.GetGuid(4), reader.GetString(5));
+        await reader.DisposeAsync();
+        deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        return Results.Ok(response);
     }
 
     private static async Task<IResult> DeleteConversationAsync(
-        Guid conversationId, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+        Guid conversationId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        AssistantDeltaBroadcaster deltaBroadcaster,
+        CancellationToken cancellationToken)
     {
         const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
@@ -766,6 +775,7 @@ internal static class FeatureEndpoints
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
+        deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         return Results.NoContent();
     }
 
@@ -774,6 +784,7 @@ internal static class FeatureEndpoints
         CreateMessageRequest request,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
+        AssistantDeltaBroadcaster deltaBroadcaster,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > MaxMessageLength)
@@ -847,6 +858,7 @@ internal static class FeatureEndpoints
         }
 
         await transaction.CommitAsync(cancellationToken);
+        deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         return Results.Json(response, statusCode: StatusCodes.Status201Created);
     }
 
@@ -896,6 +908,7 @@ internal static class FeatureEndpoints
         CreateMessageRequest request,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
+        AssistantDeltaBroadcaster deltaBroadcaster,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > MaxMessageLength)
@@ -968,6 +981,7 @@ internal static class FeatureEndpoints
                 message = new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2), reader.GetInt32(3), reader.GetString(4), reader.GetString(5), reader.GetDateTime(6));
             }
             await transaction.CommitAsync(cancellationToken);
+            deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
             return Results.Json(new TurnResponse(message, run), statusCode: StatusCodes.Status202Accepted);
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation
@@ -1185,6 +1199,8 @@ internal static class FeatureEndpoints
         // A non-null start time means claim won before cancellation. Cancel also records a
         // short-lived tombstone so registration immediately observes a claim/register race.
         if (response.StartedAt is not null) cancellationCoordinator.Cancel(runId);
+        deltaBroadcaster.NotifyDurableStateChanged(
+            response.OwnerUserId, response.ConversationId);
         deltaBroadcaster.Complete(response.OwnerUserId, response.ConversationId, response.Id);
         return Results.Ok(response);
     }
