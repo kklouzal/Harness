@@ -15,6 +15,29 @@ test('assistant content renders representative CommonMark semantics', () => {
   assert.match(html, /<pre><code class="language-js">alert\(1\)\n<\/code><\/pre>/)
 })
 
+test('assistant content renders a GFM pipe table as responsive semantic markup', () => {
+  const html = renderToStaticMarkup(MessageBody({
+    kind: 'assistant',
+    content: '| Brain | Us today | ... |\n| --- | --- | --- |\n| Memory | Context | Continuity |',
+  }))
+  assert.match(html, /<div class="assistant-message-table-scroll"><table>/)
+  assert.match(html, /<thead><tr><th>Brain<\/th><th>Us today<\/th><th>\.\.\.<\/th><\/tr><\/thead>/)
+  assert.match(html, /<tbody><tr><td>Memory<\/td><td>Context<\/td><td>Continuity<\/td><\/tr><\/tbody>/)
+  assert.doesNotMatch(html, /\| Brain \| Us today \|/)
+})
+
+test('assistant content renders broader GFM semantics', () => {
+  const html = renderToStaticMarkup(MessageBody({
+    kind: 'assistant',
+    content: '~~removed~~\n\n- [x] done\n- [ ] pending\n\nhttps://example.com/path',
+  }))
+  assert.match(html, /<del>removed<\/del>/)
+  assert.match(html, /<ul class="contains-task-list">/)
+  assert.match(html, /<li class="task-list-item"><input type="checkbox" disabled="" checked=""\/> done<\/li>/)
+  assert.match(html, /<li class="task-list-item"><input type="checkbox" disabled=""\/> pending<\/li>/)
+  assert.match(html, /<a href="https:\/\/example\.com\/path" target="_blank" rel="noopener noreferrer">https:\/\/example\.com\/path<\/a>/)
+})
+
 test('assistant HTML is not executed and unsafe links have no href', () => {
   const html = renderToStaticMarkup(MessageBody({
     kind: 'assistant',

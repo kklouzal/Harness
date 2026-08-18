@@ -1,5 +1,6 @@
 import { createElement, type ReactNode } from 'react'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 
 export type MessageBodyKind = 'assistant' | 'plain'
 
@@ -16,6 +17,7 @@ export function MessageBody({ content, kind }: { content: string; kind: MessageB
     'div',
     { className: 'assistant-message-body' },
     createElement(ReactMarkdown, {
+      remarkPlugins: [remarkGfm],
       urlTransform: safeUrl,
       components: {
         a: ({ children, href, node: _node, ...props }) => createElement('a', {
@@ -25,6 +27,11 @@ export function MessageBody({ content, kind }: { content: string; kind: MessageB
           rel: 'noopener noreferrer',
         }, children),
         img: ({ alt }) => alt || 'Image',
+        table: ({ children, node: _node, ...props }) => createElement(
+          'div',
+          { className: 'assistant-message-table-scroll' },
+          createElement('table', props, children),
+        ),
       },
     }, content),
   )
