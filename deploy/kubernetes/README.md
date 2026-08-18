@@ -5,8 +5,9 @@ These manifests deploy source commit `46e6bf6dc0b85ba027fcbedd72e60ae3b225cc7f` 
 ## Assumptions
 
 - `harness-server:46e6bf6` and `harness-web:46e6bf6` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
-- PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value.
+- PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value. The target database must already have the `vector` extension installed by a privileged database migration; the non-superuser Harness role only verifies that prerequisite at startup.
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
+- The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `/models/Qwen3-Embedding-4B-Q8_0.gguf`, and returns 2560-dimensional vectors.
 - Compaction uses its own `Compaction__*` settings even when their current values match `LlamaCpp__*`. `Compaction__BaseUrl` must point to a generation-capable llama.cpp endpoint (currently port `18080`), never the embeddings endpoint on port `18081`.
 - Node `k8s-cp-01` has at least 10 GiB available beneath `/srv/harness/workspaces`. The static hostPath PV pins the server there and retains data after PVC deletion.
 - `172.16.8.18` remains free in the Cilium LB pool immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.

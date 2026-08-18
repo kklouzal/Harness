@@ -96,6 +96,120 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task Bootstrap_ReusesMatchingImportedProviderForEmbeddings_Idempotently()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var users = new List<Guid>();
+        try
+        {
+            var configuration = Configuration(
+                connectionString,
+                $"provider-embedding-reuse-{Guid.NewGuid():N}",
+                "Embedding reuse",
+                ("LlamaCpp:BaseUrl", "https://chat.invalid/v1"),
+                ("LlamaCpp:Model", "chat"),
+                ("LlamaCpp:RequestTimeoutSeconds", "20"),
+                ("Compaction:BaseUrl", "https://shared.invalid/v1"),
+                ("Compaction:Model", "shared-model"),
+                ("Compaction:RequestTimeoutSeconds", "21"),
+                ("Embeddings:BaseUrl", "https://shared.invalid/v1"),
+                ("Embeddings:Model", "shared-model"),
+                ("Embeddings:RequestTimeoutSeconds", "21"),
+                ("Embeddings:Dimensions", "7"));
+
+            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            users.Add(owner.Id);
+
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                var providers = await ReadProvidersAsync(connection, owner.Id);
+                Assert.Equal(2, providers.Count);
+                var defaults = await ReadDefaultsAsync(connection, owner.Id);
+                Assert.NotNull(defaults.Compaction);
+                Assert.Equal(defaults.Compaction, defaults.Embedding);
+                Assert.NotEqual(defaults.Chat, defaults.Embedding);
+                Assert.Null(providers.Single(provider => provider.Id == defaults.Chat).EmbeddingDimensions);
+                Assert.Equal(7, providers.Single(provider => provider.Id == defaults.Embedding).EmbeddingDimensions);
+            }
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                Assert.Equal(2, (await ReadProvidersAsync(connection, owner.Id)).Count);
+                var defaults = await ReadDefaultsAsync(connection, owner.Id);
+                Assert.Equal(defaults.Compaction, defaults.Embedding);
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, users.ToArray());
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Bootstrap_DoesNotOverwriteExistingEmbeddingDefaultOrIncompatibleDimensions()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var users = new List<Guid>();
+        try
+        {
+            var identityKey = $"provider-embedding-preserve-{Guid.NewGuid():N}";
+            var initial = Configuration(
+                connectionString,
+                identityKey,
+                "Embedding preserve",
+                ("LlamaCpp:BaseUrl", "https://shared.invalid/v1"),
+                ("LlamaCpp:Model", "shared-model"),
+                ("LlamaCpp:RequestTimeoutSeconds", "20"),
+                ("Embeddings:BaseUrl", "https://embedding.invalid/v1"),
+                ("Embeddings:Model", "embedding-v1"),
+                ("Embeddings:RequestTimeoutSeconds", "20"),
+                ("Embeddings:Dimensions", "3"));
+            var owner = await DatabaseInitializer.InitializeAsync(initial);
+            users.Add(owner.Id);
+
+            Guid managedDefault;
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                var defaults = await ReadDefaultsAsync(connection, owner.Id);
+                managedDefault = defaults.Embedding!.Value;
+                await using var edit = new NpgsqlCommand(
+                    "UPDATE providers SET name='User managed embedding' WHERE id=@id", connection);
+                edit.Parameters.AddWithValue("id", managedDefault);
+                await edit.ExecuteNonQueryAsync();
+            }
+
+            var changedStartup = Configuration(
+                connectionString,
+                identityKey,
+                "Embedding preserve",
+                ("LlamaCpp:BaseUrl", "https://shared.invalid/v1"),
+                ("LlamaCpp:Model", "shared-model"),
+                ("LlamaCpp:RequestTimeoutSeconds", "20"),
+                ("Embeddings:BaseUrl", "https://shared.invalid/v1"),
+                ("Embeddings:Model", "shared-model"),
+                ("Embeddings:RequestTimeoutSeconds", "20"),
+                ("Embeddings:Dimensions", "4"));
+            await DatabaseInitializer.InitializeAsync(changedStartup);
+
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                var providers = await ReadProvidersAsync(connection, owner.Id);
+                Assert.Equal(2, providers.Count);
+                var defaults = await ReadDefaultsAsync(connection, owner.Id);
+                Assert.Equal(managedDefault, defaults.Embedding);
+                Assert.Equal("User managed embedding", providers.Single(provider => provider.Id == managedDefault).Name);
+                Assert.Equal(3, providers.Single(provider => provider.Id == managedDefault).EmbeddingDimensions);
+                Assert.Null(providers.Single(provider => provider.Id == defaults.Chat).EmbeddingDimensions);
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, users.ToArray());
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderContract_NormalizesValues_RejectsInvalidAndDuplicateConfigurations_AndListsInStableOrder()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -518,7 +632,7 @@ public sealed class ProviderRegistryTests
     private static async Task<List<ProviderRow>> ReadProvidersAsync(NpgsqlConnection connection, Guid owner)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT id, name, base_url, model, request_timeout_seconds, enabled, display_order
+            SELECT id, name, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions
             FROM providers WHERE owner_user_id=@owner ORDER BY display_order, id
             """, connection);
         command.Parameters.AddWithValue("owner", owner);
@@ -528,21 +642,25 @@ public sealed class ProviderRegistryTests
         {
             providers.Add(new ProviderRow(
                 reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
-                reader.GetInt32(4), reader.GetBoolean(5), reader.GetInt32(6)));
+                reader.GetInt32(4), reader.GetBoolean(5), reader.GetInt32(6),
+                reader.IsDBNull(7) ? null : reader.GetInt32(7)));
         }
         return providers;
     }
 
-    private static async Task<(Guid Chat, Guid? Compaction)> ReadDefaultsAsync(NpgsqlConnection connection, Guid owner)
+    private static async Task<(Guid Chat, Guid? Compaction, Guid? Embedding)> ReadDefaultsAsync(NpgsqlConnection connection, Guid owner)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT default_chat_provider_id, default_compaction_provider_id
+            SELECT default_chat_provider_id, default_compaction_provider_id, default_embedding_provider_id
             FROM provider_defaults WHERE owner_user_id=@owner
             """, connection);
         command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync();
         Assert.True(await reader.ReadAsync());
-        return (reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1));
+        return (
+            reader.GetGuid(0),
+            reader.IsDBNull(1) ? null : reader.GetGuid(1),
+            reader.IsDBNull(2) ? null : reader.GetGuid(2));
     }
 
     private sealed record ProviderRow(
@@ -552,7 +670,8 @@ public sealed class ProviderRegistryTests
         string Model,
         int RequestTimeoutSeconds,
         bool Enabled,
-        int DisplayOrder);
+        int DisplayOrder,
+        int? EmbeddingDimensions);
 
     private sealed record ProviderResponse(
         Guid Id,

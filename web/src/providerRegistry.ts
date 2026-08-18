@@ -7,8 +7,10 @@ export type ProviderRecord = {
   requestTimeoutSeconds: number
   enabled: boolean
   displayOrder: number
+  embeddingDimensions: number | null
   isDefaultChat: boolean
   isDefaultCompaction: boolean
+  isDefaultEmbedding: boolean
 }
 
 export type ProviderDraft = {
@@ -17,6 +19,7 @@ export type ProviderDraft = {
   baseUrl: string
   model: string
   requestTimeoutSeconds: string
+  embeddingDimensions: string
   enabled: boolean
 }
 
@@ -59,8 +62,14 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
     if (!Number.isInteger(displayOrder) || (displayOrder as number) < 0) {
       throw new Error('Provider order is invalid.')
     }
+    const embeddingDimensions = record.embeddingDimensions ?? null
+    const isDefaultEmbedding = record.isDefaultEmbedding ?? false
+    if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
+        || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
+      throw new Error('Provider embedding dimensions are invalid.')
+    }
     if (typeof record.enabled !== 'boolean' || typeof record.isDefaultChat !== 'boolean'
-        || typeof record.isDefaultCompaction !== 'boolean') {
+        || typeof record.isDefaultCompaction !== 'boolean' || typeof isDefaultEmbedding !== 'boolean') {
       throw new Error('Provider state is invalid.')
     }
     return {
@@ -72,8 +81,10 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
       requestTimeoutSeconds: requestTimeoutSeconds as number,
       enabled: record.enabled,
       displayOrder: displayOrder as number,
+      embeddingDimensions: embeddingDimensions as number | null,
       isDefaultChat: record.isDefaultChat,
       isDefaultCompaction: record.isDefaultCompaction,
+      isDefaultEmbedding,
     }
   })
   return providers.sort((left, right) => left.displayOrder - right.displayOrder || left.id.localeCompare(right.id))
@@ -86,6 +97,7 @@ export function providerDraft(provider?: ProviderRecord): ProviderDraft {
     baseUrl: provider.baseUrl,
     model: provider.model,
     requestTimeoutSeconds: String(provider.requestTimeoutSeconds),
+    embeddingDimensions: provider.embeddingDimensions === null ? '' : String(provider.embeddingDimensions),
     enabled: provider.enabled,
   } : {
     name: '',
@@ -93,6 +105,7 @@ export function providerDraft(provider?: ProviderRecord): ProviderDraft {
     baseUrl: '',
     model: '',
     requestTimeoutSeconds: '120',
+    embeddingDimensions: '',
     enabled: true,
   }
 }
@@ -108,6 +121,10 @@ export function validateProviderDraft(draft: ProviderDraft): ProviderDraftErrors
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 600) {
     errors.requestTimeoutSeconds = 'Enter a whole number from 1 to 600.'
   }
+  const dimensions = draft.embeddingDimensions.trim()
+  if (dimensions && (!Number.isInteger(Number(dimensions)) || Number(dimensions) < 1 || Number(dimensions) > 4096)) {
+    errors.embeddingDimensions = 'Leave empty or enter a whole number from 1 to 4096.'
+  }
   try {
     const url = new URL(draft.baseUrl.trim())
     if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
@@ -119,7 +136,7 @@ export function validateProviderDraft(draft: ProviderDraft): ProviderDraftErrors
 }
 
 export function providerRequest(draft: ProviderDraft, displayOrder: number) {
-  return {
+  const request: Record<string, unknown> = {
     name: draft.name.trim(),
     type: draft.type,
     baseUrl: draft.baseUrl.trim(),
@@ -128,6 +145,8 @@ export function providerRequest(draft: ProviderDraft, displayOrder: number) {
     enabled: draft.enabled,
     displayOrder,
   }
+  if (draft.embeddingDimensions.trim()) request.embeddingDimensions = Number(draft.embeddingDimensions)
+  return request
 }
 
 export function reorderedProviderIds(providers: ProviderRecord[], providerId: string, direction: -1 | 1): string[] | null {

@@ -42,7 +42,7 @@ JSON properties use camel case. Agent/conversation/message creates return `201`;
 | `GET /api/provider/status` | — | `{ provider: "llama.cpp", model, status, contextMaximum, contextCapabilityStatus, compatibilityStatus, reservedCompletionTokens, exactPromptCountingStatus: "not_probed" }`; context maximum is nullable and never inferred from training context; status reads do not run exact-count requests |
 | `GET /api/settings` | — | separate durable singleton `{ reservedCompletionTokens, revision }`; the configured reserve seeds the first row only and is not part of provider records |
 | `PUT /api/settings` | `{ reservedCompletionTokens, expectedRevision }` | atomically updates the reserve for new provider calls; validates 1–131072 and, when available, less than live context; stale revisions return `409` |
-| `GET /api/providers` | — | ordered owned `[{ id, ownerUserId, name, type, baseUrl, model, requestTimeoutSeconds, enabled, displayOrder, isDefaultChat, isDefaultCompaction }]` |
+| `GET /api/providers` | — | ordered owned `[{ id, ownerUserId, name, type, baseUrl, model, requestTimeoutSeconds, enabled, displayOrder, embeddingDimensions, isDefaultChat, isDefaultCompaction, isDefaultEmbedding }]` |
 | `POST /api/providers` | `{ name, type: "llama.cpp", baseUrl, model, requestTimeoutSeconds, enabled, displayOrder }` | created provider; normalizes name/model/base URL and clamps insertion order; invalid fields return `400` |
 | `PUT /api/providers/{providerId}` | same full body as create | replaces editable fields and moves the provider; `204`, `404` when absent/not owned, or `409` when disabling a current chat/compaction default |
 | `DELETE /api/providers/{providerId}` | — | `204`; `409` while referenced by either default, a conversation, a run snapshot, or a compaction snapshot; missing/not owned is `404` |
@@ -50,6 +50,7 @@ JSON properties use camel case. Agent/conversation/message creates return `201`;
 | `PUT /api/providers/default-chat/{providerId}` | empty | selects an enabled owned chat default; `204`, `404` when absent/not owned, or `409` when disabled |
 | `PUT /api/providers/default-compaction/{providerId}` | empty | selects an enabled owned explicit compaction default with the same statuses |
 | `DELETE /api/providers/default-compaction` | — | clears the explicit compaction default (`204`), causing compaction primitives to fall back to the chat default |
+| `PUT /api/providers/default-embedding/{providerId}` | empty | selects an enabled owned embedding default that declares exact embedding dimensions |
 | `GET /api/providers/{providerId}/status` | — | `{ providerId, status, metadata: { capability: { status, contextMaximum }, compatibility: { status, detail } } }`; missing/not owned is `404` |
 | `GET /api/agents` | — | owned `[{ id, ownerUserId, name, systemPrompt }]`, ordered by name then ID |
 | `POST /api/agents` | `{ name, systemPrompt }` | created agent; name is trimmed, 1–100 chars; system prompt is required and 0–10,000 chars |
@@ -102,7 +103,15 @@ Required server settings use normal ASP.NET Core configuration keys:
 | `Compaction:TriggerPercentage` | `HARNESS_COMPACTION_TRIGGER_PERCENTAGE` | future runtime trigger setting, integer 1–100 (default 80); not wired yet |
 | `Compaction:ProtectedSuffixTokens` | `HARNESS_COMPACTION_PROTECTED_SUFFIX_TOKENS` | future protected-suffix setting, integer 1–1048576 (default 32768); not wired yet |
 | `Compaction:ReservedCompletionTokens` | `HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS` | summary output bound, integer 1–131072 and less than protected suffix (default 8192) |
+| `Embeddings:BaseUrl` | `HARNESS_EMBEDDINGS_BASE_URL` | OpenAI-compatible embeddings endpoint base URL |
+| `Embeddings:Model` | `HARNESS_EMBEDDINGS_MODEL` | embedding model identifier stored with each vector |
+| `Embeddings:Dimensions` | `HARNESS_EMBEDDINGS_DIMENSIONS` | exact model output dimensions, integer 1–4096 |
+| `Embeddings:RequestTimeoutSeconds` | `HARNESS_EMBEDDINGS_TIMEOUT_SECONDS` | embedding request timeout, integer 1–600 |
+
+`Embeddings:*` bootstraps the initial owner-scoped embedding provider/default. After bootstrap, runtime indexing and search resolve the current default from the provider registry on every operation; Settings edits and default changes therefore take effect without restarting the server.
 | `Workspaces:RootPath` | fixed to `/var/lib/harness/workspaces` in Compose | required absolute, non-filesystem-root directory; symlinked paths are accepted and are not an isolation boundary |
+
+Harness also exposes strict `memory_search` and `memory_get` model tools. Durable user/assistant messages are queued transactionally by PostgreSQL and embedded asynchronously into one PostgreSQL/pgvector store, so provider latency or failure does not block durable chat writes or completion. Reasoning, tool records, and compaction summaries are never indexed. Every search/get is scoped in SQL by the server-derived owner and selected agent, and `memory_get` joins back to the authoritative durable message. Search uses semantic similarity plus bounded keyword overlap and mild recency, then suppresses exact duplicates and conversation monopolies; results include component scores and matched terms. Stored content hashes and embedding provider/model/dimension/index-version metadata cause stale rows to be regenerated by the background worker. PostgreSQL must already have the `vector` extension installed by a privileged database migration; the application role does not attempt extension installation.
 
 The concrete endpoint must accept OpenAI-compatible `POST /v1/chat/completions`, strict function-tool definitions, assistant `tool_calls`, and follow-up `tool` messages, and return OpenAI-compatible `text/event-stream` chunks terminated by `[DONE]`. Harness requests `stream_options.include_usage: true`. Validated nonnegative usage from each fully parsed provider call is accumulated with checked arithmetic and saved on the run. Totals remain null if a completed call omits usage; if a later call fails, complete totals from prior calls remain available. These totals are provider work, not context occupancy, composer estimates, cost, or per-tool allocation. The UI shows the run's whole provider prompt usage as `N TOKENS IN` immediately beside the atomic-turn `USER` label and its completion usage as `N TOKENS OUT` immediately beside the generated `ASSISTANT` label; unknown or unlinked usage shows no number. In Compose, a provider on the Docker host can use `http://host.docker.internal:8081/` (the default).
 
@@ -131,8 +140,28 @@ HARNESS_LLAMACPP_BASE_URL='http://host.docker.internal:18080/' \
 HARNESS_LLAMACPP_MODEL='loaded-model' \
 HARNESS_LLAMACPP_TIMEOUT_SECONDS=60 \
 HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS=4096 \
+HARNESS_EMBEDDINGS_BASE_URL='http://host.docker.internal:18080/' \
+HARNESS_EMBEDDINGS_MODEL='loaded-embedding-model' \
+HARNESS_EMBEDDINGS_DIMENSIONS=768 \
+HARNESS_EMBEDDINGS_TIMEOUT_SECONDS=60 \
   docker compose up --build -d
 ```
+
+On first initialization of the Compose PostgreSQL volume, the read-only
+`deploy/compose/postgres-init/001-vector.sql` bootstrap installs the bundled
+`vector` extension idempotently. Existing volumes are not reinitialized. If an
+older volume predates this file, stop the server and run the same idempotent SQL
+through the PostgreSQL container's bootstrap role before starting it again:
+
+```bash
+docker compose stop server
+docker compose exec postgres sh -ceu \
+  'psql --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" --set=ON_ERROR_STOP=1 --command="CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;"'
+docker compose start server
+```
+
+This migration uses the already-privileged Compose database bootstrap role; it
+does not grant extension-management privileges to a separate application role.
 
 Keep the identity key unchanged to retain the same user UUID. Changing only the display name updates that user. The identity key and owner UUID are server-controlled, never request fields.
 

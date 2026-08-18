@@ -40,7 +40,7 @@ internal static class LlamaCppRequestBuilder
             max_tokens = maxCompletionTokens,
             stream_options = stream ? new { include_usage = true } : null,
             messages,
-            tools = new[] { ExecTool.Definition },
+            tools = ToolDefinitions,
             tool_choice = "auto"
         });
 
@@ -48,9 +48,16 @@ internal static class LlamaCppRequestBuilder
         SerializeAndBound(new
         {
             messages,
-            tools = new[] { ExecTool.Definition },
+            tools = ToolDefinitions,
             tool_choice = "auto"
         });
+
+    private static readonly object[] ToolDefinitions =
+    [
+        ExecTool.Definition,
+        MemoryTools.SearchDefinition,
+        MemoryTools.GetDefinition
+    ];
 
     internal static void AddContextContentBytes(ref int aggregateBytes, string content)
     {

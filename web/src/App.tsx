@@ -1774,6 +1774,7 @@ export function App() {
                       <span>{provider.type}</span>
                       {provider.isDefaultChat && <span>Chat default</span>}
                       {provider.isDefaultCompaction && <span>Compaction default</span>}
+                      {provider.isDefaultEmbedding && <span>Embedding default</span>}
                     </div>
                     <div className="provider-row-actions">
                       <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
@@ -1808,6 +1809,7 @@ export function App() {
                     <label className="provider-wide-field">Base URL<input aria-invalid={Boolean(providerFormErrors.baseUrl)} inputMode="url" required value={providerForm.baseUrl} onChange={(event) => setProviderForm({ ...providerForm, baseUrl: event.target.value })} />{providerFormErrors.baseUrl && <small className="field-error">{providerFormErrors.baseUrl}</small>}</label>
                     <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
                     <label>Timeout (seconds)<input aria-invalid={Boolean(providerFormErrors.requestTimeoutSeconds)} min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{providerFormErrors.requestTimeoutSeconds && <small className="field-error">{providerFormErrors.requestTimeoutSeconds}</small>}</label>
+                    <label>Embedding dimensions<input aria-invalid={Boolean(providerFormErrors.embeddingDimensions)} min="1" max="4096" placeholder="Not an embedding provider" type="number" value={providerForm.embeddingDimensions} onChange={(event) => setProviderForm({ ...providerForm, embeddingDimensions: event.target.value })} />{providerFormErrors.embeddingDimensions && <small className="field-error">{providerFormErrors.embeddingDimensions}</small>}</label>
                   </div>
                   <label className="provider-checkbox"><input checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
                   <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
@@ -1822,11 +1824,13 @@ export function App() {
                   <dl className="provider-detail-grid">
                     <div><dt>Type</dt><dd>{provider.type}</dd></div><div><dt>Model</dt><dd>{provider.model}</dd></div>
                     <div><dt>Timeout</dt><dd>{provider.requestTimeoutSeconds} seconds</dd></div><div><dt>Order</dt><dd>{provider.displayOrder + 1}</dd></div>
+                    <div><dt>Embedding dimensions</dt><dd>{provider.embeddingDimensions ?? 'Not configured'}</dd></div>
                     <div className="provider-detail-wide"><dt>Normalized base URL</dt><dd>{provider.baseUrl}</dd></div>
                   </dl>
                   <div className="provider-badges provider-detail-badges">
                     {provider.isDefaultChat && <span>Default chat</span>}
                     {provider.isDefaultCompaction && <span>Default compaction</span>}
+                    {provider.isDefaultEmbedding && <span>Default embedding</span>}
                   </div>
                   {selectedStatusProviderId === provider.id && (
                     <div className="provider-live-status" aria-live="polite">
@@ -1841,6 +1845,7 @@ export function App() {
                     <button disabled={providerMutation !== null} onClick={() => void toggleProvider(provider)} type="button">{provider.enabled ? 'Disable' : 'Enable'}</button>
                     <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${provider.id}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>
                     <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${provider.id}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>
+                    <button disabled={!provider.enabled || provider.embeddingDimensions === null || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${provider.id}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>
                     <button className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
                   </div>
                 </article>

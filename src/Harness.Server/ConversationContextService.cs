@@ -61,7 +61,7 @@ internal sealed class ConversationContextService(
     {
         const string sql = """
             SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
-                   p.request_timeout_seconds, p.enabled, p.display_order
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
             FROM conversations c
             INNER JOIN agents a
                 ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id

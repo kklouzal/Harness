@@ -167,14 +167,20 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(new[] { "include_usage" }, streamOptions.EnumerateObject().Select(property => property.Name));
             Assert.True(streamOptions.GetProperty("include_usage").GetBoolean());
             Assert.Equal("auto", body.RootElement.GetProperty("tool_choice").GetString());
-            var tool = Assert.Single(body.RootElement.GetProperty("tools").EnumerateArray());
-            Assert.Equal("function", tool.GetProperty("type").GetString());
-            var function = tool.GetProperty("function");
-            Assert.Equal("exec", function.GetProperty("name").GetString());
-            Assert.True(function.GetProperty("strict").GetBoolean());
-            var schema = function.GetProperty("parameters");
-            Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
-            Assert.Equal(new[] { "command" }, schema.GetProperty("required").EnumerateArray().Select(x => x.GetString()).ToArray());
+            var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
+            Assert.Equal(new[] { "exec", "memory_search", "memory_get" }, tools
+                .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
+                .ToArray());
+            foreach (var tool in tools)
+            {
+                Assert.Equal("function", tool.GetProperty("type").GetString());
+                Assert.True(tool.GetProperty("function").GetProperty("strict").GetBoolean());
+                Assert.False(tool.GetProperty("function").GetProperty("parameters")
+                    .GetProperty("additionalProperties").GetBoolean());
+            }
+            var execSchema = tools[0].GetProperty("function").GetProperty("parameters");
+            Assert.Equal(new[] { "command" }, execSchema.GetProperty("required")
+                .EnumerateArray().Select(x => x.GetString()).ToArray());
             Assert.Equal(
                 new[]
                 {
@@ -469,6 +475,77 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task MalformedMemoryToolArgumentsPersistAuditAndFail()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(Sse(
+                HttpStatusCode.OK,
+                ToolStream("bad_memory", MemoryTools.SearchName, "{\"query\":\"   \",\"limit\":5}")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture),
+                    client,
+                    claim));
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+
+            var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("malformed_arguments", execution.Status);
+            Assert.Null(execution.Command);
+            Assert.Contains("query", execution.Error, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task SuccessfulMemoryToolsPersistResultsInProviderAndRunSequenceOrder()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls switch
+            {
+                1 => Sse(HttpStatusCode.OK,
+                    ToolStream("memory_search_1", MemoryTools.SearchName, "{\"query\":\"alpha\",\"limit\":3}")),
+                2 => Sse(HttpStatusCode.OK,
+                    ToolStream("memory_get_1", MemoryTools.GetName,
+                        $"{{\"id\":\"{Guid.NewGuid()}\"}}")),
+                _ => Sse(HttpStatusCode.OK, TextStream("done"))
+            })));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                memoryStore: CreateMemoryStore(fixture));
+
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[] { 1, 2 }, executions.Select(execution => execution.Sequence));
+            Assert.Equal(new[] { 1, 2 }, executions.Select(execution => execution.RunSequence));
+            Assert.Equal(new[] { MemoryTools.SearchName, MemoryTools.GetName },
+                executions.Select(execution => execution.Command));
+            Assert.All(executions, execution => Assert.Equal("succeeded", execution.Status));
+            Assert.Contains("\"results\":[]", executions[0].Stdout, StringComparison.Ordinal);
+            Assert.Contains("\"found\":false", executions[1].Stdout, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderToolLoopLimitFailsWithoutTerminalAssistant()
     {
         var fixture = await CreateFixture();
@@ -741,6 +818,24 @@ public sealed class RunWorkerPostgreSqlTests
         return new WorkspaceSettings(root);
     }
 
+    private static MemoryStore CreateMemoryStore(Fixture fixture)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = fixture.ConnectionString
+            }).Build();
+        return new MemoryStore(
+            configuration,
+            new EmbeddingSettings(new Uri("http://embedding.invalid/"), "test-embedding", 3,
+                TimeSpan.FromSeconds(10)),
+            new StubHttpClientFactory(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}",
+                    Encoding.UTF8, "application/json")
+            }))));
+    }
+
     private static async Task<State> ReadState(string connectionString, Guid runId, Guid conversationId)
     {
         await using var connection = new NpgsqlConnection(connectionString);
@@ -811,7 +906,8 @@ public sealed class RunWorkerPostgreSqlTests
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
-            SELECT agent_id, provider_call_id, command, status, error, exit_code
+            SELECT agent_id, provider_call_id, command, status, error, exit_code,
+                   sequence, run_sequence, stdout
             FROM tool_executions WHERE run_id = @run_id ORDER BY sequence
             """, connection);
         command.Parameters.AddWithValue("run_id", runId);
@@ -823,7 +919,8 @@ public sealed class RunWorkerPostgreSqlTests
                 reader.GetGuid(0), reader.GetString(1),
                 reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3),
                 reader.IsDBNull(4) ? null : reader.GetString(4),
-                reader.IsDBNull(5) ? null : reader.GetInt32(5)));
+                reader.IsDBNull(5) ? null : reader.GetInt32(5), reader.GetInt32(6),
+                reader.GetInt32(7), reader.GetString(8)));
         }
         return rows.ToArray();
     }
@@ -832,6 +929,14 @@ public sealed class RunWorkerPostgreSqlTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             handler(request);
+    }
+
+    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
     }
 
     private sealed class BlockingStream : Stream
@@ -897,5 +1002,14 @@ public sealed class RunWorkerPostgreSqlTests
 
     private sealed record Fixture(string ConnectionString, Guid UserId, Guid AgentId, Guid ConversationId, Guid RunId);
     private sealed record State(string Status, string[] Messages, int AssistantCount, Guid? PersistedAssistantRunId, long? PromptTokens, long? CompletionTokens, long? TotalTokens, long? CachedPromptTokens);
-    private sealed record ToolState(Guid AgentId, string ProviderCallId, string? Command, string Status, string? Error, int? ExitCode);
+    private sealed record ToolState(
+        Guid AgentId,
+        string ProviderCallId,
+        string? Command,
+        string Status,
+        string? Error,
+        int? ExitCode,
+        int Sequence,
+        int RunSequence,
+        string Stdout);
 }

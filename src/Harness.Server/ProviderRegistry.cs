@@ -15,7 +15,8 @@ internal sealed record ProviderConfig(
     string Model,
     TimeSpan RequestTimeout,
     bool Enabled,
-    int DisplayOrder)
+    int DisplayOrder,
+    int? EmbeddingDimensions = null)
 {
     internal static bool TryNormalize(
         string? name,
@@ -25,6 +26,7 @@ internal sealed record ProviderConfig(
         int requestTimeoutSeconds,
         bool enabled,
         int displayOrder,
+        int? embeddingDimensions,
         out ProviderConfigInput? input,
         out string? error)
     {
@@ -54,10 +56,26 @@ internal sealed record ProviderConfig(
         {
             input = null; error = "Display order must be non-negative."; return false;
         }
-        input = new(cleanName, type!, baseUrl!.AbsoluteUri, cleanModel, requestTimeoutSeconds, enabled, displayOrder);
+        if (embeddingDimensions is < 1 or > EmbeddingSettings.MaxDimensions)
+        {
+            input = null; error = $"Embedding dimensions must be empty or an integer from 1 to {EmbeddingSettings.MaxDimensions}."; return false;
+        }
+        input = new(cleanName, type!, baseUrl!.AbsoluteUri, cleanModel, requestTimeoutSeconds, enabled, displayOrder, embeddingDimensions);
         error = null;
         return true;
     }
+
+    internal static bool TryNormalize(
+        string? name,
+        string? type,
+        string? baseUrlValue,
+        string? model,
+        int requestTimeoutSeconds,
+        bool enabled,
+        int displayOrder,
+        out ProviderConfigInput? input,
+        out string? error) =>
+        TryNormalize(name, type, baseUrlValue, model, requestTimeoutSeconds, enabled, displayOrder, null, out input, out error);
 
     internal static bool TryNormalizeBaseUrl(string? value, out Uri? normalized)
     {
@@ -76,20 +94,23 @@ internal sealed record ProviderConfig(
     internal static ProviderConfig Read(NpgsqlDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetString(offset + 2),
         reader.GetString(offset + 3), new Uri(reader.GetString(offset + 4)), reader.GetString(offset + 5),
-        TimeSpan.FromSeconds(reader.GetInt32(offset + 6)), reader.GetBoolean(offset + 7), reader.GetInt32(offset + 8));
+        TimeSpan.FromSeconds(reader.GetInt32(offset + 6)), reader.GetBoolean(offset + 7), reader.GetInt32(offset + 8),
+        reader.IsDBNull(offset + 9) ? null : reader.GetInt32(offset + 9));
 }
 
 internal sealed record ProviderConfigInput(
     string Name, string Type, string BaseUrl, string Model,
-    int RequestTimeoutSeconds, bool Enabled, int DisplayOrder);
+    int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions);
 
-internal sealed record ProviderDefaults(Guid DefaultChatProviderId, Guid? DefaultCompactionProviderId);
+internal sealed record ProviderDefaults(Guid DefaultChatProviderId, Guid? DefaultCompactionProviderId, Guid? DefaultEmbeddingProviderId = null);
 
 internal interface IProviderRegistryReader
 {
     Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken);
+    Task<ProviderConfig?> GetDefaultEmbeddingAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+        Task.FromResult<ProviderConfig?>(null);
 }
 
 internal sealed class ProviderRegistryStore(IConfiguration configuration) : IProviderRegistryReader
@@ -100,7 +121,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     internal async Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order
+            SELECT id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions
             FROM providers WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -116,7 +137,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
-                   p.request_timeout_seconds, p.enabled, p.display_order
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
             FROM provider_defaults d
             INNER JOIN providers p ON p.id = d.default_chat_provider_id AND p.owner_user_id = d.owner_user_id
             WHERE d.owner_user_id = @owner_user_id;
@@ -135,10 +156,31 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
-                   p.request_timeout_seconds, p.enabled, p.display_order
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
             FROM provider_defaults d
             INNER JOIN providers p
                 ON p.id = COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)
+               AND p.owner_user_id = d.owner_user_id
+            WHERE d.owner_user_id = @owner_user_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
+    }
+
+    internal async Task<ProviderConfig?> GetDefaultEmbeddingAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
+            FROM provider_defaults d
+            INNER JOIN providers p
+                ON p.id = d.default_embedding_provider_id
                AND p.owner_user_id = d.owner_user_id
             WHERE d.owner_user_id = @owner_user_id;
             """;
@@ -162,6 +204,10 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     Task<ProviderConfig?> IProviderRegistryReader.GetDefaultCompactionAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => GetDefaultCompactionAsync(ownerUserId, cancellationToken);
+
+    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultEmbeddingAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => GetDefaultEmbeddingAsync(ownerUserId, cancellationToken);
 
     internal static async Task BootstrapAsync(
         NpgsqlConnection connection,
@@ -190,13 +236,13 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                 FROM users u
                 WHERE NOT EXISTS (SELECT 1 FROM provider_registry_imports i WHERE i.owner_user_id = u.id)
             ), chat_insert AS (
-                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order)
-                SELECT gen_random_uuid(), id, 'Default llama.cpp', 'llama.cpp', @chat_url, @chat_model, @chat_timeout, TRUE, 0
+                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions)
+                SELECT gen_random_uuid(), id, 'Default llama.cpp', 'llama.cpp', @chat_url, @chat_model, @chat_timeout, TRUE, 0, NULL
                 FROM owners
                 RETURNING id, owner_user_id
             ), compaction_insert AS (
-                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order)
-                SELECT gen_random_uuid(), owner_user_id, 'Compaction llama.cpp', 'llama.cpp', @compaction_url, @compaction_model, @compaction_timeout, TRUE, 1
+                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions)
+                SELECT gen_random_uuid(), owner_user_id, 'Compaction llama.cpp', 'llama.cpp', @compaction_url, @compaction_model, @compaction_timeout, TRUE, 1, NULL
                 FROM chat_insert
                 WHERE @distinct_compaction
                 RETURNING id, owner_user_id
@@ -221,6 +267,70 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             command.Parameters.AddWithValue("compaction_timeout", (int)compaction.RequestTimeout.TotalSeconds);
             command.Parameters.AddWithValue("distinct_compaction", distinctCompaction);
             await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (HasCompleteEmbeddingConfiguration(configuration))
+        {
+            var embedding = EmbeddingSettings.FromConfiguration(configuration);
+            const string embeddingSql = """
+                WITH owners AS (
+                    SELECT u.id
+                    FROM users u
+                    INNER JOIN provider_registry_imports i ON i.owner_user_id = u.id
+                    LEFT JOIN provider_defaults d ON d.owner_user_id = u.id
+                    WHERE d.default_embedding_provider_id IS NULL
+                ), reusable AS (
+                    SELECT o.id AS owner_user_id, candidate.id
+                    FROM owners o
+                    JOIN provider_defaults d ON d.owner_user_id = o.id
+                    JOIN LATERAL (
+                        SELECT p.id
+                        FROM providers p
+                        WHERE p.owner_user_id = o.id
+                          AND p.id IN (d.default_chat_provider_id, d.default_compaction_provider_id)
+                          AND p.enabled
+                          AND p.base_url = @base_url
+                          AND p.model = @model
+                          AND p.request_timeout_seconds = @timeout
+                          AND (p.embedding_dimensions IS NULL OR p.embedding_dimensions = @dimensions)
+                        ORDER BY CASE WHEN p.id = d.default_chat_provider_id THEN 0 ELSE 1 END, p.id
+                        LIMIT 1
+                    ) candidate ON TRUE
+                ), reusable_update AS (
+                    UPDATE providers p
+                    SET embedding_dimensions = @dimensions
+                    FROM reusable r
+                    WHERE p.id = r.id
+                      AND p.owner_user_id = r.owner_user_id
+                      AND p.embedding_dimensions IS NULL
+                    RETURNING p.id
+                ), embedding_insert AS (
+                    INSERT INTO providers (
+                        id, owner_user_id, name, type, base_url, model,
+                        request_timeout_seconds, enabled, display_order, embedding_dimensions)
+                    SELECT gen_random_uuid(), o.id, 'Default embeddings', 'llama.cpp', @base_url, @model,
+                           @timeout, TRUE,
+                           (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id = o.id),
+                           @dimensions
+                    FROM owners o
+                    WHERE NOT EXISTS (SELECT 1 FROM reusable r WHERE r.owner_user_id = o.id)
+                    RETURNING id, owner_user_id
+                ), selected AS (
+                    SELECT id, owner_user_id FROM reusable
+                    UNION ALL
+                    SELECT id, owner_user_id FROM embedding_insert
+                )
+                UPDATE provider_defaults d
+                SET default_embedding_provider_id = e.id
+                FROM selected e
+                WHERE d.owner_user_id = e.owner_user_id;
+                """;
+            await using var embeddingCommand = new NpgsqlCommand(embeddingSql, connection, transaction);
+            embeddingCommand.Parameters.AddWithValue("base_url", embedding.BaseUrl.AbsoluteUri);
+            embeddingCommand.Parameters.AddWithValue("model", embedding.Model);
+            embeddingCommand.Parameters.AddWithValue("timeout", (int)embedding.RequestTimeout.TotalSeconds);
+            embeddingCommand.Parameters.AddWithValue("dimensions", embedding.Dimensions);
+            await embeddingCommand.ExecuteNonQueryAsync(cancellationToken);
         }
 
         const string backfillSql = """
@@ -307,4 +417,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         !string.IsNullOrWhiteSpace(configuration[$"{section}:BaseUrl"])
         && !string.IsNullOrWhiteSpace(configuration[$"{section}:Model"])
         && !string.IsNullOrWhiteSpace(configuration[$"{section}:RequestTimeoutSeconds"]);
+
+    private static bool HasCompleteEmbeddingConfiguration(IConfiguration configuration) =>
+        HasCompleteConfiguration(configuration, "Embeddings")
+        && !string.IsNullOrWhiteSpace(configuration["Embeddings:Dimensions"]);
 }

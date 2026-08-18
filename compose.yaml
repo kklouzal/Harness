@@ -28,6 +28,10 @@ services:
       Compaction__TriggerPercentage: ${HARNESS_COMPACTION_TRIGGER_PERCENTAGE:-80}
       Compaction__ProtectedSuffixTokens: ${HARNESS_COMPACTION_PROTECTED_SUFFIX_TOKENS:-32768}
       Compaction__ReservedCompletionTokens: ${HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS:-8192}
+      Embeddings__BaseUrl: ${HARNESS_EMBEDDINGS_BASE_URL:-http://host.docker.internal:8081/}
+      Embeddings__Model: ${HARNESS_EMBEDDINGS_MODEL:-embedding-model}
+      Embeddings__Dimensions: ${HARNESS_EMBEDDINGS_DIMENSIONS:-768}
+      Embeddings__RequestTimeoutSeconds: ${HARNESS_EMBEDDINGS_TIMEOUT_SECONDS:-120}
       Workspaces__RootPath: /var/lib/harness/workspaces
     volumes:
       - workspace-data:/var/lib/harness/workspaces
@@ -38,13 +42,14 @@ services:
         condition: service_healthy
 
   postgres:
-    image: postgres:18-alpine
+    image: pgvector/pgvector:pg18
     environment:
       POSTGRES_DB: harness
       POSTGRES_USER: harness
       POSTGRES_PASSWORD: harness
     volumes:
       - postgres-data:/var/lib/postgresql
+      - ./deploy/compose/postgres-init/001-vector.sql:/docker-entrypoint-initdb.d/001-vector.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U harness -d harness"]
       interval: 2s

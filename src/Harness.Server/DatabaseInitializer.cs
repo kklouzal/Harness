@@ -34,8 +34,19 @@ internal sealed class DatabaseInitializer(
             request_timeout_seconds integer NOT NULL CHECK (request_timeout_seconds BETWEEN 1 AND 600),
             enabled boolean NOT NULL DEFAULT TRUE,
             display_order integer NOT NULL CHECK (display_order >= 0),
+            embedding_dimensions integer CHECK (embedding_dimensions BETWEEN 1 AND 4096),
             UNIQUE (id, owner_user_id)
         );
+
+        ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_dimensions integer;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'providers'::regclass AND conname = 'providers_embedding_dimensions_check') THEN
+                ALTER TABLE providers ADD CONSTRAINT providers_embedding_dimensions_check
+                    CHECK (embedding_dimensions IS NULL OR embedding_dimensions BETWEEN 1 AND 4096);
+            END IF;
+        END
+        $migration$;
 
         CREATE INDEX IF NOT EXISTS providers_owner_order_idx
             ON providers (owner_user_id, display_order, id);
@@ -44,11 +55,25 @@ internal sealed class DatabaseInitializer(
             owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
             default_chat_provider_id uuid NOT NULL,
             default_compaction_provider_id uuid,
+            default_embedding_provider_id uuid,
             FOREIGN KEY (default_chat_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id),
             FOREIGN KEY (default_compaction_provider_id, owner_user_id)
+                REFERENCES providers (id, owner_user_id),
+            FOREIGN KEY (default_embedding_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id)
         );
+
+        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_embedding_provider_id uuid;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_embedding_fkey') THEN
+                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_embedding_fkey
+                    FOREIGN KEY (default_embedding_provider_id, owner_user_id)
+                    REFERENCES providers (id, owner_user_id);
+            END IF;
+        END
+        $migration$;
 
         CREATE TABLE IF NOT EXISTS provider_registry_imports (
             owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
@@ -306,6 +331,124 @@ internal sealed class DatabaseInitializer(
           AND m.owner_user_id IS NULL;
 
         ALTER TABLE messages ALTER COLUMN owner_user_id SET NOT NULL;
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
+                RAISE EXCEPTION 'required PostgreSQL extension "vector" is not installed in this database; install it with a privileged migration before starting Harness'
+                    USING ERRCODE = '55000';
+            END IF;
+        END
+        $migration$;
+
+        CREATE TABLE IF NOT EXISTS agent_memories (
+            memory_id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            source_message_id uuid NOT NULL UNIQUE REFERENCES messages (id) ON DELETE CASCADE,
+            role text NOT NULL CHECK (role IN ('user', 'assistant')),
+            content text NOT NULL CHECK (btrim(content) <> '' AND char_length(content) <= 20000),
+            content_hash bytea,
+            embedding public.vector NOT NULL,
+            embedding_provider text NOT NULL DEFAULT 'legacy'
+                CHECK (embedding_provider = btrim(embedding_provider)
+                       AND char_length(embedding_provider) BETWEEN 1 AND 2000),
+            embedding_model text NOT NULL
+                CHECK (embedding_model = btrim(embedding_model) AND char_length(embedding_model) BETWEEN 1 AND 500),
+            embedding_dimensions integer NOT NULL
+                CHECK (embedding_dimensions BETWEEN 1 AND 4096
+                       AND public.vector_dims(embedding) = embedding_dimensions),
+            index_version integer NOT NULL DEFAULT 1 CHECK (index_version >= 1),
+            created_at timestamp with time zone NOT NULL,
+            embedded_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (agent_id, owner_user_id)
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (conversation_id, owner_user_id)
+                REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE
+        );
+
+        ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS content_hash bytea;
+        ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS embedding_provider text NOT NULL DEFAULT 'legacy';
+        ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS index_version integer NOT NULL DEFAULT 1;
+        ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS embedded_at timestamp with time zone NOT NULL DEFAULT clock_timestamp();
+        ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp();
+
+        DROP INDEX IF EXISTS agent_memories_scope_model_idx;
+        CREATE INDEX agent_memories_scope_model_idx
+            ON agent_memories (
+                owner_user_id, agent_id, embedding_provider, embedding_model, embedding_dimensions,
+                created_at DESC, memory_id);
+
+        CREATE TABLE IF NOT EXISTS memory_index_jobs (
+            source_message_id uuid PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+            attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            locked_at timestamp with time zone,
+            last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 1000),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
+        );
+
+        CREATE INDEX IF NOT EXISTS memory_index_jobs_available_idx
+            ON memory_index_jobs (available_at, created_at, source_message_id);
+
+        CREATE OR REPLACE FUNCTION harness_enqueue_memory_index()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $function$
+        BEGIN
+            IF NEW.role IN ('user', 'assistant') THEN
+                INSERT INTO memory_index_jobs (source_message_id)
+                VALUES (NEW.id)
+                ON CONFLICT (source_message_id) DO UPDATE
+                SET available_at = clock_timestamp(),
+                    locked_at = NULL,
+                    last_error = NULL,
+                    updated_at = clock_timestamp();
+            END IF;
+            RETURN NEW;
+        END
+        $function$;
+
+        DROP TRIGGER IF EXISTS messages_enqueue_memory_index ON messages;
+        CREATE TRIGGER messages_enqueue_memory_index
+        AFTER INSERT OR UPDATE OF content, role, conversation_id, owner_user_id ON messages
+        FOR EACH ROW EXECUTE FUNCTION harness_enqueue_memory_index();
+
+        CREATE OR REPLACE FUNCTION harness_validate_agent_memory()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $function$
+        DECLARE
+            source record;
+        BEGIN
+            SELECT m.conversation_id, m.role, m.content, m.created_at,
+                   c.owner_user_id, c.agent_id
+            INTO source
+            FROM messages m
+            JOIN conversations c ON c.id = m.conversation_id
+            WHERE m.id = NEW.source_message_id;
+
+            IF NOT FOUND
+               OR source.conversation_id <> NEW.conversation_id
+               OR source.owner_user_id <> NEW.owner_user_id
+               OR source.agent_id <> NEW.agent_id
+               OR source.role <> NEW.role
+               OR source.content <> NEW.content
+               OR source.created_at <> NEW.created_at THEN
+                RAISE EXCEPTION 'agent memory source does not match its durable message and agent scope';
+            END IF;
+
+            RETURN NEW;
+        END
+        $function$;
+
+        DROP TRIGGER IF EXISTS agent_memories_source_valid ON agent_memories;
+        CREATE TRIGGER agent_memories_source_valid
+        BEFORE INSERT OR UPDATE ON agent_memories
+        FOR EACH ROW EXECUTE FUNCTION harness_validate_agent_memory();
 
         DO $migration$
         BEGIN

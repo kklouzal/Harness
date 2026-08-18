@@ -128,6 +128,14 @@ spec:
               value: "32768"
             - name: Compaction__ReservedCompletionTokens
               value: "8192"
+            - name: Embeddings__BaseUrl
+              value: http://192.168.1.250:18081/
+            - name: Embeddings__Model
+              value: /models/Qwen3-Embedding-4B-Q8_0.gguf
+            - name: Embeddings__Dimensions
+              value: "2560"
+            - name: Embeddings__RequestTimeoutSeconds
+              value: "120"
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
           ports:

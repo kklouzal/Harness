@@ -27,7 +27,11 @@ internal static class PostgresTestSupport
                 ["TrustedLan:DisplayName"] = displayName,
                 ["LlamaCpp:BaseUrl"] = providerBaseUrl,
                 ["LlamaCpp:Model"] = providerModel,
-                ["LlamaCpp:RequestTimeoutSeconds"] = providerRequestTimeoutSeconds
+                ["LlamaCpp:RequestTimeoutSeconds"] = providerRequestTimeoutSeconds,
+                ["Embeddings:BaseUrl"] = providerBaseUrl,
+                ["Embeddings:Model"] = "test-embedding-model",
+                ["Embeddings:Dimensions"] = "3",
+                ["Embeddings:RequestTimeoutSeconds"] = providerRequestTimeoutSeconds
             })
             .Build();
 

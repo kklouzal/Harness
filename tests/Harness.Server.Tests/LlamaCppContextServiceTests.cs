@@ -274,8 +274,13 @@ public sealed class LlamaCppContextServiceTests
         using var apply = JsonDocument.Parse(applyBody!);
         Assert.False(apply.RootElement.TryGetProperty("model", out _));
         Assert.Equal("auto", apply.RootElement.GetProperty("tool_choice").GetString());
-        var tool = Assert.Single(apply.RootElement.GetProperty("tools").EnumerateArray());
-        Assert.Equal(JsonSerializer.Serialize(ExecTool.Definition), tool.GetRawText());
+        var tools = apply.RootElement.GetProperty("tools").EnumerateArray().ToArray();
+        Assert.Equal(3, tools.Length);
+        Assert.Equal(JsonSerializer.Serialize(ExecTool.Definition), tools[0].GetRawText());
+        Assert.Equal(MemoryTools.SearchName,
+            tools[1].GetProperty("function").GetProperty("name").GetString());
+        Assert.Equal(MemoryTools.GetName,
+            tools[2].GetProperty("function").GetProperty("name").GetString());
         Assert.Equal(
             new[] { ("system", "system"), ("user", "durable"), ("user", "candidate") },
             apply.RootElement.GetProperty("messages").EnumerateArray()

@@ -12,6 +12,7 @@ internal sealed class RunWorker(
     IHttpClientFactory httpClientFactory,
     AssistantDeltaBroadcaster deltaBroadcaster,
     RunCancellationCoordinator cancellationCoordinator,
+    MemoryStore memoryStore,
     ILogger<RunWorker> logger) : BackgroundService
 {
     internal const int MaxAssistantContentLength = 20_000;
@@ -60,7 +61,8 @@ internal sealed class RunWorker(
                             claim,
                             deltaBroadcaster,
                             providerContextService,
-                            cancellation.Token);
+                            cancellation.Token,
+                            memoryStore);
                     }
                     finally
                     {
@@ -155,7 +157,8 @@ internal sealed class RunWorker(
         RunClaim claim,
         AssistantDeltaBroadcaster? deltaBroadcaster = null,
         LlamaCppContextService? providerContextService = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        MemoryStore? memoryStore = null)
     {
         var context = await LoadContextAsync(connectionString, claim, cancellationToken);
         var providerSettings = new LlamaCppSettings(claim.ProviderBaseUrl, claim.ProviderModel, claim.ProviderRequestTimeout);
@@ -245,7 +248,8 @@ internal sealed class RunWorker(
                     await PersistReasoningAsync(
                         connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
                 }
-                await PersistSuccessAsync(connectionString, claim, runSequence, turn.Content, cancellationToken);
+                await PersistSuccessAsync(
+                    connectionString, claim, runSequence, turn.Content, cancellationToken);
                 return;
             }
 
@@ -270,31 +274,68 @@ internal sealed class RunWorker(
                 }
             }
 
-            var parsedCalls = new List<(OpenAiChatStreamParser.ProviderToolCall Call, string Command)>();
+            var parsedCalls = new List<ParsedToolCall>();
             for (var index = 0; index < turn.ToolCalls.Count; index++)
             {
                 var toolCall = turn.ToolCalls[index];
-                if (toolCall.Name != ExecTool.Name)
+                if (toolCall.Name == ExecTool.Name)
+                {
+                    if (!ExecTool.TryParseArguments(toolCall.ArgumentsJson, out var command, out var argumentError))
+                    {
+                        await PersistMalformedToolAsync(
+                            connectionString,
+                            claim,
+                            context.AgentId,
+                            toolSequence + index + 1,
+                            runSequence + index,
+                            toolCall.Id,
+                            argumentError!,
+                            cancellationToken);
+                        throw new InvalidOperationException(argumentError!);
+                    }
+                    parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null));
+                }
+                else if (toolCall.Name == MemoryTools.SearchName)
+                {
+                    if (!MemoryTools.TryParseSearchArguments(
+                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
+                    {
+                        await PersistMalformedToolAsync(
+                            connectionString,
+                            claim,
+                            context.AgentId,
+                            toolSequence + index + 1,
+                            runSequence + index,
+                            toolCall.Id,
+                            argumentError!,
+                            cancellationToken);
+                        throw new InvalidOperationException(argumentError!);
+                    }
+                    parsedCalls.Add(new ParsedToolCall(toolCall, null, arguments, null));
+                }
+                else if (toolCall.Name == MemoryTools.GetName)
+                {
+                    if (!MemoryTools.TryParseGetArguments(
+                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
+                    {
+                        await PersistMalformedToolAsync(
+                            connectionString,
+                            claim,
+                            context.AgentId,
+                            toolSequence + index + 1,
+                            runSequence + index,
+                            toolCall.Id,
+                            argumentError!,
+                            cancellationToken);
+                        throw new InvalidOperationException(argumentError!);
+                    }
+                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, arguments));
+                }
+                else
                 {
                     throw new InvalidOperationException(
                         $"llama.cpp requested unknown tool '{Bound(toolCall.Name, 100)}'.");
                 }
-
-                if (!ExecTool.TryParseArguments(toolCall.ArgumentsJson, out var command, out var argumentError))
-                {
-                    await PersistMalformedToolAsync(
-                        connectionString,
-                        claim,
-                        context.AgentId,
-                        toolSequence + index + 1,
-                        runSequence + index,
-                        toolCall.Id,
-                        argumentError!,
-                        cancellationToken);
-                    throw new InvalidOperationException(argumentError!);
-                }
-
-                parsedCalls.Add((toolCall, command!));
             }
 
             if (!string.IsNullOrWhiteSpace(turn.ReasoningContent))
@@ -324,30 +365,126 @@ internal sealed class RunWorker(
             foreach (var parsedCall in parsedCalls)
             {
                 toolSequence++;
-                var executionId = await PersistToolStartedAsync(
-                    connectionString,
-                    claim,
-                    context.AgentId,
-                    toolSequence,
-                    runSequence++,
-                    parsedCall.Call.Id,
-                    parsedCall.Command,
-                    cancellationToken);
-                var result = await ExecTool.ExecuteAsync(
-                    parsedCall.Command,
-                    workspace,
-                    cancellationToken: cancellationToken);
-                await PersistToolCompletedAsync(
-                    connectionString,
-                    claim,
-                    executionId,
-                    result,
-                    cancellationToken);
-                var toolContent = JsonSerializer.Serialize(ExecTool.ToProviderPayload(result));
-                if (Encoding.UTF8.GetByteCount(toolContent) > MaxProviderResponseBytes)
+                string toolContent;
+                if (parsedCall.Command is not null)
                 {
-                    throw new InvalidOperationException("Exec tool result exceeded the 1 MiB payload limit.");
+                    var executionId = await PersistToolStartedAsync(
+                        connectionString,
+                        claim,
+                        context.AgentId,
+                        toolSequence,
+                        runSequence++,
+                        parsedCall.Call.Id,
+                        parsedCall.Command,
+                        cancellationToken);
+                    var result = await ExecTool.ExecuteAsync(
+                        parsedCall.Command,
+                        workspace,
+                        cancellationToken: cancellationToken);
+                    await PersistToolCompletedAsync(
+                        connectionString,
+                        claim,
+                        executionId,
+                        result,
+                        cancellationToken);
+                    toolContent = JsonSerializer.Serialize(ExecTool.ToProviderPayload(result));
                 }
+                else
+                {
+                    var executionId = await PersistToolStartedAsync(
+                        connectionString,
+                        claim,
+                        context.AgentId,
+                        toolSequence,
+                        runSequence++,
+                        parsedCall.Call.Id,
+                        parsedCall.Call.Name,
+                        cancellationToken);
+                    try
+                    {
+                        if (memoryStore is null)
+                            throw new InvalidOperationException("Memory tools are unavailable for this run.");
+
+                        if (parsedCall.Search is not null)
+                        {
+                            var results = await memoryStore.SearchAsync(
+                                claim.OwnerUserId,
+                                context.AgentId,
+                                parsedCall.Search.Query,
+                                parsedCall.Search.Limit,
+                                cancellationToken);
+                            toolContent = JsonSerializer.Serialize(new
+                            {
+                                results = results.Select(result => new
+                                {
+                                    id = result.Id,
+                                    conversationId = result.ConversationId,
+                                    role = result.Role,
+                                    score = Math.Round(result.Score, 6),
+                                    semanticScore = Math.Round(result.SemanticScore, 6),
+                                    lexicalScore = Math.Round(result.LexicalScore, 6),
+                                    recencyScore = Math.Round(result.RecencyScore, 6),
+                                    matchedTerms = result.MatchedTerms,
+                                    createdAt = result.CreatedAt,
+                                    snippet = result.Content.Length <= 500
+                                        ? result.Content
+                                        : result.Content[..500]
+                                })
+                            });
+                        }
+                        else
+                        {
+                            var result = await memoryStore.GetAsync(
+                                claim.OwnerUserId,
+                                context.AgentId,
+                                parsedCall.Get!.Id,
+                                cancellationToken);
+                            toolContent = JsonSerializer.Serialize(result is null
+                                ? new { found = false, memory = (object?)null }
+                                : new
+                                {
+                                    found = true,
+                                    memory = (object?)new
+                                    {
+                                        id = result.Id,
+                                        conversationId = result.ConversationId,
+                                        sourceMessageId = result.SourceMessageId,
+                                        role = result.Role,
+                                        content = result.Content,
+                                        createdAt = result.CreatedAt
+                                    }
+                                });
+                        }
+
+                        if (Encoding.UTF8.GetByteCount(toolContent) > MaxProviderResponseBytes)
+                            throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
+                        await PersistToolCompletedAsync(
+                            connectionString,
+                            claim,
+                            executionId,
+                            new ExecTool.ExecResult("succeeded", toolContent, "", 0, null),
+                            cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception exception)
+                    {
+                        await PersistToolCompletedAsync(
+                            connectionString,
+                            claim,
+                            executionId,
+                            new ExecTool.ExecResult(
+                                "execution_failed", "", "", null,
+                                Bound(exception.Message, ExecTool.MaxErrorLength)),
+                            cancellationToken);
+                        throw;
+                    }
+                }
+
+                if (Encoding.UTF8.GetByteCount(toolContent) > MaxProviderResponseBytes)
+                    throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
 
                 messages.Add(new Dictionary<string, object?>
                 {
@@ -706,7 +843,8 @@ internal sealed class RunWorker(
             WHERE id = @run_id
               AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id
-              AND status = 'running';
+              AND status = 'running'
+            RETURNING id, conversation_id, role, content, created_at;
             """;
         const string completeSql = """
             UPDATE runs
@@ -725,10 +863,12 @@ internal sealed class RunWorker(
             insert.Parameters.AddWithValue("run_id", claim.Id);
             insert.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
             insert.Parameters.AddWithValue("conversation_id", claim.ConversationId);
-            if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
+            await using var reader = await insert.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
             {
                 throw new InvalidOperationException("Run was no longer active while saving its assistant message.");
             }
+            _ = reader.GetGuid(0);
         }
 
         await using (var complete = new NpgsqlCommand(completeSql, connection, transaction))
@@ -791,4 +931,9 @@ internal sealed class RunWorker(
         Guid ProviderId, string ProviderName, string ProviderType, Uri ProviderBaseUrl,
         string ProviderModel, TimeSpan ProviderRequestTimeout);
     private sealed record RunContext(Guid AgentId, List<object> Messages);
+    private sealed record ParsedToolCall(
+        OpenAiChatStreamParser.ProviderToolCall Call,
+        string? Command,
+        MemoryTools.MemorySearchArguments? Search,
+        MemoryTools.MemoryGetArguments? Get);
 }
