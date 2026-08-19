@@ -3,7 +3,7 @@ using System.Text.Json;
 
 internal static class OpenAiChatStreamParser
 {
-    internal const int MaxStreamBytes = 1_048_576;
+    internal const int DefaultMaxStreamBytes = 1_048_576;
     internal const int MaxLineBytes = 262_144;
     internal const int MaxFrameBytes = 262_144;
     internal const int MaxToolCallFieldLength = 200;
@@ -15,8 +15,10 @@ internal static class OpenAiChatStreamParser
         Func<string, CancellationToken, ValueTask>? onContentDelta = null,
         Func<string, CancellationToken, ValueTask>? onReasoningDelta = null,
         CancellationToken cancellationToken = default,
-        Action<int>? onResponseBytes = null)
+        Action<int>? onResponseBytes = null,
+        int maxStreamBytes = DefaultMaxStreamBytes)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStreamBytes);
         var content = new StringBuilder();
         var reasoning = new StringBuilder();
         var calls = new List<ToolCallBuilder>();
@@ -43,8 +45,8 @@ internal static class OpenAiChatStreamParser
                 onResponseBytes?.Invoke(read);
 
                 totalBytes += read;
-                if (totalBytes > MaxStreamBytes)
-                    throw Protocol($"response exceeded the {MaxStreamBytes}-byte stream limit.");
+                if (totalBytes > maxStreamBytes)
+                    throw Protocol($"response exceeded the {maxStreamBytes}-byte stream limit.");
 
                 for (var index = 0; index < read; index++)
                 {

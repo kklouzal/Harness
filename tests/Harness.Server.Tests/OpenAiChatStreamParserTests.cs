@@ -192,7 +192,7 @@ public sealed class OpenAiChatStreamParserTests
     public async Task PostDoneDrainStillEnforcesTotalStreamLimitAcrossReads()
     {
         var prefix = Encoding.UTF8.GetBytes(Chunk("{\"content\":\"complete\"}", "stop") + Done);
-        var remaining = OpenAiChatStreamParser.MaxStreamBytes - prefix.Length + 1;
+        var remaining = OpenAiChatStreamParser.DefaultMaxStreamBytes - prefix.Length + 1;
         var padding = Enumerable.Range(0, (remaining + 8_191) / 8_192)
             .Select(index => Enumerable.Repeat((byte)'\n', Math.Min(8_192, remaining - index * 8_192)).ToArray())
             .ToArray();
@@ -201,6 +201,22 @@ public sealed class OpenAiChatStreamParserTests
             OpenAiChatStreamParser.ParseAsync(new SegmentedStream([prefix, .. padding])));
 
         Assert.Contains("stream limit", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AcceptsExactConfiguredStreamByteLimitAndRejectsOneMoreByte()
+    {
+        var stream = Chunk("{\"content\":\"complete\"}", "stop") + Done;
+        var bytes = Encoding.UTF8.GetBytes(stream);
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new MemoryStream(bytes), maxStreamBytes: bytes.Length);
+        Assert.Equal("complete", turn.Content);
+
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(bytes), maxStreamBytes: bytes.Length - 1));
+        Assert.Contains($"{bytes.Length - 1}-byte stream limit", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -224,7 +240,7 @@ public sealed class OpenAiChatStreamParserTests
         await Reject(Chunk("{\"content\":" + System.Text.Json.JsonSerializer.Serialize(content) + "}", "stop") + Done, "assistant content exceeded");
         var arguments = new string('x', OpenAiChatStreamParser.MaxToolArgumentsBytes + 1);
         await Reject(Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":" + System.Text.Json.JsonSerializer.Serialize(arguments) + "}}]}", "tool_calls") + Done, "tool arguments exceeded");
-        await Reject(new string('\n', OpenAiChatStreamParser.MaxStreamBytes + 1), "stream limit");
+        await Reject(new string('\n', OpenAiChatStreamParser.DefaultMaxStreamBytes + 1), "stream limit");
     }
 
     [Fact]

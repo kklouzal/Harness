@@ -20,6 +20,8 @@ internal sealed class RunWorker(
     internal const int MaxAggregateContextContentBytes = 1_048_576;
     internal const int MaxProviderResponseBytes = 1_048_576;
     internal const int MaxProviderRequestBytes = 4_194_304;
+    internal const int MaxProviderStreamBytes = 67_108_864;
+    internal const int ProviderStreamBytesPerCompletionToken = 512;
     internal const int MaxProviderCalls = 6;
     internal const int MaxToolExecutions = 8;
     private const int MaxErrorLength = 1_000;
@@ -579,6 +581,7 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken,
         Action<int> onResponseBytes)
     {
+        var maxStreamBytes = CalculateProviderStreamByteLimit(maxCompletionTokens);
         var requestBytes = LlamaCppRequestBuilder.SerializeChatRequest(
             model,
             messages,
@@ -604,9 +607,10 @@ internal sealed class RunWorker(
         {
             throw new InvalidOperationException("llama.cpp returned a non-SSE streaming response.");
         }
-        if (response.Content.Headers.ContentLength > OpenAiChatStreamParser.MaxStreamBytes)
+        if (response.Content.Headers.ContentLength > maxStreamBytes)
         {
-            throw new InvalidOperationException("llama.cpp response exceeded the 1 MiB stream limit.");
+            throw new InvalidOperationException(
+                $"llama.cpp response exceeded the {maxStreamBytes}-byte stream limit.");
         }
 
         await using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -615,7 +619,16 @@ internal sealed class RunWorker(
             (delta, _) => onContentDelta(delta),
             (delta, _) => onReasoningDelta(delta),
             cancellationToken,
-            onResponseBytes);
+            onResponseBytes,
+            maxStreamBytes);
+    }
+
+    internal static int CalculateProviderStreamByteLimit(int maxCompletionTokens)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxCompletionTokens);
+        var calculated = OpenAiChatStreamParser.DefaultMaxStreamBytes
+            + (long)maxCompletionTokens * ProviderStreamBytesPerCompletionToken;
+        return (int)Math.Min(calculated, MaxProviderStreamBytes);
     }
 
     internal static async Task MarkFailedAsync(

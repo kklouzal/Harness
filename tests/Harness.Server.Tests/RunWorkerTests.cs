@@ -84,6 +84,24 @@ public sealed class LlamaCppSettingsTests
 
 public sealed class RunWorkerFailureTextTests
 {
+    [Theory]
+    [InlineData(1, 1_049_088)]
+    [InlineData(4_096, 3_145_728)]
+    [InlineData(131_072, RunWorker.MaxProviderStreamBytes)]
+    [InlineData(int.MaxValue, RunWorker.MaxProviderStreamBytes)]
+    public void ProviderStreamByteLimitScalesWithCompletionBudgetAndClampsSafely(
+        int maxCompletionTokens,
+        int expectedBytes)
+    {
+        Assert.Equal(expectedBytes, RunWorker.CalculateProviderStreamByteLimit(maxCompletionTokens));
+    }
+
+    [Fact]
+    public void ProviderStreamByteLimitRejectsNonPositiveCompletionBudget()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => RunWorker.CalculateProviderStreamByteLimit(0));
+    }
+
     [Fact]
     public void ProviderTimeoutWithoutPartialOutputNamesTheProviderCall()
     {
@@ -268,6 +286,58 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(
                 "Provider call timed out; partial output was saved.",
                 await ReadRunError(fixture.ConnectionString, fixture.RunId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task DerivedStreamLimitIsAppliedToRequestAndPersistsPartialOutputOnOverflow()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            const int maxCompletionTokens = 1;
+            var maxStreamBytes = RunWorker.CalculateProviderStreamByteLimit(maxCompletionTokens);
+            var prefix = Encoding.UTF8.GetBytes(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"partial thought\",\"content\":\"partial answer\"},\"finish_reason\":null}]}\n\n");
+            var bytes = new byte[maxStreamBytes + 1];
+            prefix.CopyTo(bytes, 0);
+            Array.Fill(bytes, (byte)'\n', prefix.Length, bytes.Length - prefix.Length);
+            string? requestBody = null;
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requestBody = await request.Content!.ReadAsStringAsync();
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new UnknownLengthStreamContent(new MemoryStream(bytes))
+                    {
+                        Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
+                    }
+                };
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(
+                        new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10), maxCompletionTokens),
+                    Workspace(fixture), client, claim));
+            await RunWorker.MarkFailedAsync(
+                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+
+            using var request = JsonDocument.Parse(requestBody!);
+            Assert.Equal(maxCompletionTokens, request.RootElement.GetProperty("max_tokens").GetInt32());
+            Assert.Contains($"{maxStreamBytes}-byte stream limit", exception.Message, StringComparison.Ordinal);
+            Assert.Equal("partial thought", exception.PartialTurn.ReasoningContent);
+            Assert.Equal("partial answer", exception.PartialTurn.Content);
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+            Assert.Contains("partial answer", state.Messages);
+            Assert.Equal(exception.Message, await ReadRunError(fixture.ConnectionString, fixture.RunId));
         }
         finally
         {
@@ -1077,6 +1147,20 @@ public sealed class RunWorkerPostgreSqlTests
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
+    }
+
+    private sealed class UnknownLengthStreamContent(Stream stream) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream target, TransportContext? context) =>
+            stream.CopyToAsync(target);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+
+        protected override Stream CreateContentReadStream(CancellationToken cancellationToken) => stream;
     }
 
     private sealed class BlockingStream : Stream
