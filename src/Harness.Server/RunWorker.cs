@@ -15,8 +15,8 @@ internal sealed class RunWorker(
     MemoryStore memoryStore,
     ILogger<RunWorker> logger) : BackgroundService
 {
-    internal const int MaxAssistantContentLength = 20_000;
-    internal const int MaxReasoningContentLength = 20_000;
+    internal const int MaxAssistantContentBytes = 1_048_576;
+    internal const int MaxReasoningContentBytes = 1_048_576;
     internal const int MaxAggregateContextContentBytes = 1_048_576;
     internal const int MaxProviderResponseBytes = 1_048_576;
     internal const int MaxProviderRequestBytes = 4_194_304;
@@ -199,12 +199,11 @@ internal sealed class RunWorker(
 
         for (var providerCall = 1; providerCall <= MaxProviderCalls; providerCall++)
         {
-            var maxCompletionTokens = settings.ReservedCompletionTokens;
-            if (providerContextService is not null)
-            {
-                maxCompletionTokens = (await providerContextService.GetAdmissionAsync(
-                    providerSettings, messages, cancellationToken)).CompletionTokens;
-            }
+            if (providerContextService is null)
+                throw new InvalidOperationException(
+                    "Provider context admission is required before chat generation.");
+            var maxCompletionTokens = (await providerContextService.GetAdmissionAsync(
+                providerSettings, messages, cancellationToken)).CompletionTokens;
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(providerSettings.RequestTimeout);
             void ResetProviderInactivityDeadline(int _) =>
@@ -237,6 +236,33 @@ internal sealed class RunWorker(
             {
                 runSequence = await PersistPartialProviderTurnAsync(
                     connectionString, claim, runSequence, failure.PartialTurn, cancellationToken);
+                if (usageKnown
+                    && exception is OpenAiChatStreamParser.ProviderCompletionLimitException
+                    { Usage: { } exhaustedUsage })
+                {
+                    try
+                    {
+                        promptTokens = checked(promptTokens + exhaustedUsage.PromptTokens);
+                        completionTokens = checked(completionTokens + exhaustedUsage.CompletionTokens);
+                        if (cachedUsageKnown && exhaustedUsage.CachedPromptTokens is long cached)
+                            cachedPromptTokens = checked(cachedPromptTokens + cached);
+                        else
+                            cachedUsageKnown = false;
+                        _ = checked(promptTokens + completionTokens);
+                    }
+                    catch (OverflowException overflow)
+                    {
+                        throw new InvalidOperationException(
+                            "llama.cpp cumulative token usage overflowed.", overflow);
+                    }
+                    await PersistUsageAsync(
+                        connectionString,
+                        claim,
+                        promptTokens,
+                        completionTokens,
+                        cachedUsageKnown ? cachedPromptTokens : null,
+                        cancellationToken);
+                }
                 deltaBroadcaster?.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 throw;
@@ -286,10 +312,10 @@ internal sealed class RunWorker(
                     throw new InvalidOperationException("llama.cpp returned an empty terminal assistant response.");
                 }
 
-                if (turn.Content.Length > MaxAssistantContentLength)
+                if (Encoding.UTF8.GetByteCount(turn.Content) > MaxAssistantContentBytes)
                 {
                     throw new InvalidOperationException(
-                        $"llama.cpp assistant content exceeded {MaxAssistantContentLength} characters.");
+                        $"llama.cpp assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
                 }
 
                 if (!string.IsNullOrWhiteSpace(turn.ReasoningContent))
@@ -968,8 +994,9 @@ internal sealed class RunWorker(
         {
             await InsertPartialAsync(reasoningSql, reasoning, nextSequence++);
         }
-        if (partialTurn.Content is { Length: > 0 } content)
+        if (!string.IsNullOrWhiteSpace(partialTurn.Content))
         {
+            var content = partialTurn.Content;
             await InsertPartialAsync(assistantSql, content, nextSequence++);
         }
 
@@ -1077,6 +1104,11 @@ internal sealed class RunWorker(
     {
         JsonException => "llama.cpp returned invalid JSON.",
         HttpRequestException => Bound($"llama.cpp request failed: {exception.Message}", MaxErrorLength),
+        OpenAiChatStreamParser.ProviderCompletionLimitException limit
+            when HasPartialOutput(limit.PartialTurn) =>
+            "llama.cpp exhausted its completion-token budget (finish_reason 'length'); partial output was saved.",
+        OpenAiChatStreamParser.ProviderCompletionLimitException =>
+            "llama.cpp exhausted its completion-token budget (finish_reason 'length'); no partial output was available.",
         OperationCanceledException when exception is OpenAiChatStreamParser.IProviderStreamFailure failure
             && HasPartialOutput(failure.PartialTurn) => "Provider call timed out; partial output was saved.",
         OpenAiChatStreamParser.ProviderStreamCanceledException or ProviderCallTimeoutException =>
@@ -1087,7 +1119,8 @@ internal sealed class RunWorker(
     };
 
     private static bool HasPartialOutput(OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
-        partialTurn.Content is { Length: > 0 } || partialTurn.ReasoningContent is { Length: > 0 };
+        !string.IsNullOrWhiteSpace(partialTurn.Content)
+        || partialTurn.ReasoningContent is { Length: > 0 };
 
     private static string Bound(string value, int length) =>
         value.Length <= length ? value : value[..length];

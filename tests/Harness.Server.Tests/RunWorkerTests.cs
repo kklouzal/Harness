@@ -134,6 +134,42 @@ public sealed class RunWorkerFailureTextTests
         Assert.Equal("Provider call timed out; partial output was saved.", RunWorker.FailureText(exception));
     }
 
+    [Fact]
+    public void CompletionLimitFailureIsDistinctFromMalformedProtocol()
+    {
+        var exception = new OpenAiChatStreamParser.ProviderCompletionLimitException(
+            new OpenAiChatStreamParser.PartialProviderTurn("partial answer", "partial reasoning"),
+            new OpenAiChatStreamParser.ProviderUsage(10, 4096, 4106));
+
+        Assert.Equal(
+            "llama.cpp exhausted its completion-token budget (finish_reason 'length'); partial output was saved.",
+            RunWorker.FailureText(exception));
+    }
+
+    [Fact]
+    public void CompletionLimitWithReasoningAndWhitespaceOnlyAnswerReportsSavedPartialOutput()
+    {
+        var exception = new OpenAiChatStreamParser.ProviderCompletionLimitException(
+            new OpenAiChatStreamParser.PartialProviderTurn(" \t\r\n", "partial reasoning"),
+            null);
+
+        Assert.Equal(
+            "llama.cpp exhausted its completion-token budget (finish_reason 'length'); partial output was saved.",
+            RunWorker.FailureText(exception));
+    }
+
+    [Fact]
+    public void CompletionLimitWithOnlyWhitespaceAnswerReportsNoPartialOutput()
+    {
+        var exception = new OpenAiChatStreamParser.ProviderCompletionLimitException(
+            new OpenAiChatStreamParser.PartialProviderTurn(" \t\r\n", null),
+            null);
+
+        Assert.Equal(
+            "llama.cpp exhausted its completion-token budget (finish_reason 'length'); no partial output was available.",
+            RunWorker.FailureText(exception));
+    }
+
     private static OpenAiChatStreamParser.ProviderStreamCanceledException ProviderTimeout(
         OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
         new(partialTurn, new OperationCanceledException(), new CancellationToken(canceled: true));
@@ -181,7 +217,8 @@ public sealed class RunWorkerPostgreSqlTests
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromMilliseconds(100)),
                     Workspace(fixture),
                     client,
-                    claim));
+                    claim,
+                    providerContextService: CreateProviderContextService()));
 
             Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(5));
             Assert.Equal(Timeout.InfiniteTimeSpan, client.Timeout);
@@ -218,7 +255,8 @@ public sealed class RunWorkerPostgreSqlTests
             await RunWorker.ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromMilliseconds(500)),
-                Workspace(fixture), client, claim);
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService());
 
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("succeeded", state.Status);
@@ -253,7 +291,8 @@ public sealed class RunWorkerPostgreSqlTests
                 RunWorker.ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromMilliseconds(100)),
-                    Workspace(fixture), client, claim));
+                    Workspace(fixture), client, claim,
+                    providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(
                 fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
 
@@ -325,7 +364,11 @@ public sealed class RunWorkerPostgreSqlTests
                     fixture.ConnectionString,
                     new LlamaCppSettings(
                         new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10), maxCompletionTokens),
-                    Workspace(fixture), client, claim));
+                    Workspace(fixture), client, claim,
+                    providerContextService: CreateProviderContextService(
+                        contextMaximum: 5,
+                        promptTokenCount: 3,
+                        reservedHeadroomTokens: 1)));
             await RunWorker.MarkFailedAsync(
                 fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
 
@@ -338,6 +381,206 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal("failed", state.Status);
             Assert.Contains("partial answer", state.Messages);
             Assert.Equal(exception.Message, await ReadRunError(fixture.ConnectionString, fixture.RunId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CompletionLimitFailsRunAndPersistsOnlyPartialReasoningAndAnswer()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            const string stream =
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"unfinished thought\",\"content\":\"unfinished answer\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
+                + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4096,\"total_tokens\":4108,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n"
+                + "data: [DONE]\n\n";
+            string? requestBody = null;
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requestBody = await request.Content!.ReadAsStringAsync();
+                return Sse(HttpStatusCode.OK, stream);
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture), client, claim,
+                    providerContextService: CreateProviderContextService()));
+            await RunWorker.MarkFailedAsync(
+                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+
+            using (var request = JsonDocument.Parse(requestBody!))
+                Assert.Equal(4096, request.RootElement.GetProperty("max_tokens").GetInt32());
+            Assert.Equal("length", exception.FinishReason);
+            Assert.Equal("unfinished thought", exception.PartialTurn.ReasoningContent);
+            Assert.Equal("unfinished answer", exception.PartialTurn.Content);
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT kind, run_sequence, content
+                FROM (
+                    SELECT 'reasoning' AS kind, run_sequence, content
+                    FROM reasoning_messages WHERE run_id = @run_id
+                    UNION ALL
+                    SELECT 'message', run_sequence, content
+                    FROM messages WHERE run_id = @run_id AND role = 'assistant'
+                ) transcript
+                ORDER BY run_sequence;
+                """, connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            var transcript = new List<(string Kind, int Sequence, string Content)>();
+            while (await reader.ReadAsync())
+                transcript.Add((reader.GetString(0), reader.GetInt32(1), reader.GetString(2)));
+
+            Assert.Equal(
+                [("reasoning", 1, "unfinished thought"), ("message", 2, "unfinished answer")],
+                transcript);
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+            Assert.Equal(
+                ["First user", "Earlier assistant", "Second user", "unfinished answer"],
+                state.Messages);
+            Assert.Equal(2, state.AssistantCount);
+            Assert.Equal(fixture.RunId, state.PersistedAssistantRunId);
+            Assert.Equal((12L, 4096L, 4108L),
+                (state.PromptTokens, state.CompletionTokens, state.TotalTokens));
+            Assert.Equal(3L, state.CachedPromptTokens);
+            Assert.Equal(
+                "llama.cpp exhausted its completion-token budget (finish_reason 'length'); partial output was saved.",
+                await ReadRunError(fixture.ConnectionString, fixture.RunId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CompletionLimitAfterMissingEarlierUsageLeavesAggregateUsageUnknown()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            const string lengthStream =
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"unfinished\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
+                + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":4096,\"total_tokens\":4116,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n"
+                + "data: [DONE]\n\n";
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\"}"))
+                : Sse(HttpStatusCode.OK, lengthStream))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture), client, claim,
+                    providerContextService: CreateProviderContextService()));
+            await RunWorker.MarkFailedAsync(
+                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+            Assert.Null(state.PromptTokens);
+            Assert.Null(state.CompletionTokens);
+            Assert.Null(state.TotalTokens);
+            Assert.Null(state.CachedPromptTokens);
+            Assert.Contains("unfinished", state.Messages);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CompletionLimitPersistsReasoningButNotWhitespaceOnlyAssistantAndKeepsUsage()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            const string stream =
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"valid partial reasoning\",\"content\":\" \\t\\r\\n\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
+                + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4096,\"total_tokens\":4108,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n"
+                + "data: [DONE]\n\n";
+            using var client = new HttpClient(new StubHandler(_ =>
+                Task.FromResult(Sse(HttpStatusCode.OK, stream))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture), client, claim,
+                    providerContextService: CreateProviderContextService()));
+            await RunWorker.MarkFailedAsync(
+                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT content FROM reasoning_messages WHERE run_id = @run_id ORDER BY run_sequence;
+                SELECT count(*) FROM messages WHERE run_id = @run_id AND role = 'assistant';
+                """, connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("valid partial reasoning", reader.GetString(0));
+            Assert.False(await reader.ReadAsync());
+            Assert.True(await reader.NextResultAsync());
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(0L, reader.GetInt64(0));
+
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+            Assert.Equal((12L, 4096L, 4108L, 3L),
+                (state.PromptTokens, state.CompletionTokens, state.TotalTokens, state.CachedPromptTokens));
+            Assert.Equal(
+                "llama.cpp exhausted its completion-token budget (finish_reason 'length'); partial output was saved.",
+                await ReadRunError(fixture.ConnectionString, fixture.RunId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task MissingProviderContextAdmissionFailsBeforeProviderCall()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ =>
+            {
+                providerCalls++;
+                return Task.FromResult(Sse(HttpStatusCode.OK, TextStream("unexpected")));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture),
+                    client,
+                    claim));
+
+            Assert.Equal("Provider context admission is required before chat generation.", exception.Message);
+            Assert.Equal(0, providerCalls);
         }
         finally
         {
@@ -366,7 +609,8 @@ public sealed class RunWorkerPostgreSqlTests
                 new LlamaCppSettings(new Uri("http://stub/prefix/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
                 client,
-                claim!);
+                claim!,
+                providerContextService: CreateProviderContextService());
 
             Assert.Single(requests);
             using var body = JsonDocument.Parse(requests[0]);
@@ -437,7 +681,8 @@ public sealed class RunWorkerPostgreSqlTests
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings,
                 client,
-                claim);
+                claim,
+                providerContextService: CreateProviderContextService());
 
             Assert.Equal(2, requests.Count);
             var followup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
@@ -503,7 +748,8 @@ public sealed class RunWorkerPostgreSqlTests
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
                 client,
-                claim);
+                claim,
+                providerContextService: CreateProviderContextService());
 
             var followup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
             Assert.DoesNotContain(followup, message =>
@@ -570,7 +816,8 @@ public sealed class RunWorkerPostgreSqlTests
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
                 client,
-                claim);
+                claim,
+                providerContextService: CreateProviderContextService());
 
             var followupAssistant = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray()[^2];
             Assert.Equal("I will inspect it.", followupAssistant.GetProperty("content").GetString());
@@ -618,7 +865,8 @@ public sealed class RunWorkerPostgreSqlTests
 
             await RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
-                Workspace(fixture), client, claim);
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService());
 
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Null(state.PromptTokens);
@@ -643,7 +891,8 @@ public sealed class RunWorkerPostgreSqlTests
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
-                    Workspace(fixture), client, claim));
+                    Workspace(fixture), client, claim,
+                    providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
 
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
@@ -667,7 +916,8 @@ public sealed class RunWorkerPostgreSqlTests
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
                     client,
-                    claim));
+                    claim,
+                    providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
 
             var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
@@ -700,7 +950,8 @@ public sealed class RunWorkerPostgreSqlTests
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
                     client,
-                    claim));
+                    claim,
+                    providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
 
             var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
@@ -738,6 +989,7 @@ public sealed class RunWorkerPostgreSqlTests
                 Workspace(fixture),
                 client,
                 claim,
+                providerContextService: CreateProviderContextService(),
                 memoryStore: CreateMemoryStore(fixture));
 
             var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
@@ -775,7 +1027,8 @@ public sealed class RunWorkerPostgreSqlTests
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
                     client,
-                    claim));
+                    claim,
+                    providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
 
             Assert.Equal(RunWorker.MaxProviderCalls, providerCalls);
@@ -808,7 +1061,8 @@ public sealed class RunWorkerPostgreSqlTests
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
                     client,
-                    claim));
+                    claim,
+                    providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
 
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
@@ -1027,6 +1281,30 @@ public sealed class RunWorkerPostgreSqlTests
         Directory.CreateDirectory(root);
         return new WorkspaceSettings(root);
     }
+
+    private static LlamaCppContextService CreateProviderContextService(
+        int contextMaximum = 8195,
+        int promptTokenCount = 3,
+        int reservedHeadroomTokens = 4096) => new(
+        new StubHttpClientFactory(new StubHandler(request => Task.FromResult(
+            request.RequestUri!.AbsolutePath switch
+            {
+                "/prefix/props" => Json(HttpStatusCode.OK,
+                    $$$"""
+                    {"default_generation_settings":{"n_ctx":{{{contextMaximum}}}},"chat_template_caps":{
+                      "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
+                    """),
+                "/prefix/v1/models" => Json(
+                    HttpStatusCode.OK,
+                    $$$"""{"data":[{"id":"test-model","n_ctx":{{{contextMaximum}}}}]}"""),
+                "/prefix/apply-template" => Json(HttpStatusCode.OK, "{\"prompt\":\"rendered\"}"),
+                "/prefix/tokenize" => Json(HttpStatusCode.OK,
+                    JsonSerializer.Serialize(new { tokens = Enumerable.Range(1, promptTokenCount) })),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+            }))),
+        new LlamaCppSettings(
+            new Uri("http://stub/prefix/"), "test-model", TimeSpan.FromSeconds(10)),
+        new StaticRuntimeSettingsAccessor(reservedHeadroomTokens));
 
     private static MemoryStore CreateMemoryStore(Fixture fixture)
     {

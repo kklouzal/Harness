@@ -1432,7 +1432,7 @@ export function App() {
       }, 'PUT'))
       setRuntimeSettings(saved)
       setSettingsTokens(String(saved.reservedCompletionTokens))
-      setSettingsStatus('Saved. New provider calls will use this reserve.')
+      setSettingsStatus('Saved. New provider calls will use this context headroom.')
       const status = await api<ProviderStatus>('/api/provider/status')
       setProviderStatus(status)
     } catch (error) {
@@ -1700,7 +1700,7 @@ export function App() {
                 : `${providerStatus.contextMaximum.toLocaleString()} · ${providerStatus.contextCapabilityStatus}`
               : 'checking'}</dd></div>
             <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus ?? 'checking'}</dd></div>
-            <div><dt>Completion reserve</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
+            <div><dt>Context headroom</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
             <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
             <div><dt>User</dt><dd>{currentUser?.displayName ?? 'checking'}</dd></div>
           </dl>
@@ -1854,16 +1854,16 @@ export function App() {
                 <div><strong>Compaction provider</strong><p>When no explicit compaction provider is selected, compaction falls back to the chat default.</p></div>
                 <button disabled={!providers.some((provider) => provider.isDefaultCompaction) || providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Explicit compaction default cleared.')} type="button">Clear explicit default</button>
               </section>
-              <section aria-labelledby="completion-reserve-title">
-                <WorkspaceHeader eyebrow="Generation capacity" meta="Held back from the context window for each new assistant response." title="Completion reserve" titleId="completion-reserve-title" />
+              <section aria-labelledby="completion-headroom-title">
+                <WorkspaceHeader eyebrow="Generation capacity" meta="Reserved in the context window for each new assistant response." title="Context headroom" titleId="completion-headroom-title" />
                 <form className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} onSubmit={saveRuntimeSettings}>
               {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
               {settingsError && <p className="error" role="alert">{settingsError}</p>}
               {!settingsLoading && runtimeSettings && <>
-                <label htmlFor="settings-reserve-percentage">Reserve percentage</label>
+                <label htmlFor="settings-reserve-percentage">Headroom percentage</label>
                 <div className="settings-input-suffix"><input disabled={!providerStatus?.contextMaximum} id="settings-reserve-percentage" min="0.01" max="99.99" step="0.01" type="number" value={settingsPercentage} onChange={(event) => updateSettingsPercentage(event.target.value)} /><span>%</span></div>
                 {!providerStatus?.contextMaximum && <small>Percentage editing requires a live context maximum. Exact tokens remain editable.</small>}
-                <label htmlFor="settings-reserve-tokens">Exact token reserve</label>
+                <label htmlFor="settings-reserve-tokens">Exact token headroom</label>
                 <input id="settings-reserve-tokens" min="1" max="131072" step="1" type="number" value={settingsTokens} onChange={(event) => { setSettingsTokens(event.target.value); setSettingsStatus(null); const percentage = reservePercentage(Number(event.target.value), providerStatus?.contextMaximum ?? null); setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, '')) }} />
                 <p className="settings-conversion"><strong>{Number(settingsTokens || 0).toLocaleString()} tokens</strong>{providerStatus?.contextMaximum ? ` of ${providerStatus.contextMaximum.toLocaleString()} (${reservePercentage(Number(settingsTokens), providerStatus.contextMaximum)?.toFixed(2)}%)` : ' · live percentage unavailable'}</p>
                 {settingsStatus && <p className="settings-success" role="status">{settingsStatus}</p>}

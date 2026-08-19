@@ -230,12 +230,50 @@ public sealed class AssistantDeltaBroadcasterTests
         using var broadcaster = new AssistantDeltaBroadcaster();
         var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
         broadcaster.Start(owner, conversation, run);
-        broadcaster.Publish(owner, conversation, run, new string('x', RunWorker.MaxAssistantContentLength));
-        broadcaster.PublishReasoning(owner, conversation, run, new string('r', RunWorker.MaxReasoningContentLength));
+        PublishChunks(false, RunWorker.MaxAssistantContentBytes);
+        PublishChunks(true, RunWorker.MaxReasoningContentBytes);
 
         Assert.Throws<InvalidOperationException>(() =>
             broadcaster.Publish(owner, conversation, run, "overflow"));
         Assert.Throws<InvalidOperationException>(() =>
             broadcaster.PublishReasoning(owner, conversation, run, "overflow"));
+
+        void PublishChunks(bool reasoning, int bytes)
+        {
+            while (bytes > 0)
+            {
+                var length = Math.Min(AssistantDeltaBroadcaster.MaxDeltaBytes, bytes);
+                if (reasoning) broadcaster.PublishReasoning(owner, conversation, run, new string('r', length));
+                else broadcaster.Publish(owner, conversation, run, new string('x', length));
+                bytes -= length;
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReplaySnapshotLimitCountsUtf8Bytes(bool reasoning)
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        var maxBytes = reasoning ? RunWorker.MaxReasoningContentBytes : RunWorker.MaxAssistantContentBytes;
+
+        for (var remaining = maxBytes - 2; remaining > 0;)
+        {
+            var length = Math.Min(AssistantDeltaBroadcaster.MaxDeltaBytes, remaining);
+            if (reasoning) broadcaster.PublishReasoning(owner, conversation, run, new string('x', length));
+            else broadcaster.Publish(owner, conversation, run, new string('x', length));
+            remaining -= length;
+        }
+        if (reasoning) broadcaster.PublishReasoning(owner, conversation, run, "¢");
+        else broadcaster.Publish(owner, conversation, run, "¢");
+
+        Assert.Throws<InvalidOperationException>(() =>
+        {
+            if (reasoning) broadcaster.PublishReasoning(owner, conversation, run, "x");
+            else broadcaster.Publish(owner, conversation, run, "x");
+        });
     }
 }

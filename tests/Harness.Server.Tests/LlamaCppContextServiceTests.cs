@@ -121,7 +121,7 @@ public sealed class LlamaCppContextServiceTests
             LlamaCppRequestBuilder.CreateInitialMessages("system", []),
             CancellationToken.None);
 
-        Assert.Equal(new ProviderAdmission(5000, 3, 4096), admission);
+        Assert.Equal(new ProviderAdmission(5000, 3, 901), admission);
         Assert.Equal(
             ["/prefix/props", "/prefix/v1/models", "/prefix/apply-template", "/prefix/tokenize"],
             handler.Requests.Select(x => x.Path));
@@ -147,7 +147,29 @@ public sealed class LlamaCppContextServiceTests
             LlamaCppRequestBuilder.CreateInitialMessages("system", []),
             CancellationToken.None);
 
-        Assert.Equal(new ProviderAdmission(5000, 3, 1024), admission);
+        Assert.Equal(new ProviderAdmission(5000, 3, 3973), admission);
+    }
+
+    [Fact]
+    public async Task Admission_UsesLiveMaximumMinusHeadroomAndPromptFeasibility()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/props" => Json("""
+                {"default_generation_settings":{"n_ctx":262144},"chat_template_caps":{
+                  "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
+                """),
+            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":262144}]}"),
+            "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+            "/prefix/tokenize" => Json("{\"tokens\":[1,2,3]}"),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+
+        var admission = await CreateService(handler).GetAdmissionAsync(
+            LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+            CancellationToken.None);
+
+        Assert.Equal(new ProviderAdmission(262144, 3, 258045), admission);
     }
 
     [Fact]
@@ -171,7 +193,7 @@ public sealed class LlamaCppContextServiceTests
                 LlamaCppRequestBuilder.CreateInitialMessages("system", []),
                 CancellationToken.None));
 
-        Assert.Contains("4096 are required", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("4096 context tokens are reserved as headroom", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]

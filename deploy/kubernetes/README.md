@@ -12,6 +12,13 @@ These manifests deploy source commit `3ba0eefb05871f883fe92aa1124b85ecaca40be0` 
 - Node `k8s-cp-01` has at least 10 GiB available beneath `/srv/harness/workspaces`. The static hostPath PV pins the server there and retains data after PVC deletion.
 - `172.16.8.18` remains free in the Cilium LB pool immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
 - The web image's NGINX config resolves the Compose hostname `server:8080`; the internal Service intentionally keeps that name. `publishNotReadyAddresses` lets NGINX start before the database readiness check succeeds.
+- The interactive server container mounts `/tmp` from a `128Mi` memory-backed `emptyDir`; its permissions are reset to `1777` by the init container. The size is one eighth of the server's `1Gi` memory limit, leaving most of that limit for the application. Memory-backed `emptyDir` usage counts against pod/container memory and can contribute to an out-of-memory termination. Its contents survive a restart of the server container within the same Pod, but Kubernetes removes them when that Pod is removed or replaced. The static NGINX web container has no command-execution surface or interactive tooling, so it does not carry the added tools or a separate `/tmp` mount.
+
+## Interactive server tools
+
+The server runtime image installs unpinned packages from the Ubuntu repositories configured by the current `mcr.microsoft.com/dotnet/aspnet:10.0` base image. The package-to-command mapping is `git` → `git`, `curl` → `curl`, `jq` → `jq`, `ripgrep` → `rg`, `fd-find` → `fdfind` plus `/usr/local/bin/fd`, `file` → `file`, `less` → `less`, `tree` → `tree`, `unzip` → `unzip`, `zip` → `zip`, `xz-utils` → `xz`, and `openssh-client` → `ssh`.
+
+Because image layers are cached and the base image tag is mutable, an ordinary rebuild can retain an earlier base digest or cached package-install layer. To resolve current package versions from the current base repositories, rebuild with a base pull and without the build cache (for example, Docker's `--pull --no-cache` options). This improves freshness, not byte-for-byte reproducibility; pinning a base digest and package versions would be required for that different goal.
 
 ## Prepare operational secrets
 

@@ -76,6 +76,9 @@ internal static class OpenAiChatStreamParser
             if (!state.SawFinish) throw Protocol("stream ended without a finish reason.");
             if (frame.Length != 0) throw Protocol("returned an unterminated SSE frame.");
 
+            if (state.FinishReason == "length")
+                throw new ProviderCompletionLimitException(Partial(content, reasoning), state.Usage);
+
             var hasContent = content.Length != 0;
             var hasCalls = calls.Count != 0;
             if (hasCalls && state.FinishReason != "tool_calls")
@@ -217,9 +220,11 @@ internal static class OpenAiChatStreamParser
                 if (contentValue.ValueKind != JsonValueKind.String)
                     throw Protocol("returned invalid streaming assistant content.");
                 var value = contentValue.GetString()!;
-                if (content.Length + value.Length > RunWorker.MaxAssistantContentLength)
-                    throw Protocol($"assistant content exceeded {RunWorker.MaxAssistantContentLength} characters.");
+                var valueBytes = Encoding.UTF8.GetByteCount(value);
+                if (valueBytes > RunWorker.MaxAssistantContentBytes - state.ContentBytes)
+                    throw Protocol($"assistant content exceeded the {RunWorker.MaxAssistantContentBytes}-byte UTF-8 limit.");
                 content.Append(value);
+                state.ContentBytes += valueBytes;
                 if (value.Length != 0 && onContentDelta is not null)
                     await onContentDelta(value, cancellationToken);
             }
@@ -230,9 +235,11 @@ internal static class OpenAiChatStreamParser
                 if (reasoningValue.ValueKind != JsonValueKind.String)
                     throw Protocol("returned invalid streaming reasoning content.");
                 var value = reasoningValue.GetString()!;
-                if (reasoning.Length + value.Length > RunWorker.MaxReasoningContentLength)
-                    throw Protocol($"reasoning content exceeded {RunWorker.MaxReasoningContentLength} characters.");
+                var valueBytes = Encoding.UTF8.GetByteCount(value);
+                if (valueBytes > RunWorker.MaxReasoningContentBytes - state.ReasoningBytes)
+                    throw Protocol($"reasoning content exceeded the {RunWorker.MaxReasoningContentBytes}-byte UTF-8 limit.");
                 reasoning.Append(value);
+                state.ReasoningBytes += valueBytes;
                 if (value.Length != 0 && onReasoningDelta is not null)
                     await onReasoningDelta(value, cancellationToken);
             }
@@ -247,7 +254,7 @@ internal static class OpenAiChatStreamParser
             if (!choice.TryGetProperty("finish_reason", out var finish) || finish.ValueKind == JsonValueKind.Null) return;
             if (finish.ValueKind != JsonValueKind.String || state.SawFinish) throw Protocol("returned a duplicate or invalid finish reason.");
             state.FinishReason = finish.GetString();
-            if (state.FinishReason is not ("stop" or "tool_calls")) throw Protocol("returned an unsupported finish reason.");
+            if (state.FinishReason is not ("stop" or "tool_calls" or "length")) throw Protocol("returned an unsupported finish reason.");
             state.SawFinish = true;
         }
     }
@@ -338,6 +345,8 @@ internal static class OpenAiChatStreamParser
         internal bool SawRole;
         internal string? FinishReason;
         internal ProviderUsage? Usage;
+        internal int ContentBytes;
+        internal int ReasoningBytes;
     }
 
     private sealed class ToolCallBuilder
@@ -375,6 +384,15 @@ internal static class OpenAiChatStreamParser
             "The provider stream was cancelled before it completed.", innerException, cancellationToken), IProviderStreamFailure
     {
         public PartialProviderTurn PartialTurn { get; } = partialTurn;
+    }
+    internal sealed class ProviderCompletionLimitException(
+        PartialProviderTurn partialTurn,
+        ProviderUsage? usage) : InvalidOperationException(
+            "llama.cpp exhausted its completion-token budget (finish_reason 'length')."), IProviderStreamFailure
+    {
+        public string FinishReason => "length";
+        public PartialProviderTurn PartialTurn { get; } = partialTurn;
+        public ProviderUsage? Usage { get; } = usage;
     }
     internal sealed record ProviderUsage(
         long PromptTokens,

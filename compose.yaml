@@ -35,6 +35,8 @@ services:
       Workspaces__RootPath: /var/lib/harness/workspaces
     volumes:
       - workspace-data:/var/lib/harness/workspaces
+    tmpfs:
+      - /tmp:size=134217728,mode=1777
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

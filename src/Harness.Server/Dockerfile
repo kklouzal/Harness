@@ -10,7 +10,21 @@ WORKDIR /app
 COPY --from=build /app .
 USER root
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgssapi-krb5-2 \
+    && apt-get install -y --no-install-recommends \
+        curl \
+        fd-find \
+        file \
+        git \
+        jq \
+        less \
+        libgssapi-krb5-2 \
+        openssh-client \
+        ripgrep \
+        tree \
+        unzip \
+        xz-utils \
+        zip \
+    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /var/lib/harness/workspaces && chown -R $APP_UID:0 /var/lib/harness
 USER $APP_UID

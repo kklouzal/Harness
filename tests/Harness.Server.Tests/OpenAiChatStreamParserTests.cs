@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -44,9 +45,17 @@ public sealed class OpenAiChatStreamParserTests
     public async Task RejectsInvalidAndOversizedReasoningContent()
     {
         await Reject(Chunk("{\"reasoning_content\":{}}", "stop") + Done, "reasoning content");
-        var reasoning = new string('x', RunWorker.MaxReasoningContentLength + 1);
-        await Reject(Chunk("{\"reasoning_content\":" + System.Text.Json.JsonSerializer.Serialize(reasoning) + "}", "stop") + Done,
-            "reasoning content exceeded");
+        var reasoningChunk = new string('x', 200_000);
+        var reasoningStream = string.Concat(
+            Enumerable.Repeat(
+                Chunk("{\"reasoning_content\":" + JsonSerializer.Serialize(reasoningChunk) + "}"),
+                RunWorker.MaxReasoningContentBytes / reasoningChunk.Length));
+        await Reject(
+            reasoningStream + Chunk("{\"reasoning_content\":" + JsonSerializer.Serialize(
+                new string('x', RunWorker.MaxReasoningContentBytes % reasoningChunk.Length)) + "}")
+            + Chunk("{\"reasoning_content\":\"x\"}", "stop") + Done,
+            "reasoning content exceeded",
+            2_621_440);
     }
 
     [Fact]
@@ -118,6 +127,34 @@ public sealed class OpenAiChatStreamParserTests
             + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":7}}}\n\n" + Done);
 
         Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(12, 3, 15, 7), turn.Usage);
+    }
+
+    [Fact]
+    public async Task PropagatesLengthAsCompletionLimitWithPartialOutputAndUsage()
+    {
+        var stream = Chunk("{\"reasoning_content\":\"unfinished thought\",\"content\":\"unfinished answer\"}")
+            + Chunk("{}", "length")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4096,\"total_tokens\":4108}}\n\n"
+            + Done;
+
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
+            Parse(stream));
+
+        Assert.Equal("length", exception.FinishReason);
+        Assert.Equal("unfinished thought", exception.PartialTurn.ReasoningContent);
+        Assert.Equal("unfinished answer", exception.PartialTurn.Content);
+        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(12, 4096, 4108), exception.Usage);
+        Assert.Contains("completion-token budget", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UnknownFinishReasonRemainsAProtocolFailure()
+    {
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            Parse(Chunk("{\"content\":\"partial\"}", "content_filter") + Done));
+
+        Assert.Contains("unsupported finish reason", exception.Message, StringComparison.Ordinal);
+        Assert.Equal("partial", exception.PartialTurn.Content);
     }
 
     [Theory]
@@ -236,8 +273,17 @@ public sealed class OpenAiChatStreamParserTests
     public async Task EnforcesLineFrameStreamContentAndArgumentLimits()
     {
         await Reject("data: " + new string('x', OpenAiChatStreamParser.MaxLineBytes) + "\n\n", "line exceeded");
-        var content = new string('x', RunWorker.MaxAssistantContentLength + 1);
-        await Reject(Chunk("{\"content\":" + System.Text.Json.JsonSerializer.Serialize(content) + "}", "stop") + Done, "assistant content exceeded");
+        var contentChunk = new string('x', 200_000);
+        var contentStream = string.Concat(
+            Enumerable.Repeat(
+                Chunk("{\"content\":" + JsonSerializer.Serialize(contentChunk) + "}"),
+                RunWorker.MaxAssistantContentBytes / contentChunk.Length));
+        await Reject(
+            contentStream + Chunk("{\"content\":" + JsonSerializer.Serialize(
+                new string('x', RunWorker.MaxAssistantContentBytes % contentChunk.Length)) + "}")
+            + Chunk("{\"content\":\"x\"}", "stop") + Done,
+            "assistant content exceeded",
+            2_621_440);
         var arguments = new string('x', OpenAiChatStreamParser.MaxToolArgumentsBytes + 1);
         await Reject(Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":" + System.Text.Json.JsonSerializer.Serialize(arguments) + "}}]}", "tool_calls") + Done, "tool arguments exceeded");
         await Reject(new string('\n', OpenAiChatStreamParser.DefaultMaxStreamBytes + 1), "stream limit");
@@ -312,9 +358,15 @@ public sealed class OpenAiChatStreamParserTests
     private static Task<OpenAiChatStreamParser.ProviderTurn> Parse(string value) =>
         OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(value)));
 
-    private static async Task Reject(string stream, string expected)
+    private static async Task Reject(
+        string stream,
+        string expected,
+        int maxStreamBytes = OpenAiChatStreamParser.DefaultMaxStreamBytes)
     {
-        var exception = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => Parse(stream));
+        var exception = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+                maxStreamBytes: maxStreamBytes));
         Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
     }
 

@@ -124,7 +124,9 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             conversation_id uuid NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
             role text NOT NULL CONSTRAINT messages_role_check CHECK (role IN ('user', 'assistant')),
-            content text NOT NULL CHECK (btrim(content) <> '' AND char_length(content) <= 20000),
+            content text NOT NULL
+                CONSTRAINT messages_content_check
+                CHECK (btrim(content) <> '' AND octet_length(content) <= 1048576),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
 
@@ -174,6 +176,56 @@ internal sealed class DatabaseInitializer(
                     RENAME CONSTRAINT __harness_expected_messages_role_check
                     TO messages_role_check;
                 ALTER TABLE messages VALIDATE CONSTRAINT messages_role_check;
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'messages'::regclass
+                  AND conname = '__harness_expected_messages_content_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on messages';
+            END IF;
+
+            ALTER TABLE messages
+                ADD CONSTRAINT __harness_expected_messages_content_check
+                CHECK (btrim(content) <> '' AND octet_length(content) <= 1048576) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'messages'::regclass
+              AND conname = 'messages_content_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'messages'::regclass
+              AND conname = '__harness_expected_messages_content_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE messages
+                    DROP CONSTRAINT __harness_expected_messages_content_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE messages VALIDATE CONSTRAINT messages_content_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE messages DROP CONSTRAINT messages_content_check;
+                END IF;
+                ALTER TABLE messages
+                    RENAME CONSTRAINT __harness_expected_messages_content_check
+                    TO messages_content_check;
+                ALTER TABLE messages VALIDATE CONSTRAINT messages_content_check;
             END IF;
         END
         $migration$;
@@ -348,7 +400,9 @@ internal sealed class DatabaseInitializer(
             conversation_id uuid NOT NULL,
             source_message_id uuid NOT NULL UNIQUE REFERENCES messages (id) ON DELETE CASCADE,
             role text NOT NULL CHECK (role IN ('user', 'assistant')),
-            content text NOT NULL CHECK (btrim(content) <> '' AND char_length(content) <= 20000),
+            content text NOT NULL
+                CONSTRAINT agent_memories_content_check
+                CHECK (btrim(content) <> '' AND octet_length(content) <= 1048576),
             content_hash bytea,
             embedding public.vector NOT NULL,
             embedding_provider text NOT NULL DEFAULT 'legacy'
@@ -374,6 +428,56 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS index_version integer NOT NULL DEFAULT 1;
         ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS embedded_at timestamp with time zone NOT NULL DEFAULT clock_timestamp();
         ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp();
+
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'agent_memories'::regclass
+                  AND conname = '__harness_expected_agent_memories_content_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on agent_memories';
+            END IF;
+
+            ALTER TABLE agent_memories
+                ADD CONSTRAINT __harness_expected_agent_memories_content_check
+                CHECK (btrim(content) <> '' AND octet_length(content) <= 1048576) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'agent_memories'::regclass
+              AND conname = 'agent_memories_content_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'agent_memories'::regclass
+              AND conname = '__harness_expected_agent_memories_content_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE agent_memories
+                    DROP CONSTRAINT __harness_expected_agent_memories_content_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE agent_memories VALIDATE CONSTRAINT agent_memories_content_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE agent_memories DROP CONSTRAINT agent_memories_content_check;
+                END IF;
+                ALTER TABLE agent_memories
+                    RENAME CONSTRAINT __harness_expected_agent_memories_content_check
+                    TO agent_memories_content_check;
+                ALTER TABLE agent_memories VALIDATE CONSTRAINT agent_memories_content_check;
+            END IF;
+        END
+        $migration$;
 
         DROP INDEX IF EXISTS agent_memories_scope_model_idx;
         CREATE INDEX agent_memories_scope_model_idx
@@ -644,7 +748,7 @@ internal sealed class DatabaseInitializer(
             run_sequence integer NOT NULL
                 CONSTRAINT reasoning_messages_run_sequence_check CHECK (run_sequence >= 0),
             content text NOT NULL
-                CONSTRAINT reasoning_messages_content_check CHECK (char_length(content) BETWEEN 1 AND 20000),
+                CONSTRAINT reasoning_messages_content_check CHECK (octet_length(content) BETWEEN 1 AND 1048576),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             CONSTRAINT reasoning_messages_owner_user_fkey
                 FOREIGN KEY (owner_user_id) REFERENCES users (id) ON DELETE CASCADE,
@@ -964,7 +1068,7 @@ internal sealed class DatabaseInitializer(
 
             ALTER TABLE reasoning_messages
                 ADD CONSTRAINT __harness_expected_reasoning_content_check
-                CHECK (char_length(content) BETWEEN 1 AND 20000) NOT VALID;
+                CHECK (octet_length(content) BETWEEN 1 AND 1048576) NOT VALID;
 
             SELECT oid, contype, conkey, conbin, convalidated
             INTO actual

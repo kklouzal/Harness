@@ -108,6 +108,8 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         private long _reasoningSequence;
         private readonly StringBuilder _text = new();
         private readonly StringBuilder _reasoningText = new();
+        private int _textBytes;
+        private int _reasoningTextBytes;
         private bool _reasoningStarted;
         private bool _disposed;
 
@@ -126,6 +128,8 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 _reasoningSequence = 0;
                 _text.Clear();
                 _reasoningText.Clear();
+                _textBytes = 0;
+                _reasoningTextBytes = 0;
                 _reasoningStarted = false;
                 Broadcast(new DeltaEvent(key.ConversationId, runId, 0, null, true, false));
                 return true;
@@ -182,18 +186,22 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             {
                 if (_disposed || _runId != runId) return;
                 var accumulated = reasoning ? _reasoningText : _text;
-                var maxLength = reasoning
-                    ? RunWorker.MaxReasoningContentLength
-                    : RunWorker.MaxAssistantContentLength;
-                if (accumulated.Length + text.Length > maxLength)
+                var maxBytes = reasoning
+                    ? RunWorker.MaxReasoningContentBytes
+                    : RunWorker.MaxAssistantContentBytes;
+                var accumulatedBytes = reasoning ? _reasoningTextBytes : _textBytes;
+                var textBytes = Encoding.UTF8.GetByteCount(text);
+                if (textBytes > maxBytes - accumulatedBytes)
                     throw new InvalidOperationException(
-                        $"Assistant replay snapshot exceeded the {maxLength}-character parser limit.");
+                        $"Assistant replay snapshot exceeded the {maxBytes}-byte UTF-8 parser limit.");
                 if (reasoning && !_reasoningStarted)
                 {
                     _reasoningStarted = true;
                     Broadcast(new DeltaEvent(key.ConversationId, runId, 0, null, true, false, true));
                 }
                 accumulated.Append(text);
+                if (reasoning) _reasoningTextBytes += textBytes;
+                else _textBytes += textBytes;
                 var sequence = reasoning ? ++_reasoningSequence : ++_sequence;
                 var item = new DeltaEvent(key.ConversationId, runId, sequence, text, false, false, reasoning);
                 foreach (var subscriber in _subscribers.Values)
@@ -227,6 +235,8 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 _reasoningSequence = 0;
                 _text.Clear();
                 _reasoningText.Clear();
+                _textBytes = 0;
+                _reasoningTextBytes = 0;
                 _reasoningStarted = false;
             }
         }
@@ -305,6 +315,8 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 _runId = null;
                 _text.Clear();
                 _reasoningText.Clear();
+                _textBytes = 0;
+                _reasoningTextBytes = 0;
             }
         }
 

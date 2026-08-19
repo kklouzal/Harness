@@ -40,6 +40,7 @@ spec:
             - |
               chown 1654:1654 /var/lib/harness/workspaces
               chmod 0750 /var/lib/harness/workspaces
+              chmod 1777 /tmp
           resources:
             requests:
               cpu: 5m
@@ -64,6 +65,8 @@ spec:
           volumeMounts:
             - name: workspaces
               mountPath: /var/lib/harness/workspaces
+            - name: temporary-files
+              mountPath: /tmp
       containers:
         - name: server
           image: harness-server:3ba0eef
@@ -179,6 +182,8 @@ spec:
           volumeMounts:
             - name: workspaces
               mountPath: /var/lib/harness/workspaces
+            - name: temporary-files
+              mountPath: /tmp
       securityContext:
         fsGroup: 1654
         fsGroupChangePolicy: OnRootMismatch
@@ -187,6 +192,10 @@ spec:
         - name: workspaces
           persistentVolumeClaim:
             claimName: harness-workspaces
+        - name: temporary-files
+          emptyDir:
+            medium: Memory
+            sizeLimit: 128Mi
 ---
 apiVersion: v1
 kind: Service

@@ -13,10 +13,10 @@ export function tokensFromPercentage(percentage: number, contextMaximum: number)
 
 export function validateReservedCompletionTokens(tokens: number, contextMaximum: number | null): string | null {
   if (!Number.isInteger(tokens) || tokens < MIN_RESERVED_COMPLETION_TOKENS || tokens > MAX_RESERVED_COMPLETION_TOKENS) {
-    return `Enter a whole-token reserve from ${MIN_RESERVED_COMPLETION_TOKENS.toLocaleString()} to ${MAX_RESERVED_COMPLETION_TOKENS.toLocaleString()}.`
+    return `Enter whole-token context headroom from ${MIN_RESERVED_COMPLETION_TOKENS.toLocaleString()} to ${MAX_RESERVED_COMPLETION_TOKENS.toLocaleString()}.`
   }
   if (contextMaximum !== null && tokens >= contextMaximum) {
-    return `Reserve must be less than the live context maximum of ${contextMaximum.toLocaleString()} tokens.`
+    return `Context headroom must be less than the live context maximum of ${contextMaximum.toLocaleString()} tokens.`
   }
   return null
 }

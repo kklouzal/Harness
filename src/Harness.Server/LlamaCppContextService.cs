@@ -70,16 +70,16 @@ internal sealed class LlamaCppContextService(
         }
 
         var promptTokens = await CountPromptTokensAsync(provider, messages, cancellationToken);
-        var reservedCompletionTokens = (await runtimeSettingsStore.GetAsync(cancellationToken)).ReservedCompletionTokens;
-        var availableCompletionTokens = contextMaximum - promptTokens;
-        if (availableCompletionTokens < reservedCompletionTokens)
+        var reservedHeadroomTokens = (await runtimeSettingsStore.GetAsync(cancellationToken)).ReservedCompletionTokens;
+        var availableCompletionTokens = (long)contextMaximum - promptTokens - reservedHeadroomTokens;
+        if (availableCompletionTokens < 1)
         {
             throw new InvalidOperationException(
-                $"Provider prompt requires {promptTokens} tokens, leaving {Math.Max(0, availableCompletionTokens)} for completion; " +
-                $"{reservedCompletionTokens} are required.");
+                $"Provider prompt requires {promptTokens} tokens in a {contextMaximum}-token context; " +
+                $"{reservedHeadroomTokens} context tokens are reserved as headroom.");
         }
 
-        return new(contextMaximum, promptTokens, reservedCompletionTokens);
+        return new(contextMaximum, promptTokens, checked((int)availableCompletionTokens));
     }
 
     internal async Task<int> CountPromptTokensAsync(

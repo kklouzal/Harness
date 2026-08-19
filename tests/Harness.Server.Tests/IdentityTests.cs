@@ -238,6 +238,34 @@ public sealed class DatabaseInitializerTests
             Assert.False(await reader.ReadAsync());
             await reader.DisposeAsync();
 
+            await using (var insertBoundaryContent = new NpgsqlCommand("""
+                INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
+                VALUES (@id, @user_id, @conversation_id, 'assistant', repeat('¢', 524288))
+                RETURNING octet_length(content), char_length(content);
+                """, upgradedConnection))
+            {
+                insertBoundaryContent.Parameters.AddWithValue("id", Guid.NewGuid());
+                insertBoundaryContent.Parameters.AddWithValue("user_id", userId);
+                insertBoundaryContent.Parameters.AddWithValue("conversation_id", conversationId);
+                await using var boundary = await insertBoundaryContent.ExecuteReaderAsync();
+                Assert.True(await boundary.ReadAsync());
+                Assert.Equal(1_048_576, boundary.GetInt32(0));
+                Assert.Equal(524_288, boundary.GetInt32(1));
+            }
+
+            await using (var insertExcessiveContent = new NpgsqlCommand("""
+                INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
+                VALUES (@id, @user_id, @conversation_id, 'assistant', repeat('¢', 524288) || 'x');
+                """, upgradedConnection))
+            {
+                insertExcessiveContent.Parameters.AddWithValue("id", Guid.NewGuid());
+                insertExcessiveContent.Parameters.AddWithValue("user_id", userId);
+                insertExcessiveContent.Parameters.AddWithValue("conversation_id", conversationId);
+                var excessive = await Assert.ThrowsAsync<PostgresException>(
+                    () => insertExcessiveContent.ExecuteNonQueryAsync());
+                Assert.Equal("messages_content_check", excessive.ConstraintName);
+            }
+
             await using var ownerColumnVerify = new NpgsqlCommand("""
                 SELECT is_nullable
                 FROM information_schema.columns
@@ -691,20 +719,36 @@ public sealed class DatabaseInitializerTests
                 ("conversation_id", ownerConversationId), ("run_id", ownerRunId));
             Assert.Equal("reasoning_messages_content_check", emptyContent.ConstraintName);
 
+            await using (var insertBoundaryContent = new NpgsqlCommand("""
+                INSERT INTO reasoning_messages
+                    (id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                VALUES (@id, @owner_id, @conversation_id, @run_id, 2, repeat('¢', 524288))
+                RETURNING octet_length(content), char_length(content)
+                """, connection))
+            {
+                insertBoundaryContent.Parameters.AddWithValue("id", Guid.NewGuid());
+                insertBoundaryContent.Parameters.AddWithValue("owner_id", owner.Id);
+                insertBoundaryContent.Parameters.AddWithValue("conversation_id", ownerConversationId);
+                insertBoundaryContent.Parameters.AddWithValue("run_id", ownerRunId);
+                await using var boundary = await insertBoundaryContent.ExecuteReaderAsync();
+                Assert.True(await boundary.ReadAsync());
+                Assert.Equal(1_048_576, boundary.GetInt32(0));
+                Assert.Equal(524_288, boundary.GetInt32(1));
+            }
+
             var excessiveContent = await Reject("""
                 INSERT INTO reasoning_messages
                     (id, owner_user_id, conversation_id, run_id, run_sequence, content)
-                VALUES (@id, @owner_id, @conversation_id, @run_id, 2, @content)
+                VALUES (@id, @owner_id, @conversation_id, @run_id, 3, repeat('¢', 524288) || 'x')
                 """,
                 ("id", Guid.NewGuid()), ("owner_id", owner.Id),
-                ("conversation_id", ownerConversationId), ("run_id", ownerRunId),
-                ("content", new string('x', 20001)));
+                ("conversation_id", ownerConversationId), ("run_id", ownerRunId));
             Assert.Equal("reasoning_messages_content_check", excessiveContent.ConstraintName);
 
             var wrongOwner = await Reject("""
                 INSERT INTO reasoning_messages
                     (id, owner_user_id, conversation_id, run_id, run_sequence, content)
-                VALUES (@id, @other_id, @owner_conversation_id, @owner_run_id, 2, 'Wrong owner')
+                VALUES (@id, @other_id, @owner_conversation_id, @owner_run_id, 3, 'Wrong owner')
                 """,
                 ("id", Guid.NewGuid()), ("other_id", other.Id),
                 ("owner_conversation_id", ownerConversationId), ("owner_run_id", ownerRunId));
