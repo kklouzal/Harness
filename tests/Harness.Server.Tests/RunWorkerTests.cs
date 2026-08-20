@@ -725,6 +725,67 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ToolLoopResetsEphemeralAssistantStreamBeforeFollowupProviderCall()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            var releaseFirstProviderTurn = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var firstProviderTurn = ToolStream(
+                "call_1", "exec", "{\"command\":\"true\"}", assistantContent: "I will inspect it.");
+            var firstEventEnd = firstProviderTurn.IndexOf("\n\n", StringComparison.Ordinal) + 2;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(HttpStatusCode.OK, new GatedSegmentedStream(
+                    Encoding.UTF8.GetBytes(firstProviderTurn[..firstEventEnd]),
+                    Encoding.UTF8.GetBytes(firstProviderTurn[firstEventEnd..]),
+                    releaseFirstProviderTurn.Task))
+                : Sse(HttpStatusCode.OK, TextStream("Final answer")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
+            using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
+            var initialReset = await subscription.Reader.ReadAsync();
+            Assert.True(initialReset.Reset);
+
+            var execution = RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                broadcaster,
+                providerContextService: CreateProviderContextService());
+
+            var firstDelta = await subscription.Reader.ReadAsync();
+            Assert.Equal((1L, "I will inspect it.", false, false),
+                (firstDelta.Sequence, firstDelta.Text, firstDelta.Reset, firstDelta.Complete));
+
+            releaseFirstProviderTurn.SetResult();
+            await execution;
+
+            var providerBoundary = await subscription.Reader.ReadAsync();
+            Assert.Equal((0L, (string?)null, true, false),
+                (providerBoundary.Sequence, providerBoundary.Text, providerBoundary.Reset, providerBoundary.Complete));
+            var finalDelta = await subscription.Reader.ReadAsync();
+            Assert.Equal((1L, "Final answer", false, false),
+                (finalDelta.Sequence, finalDelta.Text, finalDelta.Reset, finalDelta.Complete));
+            Assert.False(subscription.Reader.TryRead(out _));
+
+            using var replay = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
+            var replayReset = await replay.Reader.ReadAsync();
+            Assert.Equal((1L, "Final answer", true, false),
+                (replayReset.Sequence, replayReset.Text, replayReset.Reset, replayReset.Complete));
+            Assert.False(replay.Reader.TryRead(out _));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ReasoningPersistsInRunSequenceButIsExcludedFromProviderFollowupContext()
     {
         var fixture = await CreateFixture();
@@ -1511,6 +1572,31 @@ public sealed class RunWorkerPostgreSqlTests
         }
     }
 
+    private sealed class GatedSegmentedStream(byte[] first, byte[] second, Task releaseSecond) : Stream
+    {
+        private int _index;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => first.Length + second.Length;
+        public override long Position { get; set; }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_index == 2) return 0;
+            var segment = _index++ == 0 ? first : second;
+            if (_index == 2) await releaseSecond.WaitAsync(cancellationToken);
+            segment.CopyTo(buffer);
+            Position += segment.Length;
+            return segment.Length;
+        }
+    }
+
     private static string TextStream(string content, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null, string? reasoningContent = null) =>
         "data: " + JsonSerializer.Serialize(new
         {
@@ -1546,6 +1632,14 @@ public sealed class RunWorkerPostgreSqlTests
     private static HttpResponseMessage Sse(HttpStatusCode statusCode, string body) => new(statusCode)
     {
         Content = new StringContent(body, Encoding.UTF8, "text/event-stream")
+    };
+
+    private static HttpResponseMessage Sse(HttpStatusCode statusCode, Stream body) => new(statusCode)
+    {
+        Content = new StreamContent(body)
+        {
+            Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
+        }
     };
 
     private static HttpResponseMessage Json(HttpStatusCode statusCode, string body) => new(statusCode)

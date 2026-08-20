@@ -27,9 +27,12 @@ export function reconcilePartialAssistant(
   runs: readonly AssistantRunState[],
 ): PartialAssistant | null {
   if (!partial) return null
-  if (messages.some((message) => message.role === 'assistant' && message.runId === partial.runId)) return null
   const run = runs.find((candidate) => candidate.id === partial.runId)
-  return run?.status === 'failed' || run?.status === 'cancelled' ? null : partial
+  if (run?.status === 'failed' || run?.status === 'cancelled') return null
+  if (run?.status !== 'succeeded') return partial
+  return messages.some((message) =>
+    message.role === 'assistant' && message.runId === partial.runId
+  ) ? null : partial
 }
 
 export function applyAssistantDelta(

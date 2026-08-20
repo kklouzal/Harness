@@ -126,11 +126,35 @@ test('the matching durable assistant atomically suppresses the streamed partial'
   ], [{ id: 'run', status: 'succeeded' }]), null)
 })
 
-test('a matching failed or cancelled run clears the streamed partial', () => {
+test('a matching durable record from an earlier provider turn preserves fresh running assistant and reasoning partials', () => {
+  const freshAssistant = { ...completedPartial, sequence: 1, content: 'fresh follow-up' }
+  const freshReasoning = { ...completedPartial, sequence: 1, content: 'fresh thought' }
+  const durableEarlierTurn = [{ role: 'assistant' as const, runId: 'run' }]
+
+  for (const status of ['queued', 'running'] as const) {
+    const run = [{ id: 'run', status }]
+    assert.strictEqual(reconcilePartialAssistant(freshAssistant, durableEarlierTurn, run), freshAssistant)
+    assert.strictEqual(reconcilePartialAssistant(freshReasoning, durableEarlierTurn, run), freshReasoning)
+  }
+})
+
+test('a partial survives briefly absent run data even when an earlier turn is durable', () => {
+  assert.strictEqual(reconcilePartialAssistant(completedPartial, [
+    { role: 'assistant', runId: 'run' },
+  ], []), completedPartial)
+})
+
+test('a matching failed or cancelled run clears assistant and reasoning partials', () => {
+  const durableEarlierTurn = [{ role: 'assistant' as const, runId: 'run' }]
   for (const status of ['failed', 'cancelled'] as const) {
     assert.strictEqual(reconcilePartialAssistant(completedPartial, [], [
       { id: 'run', status },
     ]), null)
+    assert.strictEqual(reconcilePartialAssistant(
+      { ...completedPartial, content: 'ephemeral reasoning' },
+      durableEarlierTurn,
+      [{ id: 'run', status }],
+    ), null)
   }
 })
 

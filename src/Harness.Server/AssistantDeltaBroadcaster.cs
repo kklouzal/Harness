@@ -49,6 +49,12 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             hub.NotifyDurableStateChanged();
     }
 
+    internal void ResetProviderTurn(Guid ownerUserId, Guid conversationId, Guid runId)
+    {
+        if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
+            hub.ResetProviderTurn(runId);
+    }
+
     internal void Complete(Guid ownerUserId, Guid conversationId, Guid runId)
     {
         var key = new ConversationKey(ownerUserId, conversationId);
@@ -177,6 +183,34 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 if (_disposed) return;
                 foreach (var subscriber in _subscribers.Values)
                     subscriber.DurableStateChanges.Writer.TryWrite(true);
+            }
+        }
+
+        internal void ResetProviderTurn(Guid runId)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _runId != runId) return;
+                var hadReasoning = _reasoningStarted;
+                _sequence = 0;
+                _reasoningSequence = 0;
+                _text.Clear();
+                _reasoningText.Clear();
+                _textBytes = 0;
+                _reasoningTextBytes = 0;
+                _reasoningStarted = false;
+
+                var answerReset = new DeltaEvent(key.ConversationId, runId, 0, null, true, false);
+                var reasoningReset = hadReasoning
+                    ? new DeltaEvent(key.ConversationId, runId, 0, null, true, false, true)
+                    : null;
+                foreach (var subscriber in _subscribers.Values)
+                {
+                    while (subscriber.Channel.Reader.TryRead(out _)) { }
+                    WriteReset(subscriber, answerReset);
+                    if (reasoningReset is not null) WriteReset(subscriber, reasoningReset);
+                    subscriber.Dropped = false;
+                }
             }
         }
 

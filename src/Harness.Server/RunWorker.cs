@@ -590,6 +590,11 @@ internal sealed class RunWorker(
                     ["content"] = toolContent
                 });
             }
+
+            // The provider-turn transcript and every requested tool execution are durable
+            // before the old ephemeral segment is cleared for the follow-up provider call.
+            deltaBroadcaster?.ResetProviderTurn(
+                claim.OwnerUserId, claim.ConversationId, claim.Id);
         }
 
         throw new InvalidOperationException(

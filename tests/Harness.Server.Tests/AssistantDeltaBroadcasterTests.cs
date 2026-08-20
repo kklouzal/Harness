@@ -225,6 +225,41 @@ public sealed class AssistantDeltaBroadcasterTests
     }
 
     [Fact]
+    public async Task ProviderTurnResetClearsEphemeralTextWithoutCompletingSubscription()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        using var subscription = broadcaster.Subscribe(owner, conversation)!;
+        await subscription.Reader.ReadAsync();
+
+        broadcaster.PublishReasoning(owner, conversation, run, "stale thought");
+        broadcaster.Publish(owner, conversation, run, "stale answer");
+        await subscription.Reader.ReadAsync();
+        await subscription.Reader.ReadAsync();
+        await subscription.Reader.ReadAsync();
+
+        broadcaster.ResetProviderTurn(owner, conversation, run);
+        var answerReset = await subscription.Reader.ReadAsync();
+        var reasoningReset = await subscription.Reader.ReadAsync();
+        Assert.Equal((0L, (string?)null, false, true, false),
+            (answerReset.Sequence, answerReset.Text, answerReset.Reasoning, answerReset.Reset, answerReset.Complete));
+        Assert.Equal((0L, (string?)null, true, true, false),
+            (reasoningReset.Sequence, reasoningReset.Text, reasoningReset.Reasoning, reasoningReset.Reset, reasoningReset.Complete));
+
+        broadcaster.Publish(owner, conversation, run, "fresh answer");
+        var fresh = await subscription.Reader.ReadAsync();
+        Assert.Equal((1L, "fresh answer", false, false),
+            (fresh.Sequence, fresh.Text, fresh.Reset, fresh.Complete));
+
+        using var replay = broadcaster.Subscribe(owner, conversation)!;
+        var replayReset = await replay.Reader.ReadAsync();
+        Assert.Equal((1L, "fresh answer", false, true),
+            (replayReset.Sequence, replayReset.Text, replayReset.Reasoning, replayReset.Reset));
+        Assert.False(replay.Reader.TryRead(out _));
+    }
+
+    [Fact]
     public void ReplaySnapshotIsBoundedByParserContentLimits()
     {
         using var broadcaster = new AssistantDeltaBroadcaster();
