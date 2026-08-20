@@ -30,6 +30,10 @@ export function createQueueItemId(dependencies: QueueIdDependencies = {}): strin
   return [now().toString(36), fallbackQueueIdSequence.toString(36), random().toString(36).slice(2), random().toString(36).slice(2)].join('-')
 }
 
+export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content'>): { content: string; requestId: string } {
+  return { content: turn.content, requestId: turn.id }
+}
+
 const validKey = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= MAX_ID_LENGTH
 
 export function hasComposerUnsentWork(

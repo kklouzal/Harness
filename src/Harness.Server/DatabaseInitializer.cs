@@ -237,6 +237,9 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             conversation_id uuid NOT NULL,
+            request_id text CONSTRAINT runs_request_id_check CHECK (
+                request_id IS NULL OR (
+                    request_id = btrim(request_id) AND char_length(request_id) BETWEEN 1 AND 200)),
             status text NOT NULL CONSTRAINT runs_status_check
                 CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
@@ -300,6 +303,7 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS runs_owner_conversation_order_idx
             ON runs (owner_user_id, conversation_id, created_at, id);
 
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_id text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS prompt_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS completion_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS total_tokens bigint;
@@ -312,6 +316,11 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         DO $migration$
         BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_request_id_check') THEN
+                ALTER TABLE runs ADD CONSTRAINT runs_request_id_check CHECK (
+                    request_id IS NULL OR (
+                        request_id = btrim(request_id) AND char_length(request_id) BETWEEN 1 AND 200));
+            END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_provider_fkey') THEN
                 ALTER TABLE runs ADD CONSTRAINT runs_provider_fkey
                     FOREIGN KEY (provider_id, owner_user_id) REFERENCES providers (id, owner_user_id);
@@ -349,6 +358,10 @@ internal sealed class DatabaseInitializer(
         CREATE UNIQUE INDEX IF NOT EXISTS runs_one_active_per_conversation_idx
             ON runs (conversation_id)
             WHERE status IN ('queued', 'running');
+
+        CREATE UNIQUE INDEX IF NOT EXISTS runs_conversation_request_id_idx
+            ON runs (conversation_id, request_id)
+            WHERE request_id IS NOT NULL;
 
         DO $migration$
         BEGIN

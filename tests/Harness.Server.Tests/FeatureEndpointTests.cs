@@ -57,6 +57,169 @@ public sealed class FeatureEndpointTests
     }
 
     [PostgreSqlFact]
+    public async Task CreateTurn_RequestId_ReplaysActiveAndTerminalRunWithoutAdditionalWrites()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"turn-replay-{Guid.NewGuid():N}", "Replay User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            const string requestId = "queued-turn-stable-replay";
+
+            var created = await CreateTurn(client, conversation.Id, "Replay this exactly", requestId);
+            var activeReplay = await CreateTurn(client, conversation.Id, "Replay this exactly", requestId);
+            Assert.Equal(created.Message, activeReplay.Message);
+            Assert.Equal(created.Run, activeReplay.Run);
+
+            await SetRunStatus(connectionString, created.Run.Id, "succeeded");
+            var terminalReplay = await CreateTurn(client, conversation.Id, "Replay this exactly", requestId);
+            Assert.Equal(created.Message, terminalReplay.Message);
+            Assert.Equal(created.Run.Id, terminalReplay.Run.Id);
+            Assert.Equal("succeeded", terminalReplay.Run.Status);
+
+            var messages = await client.GetFromJsonAsync<MessageResponse[]>(
+                $"/api/conversations/{conversation.Id}/messages");
+            var runs = await client.GetFromJsonAsync<RunResponse[]>(
+                $"/api/conversations/{conversation.Id}/runs");
+            Assert.Single(messages!);
+            Assert.Single(runs!);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task CreateTurn_RequestId_RejectsDifferentContentWithoutWrites()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"turn-mismatch-{Guid.NewGuid():N}", "Mismatch User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            const string requestId = "queued-turn-content-conflict";
+            var original = await CreateTurn(client, conversation.Id, "Original content", requestId);
+            await SetRunStatus(connectionString, original.Run.Id, "succeeded");
+
+            using var conflict = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/turns",
+                new { content = "Different content", requestId });
+            Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+            Assert.Equal(
+                "This request ID was already used with different turn content.",
+                (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
+            Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>(
+                $"/api/conversations/{conversation.Id}/messages"))!);
+            Assert.Single((await client.GetFromJsonAsync<RunResponse[]>(
+                $"/api/conversations/{conversation.Id}/runs"))!);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task CreateTurn_RequestId_IsConversationScopedValidatedAndOptional()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"turn-scope-{Guid.NewGuid():N}", "Scope User"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"turn-scope-other-{Guid.NewGuid():N}", "Other User"));
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var firstConversation = await PostgresTestSupport.CreateConversation(client);
+            var secondConversation = await PostgresTestSupport.CreateConversation(client);
+            const string sharedRequestId = "same-id-different-conversations";
+
+            var first = await CreateTurn(client, firstConversation.Id, "First conversation", sharedRequestId);
+            var second = await CreateTurn(client, secondConversation.Id, "Second conversation", sharedRequestId);
+            Assert.NotEqual(first.Run.Id, second.Run.Id);
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var duplicate = new NpgsqlCommand("""
+                    INSERT INTO runs (id, owner_user_id, conversation_id, request_id, status)
+                    VALUES (gen_random_uuid(), @owner_user_id, @conversation_id, @request_id, 'succeeded');
+                    """, connection);
+                duplicate.Parameters.AddWithValue("owner_user_id", owner.Id);
+                duplicate.Parameters.AddWithValue("conversation_id", firstConversation.Id);
+                duplicate.Parameters.AddWithValue("request_id", sharedRequestId);
+                var exception = await Assert.ThrowsAsync<PostgresException>(
+                    () => duplicate.ExecuteNonQueryAsync());
+                Assert.Equal(PostgresErrorCodes.UniqueViolation, exception.SqlState);
+                Assert.Equal("runs_conversation_request_id_idx", exception.ConstraintName);
+            }
+
+            using var hidden = await otherClient.PostAsJsonAsync(
+                $"/api/conversations/{firstConversation.Id}/turns",
+                new { content = "First conversation", requestId = sharedRequestId });
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+
+            foreach (var invalidRequestId in new[] { "", " ", " leading", "trailing ", new string('x', 201) })
+            {
+                using var invalid = await client.PostAsJsonAsync(
+                    $"/api/conversations/{Guid.NewGuid()}/turns",
+                    new { content = "Invalid ID", requestId = invalidRequestId });
+                Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            }
+
+            var boundedConversation = await PostgresTestSupport.CreateConversation(client);
+            var bounded = await CreateTurn(
+                client, boundedConversation.Id, "Maximum request ID", new string('x', 200));
+            Assert.Equal("Maximum request ID", bounded.Message.Content);
+
+            var omittedConversation = await PostgresTestSupport.CreateConversation(client);
+            var omitted = await CreateTurn(client, omittedConversation.Id, "Legacy caller");
+            Assert.Equal("Legacy caller", omitted.Message.Content);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task CreateTurn_ConcurrentMatchingRequestId_ReplaysOneAtomicInsert()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"turn-race-replay-{Guid.NewGuid():N}", "Race Replay User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            const string requestId = "concurrent-stable-id";
+
+            var requests = Enumerable.Range(0, 2).Select(_ => client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/turns",
+                new { content = "One atomic payload", requestId })).ToArray();
+            var responses = await Task.WhenAll(requests);
+            try
+            {
+                Assert.All(responses, response => Assert.Equal(HttpStatusCode.Accepted, response.StatusCode));
+                var turns = await Task.WhenAll(responses.Select(response =>
+                    response.Content.ReadFromJsonAsync<TurnResponse>()));
+                Assert.All(turns, turn => Assert.NotNull(turn));
+                Assert.Single(turns.Select(turn => turn!.Message.Id).Distinct());
+                Assert.Single(turns.Select(turn => turn!.Run.Id).Distinct());
+            }
+            finally { foreach (var response in responses) response.Dispose(); }
+
+            Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>(
+                $"/api/conversations/{conversation.Id}/messages"))!);
+            Assert.Single((await client.GetFromJsonAsync<RunResponse[]>(
+                $"/api/conversations/{conversation.Id}/runs"))!);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task RemovedConversationUsageEndpoint_IsNotExposed()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -724,10 +887,14 @@ public sealed class FeatureEndpointTests
         return (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
     }
 
-    private static async Task<TurnResponse> CreateTurn(HttpClient client, Guid conversationId, string content)
+    private static async Task<TurnResponse> CreateTurn(
+        HttpClient client,
+        Guid conversationId,
+        string content,
+        string? requestId = null)
     {
         using var response = await client.PostAsJsonAsync(
-            $"/api/conversations/{conversationId}/turns", new { content });
+            $"/api/conversations/{conversationId}/turns", new { content, requestId });
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         return (await response.Content.ReadFromJsonAsync<TurnResponse>())!;
     }

@@ -6,6 +6,7 @@ internal static class FeatureEndpoints
     private const int MaxSystemPromptLength = 10_000;
     private const int MaxConversationTitleLength = 200;
     private const int MaxMessageLength = 20_000;
+    private const int MaxTurnRequestIdLength = 200;
 
     internal static void MapHarnessFeatures(this WebApplication app)
     {
@@ -905,7 +906,7 @@ internal static class FeatureEndpoints
 
     private static async Task<IResult> CreateTurnAsync(
         Guid conversationId,
-        CreateMessageRequest request,
+        CreateTurnRequest request,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
@@ -915,6 +916,13 @@ internal static class FeatureEndpoints
         if (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > MaxMessageLength)
         {
             return Invalid($"Content must contain 1 to {MaxMessageLength} characters.");
+        }
+        if (request.RequestId is not null &&
+            (string.IsNullOrWhiteSpace(request.RequestId) ||
+             request.RequestId.Length > MaxTurnRequestIdLength ||
+             request.RequestId != request.RequestId.Trim()))
+        {
+            return Invalid($"Request ID must contain 1 to {MaxTurnRequestIdLength} characters without leading or trailing whitespace.");
         }
 
         const string lockSql = """
@@ -926,8 +934,24 @@ internal static class FeatureEndpoints
             FOR UPDATE OF c;
             """;
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
+        const string replaySql = """
+            SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at,
+                   r.id, r.owner_user_id, r.conversation_id, r.status,
+                   r.created_at, r.started_at, r.completed_at, r.error,
+                   r.prompt_tokens, r.completion_tokens, r.total_tokens, r.cached_prompt_tokens,
+                   r.provider_id, r.provider_name
+            FROM runs r
+            INNER JOIN messages m
+                ON m.run_id = r.id
+               AND m.owner_user_id = r.owner_user_id
+               AND m.conversation_id = r.conversation_id
+               AND m.role = 'user'
+            WHERE r.owner_user_id = @owner_user_id
+              AND r.conversation_id = @conversation_id
+              AND r.request_id = @request_id;
+            """;
         const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content) RETURNING id, conversation_id, run_id, run_sequence, role, content, created_at";
-        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@id, @owner_user_id, @conversation_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name";
+        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, request_id, status) VALUES (@id, @owner_user_id, @conversation_id, @request_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name";
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
@@ -946,6 +970,28 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             var enabled = await command.ExecuteScalarAsync(cancellationToken);
             if (enabled is null) return Results.NotFound();
+            if (request.RequestId is not null)
+            {
+                await using var replayCommand = new NpgsqlCommand(replaySql, connection, transaction);
+                replayCommand.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+                replayCommand.Parameters.AddWithValue("conversation_id", conversationId);
+                replayCommand.Parameters.AddWithValue("request_id", request.RequestId);
+                await using var reader = await replayCommand.ExecuteReaderAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    if (!string.Equals(reader.GetString(5), request.Content, StringComparison.Ordinal))
+                    {
+                        return Results.Conflict(new { error = "This request ID was already used with different turn content." });
+                    }
+
+                    var message = new MessageResponse(
+                        reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
+                        reader.GetString(4), reader.GetString(5), reader.GetDateTime(6));
+                    return Results.Json(
+                        new TurnResponse(message, ReadRun(reader, 7)),
+                        statusCode: StatusCodes.Status202Accepted);
+                }
+            }
             if (!(bool)enabled)
                 return Results.Conflict(new { error = "The selected provider is disabled." });
         }
@@ -965,6 +1011,7 @@ internal static class FeatureEndpoints
                 command.Parameters.AddWithValue("id", runId);
                 command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
                 command.Parameters.AddWithValue("conversation_id", conversationId);
+                command.Parameters.AddWithValue("request_id", (object?)request.RequestId ?? DBNull.Value);
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 await reader.ReadAsync(cancellationToken);
                 run = ReadRun(reader);
@@ -990,6 +1037,11 @@ internal static class FeatureEndpoints
             && exception.ConstraintName == "runs_one_active_per_conversation_idx")
         {
             return Results.Conflict(new { error = "This conversation already has a queued or running run." });
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation
+            && exception.ConstraintName == "runs_conversation_request_id_idx")
+        {
+            return Results.Conflict(new { error = "This request ID was already used for this conversation." });
         }
     }
 
@@ -1207,26 +1259,27 @@ internal static class FeatureEndpoints
         return Results.Ok(response);
     }
 
-    private static RunResponse ReadRun(NpgsqlDataReader reader) => new(
-        reader.GetGuid(0),
-        reader.GetGuid(1),
-        reader.GetGuid(2),
-        reader.GetString(3),
-        reader.GetDateTime(4),
-        reader.IsDBNull(5) ? null : reader.GetDateTime(5),
-        reader.IsDBNull(6) ? null : reader.GetDateTime(6),
-        reader.IsDBNull(7) ? null : reader.GetString(7),
-        reader.IsDBNull(8) ? null : reader.GetInt64(8),
-        reader.IsDBNull(9) ? null : reader.GetInt64(9),
-        reader.IsDBNull(10) ? null : reader.GetInt64(10),
-        reader.IsDBNull(11) ? null : reader.GetInt64(11),
-        reader.GetGuid(12), reader.GetString(13));
+    private static RunResponse ReadRun(NpgsqlDataReader reader, int offset = 0) => new(
+        reader.GetGuid(offset),
+        reader.GetGuid(offset + 1),
+        reader.GetGuid(offset + 2),
+        reader.GetString(offset + 3),
+        reader.GetDateTime(offset + 4),
+        reader.IsDBNull(offset + 5) ? null : reader.GetDateTime(offset + 5),
+        reader.IsDBNull(offset + 6) ? null : reader.GetDateTime(offset + 6),
+        reader.IsDBNull(offset + 7) ? null : reader.GetString(offset + 7),
+        reader.IsDBNull(offset + 8) ? null : reader.GetInt64(offset + 8),
+        reader.IsDBNull(offset + 9) ? null : reader.GetInt64(offset + 9),
+        reader.IsDBNull(offset + 10) ? null : reader.GetInt64(offset + 10),
+        reader.IsDBNull(offset + 11) ? null : reader.GetInt64(offset + 11),
+        reader.GetGuid(offset + 12), reader.GetString(offset + 13));
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
     private sealed record CreateAgentRequest(string? Name, string? SystemPrompt);
     private sealed record CreateConversationRequest(string? Title);
     private sealed record CreateMessageRequest(string? Content);
+    private sealed record CreateTurnRequest(string? Content, string? RequestId);
     private sealed record ContextEstimateRequest(string? CandidateMessage);
     private sealed record ProviderMutationRequest(string? Name, string? Type, string? BaseUrl, string? Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions);
     private sealed record ReorderProvidersRequest(IReadOnlyList<Guid>? ProviderIds);

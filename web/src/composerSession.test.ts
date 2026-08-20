@@ -4,6 +4,7 @@ import {
   AMBIGUOUS_DISPATCH_ERROR,
   COMPOSER_SESSION_KEY,
   createQueueItemId,
+  createTurnRequest,
   decodeComposerSession,
   encodeComposerSession,
   normalizeComposerSession,
@@ -21,6 +22,13 @@ test('queue item IDs remain nonblank and distinct without randomUUID', () => {
   assert.ok(first.length > 0)
   assert.ok(second.length > 0)
   assert.notEqual(first, second)
+})
+
+test('turn requests reuse the stable queued-turn identity', () => {
+  assert.deepEqual(
+    createTurnRequest({ id: 'queued-turn-stable', content: 'retry me exactly' }),
+    { content: 'retry me exactly', requestId: 'queued-turn-stable' },
+  )
 })
 
 const state = {

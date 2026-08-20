@@ -27,6 +27,7 @@ import { transcriptNodes } from './transcriptView.ts'
 import {
   COMPOSER_SESSION_KEY,
   createQueueItemId,
+  createTurnRequest,
   decodeComposerSession,
   encodeComposerSession,
   normalizeComposerSession,
@@ -1277,7 +1278,7 @@ export function App() {
 
     void api<Turn>(
       `/api/conversations/${conversationId}/turns`,
-      jsonRequest({ content: turn.content }),
+      jsonRequest(createTurnRequest(turn)),
     ).then((created) => {
       setQueuedTurnsByConversation((current) => ({
         ...current,
