@@ -909,6 +909,7 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
+        RunWorkerWakeSignal runWorkerWakeSignal,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > MaxMessageLength)
@@ -981,6 +982,7 @@ internal static class FeatureEndpoints
                 message = new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2), reader.GetInt32(3), reader.GetString(4), reader.GetString(5), reader.GetDateTime(6));
             }
             await transaction.CommitAsync(cancellationToken);
+            runWorkerWakeSignal.Signal();
             deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
             return Results.Json(new TurnResponse(message, run), statusCode: StatusCodes.Status202Accepted);
         }

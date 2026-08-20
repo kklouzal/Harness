@@ -11,6 +11,7 @@ internal sealed class RunWorker(
     WorkspaceSettings workspaceSettings,
     IHttpClientFactory httpClientFactory,
     AssistantDeltaBroadcaster deltaBroadcaster,
+    RunWorkerWakeSignal wakeSignal,
     RunCancellationCoordinator cancellationCoordinator,
     MemoryStore memoryStore,
     ILogger<RunWorker> logger) : BackgroundService
@@ -41,7 +42,7 @@ internal sealed class RunWorker(
                 var claim = await ClaimAsync(_connectionString, stoppingToken);
                 if (claim is null)
                 {
-                    await Task.Delay(IdlePollInterval, stoppingToken);
+                    await wakeSignal.WaitAsync(IdlePollInterval, stoppingToken);
                     continue;
                 }
 

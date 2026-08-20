@@ -175,6 +175,48 @@ public sealed class RunWorkerFailureTextTests
         new(partialTurn, new OperationCanceledException(), new CancellationToken(canceled: true));
 }
 
+public sealed class RunWorkerWakeSignalTests
+{
+    [Fact]
+    public async Task SignalWakesIdleWaitWithoutWaitingForFallback()
+    {
+        var signal = new RunWorkerWakeSignal();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var wait = signal.WaitAsync(TimeSpan.FromHours(1), cancellation.Token);
+        Assert.False(wait.IsCompleted);
+
+        signal.Signal();
+
+        Assert.True(await wait);
+    }
+
+    [Fact]
+    public async Task SignalsCoalesceWithoutRequiringAWaitingConsumer()
+    {
+        var signal = new RunWorkerWakeSignal();
+
+        signal.Signal();
+        var repeatedSignals = Task.Run(() =>
+            Parallel.For(0, 10_000, _ => signal.Signal()));
+        await repeatedSignals.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(await signal.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+        Assert.False(await signal.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task IdleWaitObservesShutdownCancellation()
+    {
+        var signal = new RunWorkerWakeSignal();
+        using var cancellation = new CancellationTokenSource();
+        var wait = signal.WaitAsync(TimeSpan.FromHours(1), cancellation.Token);
+
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait);
+    }
+}
+
 public sealed class RunWorkerPostgreSqlTests
 {
     [Fact]
