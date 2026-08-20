@@ -496,7 +496,12 @@ public sealed class FeatureEndpointTests
             }
             var activeRun = (await CreateTurn(client, conversations[0].Id, "active work")).Run;
             using var hidden = await otherClient.DeleteAsync($"/api/agents/{agent.Id}");
-            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode); Assert.Empty(await hidden.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+            var hiddenError = (await hidden.Content.ReadFromJsonAsync<ErrorResponse>())?.Error;
+            Assert.Equal("The requested API resource was not found.", hiddenError);
+            using var absent = await otherClient.DeleteAsync($"/api/agents/{Guid.NewGuid()}");
+            Assert.Equal(HttpStatusCode.NotFound, absent.StatusCode);
+            Assert.Equal(hiddenError, (await absent.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
             using var conflict = await client.DeleteAsync($"/api/agents/{agent.Id}");
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
             Assert.Equal("Cannot delete an agent while one of its conversations has a queued or running run.", (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
@@ -535,7 +540,7 @@ public sealed class FeatureEndpointTests
 
             using var hidden = await otherClient.DeleteAsync($"/api/conversations/{conversation.Id}");
             Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
-            Assert.Empty(await hidden.Content.ReadAsStringAsync());
+            Assert.False(string.IsNullOrWhiteSpace((await hidden.Content.ReadFromJsonAsync<ErrorResponse>())?.Error));
             var messages = (await client.GetFromJsonAsync<MessageResponse[]>(
                 $"/api/conversations/{conversation.Id}/messages"))!;
             Assert.Collection(

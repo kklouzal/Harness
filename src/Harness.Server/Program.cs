@@ -1,6 +1,7 @@
 using Npgsql;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddApiErrors();
 builder.Services.AddSingleton<CurrentIdentity>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
@@ -30,6 +31,7 @@ builder.Services.AddSingleton<RunCancellationCoordinator>();
 builder.Services.AddHostedService<RunWorker>();
 
 var app = builder.Build();
+app.UseApiErrors();
 
 app.MapGet("/api/health/live", () => Results.Ok(new { status = "live" }));
 
@@ -41,7 +43,7 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
     {
         logger.LogWarning("PostgreSQL connection string is not configured");
         return Results.Json(
-            new { status = "not_ready", database = "unavailable" },
+            new { error = "The database is unavailable.", status = "not_ready", database = "unavailable" },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
@@ -58,7 +60,7 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
     {
         logger.LogWarning(exception, "PostgreSQL readiness check failed");
         return Results.Json(
-            new { status = "not_ready", database = "unavailable" },
+            new { error = "The database is unavailable.", status = "not_ready", database = "unavailable" },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 });

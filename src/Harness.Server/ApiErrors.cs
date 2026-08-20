@@ -1,0 +1,55 @@
+using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.Mvc;
+
+internal static class ApiErrors
+{
+    internal static IServiceCollection AddApiErrors(this IServiceCollection services)
+    {
+        services.AddProblemDetails(options => options.CustomizeProblemDetails = CustomizeProblemDetails);
+        return services;
+    }
+
+    internal static WebApplication UseApiErrors(this WebApplication app)
+    {
+        app.UseExceptionHandler(new ExceptionHandlerOptions
+        {
+            StatusCodeSelector = exception => exception is BadHttpRequestException badRequest
+                ? badRequest.StatusCode
+                : StatusCodes.Status500InternalServerError
+        });
+        app.UseStatusCodePages();
+        return app;
+    }
+
+    internal static Task WriteAsync(HttpResponse response, int statusCode, string? error = null)
+    {
+        response.StatusCode = statusCode;
+        response.ContentType = "application/json";
+        return response.WriteAsJsonAsync(new { error = error ?? MessageFor(statusCode) });
+    }
+
+    private static void CustomizeProblemDetails(ProblemDetailsContext context)
+    {
+        if (!context.HttpContext.Request.Path.StartsWithSegments("/api")) return;
+
+        var statusCode = context.HttpContext.Response.StatusCode;
+        context.ProblemDetails.Status = null;
+        context.ProblemDetails.Title = null;
+        context.ProblemDetails.Type = null;
+        context.ProblemDetails.Detail = null;
+        context.ProblemDetails.Instance = null;
+        context.ProblemDetails.Extensions.Clear();
+        context.ProblemDetails.Extensions["error"] = MessageFor(statusCode);
+    }
+
+    private static string MessageFor(int statusCode) => statusCode switch
+    {
+        StatusCodes.Status400BadRequest => "The request body is invalid.",
+        StatusCodes.Status404NotFound => "The requested API resource was not found.",
+        StatusCodes.Status405MethodNotAllowed => "The HTTP method is not allowed for this API resource.",
+        StatusCodes.Status415UnsupportedMediaType => "The request content type is not supported.",
+        StatusCodes.Status500InternalServerError => "An unexpected server error occurred.",
+        StatusCodes.Status503ServiceUnavailable => "The API service is unavailable.",
+        _ => "The API request failed."
+    };
+}

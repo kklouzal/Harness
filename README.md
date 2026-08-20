@@ -34,7 +34,7 @@ The provider registry currently supports only concrete llama.cpp records; it is 
 
 ## API
 
-JSON properties use camel case. Agent/conversation/message creates return `201`; atomic turn creation returns `202`; lists/reads and agent/conversation updates return `200`; invalid bodies return `400 {"error":"..."}`; turns and messages attempted during active runs return `409 {"error":"..."}`; missing or not-owned resources return `404` without ownership detail.
+JSON properties use camel case. Every non-2xx `/api` response is JSON with a non-empty `error` string. Agent/conversation/message creates return `201`; atomic turn creation returns `202`; lists/reads and agent/conversation updates return `200`; invalid or malformed JSON bodies return `400 {"error":"..."}`; unsupported request media types return `415 {"error":"..."}`; turns and messages attempted during active runs return `409 {"error":"..."}`; missing or not-owned resources return a generic `404 {"error":"..."}` without ownership detail. Framework-generated routing/binding errors and unexpected failures before a response use the same envelope; unexpected exceptions are logged server-side without exposing details. Readiness failures retain `status` and `database` alongside `error`.
 
 | Method and path | Request | Response |
 | --- | --- | --- |

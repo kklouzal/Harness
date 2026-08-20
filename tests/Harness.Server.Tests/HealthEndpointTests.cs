@@ -39,6 +39,7 @@ public sealed class HealthEndpointTests : IClassFixture<TestApplicationFactory>
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.Equal("not_ready", body?.Status);
         Assert.Equal("unavailable", body?.Database);
+        Assert.False(string.IsNullOrWhiteSpace(body?.Error));
     }
 
     [Fact]
@@ -51,7 +52,7 @@ public sealed class HealthEndpointTests : IClassFixture<TestApplicationFactory>
         Assert.Equal(Timeout.InfiniteTimeSpan, providerClient.Timeout);
     }
 
-    private sealed record HealthResponse(string Status, string? Database = null);
+    private sealed record HealthResponse(string Status, string? Database = null, string? Error = null);
 }
 
 public sealed class TestApplicationFactory : WebApplicationFactory<Program>

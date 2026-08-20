@@ -37,6 +37,9 @@ public sealed class RuntimeSettingsEndpointTests
             expectedRevision = 0
         });
         Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Equal(
+            "Settings changed since they were loaded. Refresh and try again.",
+            (await stale.Content.ReadFromJsonAsync<SettingsErrorResponse>())?.Error);
 
         using var impossible = await client.PutAsJsonAsync("/api/settings", new
         {
@@ -168,4 +171,6 @@ public sealed class RuntimeSettingsEndpointTests
 
         internal List<Uri> Requests { get; } = [];
     }
+
+    private sealed record SettingsErrorResponse(string Error);
 }

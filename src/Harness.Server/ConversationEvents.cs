@@ -28,7 +28,10 @@ internal static class ConversationEvents
         using var subscription = deltaBroadcaster.Subscribe(currentIdentity.User.Id, conversationId);
         if (subscription is null)
         {
-            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            await ApiErrors.WriteAsync(
+                context.Response,
+                StatusCodes.Status503ServiceUnavailable,
+                "Conversation events are temporarily unavailable.");
             return;
         }
 
@@ -39,7 +42,7 @@ internal static class ConversationEvents
             cancellationToken);
         if (snapshot is null)
         {
-            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
             return;
         }
 
