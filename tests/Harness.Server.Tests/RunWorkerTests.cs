@@ -828,6 +828,65 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ToolLoopPublishesOnlySemanticDurableStateMilestones()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(HttpStatusCode.OK, ToolStream(
+                    "call_1", "exec", "{\"command\":\"sleep 0.15\"}", 10, 2, 4,
+                    assistantContent: "I will inspect it.", reasoningContent: "planning"))
+                : Sse(HttpStatusCode.OK, TextStream(
+                    "Inspection complete.", 7, 3, 3, reasoningContent: "done")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
+            using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
+            using var collectorCancellation = new CancellationTokenSource();
+            var durableNotifications = 0;
+            var collector = Task.Run(async () =>
+            {
+                try
+                {
+                    while (await subscription.DurableStateChanges.WaitToReadAsync(
+                               collectorCancellation.Token))
+                    {
+                        while (subscription.DurableStateChanges.TryRead(out _))
+                            Interlocked.Increment(ref durableNotifications);
+                    }
+                }
+                catch (OperationCanceledException) when (collectorCancellation.IsCancellationRequested)
+                {
+                }
+            });
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                broadcaster,
+                providerContextService: CreateProviderContextService());
+            // ExecuteAsync publishes the terminal convergence notification after the
+            // successful transaction, so mirror that orchestration boundary here.
+            broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+
+            await Task.Delay(100);
+            collectorCancellation.Cancel();
+            await collector;
+
+            Assert.Equal(3, durableNotifications);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ReasoningPersistsInRunSequenceButIsExcludedFromProviderFollowupContext()
     {
         var fixture = await CreateFixture();

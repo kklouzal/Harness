@@ -296,15 +296,11 @@ internal sealed class RunWorker(
                     completionTokens,
                     cachedUsageKnown ? cachedPromptTokens : null,
                     cancellationToken);
-                deltaBroadcaster?.NotifyDurableStateChanged(
-                    claim.OwnerUserId, claim.ConversationId);
             }
             else if (usageKnown)
             {
                 usageKnown = false;
                 await PersistUsageAsync(connectionString, claim, null, null, null, cancellationToken);
-                deltaBroadcaster?.NotifyDurableStateChanged(
-                    claim.OwnerUserId, claim.ConversationId);
             }
             if (turn.ToolCalls.Count == 0)
             {
@@ -323,8 +319,6 @@ internal sealed class RunWorker(
                 {
                     await PersistReasoningAsync(
                         connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
                 }
                 await PersistSuccessAsync(
                     connectionString, claim, runSequence, turn.Content, cancellationToken);
@@ -426,16 +420,12 @@ internal sealed class RunWorker(
             {
                 await PersistReasoningAsync(
                     connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
-                deltaBroadcaster?.NotifyDurableStateChanged(
-                    claim.OwnerUserId, claim.ConversationId);
             }
 
             if (!string.IsNullOrWhiteSpace(turn.Content))
             {
                 await PersistAssistantPartAsync(
                     connectionString, claim, runSequence++, turn.Content, cancellationToken);
-                deltaBroadcaster?.NotifyDurableStateChanged(
-                    claim.OwnerUserId, claim.ConversationId);
             }
 
             messages.Add(new Dictionary<string, object?>
@@ -465,6 +455,8 @@ internal sealed class RunWorker(
                         parsedCall.Call.Id,
                         parsedCall.Command,
                         cancellationToken);
+                    // This semantic milestone also converges usage and the provider-turn
+                    // transcript persisted immediately before the tool began.
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     var result = await ExecTool.ExecuteAsync(
