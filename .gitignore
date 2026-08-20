@@ -13,3 +13,6 @@ web/*.tsbuildinfo
 .vscode/
 *.user
 *.suo
+
+# Generated validation artifacts
+/artifacts/
