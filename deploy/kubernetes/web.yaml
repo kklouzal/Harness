@@ -126,6 +126,7 @@ metadata:
     io.cilium/lb-ipam-ips: 172.16.8.18
 spec:
   type: LoadBalancer
+  externalTrafficPolicy: Local
   selector:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
