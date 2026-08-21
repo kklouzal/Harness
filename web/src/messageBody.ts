@@ -2,7 +2,7 @@ import { createElement, type ReactNode } from 'react'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
-export type MessageBodyKind = 'assistant' | 'plain'
+export type MessageBodyKind = 'assistant' | 'wiki' | 'plain'
 
 function safeUrl(url: string): string {
   return defaultUrlTransform(url)
@@ -15,7 +15,7 @@ export function MessageBody({ content, kind }: { content: string; kind: MessageB
 
   return createElement(
     'div',
-    { className: 'assistant-message-body' },
+    { className: kind === 'wiki' ? 'assistant-message-body wiki-markdown-body' : 'assistant-message-body' },
     createElement(ReactMarkdown, {
       remarkPlugins: [remarkGfm],
       urlTransform: safeUrl,

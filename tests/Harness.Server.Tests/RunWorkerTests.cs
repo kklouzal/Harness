@@ -664,7 +664,10 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.True(streamOptions.GetProperty("include_usage").GetBoolean());
             Assert.Equal("auto", body.RootElement.GetProperty("tool_choice").GetString());
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
-            Assert.Equal(new[] { "exec", "memory_search", "memory_get" }, tools
+            Assert.Equal(new[]
+            {
+                "exec", "memory_search", "memory_get", "wiki_search", "wiki_get", "wiki_upsert"
+            }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
             foreach (var tool in tools)
@@ -1170,6 +1173,99 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task SuccessfulMemoryWikiToolsRemainAgentScopedAndPreserveProviderAndRunOrder()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<string>();
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(await request.Content!.ReadAsStringAsync());
+                return Sse(HttpStatusCode.OK, ++providerCalls switch
+                {
+                    1 => ToolStream("wiki_upsert_1", MemoryWikiTools.UpsertName,
+                        "{\"path\":\" Guides/Start \",\"title\":\"Start\",\"markdown\":\"# Start\"}"),
+                    2 => ToolStream("wiki_search_1", MemoryWikiTools.SearchName,
+                        "{\"query\":\"start\",\"limit\":3}"),
+                    3 => ToolStream("wiki_get_1", MemoryWikiTools.GetName,
+                        "{\"path\":\"guides/start\"}"),
+                    _ => TextStream("done")
+                });
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var wikiStore = new MemoryWikiStore(fixture.ConnectionString);
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerContextService: CreateProviderContextService(),
+                memoryWikiStore: wikiStore);
+
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[] { 1, 2, 3 }, executions.Select(execution => execution.Sequence));
+            Assert.Equal(new[] { 1, 2, 3 }, executions.Select(execution => execution.RunSequence));
+            Assert.Equal(new[]
+            {
+                MemoryWikiTools.UpsertName, MemoryWikiTools.SearchName, MemoryWikiTools.GetName
+            }, executions.Select(execution => execution.Command));
+            Assert.All(executions, execution => Assert.Equal("succeeded", execution.Status));
+            Assert.Contains("\"path\":\"guides/start\"", executions[0].Stdout, StringComparison.Ordinal);
+            Assert.Contains("\"results\":[{", executions[1].Stdout, StringComparison.Ordinal);
+            Assert.Contains("\"found\":true", executions[2].Stdout, StringComparison.Ordinal);
+            Assert.Contains("\"markdown\":\"# Start\"", executions[2].Stdout, StringComparison.Ordinal);
+
+            Assert.Equal(4, requests.Count);
+            using var second = JsonDocument.Parse(requests[1]);
+            using var third = JsonDocument.Parse(requests[2]);
+            using var fourth = JsonDocument.Parse(requests[3]);
+            Assert.Equal(new[] { "wiki_upsert_1" }, ToolResultIds(second));
+            Assert.Equal(new[] { "wiki_upsert_1", "wiki_search_1" }, ToolResultIds(third));
+            Assert.Equal(new[] { "wiki_upsert_1", "wiki_search_1", "wiki_get_1" }, ToolResultIds(fourth));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task MalformedMemoryWikiToolArgumentsAreRejectedBeforeWikiDatabaseWork()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(Sse(
+                HttpStatusCode.OK,
+                ToolStream("bad_wiki", MemoryWikiTools.UpsertName,
+                    "{\"path\":\"../other-agent\",\"title\":\"Bad\",\"markdown\":\"body\"}")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture),
+                    client,
+                    claim,
+                    providerContextService: CreateProviderContextService(),
+                    memoryWikiStore: new MemoryWikiStore("Host=127.0.0.1;Port=1;Database=must-not-connect")));
+
+            Assert.Contains("path", exception.Message, StringComparison.OrdinalIgnoreCase);
+            var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("malformed_arguments", execution.Status);
+            Assert.Null(execution.Command);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderToolLoopLimitFailsWithoutTerminalAssistant()
     {
         var fixture = await CreateFixture();
@@ -1485,6 +1581,13 @@ public sealed class RunWorkerPostgreSqlTests
                     Encoding.UTF8, "application/json")
             }))));
     }
+
+    private static string?[] ToolResultIds(JsonDocument request) => request.RootElement
+        .GetProperty("messages")
+        .EnumerateArray()
+        .Where(message => message.GetProperty("role").GetString() == "tool")
+        .Select(message => message.GetProperty("tool_call_id").GetString())
+        .ToArray();
 
     private static async Task<State> ReadState(string connectionString, Guid runId, Guid conversationId)
     {

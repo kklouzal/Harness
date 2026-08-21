@@ -205,6 +205,18 @@ h3 { margin: 0; color: #c7d5d1; font-size: 0.78rem; letter-spacing: 0.08em; text
 .row-arrow { color: #58706a; font-size: 1rem; }
 .workspace-row[aria-current="true"] .row-arrow { color: var(--color-accent-soft); }
 
+.wiki-search { padding: var(--space-3); border-bottom: 1px solid var(--color-border); }
+.wiki-search label { margin-bottom: 0.35rem; }
+.wiki-search > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.4rem; }
+.wiki-search input { margin: 0; }
+.wiki-search button { min-height: var(--control-height); }
+.wiki-page { max-width: 70rem; width: 100%; margin-inline: auto; color: var(--color-text-soft); line-height: 1.65; }
+.wiki-page > :first-child { margin-top: 0; }
+.wiki-page pre { overflow: auto; padding: var(--space-3); border-radius: var(--radius-control); background: #08110f; }
+.wiki-page table { width: 100%; border-collapse: collapse; }
+.wiki-page th, .wiki-page td { padding: 0.45rem; border: 1px solid var(--color-border); text-align: left; }
+.wiki-error { margin: var(--space-3); }
+
 label { display: block; margin-bottom: var(--space-3); color: #9fb0ac; font-size: 0.75rem; font-weight: 700; }
 input, textarea, select { display: block; width: 100%; min-height: var(--control-height); margin-top: 0.3rem; padding: var(--space-2) 0.55rem; border: 1px solid #304740; border-radius: var(--radius-control); outline: none; color: #edf5f3; background: #08110f; }
 textarea { resize: vertical; line-height: 1.45; }
@@ -443,7 +455,7 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
   .conversation-controls > summary { display: flex; align-items: center; min-height: 2.75rem; padding: var(--space-2) 0.6rem; }
   .conversation-controls[open] { grid-column: 1 / -1; }
   .conversation-controls[open] + .conversation-controls { border-left: 0; }
-  [data-view="agents"] .workspace-rail, [data-view="settings"] .workspace-rail { max-height: 15rem; overflow-y: auto; }
+  [data-view="agents"] .workspace-rail, [data-view="memory-wiki"] .workspace-rail, [data-view="settings"] .workspace-rail { max-height: 15rem; overflow-y: auto; }
   [data-view="agents"] .workspace-list { max-height: 8rem; flex: none; }
   [data-view="agents"] .workspace-content { min-height: 32rem; }
   [data-view="settings"] .workspace-content { min-height: 28rem; }

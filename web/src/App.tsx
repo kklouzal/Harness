@@ -60,6 +60,11 @@ import {
 } from './contextEstimate.ts'
 import { createdConversationNavigation } from './conversationCreation.ts'
 import { MessageBody } from './messageBody.ts'
+import {
+  MEMORY_WIKI_QUERY_MAX_LENGTH,
+  normalizeMemoryWikiQuery,
+  reconcileMemoryWikiSelection,
+} from './memoryWikiState.ts'
 import { messageUsageLabel } from './messageUsage.ts'
 import { conciseTerminalRunStatus } from './runStatus.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
@@ -116,6 +121,8 @@ type ProviderStatus = {
 type CurrentUser = { id: string; displayName: string }
 type RuntimeSettings = { reservedCompletionTokens: number; revision: number }
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
+type MemoryWikiPageSummary = { id: string; path: string; title: string; createdAt: string; updatedAt: string }
+type MemoryWikiPage = MemoryWikiPageSummary & { markdown: string }
 type Conversation = { id: string; ownerUserId: string; agentId: string; title: string; providerId: string; providerName: string }
 type Message = { id: string; conversationId: string; runId: string | null; runSequence: number | null; role: 'user' | 'assistant'; content: string; createdAt: string }
 type ReasoningMessage = { id: string; conversationId: string; runId: string; runSequence: number; content: string; createdAt: string }
@@ -283,6 +290,16 @@ export function App() {
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
   const [activeView, setActiveView] = useState<WorkspaceViewId>('chat')
+  const [wikiQueryInput, setWikiQueryInput] = useState('')
+  const [wikiQuery, setWikiQuery] = useState('')
+  const [wikiPages, setWikiPages] = useState<MemoryWikiPageSummary[]>([])
+  const [selectedWikiPageId, setSelectedWikiPageId] = useState<string | null>(null)
+  const [selectedWikiPage, setSelectedWikiPage] = useState<MemoryWikiPage | null>(null)
+  const [wikiLoading, setWikiLoading] = useState(false)
+  const [wikiPageLoading, setWikiPageLoading] = useState(false)
+  const [wikiError, setWikiError] = useState<string | null>(null)
+  const wikiListGenerationRef = useRef(0)
+  const wikiPageGenerationRef = useRef(0)
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
   const [settingsTokens, setSettingsTokens] = useState('')
   const [settingsPercentage, setSettingsPercentage] = useState('')
@@ -565,6 +582,87 @@ export function App() {
     setEditSystemPrompt(agent?.systemPrompt ?? '')
     setAgentEditStatus(null)
   }, [selectedAgentId])
+
+  useEffect(() => {
+    wikiListGenerationRef.current++
+    wikiPageGenerationRef.current++
+    setWikiQueryInput('')
+    setWikiQuery('')
+    setWikiPages([])
+    setSelectedWikiPageId(null)
+    setSelectedWikiPage(null)
+    setWikiLoading(false)
+    setWikiPageLoading(false)
+    setWikiError(null)
+  }, [selectedAgentId])
+
+  useEffect(() => {
+    if (activeView !== 'memory-wiki' || !selectedAgentId) {
+      setWikiLoading(false)
+      setWikiPageLoading(false)
+      setWikiPages([])
+      setSelectedWikiPageId(null)
+      setSelectedWikiPage(null)
+      return
+    }
+    const agentId = selectedAgentId
+    const generation = ++wikiListGenerationRef.current
+    const controller = new AbortController()
+    setWikiLoading(true)
+    setWikiPages([])
+    setSelectedWikiPageId(null)
+    setSelectedWikiPage(null)
+    setWikiPageLoading(false)
+    setWikiError(null)
+    const params = new URLSearchParams({ limit: '50' })
+    if (wikiQuery) params.set('query', wikiQuery)
+    void api<MemoryWikiPageSummary[]>(
+      `/api/agents/${agentId}/memory-wiki?${params.toString()}`,
+      { signal: controller.signal },
+    ).then((pages) => {
+      if (controller.signal.aborted || wikiListGenerationRef.current !== generation) return
+      setWikiPages(pages)
+      setSelectedWikiPageId((current) => reconcileMemoryWikiSelection(current, pages))
+    }).catch((error) => {
+      if ((error as Error).name !== 'AbortError' && wikiListGenerationRef.current === generation) {
+        setWikiPages([])
+        setSelectedWikiPageId(null)
+        setSelectedWikiPage(null)
+        setWikiError((error as Error).message)
+      }
+    }).finally(() => {
+      if (!controller.signal.aborted && wikiListGenerationRef.current === generation) setWikiLoading(false)
+    })
+    return () => controller.abort()
+  }, [activeView, selectedAgentId, wikiQuery])
+
+  useEffect(() => {
+    const generation = ++wikiPageGenerationRef.current
+    if (activeView !== 'memory-wiki' || !selectedAgentId || !selectedWikiPageId) {
+      setSelectedWikiPage(null)
+      return
+    }
+    const controller = new AbortController()
+    setWikiPageLoading(true)
+    setSelectedWikiPage(null)
+    setWikiError(null)
+    void api<MemoryWikiPage>(
+      `/api/agents/${selectedAgentId}/memory-wiki/pages/${selectedWikiPageId}`,
+      { signal: controller.signal },
+    ).then((page) => {
+      if (!controller.signal.aborted && wikiPageGenerationRef.current === generation) {
+        setSelectedWikiPage(page)
+      }
+    }).catch((error) => {
+      if ((error as Error).name !== 'AbortError' && wikiPageGenerationRef.current === generation) {
+        setSelectedWikiPage(null)
+        setWikiError((error as Error).message)
+      }
+    }).finally(() => {
+      if (!controller.signal.aborted && wikiPageGenerationRef.current === generation) setWikiPageLoading(false)
+    })
+    return () => controller.abort()
+  }, [activeView, selectedAgentId, selectedWikiPageId])
 
   useEffect(() => {
     if (!loadingAgents && agents.length === 0) setCreateAgentOpen(true)
@@ -1745,6 +1843,45 @@ export function App() {
       )}
 
       {renderWorkspaceView(activeView, {
+        'memory-wiki': () => (
+          <WorkspaceFrame
+            labelledBy="memory-wiki-title"
+            view="memory-wiki"
+            rail={(
+              <aside className={`${workspaceClasses.pane} ${workspaceClasses.rail}`} aria-labelledby="memory-wiki-title">
+                <WorkspaceHeader
+                  actions={<span className="count-badge">{wikiPages.length}</span>}
+                  eyebrow={selectedAgent ? `Agent · ${selectedAgent.name}` : 'No agent selected'}
+                  title="Memory Wiki"
+                  titleId="memory-wiki-title"
+                />
+                <form className="wiki-search" onSubmit={(event) => {
+                  event.preventDefault()
+                  setWikiQuery(normalizeMemoryWikiQuery(wikiQueryInput))
+                }}>
+                  <label htmlFor="wiki-search">Search pages</label>
+                  <div><input disabled={!selectedAgent} id="wiki-search" maxLength={MEMORY_WIKI_QUERY_MAX_LENGTH} value={wikiQueryInput} onChange={(event) => setWikiQueryInput(event.target.value)} /><button disabled={!selectedAgent || wikiLoading} type="submit">Search</button></div>
+                </form>
+                <div className={workspaceClasses.list} aria-busy={wikiLoading}>
+                  {!selectedAgent && <p className="muted">Select an agent to browse its wiki.</p>}
+                  {selectedAgent && wikiLoading && <p className="muted" role="status">Loading pages…</p>}
+                  {selectedAgent && !wikiLoading && wikiPages.length === 0 && <p className="muted">No matching wiki pages.</p>}
+                  {wikiPages.map((page) => <button aria-current={page.id === selectedWikiPageId ? 'true' : undefined} className={workspaceClasses.row} key={page.id} onClick={() => setSelectedWikiPageId(page.id)} type="button"><span><strong>{page.title}</strong><small>{page.path}</small></span></button>)}
+                </div>
+              </aside>
+            )}
+          >
+            <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-live="polite">
+              {wikiError && <p className="error wiki-error" role="alert">{wikiError}</p>}
+              {wikiPageLoading && <div className="workspace-empty"><p className="muted" role="status">Loading wiki page…</p></div>}
+              {!wikiPageLoading && selectedWikiPage && <>
+                <WorkspaceHeader eyebrow={selectedWikiPage.path} meta={`Updated ${new Date(selectedWikiPage.updatedAt).toLocaleString()}`} title={selectedWikiPage.title} titleId="wiki-page-title" />
+                <article className="workspace-body wiki-page" aria-labelledby="wiki-page-title"><MessageBody kind="wiki" content={selectedWikiPage.markdown} /></article>
+              </>}
+              {!wikiPageLoading && !selectedWikiPage && !wikiError && <div className="workspace-empty"><h2>No wiki page selected</h2><p className="muted">Choose a page from the list.</p></div>}
+            </section>
+          </WorkspaceFrame>
+        ),
         settings: () => (
           <WorkspaceFrame
           labelledBy="settings-title"

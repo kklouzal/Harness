@@ -1,0 +1,139 @@
+using Npgsql;
+using NpgsqlTypes;
+
+internal static class MemoryWikiEndpoints
+{
+    internal const int DefaultLimit = 50;
+    internal const int MaxLimit = 100;
+    internal const int MaxQueryLength = MemoryWikiTools.MaxQueryLength;
+
+    internal static void MapMemoryWiki(this WebApplication app)
+    {
+        app.MapGet("/api/agents/{agentId:guid}/memory-wiki", ListAsync);
+        app.MapGet("/api/agents/{agentId:guid}/memory-wiki/pages/{pageId:guid}", GetByIdAsync);
+        app.MapGet("/api/agents/{agentId:guid}/memory-wiki/page", GetByPathAsync);
+    }
+
+    private static async Task<IResult> ListAsync(
+        Guid agentId,
+        string? query,
+        int? limit,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var normalizedQuery = query?.Trim();
+        if (query is not null && (string.IsNullOrEmpty(normalizedQuery) || normalizedQuery.Length > MaxQueryLength))
+        {
+            return Results.BadRequest(new
+            {
+                error = $"Query must contain 1 to {MaxQueryLength} characters after trimming."
+            });
+        }
+
+        var boundedLimit = limit ?? DefaultLimit;
+        if (boundedLimit is < 1 or > MaxLimit)
+        {
+            return Results.BadRequest(new { error = $"Limit must be an integer from 1 to {MaxLimit}." });
+        }
+
+        const string sql = """
+            SELECT EXISTS (
+                SELECT 1 FROM agents
+                WHERE id = @agent_id AND owner_user_id = @owner_user_id
+            );
+
+            SELECT id, path, title, created_at, updated_at
+            FROM agent_memory_wiki_pages
+            WHERE owner_user_id = @owner_user_id
+              AND agent_id = @agent_id
+              AND (@query::text IS NULL
+                   OR title ILIKE ('%' || @query || '%')
+                   OR path ILIKE ('%' || @query || '%')
+                   OR markdown ILIKE ('%' || @query || '%'))
+            ORDER BY updated_at DESC, path, id
+            LIMIT @limit;
+            """;
+
+        var pages = new List<MemoryWikiPageSummary>();
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("query", NpgsqlDbType.Text, (object?)normalizedQuery ?? DBNull.Value);
+        command.Parameters.AddWithValue("limit", boundedLimit);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return Results.NotFound(new { error = "Memory wiki not found." });
+
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            pages.Add(new MemoryWikiPageSummary(
+                reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+                reader.GetDateTime(3), reader.GetDateTime(4)));
+        }
+        return Results.Ok(pages);
+    }
+
+    private static Task<IResult> GetByIdAsync(
+        Guid agentId,
+        Guid pageId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken) =>
+        GetAsync(agentId, pageId, null, configuration, currentIdentity, cancellationToken);
+
+    private static async Task<IResult> GetByPathAsync(
+        Guid agentId,
+        string? path,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        if (!MemoryWikiTools.TryNormalizePath(path, out var normalizedPath, out var error))
+        {
+            return Results.BadRequest(new { error });
+        }
+        return await GetAsync(
+            agentId, null, normalizedPath, configuration, currentIdentity, cancellationToken);
+    }
+
+    private static async Task<IResult> GetAsync(
+        Guid agentId,
+        Guid? pageId,
+        string? path,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT id, path, title, markdown, created_at, updated_at
+            FROM agent_memory_wiki_pages
+            WHERE owner_user_id = @owner_user_id
+              AND agent_id = @agent_id
+              AND ((@page_id::uuid IS NOT NULL AND id = @page_id)
+                   OR (@page_id::uuid IS NULL AND path = @path));
+            """;
+
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("page_id", NpgsqlDbType.Uuid, (object?)pageId ?? DBNull.Value);
+        command.Parameters.AddWithValue("path", NpgsqlDbType.Text, (object?)path ?? DBNull.Value);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound(new { error = "Memory wiki page not found." });
+        return Results.Ok(new MemoryWikiPage(
+            reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+            reader.GetDateTime(4), reader.GetDateTime(5)));
+    }
+
+    private sealed record MemoryWikiPageSummary(
+        Guid Id, string Path, string Title, DateTime CreatedAt, DateTime UpdatedAt);
+
+    private sealed record MemoryWikiPage(
+        Guid Id, string Path, string Title, string Markdown, DateTime CreatedAt, DateTime UpdatedAt);
+}

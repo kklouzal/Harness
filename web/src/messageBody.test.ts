@@ -69,6 +69,17 @@ test('assistant images render as inert fallback text without image resources', (
   }
 })
 
+test('wiki content uses the same sanitized Markdown contract as assistant messages', () => {
+  const html = renderToStaticMarkup(MessageBody({
+    kind: 'wiki',
+    content: '# Runbook\n\n<script>alert(1)</script>\n\n[unsafe](javascript:alert(1))\n\n![pixel](https://attacker.example/pixel)',
+  }))
+  assert.match(html, /^<div class="assistant-message-body wiki-markdown-body">/)
+  assert.match(html, /<h1>Runbook<\/h1>/)
+  assert.doesNotMatch(html, /<script>|javascript:|<img\b|attacker\.example/)
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
+})
+
 test('plain user and partial content remains literal and whitespace-preserving', () => {
   for (const content of ['# User\n- literal', '**streaming** `partial`']) {
     const html = renderToStaticMarkup(MessageBody({ kind: 'plain', content }))

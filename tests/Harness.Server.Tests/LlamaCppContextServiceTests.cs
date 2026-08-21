@@ -297,12 +297,16 @@ public sealed class LlamaCppContextServiceTests
         Assert.False(apply.RootElement.TryGetProperty("model", out _));
         Assert.Equal("auto", apply.RootElement.GetProperty("tool_choice").GetString());
         var tools = apply.RootElement.GetProperty("tools").EnumerateArray().ToArray();
-        Assert.Equal(3, tools.Length);
+        Assert.Equal(new[]
+        {
+            ExecTool.Name,
+            MemoryTools.SearchName,
+            MemoryTools.GetName,
+            MemoryWikiTools.SearchName,
+            MemoryWikiTools.GetName,
+            MemoryWikiTools.UpsertName
+        }, tools.Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
         Assert.Equal(JsonSerializer.Serialize(ExecTool.Definition), tools[0].GetRawText());
-        Assert.Equal(MemoryTools.SearchName,
-            tools[1].GetProperty("function").GetProperty("name").GetString());
-        Assert.Equal(MemoryTools.GetName,
-            tools[2].GetProperty("function").GetProperty("name").GetString());
         Assert.Equal(
             new[] { ("system", "system"), ("user", "durable"), ("user", "candidate") },
             apply.RootElement.GetProperty("messages").EnumerateArray()

@@ -91,6 +91,34 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS agents_owner_name_idx
             ON agents (owner_user_id, name, id);
 
+        CREATE TABLE IF NOT EXISTS agent_memory_wiki_pages (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            path text NOT NULL CHECK (
+                path = btrim(path)
+                AND path = lower(path)
+                AND char_length(path) BETWEEN 1 AND 500
+                AND path ~ '^[a-z0-9][a-z0-9._/-]*$'
+                AND path !~ '//'
+                AND path !~ '(^|/)\\.{1,2}(/|$)'
+                AND right(path, 1) <> '/'),
+            title text NOT NULL CHECK (
+                title = btrim(title) AND char_length(title) BETWEEN 1 AND 200),
+            markdown text NOT NULL CHECK (
+                btrim(markdown) <> '' AND octet_length(markdown) <= 1048576),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (agent_id, owner_user_id)
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (id, owner_user_id, agent_id),
+            UNIQUE (owner_user_id, agent_id, path),
+            CHECK (updated_at >= created_at)
+        );
+
+        CREATE INDEX IF NOT EXISTS agent_memory_wiki_pages_scope_updated_idx
+            ON agent_memory_wiki_pages (owner_user_id, agent_id, updated_at DESC, path);
+
         CREATE TABLE IF NOT EXISTS conversations (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,

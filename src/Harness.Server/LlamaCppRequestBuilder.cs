@@ -56,7 +56,10 @@ internal static class LlamaCppRequestBuilder
     [
         ExecTool.Definition,
         MemoryTools.SearchDefinition,
-        MemoryTools.GetDefinition
+        MemoryTools.GetDefinition,
+        MemoryWikiTools.SearchDefinition,
+        MemoryWikiTools.GetDefinition,
+        MemoryWikiTools.UpsertDefinition
     ];
 
     internal static void AddContextContentBytes(ref int aggregateBytes, string content)
