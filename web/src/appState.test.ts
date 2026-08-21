@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   acquireRequest,
+  adjacentConversationIdAfterDelete,
+  conversationDeletionConfirmationMatches,
   conversationSelectionMatches,
   emptyErrors,
   initialConversationLoad,
@@ -12,6 +14,7 @@ import {
   selectionMatches,
   setErrorChannel,
   shouldSubmitComposerKey,
+  transitionConversationDeletion,
   transitionConversationLoad,
 } from './appState.ts'
 
@@ -88,6 +91,58 @@ test('save and delete share one same-resource mutation guard', () => {
   const conversationMutation = acquireRequest(new Set<string>(), 'conversation-a')
   assert.strictEqual(acquireRequest(agentMutation, 'agent-a'), agentMutation)
   assert.strictEqual(acquireRequest(conversationMutation, 'conversation-a'), conversationMutation)
+})
+
+test('conversation deletion first click arms only and second click requests deletion', () => {
+  const selection = { agentId: 'agent-a', conversationId: 'conversation-a' }
+  const armed = transitionConversationDeletion(null, selection, true)
+  assert.deepEqual(armed, { confirmation: selection, shouldDelete: false })
+
+  const confirmed = transitionConversationDeletion(armed.confirmation, selection, true)
+  assert.deepEqual(confirmed, { confirmation: null, shouldDelete: true })
+})
+
+test('conversation deletion confirmation is scoped and resets when ineligible', () => {
+  const armed = { agentId: 'agent-a', conversationId: 'conversation-a' }
+  assert.equal(conversationDeletionConfirmationMatches(armed, armed), true)
+  assert.equal(conversationDeletionConfirmationMatches(armed, {
+    agentId: 'agent-a', conversationId: 'conversation-b',
+  }), false)
+  assert.equal(conversationDeletionConfirmationMatches(armed, {
+    agentId: 'agent-b', conversationId: 'conversation-a',
+  }), false)
+  assert.deepEqual(
+    transitionConversationDeletion(armed, {
+      agentId: 'agent-a', conversationId: 'conversation-b',
+    }, true),
+    {
+      confirmation: { agentId: 'agent-a', conversationId: 'conversation-b' },
+      shouldDelete: false,
+    },
+  )
+  assert.deepEqual(transitionConversationDeletion(armed, armed, false), {
+    confirmation: null,
+    shouldDelete: false,
+  })
+  assert.deepEqual(transitionConversationDeletion(armed, null, true), {
+    confirmation: null,
+    shouldDelete: false,
+  })
+})
+
+test('post-delete selection prefers the following displayed conversation', () => {
+  const conversations = [{ id: 'first' }, { id: 'target' }, { id: 'following' }, { id: 'last' }]
+  assert.equal(adjacentConversationIdAfterDelete(conversations, 'target'), 'following')
+  assert.equal(adjacentConversationIdAfterDelete(conversations, 'first'), 'target')
+})
+
+test('post-delete selection falls back to preceding only when no following item remains', () => {
+  assert.equal(adjacentConversationIdAfterDelete(
+    [{ id: 'first' }, { id: 'middle' }, { id: 'last' }],
+    'last',
+  ), 'middle')
+  assert.equal(adjacentConversationIdAfterDelete([{ id: 'only' }], 'only'), null)
+  assert.equal(adjacentConversationIdAfterDelete([{ id: 'preserve' }], 'missing'), null)
 })
 
 test('resource-scoped mutation error is hidden after switching while bootstrap remains', () => {

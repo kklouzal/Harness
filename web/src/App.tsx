@@ -91,6 +91,8 @@ import {
 } from './viewArchitecture.ts'
 import {
   acquireRequest,
+  adjacentConversationIdAfterDelete,
+  conversationDeletionConfirmationMatches,
   conversationSelectionMatches,
   emptyErrors,
   initialConversationLoad,
@@ -100,7 +102,9 @@ import {
   relevantError,
   setErrorChannel,
   shouldSubmitComposerKey,
+  transitionConversationDeletion,
   transitionConversationLoad,
+  type ConversationDeletionConfirmation,
   type ErrorChannel,
   type ErrorChannels,
   type ErrorScope,
@@ -375,6 +379,8 @@ export function App() {
   const conversationMutationsRef = useRef<RequestGuard>(new Set())
   const [savingConversationId, setSavingConversationId] = useState<string | null>(null)
   const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null)
+  const [conversationDeletionConfirmation, setConversationDeletionConfirmation] =
+    useState<ConversationDeletionConfirmation | null>(null)
   const [conversationEditStatus, setConversationEditStatus] = useState<string | null>(null)
   const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>(
     () => recoveredComposerSession.current!.drafts,
@@ -483,6 +489,25 @@ export function App() {
     deletionInProgress: deletingConversationId === selectedConversationId,
     localQueuedTurnCount: queuedTurns.length,
   })
+  const conversationDeletionArmed = conversationDeletionAllowed &&
+    conversationDeletionConfirmationMatches(
+      conversationDeletionConfirmation,
+      selectedAgentId && selectedConversationId
+        ? { agentId: selectedAgentId, conversationId: selectedConversationId }
+        : null,
+    )
+  const selectedConversationUnsentWork = selectedConversationId
+    ? summarizeConversationUnsentWork(composerSession, selectedConversationId)
+    : null
+  const conversationDeletionAriaLabel = selectedConversation
+    ? conversationDeletionArmed
+      ? `Confirm deletion of conversation ${selectedConversation.title}. This cannot be undone.${
+          selectedConversationUnsentWork?.conversationCount
+            ? ` Local unsent work will also be deleted: ${describeLocalUnsentWork(selectedConversationUnsentWork)}`
+            : ''
+        }`
+      : `Delete conversation ${selectedConversation.title}`
+    : undefined
   const unsentWork = summarizeUnsentWork(
     { drafts: composerDrafts, queues: queuedTurnsByConversation, conversations: composerConversations },
     selectedConversationId,
@@ -683,6 +708,14 @@ export function App() {
     setConversationEditStatus(null)
     setConversationProviderError(null)
   }, [selectedAgentId, selectedConversationId])
+
+  useEffect(() => {
+    setConversationDeletionConfirmation(null)
+  }, [activeView, selectedAgentId, selectedConversationId])
+
+  useEffect(() => {
+    if (!conversationDeletionAllowed) setConversationDeletionConfirmation(null)
+  }, [conversationDeletionAllowed])
 
   async function loadProviders(signal?: AbortSignal) {
     setProvidersLoading(true)
@@ -1297,12 +1330,9 @@ export function App() {
     const conversationId = selectedConversationId
     if (!agentId || !conversationId) return
     const selectionVersion = conversationSelectionVersionRef.current
-    const localSummary = summarizeConversationUnsentWork(composerSessionRef.current, conversationId)
-    const localDescription = localSummary.conversationCount === 0
-      ? ''
-      : ` Local unsent work will also be deleted from this tab: ${describeLocalUnsentWork(localSummary)}`
-    if (!window.confirm(`Delete this conversation and all of its history?${localDescription} This cannot be undone.`)) return
+    const adjacentConversationId = adjacentConversationIdAfterDelete(conversations, conversationId)
     if (!tryAcquireConversationMutation(conversationId)) return
+    setConversationDeletionConfirmation(null)
     setDeletingConversationId(conversationId)
     setChannelError('mutation', null)
     try {
@@ -1319,7 +1349,7 @@ export function App() {
       if (selectedAgentIdRef.current === agentId)
         setConversations((current) => current.filter((item) => item.id !== conversationId))
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
-        setSelectedConversationId(null)
+        setSelectedConversationId(adjacentConversationId)
         setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([])
         setPartialAssistant(null); setPartialReasoning(null)
       }
@@ -1331,9 +1361,23 @@ export function App() {
           { agentId, conversationId },
         )
     } finally {
+      setConversationDeletionConfirmation(null)
       releaseConversationMutation(conversationId)
       setDeletingConversationId((current) => current === conversationId ? null : current)
     }
+  }
+
+  function confirmConversationDeletion() {
+    const selection = selectedAgentId && selectedConversationId
+      ? { agentId: selectedAgentId, conversationId: selectedConversationId }
+      : null
+    const transition = transitionConversationDeletion(
+      conversationDeletionConfirmation,
+      selection,
+      conversationDeletionAllowed,
+    )
+    setConversationDeletionConfirmation(transition.confirmation)
+    if (transition.shouldDelete) void deleteConversation()
   }
 
   function postMessage(event: FormEvent) {
@@ -2178,8 +2222,16 @@ export function App() {
                       </button>
                       {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
                     </div>
-                    <button className="danger-button" disabled={!conversationDeletionAllowed} onClick={deleteConversation} type="button">
-                      {deletingConversationId === selectedConversation.id ? 'Deleting…' : 'Delete conversation'}
+                    <button
+                      aria-label={conversationDeletionAriaLabel}
+                      className="danger-button"
+                      disabled={!conversationDeletionAllowed}
+                      onClick={confirmConversationDeletion}
+                      type="button"
+                    >
+                      {deletingConversationId === selectedConversation.id
+                        ? 'Deleting…'
+                        : conversationDeletionArmed ? 'Confirm' : 'Delete conversation'}
                     </button>
                   </form>
                 </details>
