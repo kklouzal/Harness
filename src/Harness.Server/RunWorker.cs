@@ -26,8 +26,6 @@ internal sealed class RunWorker(
     internal const int MaxProviderRequestBytes = 4_194_304;
     internal const int MaxProviderStreamBytes = 67_108_864;
     internal const int ProviderStreamBytesPerCompletionToken = 512;
-    internal const int MaxProviderCalls = 6;
-    internal const int MaxToolExecutions = 8;
     private const int MaxErrorLength = 1_000;
     private static readonly TimeSpan IdlePollInterval = TimeSpan.FromSeconds(2);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -206,7 +204,7 @@ internal sealed class RunWorker(
         var cachedUsageKnown = true;
         var usageKnown = true;
 
-        for (var providerCall = 1; providerCall <= MaxProviderCalls; providerCall++)
+        while (true)
         {
             if (providerContextService is null)
                 throw new InvalidOperationException(
@@ -331,18 +329,6 @@ internal sealed class RunWorker(
                 await PersistSuccessAsync(
                     connectionString, claim, runSequence, turn.Content, cancellationToken);
                 return;
-            }
-
-            if (providerCall == MaxProviderCalls)
-            {
-                throw new InvalidOperationException(
-                    $"llama.cpp exceeded the {MaxProviderCalls}-call provider/tool loop limit.");
-            }
-
-            if (toolSequence + turn.ToolCalls.Count > MaxToolExecutions)
-            {
-                throw new InvalidOperationException(
-                    $"llama.cpp exceeded the {MaxToolExecutions}-execution tool-call limit.");
             }
 
             foreach (var toolCall in turn.ToolCalls)
@@ -656,9 +642,6 @@ internal sealed class RunWorker(
             deltaBroadcaster?.ResetProviderTurn(
                 claim.OwnerUserId, claim.ConversationId, claim.Id);
         }
-
-        throw new InvalidOperationException(
-            $"llama.cpp exceeded the {MaxProviderCalls}-call provider/tool loop limit.");
     }
 
     private static async Task<OpenAiChatStreamParser.ProviderTurn> CallProviderAsync(

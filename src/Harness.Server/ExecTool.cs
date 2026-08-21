@@ -6,10 +6,10 @@ using System.Text.Json;
 internal static class ExecTool
 {
     internal const string Name = "exec";
-    internal const int MaxCommandLength = 8_192;
+    internal const int MaxCommandLength = 16_384;
     internal const int MaxOutputBytes = 65_536;
     internal const int MaxErrorLength = 1_000;
-    internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(300);
 
     private const string SetsidPath = "/usr/bin/setsid";
     private const int SigTerm = 15;

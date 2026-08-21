@@ -35,8 +35,9 @@ public sealed class MemoryToolsTests
             "{\"query\":\"ok\",\"other\":true}", out _, out _));
         Assert.False(MemoryTools.TryParseSearchArguments(
             "{\"query\":\" \"}", out _, out _));
-        Assert.False(MemoryTools.TryParseSearchArguments(
-            "{\"query\":\"ok\",\"limit\":11}", out _, out _));
+        Assert.True(MemoryTools.TryParseSearchArguments(
+            "{\"query\":\"ok\",\"limit\":11}", out arguments, out _));
+        Assert.Equal(11, arguments!.Limit);
         Assert.False(MemoryTools.TryParseSearchArguments(
             "{\"query\":\"first\",\"query\":\"second\"}", out _, out _));
         Assert.False(MemoryTools.TryParseSearchArguments(
@@ -64,8 +65,9 @@ public sealed class MemoryToolsTests
             $"{{\"id\":\"message:{id:D}\",\"agentId\":\"{Guid.NewGuid():D}\"}}", out _, out _));
         Assert.False(MemoryTools.TryParseGetArguments(
             $"{{\"id\":\"message:{id:D}\",\"id\":\"wiki:{Guid.NewGuid():D}\"}}", out _, out _));
-        Assert.False(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"message:{id.ToString("D").ToUpperInvariant()}\"}}", out _, out _));
+        Assert.True(MemoryTools.TryParseGetArguments(
+            $"{{\"id\":\"MESSAGE:{id.ToString("D").ToUpperInvariant()}\"}}", out arguments, out _));
+        Assert.Equal("message", arguments!.Source);
         Assert.False(MemoryTools.TryParseGetArguments(
             $"{{\"id\":\"message: {id:D}\"}}", out _, out _));
         Assert.False(MemoryTools.TryParseGetArguments(

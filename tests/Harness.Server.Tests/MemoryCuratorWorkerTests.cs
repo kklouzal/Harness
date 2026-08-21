@@ -137,8 +137,8 @@ public sealed class MemoryCuratorWorkerTests
     public void Operations_EnforceBoundsAndJsonDepth()
     {
         AssertInvalid(Operation("page", "null", "null", markdown: new string('é', 524_289)));
-        AssertInvalid(Operation(new string('a', MemoryWikiTools.MaxPathLength + 1), "null", "null"));
-        AssertInvalid(Operation("page", "null", "null", title: new string('t', MemoryWikiTools.MaxTitleLength + 1)));
+        AssertInvalid(Operation(new string('a', MemoryWikiValidation.MaxPathLength + 1), "null", "null"));
+        AssertInvalid(Operation("page", "null", "null", title: new string('t', MemoryWikiValidation.MaxTitleLength + 1)));
         Assert.Throws<InvalidOperationException>(() => MemoryCuratorWorker.ParseOperations(
             "{\"operations\":[]}" + new string(' ', 1_048_577)));
         var deep = "{\"operations\":[],\"x\":" + string.Concat(Enumerable.Repeat("[", 20)) + "0" +

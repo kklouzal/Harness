@@ -61,7 +61,7 @@ public sealed class MemoryWikiEndpointTests
             using var badLimit = await client.GetAsync($"/api/agents/{conversation.AgentId}/memory-wiki?limit=101");
             using var zeroLimit = await client.GetAsync($"/api/agents/{conversation.AgentId}/memory-wiki?limit=0");
             using var badQuery = await client.GetAsync(
-                $"/api/agents/{conversation.AgentId}/memory-wiki?query={new string('q', MemoryWikiTools.MaxQueryLength + 1)}");
+                $"/api/agents/{conversation.AgentId}/memory-wiki?query={new string('q', MemoryWikiValidation.MaxQueryLength + 1)}");
             using var blankQuery = await client.GetAsync($"/api/agents/{conversation.AgentId}/memory-wiki?query=%20%20");
             using var badPath = await client.GetAsync(
                 $"/api/agents/{conversation.AgentId}/memory-wiki/page?path=..%2Fsecret");

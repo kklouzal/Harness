@@ -11,10 +11,10 @@ internal static class MemoryTools
     internal const string SearchName = "memory_search";
     internal const string GetName = "memory_get";
     internal const string WriteName = "memory_write";
-    internal const int DefaultLimit = 5;
-    internal const int MaxLimit = 10;
+    internal const int DefaultLimit = 4;
+    internal const int MaxLimit = 12;
     internal const int MaxQueryLength = 2_000;
-    internal const int MaxContentLength = 20_000;
+    internal const int MaxContentLength = 32_768;
     internal const int MaxProviderResponseBytes = 1_048_576;
 
     internal static readonly object SearchDefinition = new
@@ -67,8 +67,7 @@ internal static class MemoryTools
                     id = new
                     {
                         type = "string",
-                        pattern = "^(wiki|message):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-                        description = "Stable typed memory identifier returned by memory_search."
+                        description = "Typed memory identifier returned by memory_search."
                     }
                 },
                 required = new[] { "id" },
@@ -297,19 +296,22 @@ internal static class MemoryTools
     private static string Bound(string value, int length) =>
         value.Length <= length ? value : value[..length];
 
-    internal static string StableId(string source, Guid id) => $"{source}:{id:D}";
+    internal static string StableId(string source, Guid id) => $"{source.ToLowerInvariant()}:{id:D}";
 
     private static bool TryParseStableId(string? value, out string? source, out Guid id)
     {
         source = null;
         id = default;
-        if (value is null) return false;
+        if (value is null || value != value.Trim()) return false;
         var separator = value.IndexOf(':');
         if (separator <= 0 || value.IndexOf(':', separator + 1) >= 0) return false;
-        source = value[..separator];
-        return source is "wiki" or "message"
-            && Guid.TryParseExact(value[(separator + 1)..], "D", out id)
-            && value[(separator + 1)..] == id.ToString("D");
+        var candidateSource = value[..separator].ToLowerInvariant();
+        var candidateId = value[(separator + 1)..];
+        if (candidateSource is not ("wiki" or "message")
+            || candidateId != candidateId.Trim()
+            || !Guid.TryParseExact(candidateId, "D", out id)) return false;
+        source = candidateSource;
+        return true;
     }
 
     internal sealed record MemorySearchArguments(string Query, int Limit);

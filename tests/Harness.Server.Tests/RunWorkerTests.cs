@@ -1228,7 +1228,7 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task ProviderToolLoopLimitFailsWithoutTerminalAssistant()
+    public async Task ProviderToolLoopCanContinueWithoutArbitraryRunWideLimit()
     {
         var fixture = await CreateFixture();
         try
@@ -1237,27 +1237,25 @@ public sealed class RunWorkerPostgreSqlTests
             using var client = new HttpClient(new StubHandler(_ =>
             {
                 providerCalls++;
-                return Task.FromResult(Sse(HttpStatusCode.OK,
-                    ToolStream($"loop_{providerCalls}", "exec", "{\"command\":\"true\"}")));
+                return Task.FromResult(providerCalls < 9
+                    ? Sse(HttpStatusCode.OK,
+                        ToolStream($"loop_{providerCalls}", "exec", "{\"command\":\"true\"}"))
+                    : Sse(HttpStatusCode.OK, TextStream("finished after nine provider calls")));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
-                    fixture.ConnectionString,
-                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
-                    Workspace(fixture),
-                    client,
-                    claim,
-                    providerContextService: CreateProviderContextService()));
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
 
-            Assert.Equal(RunWorker.MaxProviderCalls, providerCalls);
-            Assert.Contains("provider/tool loop limit", exception.Message, StringComparison.Ordinal);
-            Assert.Equal(RunWorker.MaxProviderCalls - 1,
-                (await ReadToolExecutions(fixture.ConnectionString, fixture.RunId)).Length);
+            Assert.Equal(9, providerCalls);
+            Assert.Equal(8, (await ReadToolExecutions(fixture.ConnectionString, fixture.RunId)).Length);
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
-            Assert.Equal("failed", state.Status);
-            Assert.Equal(1, state.AssistantCount);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Equal(2, state.AssistantCount);
         }
         finally
         {

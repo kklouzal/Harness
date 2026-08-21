@@ -5,7 +5,7 @@ internal static class MemoryWikiEndpoints
 {
     internal const int DefaultLimit = 50;
     internal const int MaxLimit = 100;
-    internal const int MaxQueryLength = MemoryWikiTools.MaxQueryLength;
+    internal const int MaxQueryLength = MemoryWikiValidation.MaxQueryLength;
 
     internal static void MapMemoryWiki(this WebApplication app)
     {
@@ -92,7 +92,7 @@ internal static class MemoryWikiEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        if (!MemoryWikiTools.TryNormalizePath(path, out var normalizedPath, out var error))
+        if (!MemoryWikiValidation.TryNormalizePath(path, out var normalizedPath, out var error))
         {
             return Results.BadRequest(new { error });
         }

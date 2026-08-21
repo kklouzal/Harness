@@ -278,7 +278,7 @@ internal sealed class MemoryCuratorWorker(
                 throw new InvalidOperationException("Memory curator returned an invalid operation shape.");
             if (!operation.TryGetProperty("path", out var pathValue)
                 || pathValue.ValueKind != JsonValueKind.String
-                || !MemoryWikiTools.TryNormalizePath(pathValue.GetString(), out var path, out _))
+                || !MemoryWikiValidation.TryNormalizePath(pathValue.GetString(), out var path, out _))
                 throw new InvalidOperationException("Memory curator returned an invalid path.");
             if (!paths.Add(path!))
                 throw new InvalidOperationException("Memory curator returned duplicate operation paths.");
@@ -286,14 +286,14 @@ internal sealed class MemoryCuratorWorker(
                 || titleValue.ValueKind != JsonValueKind.String)
                 throw new InvalidOperationException("Memory curator returned an invalid title.");
             var title = titleValue.GetString()?.Trim();
-            if (string.IsNullOrEmpty(title) || title.Length > MemoryWikiTools.MaxTitleLength)
+            if (string.IsNullOrEmpty(title) || title.Length > MemoryWikiValidation.MaxTitleLength)
                 throw new InvalidOperationException("Memory curator returned an invalid title.");
             if (!operation.TryGetProperty("markdown", out var markdownValue)
                 || markdownValue.ValueKind != JsonValueKind.String)
                 throw new InvalidOperationException("Memory curator returned invalid markdown.");
             var markdown = markdownValue.GetString()!;
             if (string.IsNullOrWhiteSpace(markdown)
-                || Encoding.UTF8.GetByteCount(markdown) > MemoryWikiTools.MaxMarkdownBytes)
+                || Encoding.UTF8.GetByteCount(markdown) > MemoryWikiValidation.MaxMarkdownBytes)
                 throw new InvalidOperationException("Memory curator returned invalid markdown.");
 
             var idValue = operation.GetProperty("existingPageId");

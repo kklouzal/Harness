@@ -134,7 +134,7 @@ internal sealed class DatabaseInitializer(
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             agent_id uuid NOT NULL,
             content text NOT NULL CHECK (
-                content = btrim(content) AND char_length(content) BETWEEN 1 AND 20000),
+                content = btrim(content) AND char_length(content) BETWEEN 1 AND 32768),
             status text NOT NULL DEFAULT 'pending'
                 CHECK (status IN ('pending', 'processing', 'failed')),
             attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -220,7 +220,7 @@ internal sealed class DatabaseInitializer(
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_content_check') THEN
                 ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_content_check
-                    CHECK (content = btrim(content) AND char_length(content) BETWEEN 1 AND 20000);
+                    CHECK (content = btrim(content) AND char_length(content) BETWEEN 1 AND 32768);
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_attempts_check') THEN
                 ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_attempts_check CHECK (attempts >= 0);
@@ -233,6 +233,59 @@ internal sealed class DatabaseInitializer(
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_locked_state_check') THEN
                 ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_locked_state_check CHECK ((status = 'processing') = (locked_at IS NOT NULL));
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'memory_write_candidates'::regclass
+                  AND conname = '__harness_expected_memory_write_candidates_content_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on memory_write_candidates';
+            END IF;
+
+            ALTER TABLE memory_write_candidates
+                ADD CONSTRAINT __harness_expected_memory_write_candidates_content_check
+                CHECK (content = btrim(content) AND char_length(content) BETWEEN 1 AND 32768) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'memory_write_candidates'::regclass
+              AND conname = 'memory_write_candidates_content_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'memory_write_candidates'::regclass
+              AND conname = '__harness_expected_memory_write_candidates_content_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE memory_write_candidates
+                    DROP CONSTRAINT __harness_expected_memory_write_candidates_content_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE memory_write_candidates
+                        VALIDATE CONSTRAINT memory_write_candidates_content_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE memory_write_candidates
+                        DROP CONSTRAINT memory_write_candidates_content_check;
+                END IF;
+                ALTER TABLE memory_write_candidates
+                    RENAME CONSTRAINT __harness_expected_memory_write_candidates_content_check
+                    TO memory_write_candidates_content_check;
+                ALTER TABLE memory_write_candidates
+                    VALIDATE CONSTRAINT memory_write_candidates_content_check;
             END IF;
         END
         $migration$;
