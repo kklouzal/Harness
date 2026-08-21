@@ -31,8 +31,12 @@ public sealed class ConversationEventsTests
 
             Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
             Assert.Equal(HttpStatusCode.NotFound, notOwned.StatusCode);
+            Assert.Equal("application/json", missing.Content.Headers.ContentType?.MediaType);
+            Assert.Equal("application/json", notOwned.Content.Headers.ContentType?.MediaType);
             Assert.NotEqual("text/event-stream", missing.Content.Headers.ContentType?.MediaType);
             Assert.NotEqual("text/event-stream", notOwned.Content.Headers.ContentType?.MediaType);
+            Assert.DoesNotContain("event:", await missing.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            Assert.DoesNotContain("event:", await notOwned.Content.ReadAsStringAsync(), StringComparison.Ordinal);
         }
         finally
         {
@@ -70,7 +74,9 @@ public sealed class ConversationEventsTests
 
             await using var stream = await response.Content.ReadAsStreamAsync(requestCancellation.Token);
             using var reader = new StreamReader(stream);
-            var initial = await ReadStateEvent(reader, requestCancellation.Token);
+            var initialFrame = await ReadNamedFrame(reader, "conversation-state", requestCancellation.Token);
+            var initial = initialFrame.Data;
+            AssertBaselineId(initialFrame.Id);
 
             Assert.Equal(conversation.Id, initial.GetProperty("conversationId").GetGuid());
             Assert.Equal(
@@ -105,7 +111,9 @@ public sealed class ConversationEventsTests
             var newMessageId = await PersistUpdate(connectionString, conversation.Id, fixture.ActiveRunId);
             factory.Services.GetRequiredService<AssistantDeltaBroadcaster>()
                 .NotifyDurableStateChanged(user.Id, conversation.Id);
-            var updated = await ReadStateEvent(reader, requestCancellation.Token);
+            var updatedFrame = await ReadNamedFrame(reader, "conversation-state", requestCancellation.Token);
+            var updated = updatedFrame.Data;
+            AssertSameEpochAndIncreasing(initialFrame.Id!, updatedFrame.Id!);
 
             Assert.Equal(
                 ["first", "second", "assistant done"],
@@ -161,20 +169,74 @@ public sealed class ConversationEventsTests
             await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
             using var reader = new StreamReader(stream);
             await ReadStateEvent(reader, cancellation.Token);
-            var reset = await ReadNamedEvent(reader, "assistant-reset", cancellation.Token);
+            var resetFrame = await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
+            var reset = resetFrame.Data;
+            AssertBaselineId(resetFrame.Id);
             Assert.Equal(runId, reset.GetProperty("runId").GetGuid());
             Assert.True(reset.GetProperty("reset").GetBoolean());
 
             broadcaster.Publish(user.Id, conversation.Id, runId, "partial");
-            var delta = await ReadNamedEvent(reader, "assistant-delta", cancellation.Token);
+            var deltaFrame = await ReadNamedFrame(reader, "assistant-delta", cancellation.Token);
+            var delta = deltaFrame.Data;
+            Assert.Null(deltaFrame.Id);
             Assert.Equal(conversation.Id, delta.GetProperty("conversationId").GetGuid());
             Assert.Equal(runId, delta.GetProperty("runId").GetGuid());
             Assert.Equal(1, delta.GetProperty("sequence").GetInt64());
             Assert.Equal("partial", delta.GetProperty("text").GetString());
 
             broadcaster.Complete(user.Id, conversation.Id, runId);
-            var completion = await ReadNamedEvent(reader, "assistant-reset", cancellation.Token);
+            var completionFrame = await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
+            var completion = completionFrame.Data;
+            AssertSameEpochAndIncreasing(resetFrame.Id!, completionFrame.Id!);
             Assert.True(completion.GetProperty("complete").GetBoolean());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Stream_ReconnectIgnoresLastEventIdAndEmitsFreshSnapshotAndActiveResetBaselines()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(connectionString, $"sse-reconnect-{Guid.NewGuid():N}", "SSE Reconnect User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var runId = Guid.NewGuid();
+            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+            Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
+            broadcaster.Publish(user.Id, conversation.Id, runId, "accumulated");
+
+            var first = await OpenStream(client, conversation.Id, null);
+            await using var firstStream = first.Stream;
+            using var firstReader = new StreamReader(firstStream);
+            var firstState = await ReadNamedFrame(firstReader, "conversation-state", first.Cancellation.Token);
+            var firstReset = await ReadNamedFrame(firstReader, "assistant-reset", first.Cancellation.Token);
+            AssertBaselineId(firstState.Id);
+            AssertSameEpochAndIncreasing(firstState.Id!, firstReset.Id!);
+            Assert.Equal("accumulated", firstReset.Data.GetProperty("text").GetString());
+            first.Dispose();
+
+            var reconnect = await OpenStream(
+                client, conversation.Id, "v1.00000000000000000000000000000000.999999");
+            await using var reconnectStream = reconnect.Stream;
+            using var reconnectReader = new StreamReader(reconnectStream);
+            var reconnectState = await ReadNamedFrame(
+                reconnectReader, "conversation-state", reconnect.Cancellation.Token);
+            var reconnectReset = await ReadNamedFrame(
+                reconnectReader, "assistant-reset", reconnect.Cancellation.Token);
+
+            AssertSameEpochAndIncreasing(firstReset.Id!, reconnectState.Id!);
+            AssertSameEpochAndIncreasing(reconnectState.Id!, reconnectReset.Id!);
+            Assert.Equal(conversation.Id, reconnectState.Data.GetProperty("conversationId").GetGuid());
+            Assert.Equal("accumulated", reconnectReset.Data.GetProperty("text").GetString());
+            reconnect.Dispose();
         }
         finally
         {
@@ -338,8 +400,15 @@ public sealed class ConversationEventsTests
     private static async Task<JsonElement> ReadNamedEvent(
         StreamReader reader,
         string expectedEvent,
+        CancellationToken cancellationToken) =>
+        (await ReadNamedFrame(reader, expectedEvent, cancellationToken)).Data;
+
+    private static async Task<SseFrame> ReadNamedFrame(
+        StreamReader reader,
+        string expectedEvent,
         CancellationToken cancellationToken)
     {
+        string? id = null;
         string? eventName = null;
         string? data = null;
         while (true)
@@ -351,17 +420,50 @@ public sealed class ConversationEventsTests
                 if (eventName == expectedEvent && data is not null)
                 {
                     using var document = JsonDocument.Parse(data);
-                    return document.RootElement.Clone();
+                    return new SseFrame(id, document.RootElement.Clone());
                 }
 
+                id = null;
                 eventName = null;
                 data = null;
                 continue;
             }
 
+            if (line.StartsWith("id: ", StringComparison.Ordinal)) id = line[4..];
             if (line.StartsWith("event: ", StringComparison.Ordinal)) eventName = line[7..];
             if (line.StartsWith("data: ", StringComparison.Ordinal)) data = line[6..];
         }
+    }
+
+    private static async Task<OpenSseStream> OpenStream(
+        HttpClient client,
+        Guid conversationId,
+        string? lastEventId)
+    {
+        var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var request = new HttpRequestMessage(HttpMethod.Get, $"/api/conversations/{conversationId}/events");
+        if (lastEventId is not null) request.Headers.TryAddWithoutValidation("Last-Event-ID", lastEventId);
+        var response = await client.SendAsync(
+            request, HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+        return new OpenSseStream(cancellation, response, stream);
+    }
+
+    private static void AssertBaselineId(string? id)
+    {
+        Assert.NotNull(id);
+        Assert.Matches("^v1\\.[0-9a-f]{32}\\.[1-9][0-9]*$", id);
+    }
+
+    private static void AssertSameEpochAndIncreasing(string earlier, string later)
+    {
+        AssertBaselineId(earlier);
+        AssertBaselineId(later);
+        var earlierParts = earlier.Split('.');
+        var laterParts = later.Split('.');
+        Assert.Equal(earlierParts[1], laterParts[1]);
+        Assert.True(long.Parse(laterParts[2]) > long.Parse(earlierParts[2]));
     }
 
     private static async Task<ConversationResponse> CreateSecondConversation(HttpClient client)
@@ -517,4 +619,21 @@ public sealed class ConversationEventsTests
     }
 
     private sealed record StateFixture(Guid OlderRunId, Guid ActiveRunId);
+    private sealed record SseFrame(string? Id, JsonElement Data);
+
+    private sealed class OpenSseStream(
+        CancellationTokenSource cancellation,
+        HttpResponseMessage response,
+        Stream stream) : IDisposable
+    {
+        internal CancellationTokenSource Cancellation { get; } = cancellation;
+        internal Stream Stream { get; } = stream;
+
+        public void Dispose()
+        {
+            Cancellation.Cancel();
+            response.Dispose();
+            Cancellation.Dispose();
+        }
+    }
 }

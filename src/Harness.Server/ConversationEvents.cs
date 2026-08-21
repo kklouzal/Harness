@@ -18,7 +18,8 @@ internal static class ConversationEvents
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         IHostApplicationLifetime applicationLifetime,
-        AssistantDeltaBroadcaster deltaBroadcaster)
+        AssistantDeltaBroadcaster deltaBroadcaster,
+        SseBaselineIdGenerator baselineIds)
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
             context.RequestAborted,
@@ -56,7 +57,7 @@ internal static class ConversationEvents
         try
         {
             await context.Response.WriteAsync("retry: 2000\n", cancellationToken);
-            await WriteStateEventAsync(context.Response, serialized, cancellationToken);
+            await WriteStateEventAsync(context.Response, serialized, baselineIds.Next(), cancellationToken);
 
             Task<AssistantDeltaBroadcaster.DeltaEvent?>? pendingDelta = null;
             Task<bool>? pendingDurableStateChange = null;
@@ -84,7 +85,8 @@ internal static class ConversationEvents
                     var currentSerialized = SerializeBounded(current);
                     if (!currentSerialized.AsSpan().SequenceEqual(serialized))
                     {
-                        await WriteStateEventAsync(context.Response, currentSerialized, cancellationToken);
+                        await WriteStateEventAsync(
+                            context.Response, currentSerialized, baselineIds.Next(), cancellationToken);
                         serialized = currentSerialized;
                     }
                     continue;
@@ -95,7 +97,7 @@ internal static class ConversationEvents
                     var delta = await pendingDelta;
                     pendingDelta = null;
                     if (delta is null) break;
-                    await WriteDeltaEventAsync(context.Response, delta, cancellationToken);
+                    await WriteDeltaEventAsync(context.Response, delta, baselineIds, cancellationToken);
                     continue;
                 }
 
@@ -131,9 +133,10 @@ internal static class ConversationEvents
     private static async Task WriteStateEventAsync(
         HttpResponse response,
         byte[] serialized,
+        string baselineId,
         CancellationToken cancellationToken)
     {
-        await response.WriteAsync("event: conversation-state\ndata: ", cancellationToken);
+        await response.WriteAsync($"id: {baselineId}\nevent: conversation-state\ndata: ", cancellationToken);
         await response.Body.WriteAsync(serialized, cancellationToken);
         await response.WriteAsync("\n\n", cancellationToken);
         var flush = await response.BodyWriter.FlushAsync(cancellationToken);
@@ -146,9 +149,12 @@ internal static class ConversationEvents
     private static async Task WriteDeltaEventAsync(
         HttpResponse response,
         AssistantDeltaBroadcaster.DeltaEvent delta,
+        SseBaselineIdGenerator baselineIds,
         CancellationToken cancellationToken)
     {
         var serialized = JsonSerializer.SerializeToUtf8Bytes(delta, JsonOptions);
+        if (delta.Reset)
+            await response.WriteAsync($"id: {baselineIds.Next()}\n", cancellationToken);
         await response.WriteAsync(delta.Reset ? "event: assistant-reset\ndata: " : "event: assistant-delta\ndata: ", cancellationToken);
         await response.Body.WriteAsync(serialized, cancellationToken);
         await response.WriteAsync("\n\n", cancellationToken);

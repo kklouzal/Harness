@@ -26,6 +26,7 @@ builder.Services.AddSingleton<ProviderAdapterCatalog>();
 builder.Services.AddSingleton<LlamaCppCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
+builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());
 builder.Services.AddSingleton<RunWorkerWakeSignal>();
 builder.Services.AddSingleton<RunCancellationCoordinator>();
 builder.Services.AddHostedService<RunWorker>();
