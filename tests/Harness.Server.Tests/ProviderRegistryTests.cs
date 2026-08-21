@@ -303,10 +303,16 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-chat/{third.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-chat/{second.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-compaction/{second.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-memory-curator/{Guid.NewGuid()}", null));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-memory-curator/{foreign.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-memory-curator/{third.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-memory-curator/{second.Id}", null));
 
             var defaults = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultChat);
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultCompaction);
+            Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultMemoryCurator);
+            Assert.False(defaults.Single(p => p.Id == original.Id).IsDefaultMemoryCurator);
 
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/providers/{second.Id}", Mutation(second, enabled: false)));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{second.Id}"));
@@ -314,6 +320,9 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.NotFound, client.DeleteAsync($"/api/providers/{foreign.Id}"));
 
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-compaction"));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-memory-curator"));
+            defaults = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            Assert.DoesNotContain(defaults, provider => provider.IsDefaultMemoryCurator);
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-chat/{original.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{second.Id}", Mutation(second, enabled: false)));
 
@@ -336,6 +345,52 @@ public sealed class ProviderRegistryTests
         finally
         {
             await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task MemoryCuratorDefault_RegistryFallsBackFromExplicitToCompactionToChat()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "curator-fallback-owner");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var chat = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var compaction = await CreateProviderAsync(client, "Compaction", "https://compaction.invalid", "compact", true, 1);
+            var curator = await CreateProviderAsync(client, "Curator", "https://curator.invalid", "curate", true, 2);
+            var registry = new ProviderRegistryStore(Configuration(connectionString, "unused", "unused"));
+
+            Assert.Equal(chat.Id, (await registry.GetDefaultMemoryCuratorAsync(owner.Id, CancellationToken.None))!.Id);
+
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsync($"/api/providers/default-compaction/{compaction.Id}", null));
+            Assert.Equal(compaction.Id, (await registry.GetDefaultMemoryCuratorAsync(owner.Id, CancellationToken.None))!.Id);
+
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsync($"/api/providers/default-memory-curator/{curator.Id}", null));
+            Assert.Equal(curator.Id, (await registry.GetDefaultMemoryCuratorAsync(owner.Id, CancellationToken.None))!.Id);
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsJsonAsync($"/api/providers/{curator.Id}", Mutation(curator, enabled: false)));
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.DeleteAsync($"/api/providers/{curator.Id}"));
+
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.DeleteAsync("/api/providers/default-memory-curator"));
+            Assert.Equal(compaction.Id, (await registry.GetDefaultMemoryCuratorAsync(owner.Id, CancellationToken.None))!.Id);
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsJsonAsync($"/api/providers/{curator.Id}", Mutation(curator, enabled: false)));
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.DeleteAsync($"/api/providers/{curator.Id}"));
+
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.DeleteAsync("/api/providers/default-compaction"));
+            Assert.Equal(chat.Id, (await registry.GetDefaultMemoryCuratorAsync(owner.Id, CancellationToken.None))!.Id);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
         }
     }
 
@@ -683,8 +738,11 @@ public sealed class ProviderRegistryTests
         int RequestTimeoutSeconds,
         bool Enabled,
         int DisplayOrder,
+        int? EmbeddingDimensions,
         bool IsDefaultChat,
-        bool IsDefaultCompaction);
+        bool IsDefaultCompaction,
+        bool IsDefaultMemoryCurator,
+        bool IsDefaultEmbedding);
 
     private sealed record ProviderConversationResponse(
         Guid Id,

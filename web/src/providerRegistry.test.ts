@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  defaultMemoryCuratorProviderPath,
   decodeProviders,
   providerDraft,
   providerRequest,
@@ -21,6 +22,7 @@ const rawProvider = (overrides: Record<string, unknown> = {}) => ({
   displayOrder: 0,
   isDefaultChat: true,
   isDefaultCompaction: false,
+  isDefaultMemoryCurator: false,
   ...overrides,
 })
 
@@ -37,8 +39,19 @@ test('provider decoding rejects unsupported and malformed records', () => {
   assert.throws(() => decodeProviders({}), /invalid response/)
   assert.throws(() => decodeProviders([rawProvider({ type: 'plugin' })]), /unsupported type/)
   assert.throws(() => decodeProviders([rawProvider({ enabled: 'yes' })]), /state is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ isDefaultMemoryCurator: undefined })]), /state is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ id: '' })]), /id is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ requestTimeoutSeconds: 601 })]), /timeout is invalid/)
+})
+
+test('provider decoding retains the memory-curator default flag', () => {
+  const [provider] = decodeProviders([rawProvider({ isDefaultMemoryCurator: true })])
+  assert.equal(provider.isDefaultMemoryCurator, true)
+})
+
+test('memory-curator default actions use the provider registry API routes', () => {
+  assert.equal(defaultMemoryCuratorProviderPath('provider-1'), '/api/providers/default-memory-curator/provider-1')
+  assert.equal(defaultMemoryCuratorProviderPath(), '/api/providers/default-memory-curator')
 })
 
 test('provider validation mirrors registry input bounds', () => {

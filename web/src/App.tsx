@@ -72,6 +72,7 @@ import { agentDraftIsDirty, agentPromptPreview } from './agentView.ts'
 import { reservePercentage, tokensFromPercentage, validateReservedCompletionTokens } from './runtimeSettings.ts'
 import {
   decodeProviders,
+  defaultMemoryCuratorProviderPath,
   providerDraft,
   providerRequest,
   providerStatusRequestIsCurrent,
@@ -1956,6 +1957,7 @@ export function App() {
                       <span>{provider.type}</span>
                       {provider.isDefaultChat && <span>Chat default</span>}
                       {provider.isDefaultCompaction && <span>Compaction default</span>}
+                      {provider.isDefaultMemoryCurator && <span>Default memory curator</span>}
                       {provider.isDefaultEmbedding && <span>Embedding default</span>}
                     </div>
                     <div className="provider-row-actions">
@@ -2012,6 +2014,7 @@ export function App() {
                   <div className="provider-badges provider-detail-badges">
                     {provider.isDefaultChat && <span>Default chat</span>}
                     {provider.isDefaultCompaction && <span>Default compaction</span>}
+                    {provider.isDefaultMemoryCurator && <span>Default memory curator</span>}
                     {provider.isDefaultEmbedding && <span>Default embedding</span>}
                   </div>
                   {selectedStatusProviderId === provider.id && (
@@ -2027,6 +2030,7 @@ export function App() {
                     <button disabled={providerMutation !== null} onClick={() => void toggleProvider(provider)} type="button">{provider.enabled ? 'Disable' : 'Enable'}</button>
                     <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${provider.id}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>
                     <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${provider.id}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>
+                    <button disabled={!provider.enabled || provider.isDefaultMemoryCurator || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>
                     <button disabled={!provider.enabled || provider.embeddingDimensions === null || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${provider.id}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>
                     <button className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
                   </div>
@@ -2035,6 +2039,10 @@ export function App() {
               <section className={`${workspaceClasses.surface} compaction-defaults`}>
                 <div><strong>Compaction provider</strong><p>When no explicit compaction provider is selected, compaction falls back to the chat default.</p></div>
                 <button disabled={!providers.some((provider) => provider.isDefaultCompaction) || providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Explicit compaction default cleared.')} type="button">Clear explicit default</button>
+              </section>
+              <section className={`${workspaceClasses.surface} compaction-defaults`}>
+                <div><strong>Memory curator provider</strong><p>When no explicit memory curator provider is selected, memory curation falls back to the compaction default, then the chat default.</p></div>
+                <button disabled={!providers.some((provider) => provider.isDefaultMemoryCurator) || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(), 'DELETE', 'clear-memory-curator', 'Explicit memory curator default cleared.')} type="button">Clear explicit default</button>
               </section>
               <section aria-labelledby="completion-headroom-title">
                 <WorkspaceHeader eyebrow="Generation capacity" meta="Reserved in the context window for each new assistant response." title="Context headroom" titleId="completion-headroom-title" />

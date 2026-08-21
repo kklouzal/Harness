@@ -109,6 +109,8 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken);
+    Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+        GetDefaultCompactionAsync(ownerUserId, cancellationToken);
     Task<ProviderConfig?> GetDefaultEmbeddingAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
         Task.FromResult<ProviderConfig?>(null);
 }
@@ -192,6 +194,29 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
     }
 
+    internal async Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
+            FROM provider_defaults d
+            INNER JOIN providers p
+                ON p.id = COALESCE(d.default_memory_curator_provider_id,
+                                   d.default_compaction_provider_id,
+                                   d.default_chat_provider_id)
+               AND p.owner_user_id = d.owner_user_id
+            WHERE d.owner_user_id = @owner_user_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
+    }
+
     Task<ProviderConfig?> IProviderRegistryReader.GetAsync(
         Guid ownerUserId,
         Guid providerId,
@@ -204,6 +229,10 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     Task<ProviderConfig?> IProviderRegistryReader.GetDefaultCompactionAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => GetDefaultCompactionAsync(ownerUserId, cancellationToken);
+
+    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultMemoryCuratorAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => GetDefaultMemoryCuratorAsync(ownerUserId, cancellationToken);
 
     Task<ProviderConfig?> IProviderRegistryReader.GetDefaultEmbeddingAsync(
         Guid ownerUserId,

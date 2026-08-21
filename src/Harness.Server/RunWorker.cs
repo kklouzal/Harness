@@ -13,8 +13,10 @@ internal sealed class RunWorker(
     AssistantDeltaBroadcaster deltaBroadcaster,
     RunWorkerWakeSignal wakeSignal,
     RunCancellationCoordinator cancellationCoordinator,
+    DatabaseInitializationReadiness readiness,
     MemoryStore memoryStore,
     MemoryWikiStore memoryWikiStore,
+    MemoryWriteQueue memoryWriteQueue,
     ILogger<RunWorker> logger) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = 1_048_576;
@@ -35,6 +37,7 @@ internal sealed class RunWorker(
     {
         try
         {
+            await readiness.WaitAsync(stoppingToken);
             await FailInterruptedRunsAsync(
                 _connectionString, stoppingToken, deltaBroadcaster);
 
@@ -69,7 +72,8 @@ internal sealed class RunWorker(
                         providerContextService,
                         cancellation.Token,
                         memoryStore,
-                        memoryWikiStore);
+                        memoryWikiStore,
+                        memoryWriteQueue);
                     deltaBroadcaster.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -185,7 +189,8 @@ internal sealed class RunWorker(
         LlamaCppContextService? providerContextService = null,
         CancellationToken cancellationToken = default,
         MemoryStore? memoryStore = null,
-        MemoryWikiStore? memoryWikiStore = null)
+        MemoryWikiStore? memoryWikiStore = null,
+        MemoryWriteQueue? memoryWriteQueue = null)
     {
         var context = await LoadContextAsync(connectionString, claim, cancellationToken);
         var providerSettings = new LlamaCppSettings(claim.ProviderBaseUrl, claim.ProviderModel, claim.ProviderRequestTimeout);
@@ -370,7 +375,7 @@ internal sealed class RunWorker(
                             claim.OwnerUserId, claim.ConversationId);
                         throw new InvalidOperationException(argumentError!);
                     }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null, null, null, null));
+                    parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null, null));
                 }
                 else if (toolCall.Name == MemoryTools.SearchName)
                 {
@@ -390,7 +395,7 @@ internal sealed class RunWorker(
                             claim.OwnerUserId, claim.ConversationId);
                         throw new InvalidOperationException(argumentError!);
                     }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, null, arguments, null, null, null, null));
+                    parsedCalls.Add(new ParsedToolCall(toolCall, null, arguments, null, null));
                 }
                 else if (toolCall.Name == MemoryTools.GetName)
                 {
@@ -410,11 +415,11 @@ internal sealed class RunWorker(
                             claim.OwnerUserId, claim.ConversationId);
                         throw new InvalidOperationException(argumentError!);
                     }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, arguments, null, null, null));
+                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, arguments, null));
                 }
-                else if (toolCall.Name == MemoryWikiTools.SearchName)
+                else if (toolCall.Name == MemoryTools.WriteName)
                 {
-                    if (!MemoryWikiTools.TryParseSearchArguments(
+                    if (!MemoryTools.TryParseWriteArguments(
                             toolCall.ArgumentsJson, out var arguments, out var argumentError))
                     {
                         await PersistMalformedToolAsync(
@@ -425,37 +430,7 @@ internal sealed class RunWorker(
                             claim.OwnerUserId, claim.ConversationId);
                         throw new InvalidOperationException(argumentError!);
                     }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, arguments, null, null));
-                }
-                else if (toolCall.Name == MemoryWikiTools.GetName)
-                {
-                    if (!MemoryWikiTools.TryParseGetArguments(
-                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
-                    {
-                        await PersistMalformedToolAsync(
-                            connectionString, claim, context.AgentId,
-                            toolSequence + index + 1, runSequence + index,
-                            toolCall.Id, argumentError!, cancellationToken);
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                        throw new InvalidOperationException(argumentError!);
-                    }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, null, arguments, null));
-                }
-                else if (toolCall.Name == MemoryWikiTools.UpsertName)
-                {
-                    if (!MemoryWikiTools.TryParseUpsertArguments(
-                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
-                    {
-                        await PersistMalformedToolAsync(
-                            connectionString, claim, context.AgentId,
-                            toolSequence + index + 1, runSequence + index,
-                            toolCall.Id, argumentError!, cancellationToken);
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                        throw new InvalidOperationException(argumentError!);
-                    }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, null, null, arguments));
+                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, arguments));
                 }
                 else
                 {
@@ -538,50 +513,81 @@ internal sealed class RunWorker(
                     {
                         if (parsedCall.Search is not null)
                         {
-                            if (memoryStore is null)
+                            if (memoryStore is null || memoryWikiStore is null)
                                 throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                            var results = await memoryStore.SearchAsync(
+                            var wikiResults = await memoryWikiStore.SearchAsync(
+                                claim.OwnerUserId, context.AgentId,
+                                parsedCall.Search.Query, parsedCall.Search.Limit,
+                                cancellationToken);
+                            var remaining = Math.Max(0, parsedCall.Search.Limit - wikiResults.Count);
+                            var messageResults = remaining == 0
+                                ? []
+                                : await memoryStore.SearchAsync(
                                 claim.OwnerUserId,
                                 context.AgentId,
                                 parsedCall.Search.Query,
-                                parsedCall.Search.Limit,
+                                remaining,
                                 cancellationToken);
                             toolContent = JsonSerializer.Serialize(new
                             {
-                                results = results.Select(result => new
-                                {
-                                    id = result.Id,
-                                    conversationId = result.ConversationId,
-                                    role = result.Role,
-                                    score = Math.Round(result.Score, 6),
-                                    semanticScore = Math.Round(result.SemanticScore, 6),
-                                    lexicalScore = Math.Round(result.LexicalScore, 6),
-                                    recencyScore = Math.Round(result.RecencyScore, 6),
-                                    matchedTerms = result.MatchedTerms,
-                                    createdAt = result.CreatedAt,
-                                    snippet = result.Content.Length <= 500
-                                        ? result.Content
-                                        : result.Content[..500]
-                                })
+                                results = wikiResults.Select(result => (object)new
+                                    {
+                                        id = MemoryTools.StableId("wiki", result.Id),
+                                        source = "wiki",
+                                        path = result.Path,
+                                        title = result.Title,
+                                        updatedAt = result.UpdatedAt,
+                                        snippet = result.Snippet
+                                    })
+                                    .Concat(messageResults.Select(result => (object)new
+                                    {
+                                        id = MemoryTools.StableId("message", result.Id),
+                                        source = "message",
+                                        conversationId = result.ConversationId,
+                                        role = result.Role,
+                                        score = Math.Round(result.Score, 6),
+                                        createdAt = result.CreatedAt,
+                                        snippet = result.Content.Length <= 500
+                                            ? result.Content
+                                            : result.Content[..500]
+                                    }))
                             });
                         }
                         else if (parsedCall.Get is not null)
                         {
                             if (memoryStore is null)
                                 throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                            var result = await memoryStore.GetAsync(
+                            var page = parsedCall.Get.Source == "wiki" && memoryWikiStore is not null
+                                ? await memoryWikiStore.GetByIdAsync(
+                                    claim.OwnerUserId, context.AgentId, parsedCall.Get.Id, cancellationToken)
+                                : null;
+                            var result = parsedCall.Get.Source == "message" && memoryStore is not null
+                                ? await memoryStore.GetAsync(
                                 claim.OwnerUserId,
                                 context.AgentId,
-                                parsedCall.Get!.Id,
-                                cancellationToken);
-                            toolContent = JsonSerializer.Serialize(result is null
+                                parsedCall.Get.Id,
+                                cancellationToken)
+                                : null;
+                            toolContent = JsonSerializer.Serialize(page is not null
+                                ? new
+                                {
+                                    found = true,
+                                    memory = (object?)new
+                                    {
+                                        id = MemoryTools.StableId("wiki", page.Id), source = "wiki", path = page.Path,
+                                        title = page.Title, content = page.Markdown,
+                                        createdAt = page.CreatedAt, updatedAt = page.UpdatedAt
+                                    }
+                                }
+                                : result is null
                                 ? new { found = false, memory = (object?)null }
                                 : new
                                 {
                                     found = true,
                                     memory = (object?)new
                                     {
-                                        id = result.Id,
+                                        id = MemoryTools.StableId("message", result.Id),
+                                        source = "message",
                                         conversationId = result.ConversationId,
                                         sourceMessageId = result.SourceMessageId,
                                         role = result.Role,
@@ -590,64 +596,18 @@ internal sealed class RunWorker(
                                     }
                                 });
                         }
-                        else
+                        else if (parsedCall.Write is not null)
                         {
-                            if (memoryWikiStore is null)
-                                throw new InvalidOperationException("Memory Wiki tools are unavailable for this run.");
-                            if (parsedCall.WikiSearch is not null)
+                            if (memoryWriteQueue is null)
+                                throw new InvalidOperationException("Memory writes are unavailable for this run.");
+                            var queued = await memoryWriteQueue.EnqueueAsync(
+                                claim.OwnerUserId, context.AgentId, parsedCall.Write.Content, cancellationToken);
+                            toolContent = JsonSerializer.Serialize(new
                             {
-                                var results = await memoryWikiStore.SearchAsync(
-                                    claim.OwnerUserId, context.AgentId,
-                                    parsedCall.WikiSearch.Query, parsedCall.WikiSearch.Limit,
-                                    cancellationToken);
-                                toolContent = JsonSerializer.Serialize(new
-                                {
-                                    results = results.Select(result => new
-                                    {
-                                        path = result.Path,
-                                        title = result.Title,
-                                        snippet = result.Snippet,
-                                        updatedAt = result.UpdatedAt
-                                    })
-                                });
-                            }
-                            else if (parsedCall.WikiGet is not null)
-                            {
-                                var page = await memoryWikiStore.GetAsync(
-                                    claim.OwnerUserId, context.AgentId,
-                                    parsedCall.WikiGet.Path, cancellationToken);
-                                toolContent = JsonSerializer.Serialize(page is null
-                                    ? new { found = false, page = (object?)null }
-                                    : new
-                                    {
-                                        found = true,
-                                        page = (object?)new
-                                        {
-                                            path = page.Path,
-                                            title = page.Title,
-                                            markdown = page.Markdown,
-                                            createdAt = page.CreatedAt,
-                                            updatedAt = page.UpdatedAt
-                                        }
-                                    });
-                            }
-                            else
-                            {
-                                var page = await memoryWikiStore.UpsertAsync(
-                                    claim.OwnerUserId, context.AgentId,
-                                    parsedCall.WikiUpsert!.Path,
-                                    parsedCall.WikiUpsert.Title,
-                                    parsedCall.WikiUpsert.Markdown,
-                                    cancellationToken);
-                                toolContent = JsonSerializer.Serialize(new
-                                {
-                                    path = page.Path,
-                                    title = page.Title,
-                                    createdAt = page.CreatedAt,
-                                    updatedAt = page.UpdatedAt
-                                });
-                            }
+                                queued = true, candidateId = queued.Id, queuedAt = queued.CreatedAt
+                            });
                         }
+                        else throw new InvalidOperationException("Memory tool was not parsed.");
 
                         if (Encoding.UTF8.GetByteCount(toolContent) > MaxProviderResponseBytes)
                             throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
@@ -1244,7 +1204,5 @@ internal sealed class RunWorker(
         string? Command,
         MemoryTools.MemorySearchArguments? Search,
         MemoryTools.MemoryGetArguments? Get,
-        MemoryWikiTools.WikiSearchArguments? WikiSearch,
-        MemoryWikiTools.WikiGetArguments? WikiGet,
-        MemoryWikiTools.WikiUpsertArguments? WikiUpsert);
+        MemoryTools.MemoryWriteArguments? Write);
 }

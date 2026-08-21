@@ -666,7 +666,7 @@ public sealed class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "memory_search", "memory_get", "wiki_search", "wiki_get", "wiki_upsert"
+                "exec", "memory_search", "memory_get", "memory_write"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -1143,7 +1143,7 @@ public sealed class RunWorkerPostgreSqlTests
                     ToolStream("memory_search_1", MemoryTools.SearchName, "{\"query\":\"alpha\",\"limit\":3}")),
                 2 => Sse(HttpStatusCode.OK,
                     ToolStream("memory_get_1", MemoryTools.GetName,
-                        $"{{\"id\":\"{Guid.NewGuid()}\"}}")),
+                        $"{{\"id\":\"message:{Guid.NewGuid():D}\"}}")),
                 _ => Sse(HttpStatusCode.OK, TextStream("done"))
             })));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
@@ -1155,7 +1155,8 @@ public sealed class RunWorkerPostgreSqlTests
                 client,
                 claim,
                 providerContextService: CreateProviderContextService(),
-                memoryStore: CreateMemoryStore(fixture));
+                memoryStore: CreateMemoryStore(fixture),
+                memoryWikiStore: new MemoryWikiStore(fixture.ConnectionString));
 
             var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
             Assert.Equal(new[] { 1, 2 }, executions.Select(execution => execution.Sequence));
@@ -1173,91 +1174,52 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task SuccessfulMemoryWikiToolsRemainAgentScopedAndPreserveProviderAndRunOrder()
+    public async Task MemoryWriteQueuesDurablyWithoutSynchronousWikiMutation()
     {
         var fixture = await CreateFixture();
         try
         {
-            var requests = new List<string>();
             var providerCalls = 0;
-            using var client = new HttpClient(new StubHandler(async request =>
-            {
-                requests.Add(await request.Content!.ReadAsStringAsync());
-                return Sse(HttpStatusCode.OK, ++providerCalls switch
-                {
-                    1 => ToolStream("wiki_upsert_1", MemoryWikiTools.UpsertName,
-                        "{\"path\":\" Guides/Start \",\"title\":\"Start\",\"markdown\":\"# Start\"}"),
-                    2 => ToolStream("wiki_search_1", MemoryWikiTools.SearchName,
-                        "{\"query\":\"start\",\"limit\":3}"),
-                    3 => ToolStream("wiki_get_1", MemoryWikiTools.GetName,
-                        "{\"path\":\"guides/start\"}"),
-                    _ => TextStream("done")
-                });
-            }));
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(HttpStatusCode.OK,
+                    ToolStream("memory_write_1", MemoryTools.WriteName,
+                        "{\"content\":\" stable preference \"}"))
+                : Sse(HttpStatusCode.OK, TextStream("done")))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            var wikiStore = new MemoryWikiStore(fixture.ConnectionString);
 
             await RunWorker.ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
-                Workspace(fixture),
-                client,
-                claim,
+                Workspace(fixture), client, claim,
                 providerContextService: CreateProviderContextService(),
-                memoryWikiStore: wikiStore);
+                memoryWriteQueue: new MemoryWriteQueue(fixture.ConnectionString));
 
-            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
-            Assert.Equal(new[] { 1, 2, 3 }, executions.Select(execution => execution.Sequence));
-            Assert.Equal(new[] { 1, 2, 3 }, executions.Select(execution => execution.RunSequence));
-            Assert.Equal(new[]
-            {
-                MemoryWikiTools.UpsertName, MemoryWikiTools.SearchName, MemoryWikiTools.GetName
-            }, executions.Select(execution => execution.Command));
-            Assert.All(executions, execution => Assert.Equal("succeeded", execution.Status));
-            Assert.Contains("\"path\":\"guides/start\"", executions[0].Stdout, StringComparison.Ordinal);
-            Assert.Contains("\"results\":[{", executions[1].Stdout, StringComparison.Ordinal);
-            Assert.Contains("\"found\":true", executions[2].Stdout, StringComparison.Ordinal);
-            Assert.Contains("\"markdown\":\"# Start\"", executions[2].Stdout, StringComparison.Ordinal);
-
-            Assert.Equal(4, requests.Count);
-            using var second = JsonDocument.Parse(requests[1]);
-            using var third = JsonDocument.Parse(requests[2]);
-            using var fourth = JsonDocument.Parse(requests[3]);
-            Assert.Equal(new[] { "wiki_upsert_1" }, ToolResultIds(second));
-            Assert.Equal(new[] { "wiki_upsert_1", "wiki_search_1" }, ToolResultIds(third));
-            Assert.Equal(new[] { "wiki_upsert_1", "wiki_search_1", "wiki_get_1" }, ToolResultIds(fourth));
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task MalformedMemoryWikiToolArgumentsAreRejectedBeforeWikiDatabaseWork()
-    {
-        var fixture = await CreateFixture();
-        try
-        {
-            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(Sse(
-                HttpStatusCode.OK,
-                ToolStream("bad_wiki", MemoryWikiTools.UpsertName,
-                    "{\"path\":\"../other-agent\",\"title\":\"Bad\",\"markdown\":\"body\"}")))));
-            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
-                    fixture.ConnectionString,
-                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
-                    Workspace(fixture),
-                    client,
-                    claim,
-                    providerContextService: CreateProviderContextService(),
-                    memoryWikiStore: new MemoryWikiStore("Host=127.0.0.1;Port=1;Database=must-not-connect")));
-
-            Assert.Contains("path", exception.Message, StringComparison.OrdinalIgnoreCase);
             var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
-            Assert.Equal("malformed_arguments", execution.Status);
-            Assert.Null(execution.Command);
+            Assert.Equal(MemoryTools.WriteName, execution.Command);
+            Assert.Equal("succeeded", execution.Status);
+            Assert.Contains("\"queued\":true", execution.Stdout, StringComparison.Ordinal);
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT content, status, attempts
+                FROM memory_write_candidates
+                WHERE owner_user_id = @owner AND agent_id = @agent;
+                SELECT count(*)
+                FROM agent_memory_wiki_pages
+                WHERE owner_user_id = @owner AND agent_id = @agent;
+                """, connection);
+            command.Parameters.AddWithValue("owner", fixture.UserId);
+            command.Parameters.AddWithValue("agent", fixture.AgentId);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("stable preference", reader.GetString(0));
+            Assert.Equal("pending", reader.GetString(1));
+            Assert.Equal(0, reader.GetInt32(2));
+            Assert.False(await reader.ReadAsync());
+            Assert.True(await reader.NextResultAsync());
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(0L, reader.GetInt64(0));
         }
         finally
         {

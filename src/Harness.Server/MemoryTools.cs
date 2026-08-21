@@ -10,6 +10,7 @@ internal static class MemoryTools
 {
     internal const string SearchName = "memory_search";
     internal const string GetName = "memory_get";
+    internal const string WriteName = "memory_write";
     internal const int DefaultLimit = 5;
     internal const int MaxLimit = 10;
     internal const int MaxQueryLength = 2_000;
@@ -22,7 +23,7 @@ internal static class MemoryTools
         function = new
         {
             name = SearchName,
-            description = "Search durable user and assistant memory belonging to this agent. Compaction summaries and other agents are never searched.",
+            description = "Search this agent's durable memory. Curated Memory Wiki results are authoritative and are returned before embedded conversation memory.",
             strict = true,
             parameters = new
             {
@@ -56,7 +57,7 @@ internal static class MemoryTools
         function = new
         {
             name = GetName,
-            description = "Read one durable memory previously returned by memory_search. Access is restricted to this agent.",
+            description = "Read one durable Memory Wiki page or embedded conversation memory previously returned by memory_search. Access is restricted to this agent.",
             strict = true,
             parameters = new
             {
@@ -66,8 +67,8 @@ internal static class MemoryTools
                     id = new
                     {
                         type = "string",
-                        format = "uuid",
-                        description = "Memory identifier returned by memory_search."
+                        pattern = "^(wiki|message):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                        description = "Stable typed memory identifier returned by memory_search."
                     }
                 },
                 required = new[] { "id" },
@@ -76,7 +77,34 @@ internal static class MemoryTools
         }
     };
 
-    internal static bool IsKnown(string name) => name is SearchName or GetName;
+    internal static readonly object WriteDefinition = new
+    {
+        type = "function",
+        function = new
+        {
+            name = WriteName,
+            description = "Queue candidate information for asynchronous reconciliation into this agent's curated Memory Wiki. This does not edit the Wiki synchronously.",
+            strict = true,
+            parameters = new
+            {
+                type = "object",
+                properties = new
+                {
+                    content = new
+                    {
+                        type = "string",
+                        minLength = 1,
+                        maxLength = MaxContentLength,
+                        description = "Nonblank candidate information for the memory curator."
+                    }
+                },
+                required = new[] { "content" },
+                additionalProperties = false
+            }
+        }
+    };
+
+    internal static bool IsKnown(string name) => name is SearchName or GetName or WriteName;
 
     internal static bool TryParseSearchArguments(
         string json,
@@ -178,13 +206,57 @@ internal static class MemoryTools
             if (!seenId
                 || !root.TryGetProperty("id", out var idValue)
                 || idValue.ValueKind != JsonValueKind.String
-                || !Guid.TryParseExact(idValue.GetString(), "D", out var id))
+                || !TryParseStableId(idValue.GetString(), out var source, out var id))
             {
-                error = "memory_get requires a canonical UUID string 'id'.";
+                error = "memory_get requires 'id' in canonical 'wiki:<uuid>' or 'message:<uuid>' form.";
                 return false;
             }
 
-            arguments = new MemoryGetArguments(id);
+            arguments = new MemoryGetArguments(source!, id);
+            return true;
+        }
+    }
+
+    internal static bool TryParseWriteArguments(
+        string json,
+        out MemoryWriteArguments? arguments,
+        out string? error)
+    {
+        arguments = null;
+        error = null;
+        if (!TryParseObject(json, out var document, out error)) return false;
+        using (document)
+        {
+            var seenContent = false;
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (property.Name != "content")
+                {
+                    error = $"memory_write arguments contain unsupported property '{Bound(property.Name, 100)}'.";
+                    return false;
+                }
+                if (seenContent)
+                {
+                    error = "memory_write arguments contain duplicate property 'content'.";
+                    return false;
+                }
+                seenContent = true;
+            }
+
+            if (!seenContent
+                || !document.RootElement.TryGetProperty("content", out var contentValue)
+                || contentValue.ValueKind != JsonValueKind.String)
+            {
+                error = "memory_write requires a string 'content'.";
+                return false;
+            }
+            var content = contentValue.GetString()?.Trim();
+            if (string.IsNullOrEmpty(content) || content.EnumerateRunes().Count() > MaxContentLength)
+            {
+                error = $"memory_write content must contain 1 to {MaxContentLength} characters after trimming.";
+                return false;
+            }
+            arguments = new MemoryWriteArguments(content);
             return true;
         }
     }
@@ -225,8 +297,24 @@ internal static class MemoryTools
     private static string Bound(string value, int length) =>
         value.Length <= length ? value : value[..length];
 
+    internal static string StableId(string source, Guid id) => $"{source}:{id:D}";
+
+    private static bool TryParseStableId(string? value, out string? source, out Guid id)
+    {
+        source = null;
+        id = default;
+        if (value is null) return false;
+        var separator = value.IndexOf(':');
+        if (separator <= 0 || value.IndexOf(':', separator + 1) >= 0) return false;
+        source = value[..separator];
+        return source is "wiki" or "message"
+            && Guid.TryParseExact(value[(separator + 1)..], "D", out id)
+            && value[(separator + 1)..] == id.ToString("D");
+    }
+
     internal sealed record MemorySearchArguments(string Query, int Limit);
-    internal sealed record MemoryGetArguments(Guid Id);
+    internal sealed record MemoryGetArguments(string Source, Guid Id);
+    internal sealed record MemoryWriteArguments(string Content);
 }
 
 internal sealed class MemoryStore
@@ -832,6 +920,7 @@ internal sealed class MemoryStore
 
 internal sealed class MemoryIndexWorker(
     MemoryStore memoryStore,
+    DatabaseInitializationReadiness readiness,
     ILogger<MemoryIndexWorker> logger) : BackgroundService
 {
     private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(2);
@@ -839,6 +928,7 @@ internal sealed class MemoryIndexWorker(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        await readiness.WaitAsync(stoppingToken);
         while (!stoppingToken.IsCancellationRequested)
         {
             try

@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Configuration;
+using System.Text.Json;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -43,19 +44,73 @@ public sealed class MemoryToolsTests
     }
 
     [Fact]
-    public void GetArguments_RequireCanonicalUuidAndNoExtras()
+    public void GetArguments_RequireTypedCanonicalUuidAndNoExtras()
     {
         var id = Guid.NewGuid();
         Assert.True(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"{id:D}\"}}", out var arguments, out _));
+            $"{{\"id\":\"message:{id:D}\"}}", out var arguments, out _));
+        Assert.Equal("message", arguments!.Source);
         Assert.Equal(id, arguments!.Id);
+
+        Assert.True(MemoryTools.TryParseGetArguments(
+            $"{{\"id\":\"wiki:{id:D}\"}}", out arguments, out _));
+        Assert.Equal("wiki", arguments!.Source);
 
         Assert.False(MemoryTools.TryParseGetArguments(
             "{\"id\":\"not-a-uuid\"}", out _, out _));
         Assert.False(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"{id:D}\",\"agentId\":\"{Guid.NewGuid():D}\"}}", out _, out _));
+            $"{{\"id\":\"{id:D}\"}}", out _, out _));
         Assert.False(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"{id:D}\",\"id\":\"{Guid.NewGuid():D}\"}}", out _, out _));
+            $"{{\"id\":\"message:{id:D}\",\"agentId\":\"{Guid.NewGuid():D}\"}}", out _, out _));
+        Assert.False(MemoryTools.TryParseGetArguments(
+            $"{{\"id\":\"message:{id:D}\",\"id\":\"wiki:{Guid.NewGuid():D}\"}}", out _, out _));
+        Assert.False(MemoryTools.TryParseGetArguments(
+            $"{{\"id\":\"message:{id.ToString("D").ToUpperInvariant()}\"}}", out _, out _));
+        Assert.False(MemoryTools.TryParseGetArguments(
+            $"{{\"id\":\"message: {id:D}\"}}", out _, out _));
+        Assert.False(MemoryTools.TryParseGetArguments(
+            $"{{\"id\":\"message:{id:D} \"}}", out _, out _));
+    }
+
+    [Fact]
+    public void WriteArguments_AreStrictTrimmedAndBounded()
+    {
+        Assert.True(MemoryTools.TryParseWriteArguments(
+            "{\"content\":\" stable preference \"}", out var arguments, out _));
+        Assert.Equal("stable preference", arguments!.Content);
+
+        Assert.False(MemoryTools.TryParseWriteArguments("{\"content\":\" \"}", out _, out _));
+        Assert.False(MemoryTools.TryParseWriteArguments(
+            JsonSerializer.Serialize(new { content = new string('x', MemoryTools.MaxContentLength + 1) }),
+            out _, out _));
+        Assert.False(MemoryTools.TryParseWriteArguments(
+            "{\"content\":\"ok\",\"agentId\":\"x\"}", out _, out _));
+        Assert.False(MemoryTools.TryParseWriteArguments(
+            "{\"content\":\"first\",\"content\":\"second\"}", out _, out _));
+    }
+
+    [Fact]
+    public void ProviderDefinitionsExposeOnlyUnifiedMemorySurface()
+    {
+        var definitions = new[]
+        {
+            MemoryTools.SearchDefinition, MemoryTools.GetDefinition, MemoryTools.WriteDefinition
+        };
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(definitions));
+        var functions = document.RootElement.EnumerateArray()
+            .Select(item => item.GetProperty("function"))
+            .ToArray();
+
+        Assert.Equal(new[] { "memory_search", "memory_get", "memory_write" },
+            functions.Select(function => function.GetProperty("name").GetString()));
+        Assert.All(functions, function =>
+        {
+            Assert.True(function.GetProperty("strict").GetBoolean());
+            var parameters = function.GetProperty("parameters");
+            Assert.False(parameters.GetProperty("additionalProperties").GetBoolean());
+            Assert.DoesNotContain(parameters.GetProperty("properties").EnumerateObject(),
+                property => property.Name is "agentId" or "ownerUserId");
+        });
     }
 
     private static IConfiguration Configuration(string url, string model, string dimensions, string timeout) =>

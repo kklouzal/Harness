@@ -37,6 +37,8 @@ internal static class FeatureEndpoints
         app.MapPut("/api/providers/default-chat/{providerId:guid}", SetDefaultChatProviderAsync);
         app.MapPut("/api/providers/default-compaction/{providerId:guid}", SetDefaultCompactionProviderAsync);
         app.MapDelete("/api/providers/default-compaction", ClearDefaultCompactionProviderAsync);
+        app.MapPut("/api/providers/default-memory-curator/{providerId:guid}", SetDefaultMemoryCuratorProviderAsync);
+        app.MapDelete("/api/providers/default-memory-curator", ClearDefaultMemoryCuratorProviderAsync);
         app.MapPut("/api/providers/default-embedding/{providerId:guid}", SetDefaultEmbeddingProviderAsync);
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
@@ -50,6 +52,7 @@ internal static class FeatureEndpoints
                    p.embedding_dimensions,
                    COALESCE(p.id = d.default_chat_provider_id, FALSE),
                    COALESCE(p.id = d.default_compaction_provider_id, FALSE),
+                   COALESCE(p.id = d.default_memory_curator_provider_id, FALSE),
                    COALESCE(p.id = d.default_embedding_provider_id, FALSE)
             FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
             WHERE p.owner_user_id = @owner ORDER BY p.display_order, p.id;
@@ -90,7 +93,7 @@ internal static class FeatureEndpoints
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return Results.Created($"/api/providers/{id}", new ProviderResponse(id, currentIdentity.User.Id, input.Name, input.Type,
-            input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder, input.EmbeddingDimensions, false, false, false));
+            input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder, input.EmbeddingDimensions, false, false, false, false));
     }
 
     private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
@@ -104,6 +107,7 @@ internal static class FeatureEndpoints
         const string stateSql = """
             SELECT p.display_order,
                    p.id = d.default_chat_provider_id OR COALESCE(p.id = d.default_compaction_provider_id, FALSE)
+                       OR COALESCE(p.id = d.default_memory_curator_provider_id, FALSE)
                        OR COALESCE(p.id = d.default_embedding_provider_id, FALSE)
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
@@ -161,7 +165,7 @@ internal static class FeatureEndpoints
         await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
         const string stateSql = """
             SELECT p.display_order,
-                   EXISTS (SELECT 1 FROM provider_defaults d WHERE d.owner_user_id=@owner AND (d.default_chat_provider_id=p.id OR d.default_compaction_provider_id=p.id OR d.default_embedding_provider_id=p.id))
+                   EXISTS (SELECT 1 FROM provider_defaults d WHERE d.owner_user_id=@owner AND (d.default_chat_provider_id=p.id OR d.default_compaction_provider_id=p.id OR d.default_memory_curator_provider_id=p.id OR d.default_embedding_provider_id=p.id))
                     OR EXISTS (SELECT 1 FROM conversations c WHERE c.owner_user_id=@owner AND c.provider_id=p.id)
                     OR EXISTS (SELECT 1 FROM runs r WHERE r.owner_user_id=@owner AND r.provider_id=p.id)
                     OR EXISTS (SELECT 1 FROM conversation_compactions cc WHERE cc.owner_user_id=@owner AND cc.provider_id=p.id)
@@ -217,6 +221,7 @@ internal static class FeatureEndpoints
 
     private static Task<IResult> SetDefaultChatProviderAsync(Guid providerId, IConfiguration c, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, false, c, i, t);
     private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, true, c, i, t);
+    private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, "memory-curator", c, i, t);
     private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, "embedding", c, i, t);
     private static Task<IResult> SetDefaultAsync(Guid providerId, bool compaction, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken) =>
         SetDefaultAsync(providerId, compaction ? "compaction" : "chat", configuration, currentIdentity, cancellationToken);
@@ -226,6 +231,7 @@ internal static class FeatureEndpoints
         {
             "chat" => "default_chat_provider_id",
             "compaction" => "default_compaction_provider_id",
+            "memory-curator" => "default_memory_curator_provider_id",
             "embedding" => "default_embedding_provider_id",
             _ => throw new ArgumentOutOfRangeException(nameof(purpose))
         };
@@ -253,6 +259,13 @@ internal static class FeatureEndpoints
     {
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("UPDATE provider_defaults SET default_compaction_provider_id=NULL WHERE owner_user_id=@owner", connection);
+        command.Parameters.AddWithValue("owner", currentIdentity.User.Id); await command.ExecuteNonQueryAsync(cancellationToken); return Results.NoContent();
+    }
+
+    private static async Task<IResult> ClearDefaultMemoryCuratorProviderAsync(IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("UPDATE provider_defaults SET default_memory_curator_provider_id=NULL WHERE owner_user_id=@owner", connection);
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id); await command.ExecuteNonQueryAsync(cancellationToken); return Results.NoContent();
     }
 
@@ -348,7 +361,7 @@ internal static class FeatureEndpoints
         return Math.Min(requestedOrder, updating ? count - 1 : count);
     }
 
-    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r) => new(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetInt32(6), r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9), r.GetBoolean(10), r.GetBoolean(11), r.GetBoolean(12));
+    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r) => new(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetInt32(6), r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9), r.GetBoolean(10), r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13));
 
     private static async Task<IResult> ListAgentsAsync(
         IConfiguration configuration,
@@ -1283,7 +1296,7 @@ internal static class FeatureEndpoints
     private sealed record ContextEstimateRequest(string? CandidateMessage);
     private sealed record ProviderMutationRequest(string? Name, string? Type, string? BaseUrl, string? Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions);
     private sealed record ReorderProvidersRequest(IReadOnlyList<Guid>? ProviderIds);
-    private sealed record ProviderResponse(Guid Id, Guid OwnerUserId, string Name, string Type, string BaseUrl, string Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions, bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultEmbedding);
+    private sealed record ProviderResponse(Guid Id, Guid OwnerUserId, string Name, string Type, string BaseUrl, string Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions, bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator, bool IsDefaultEmbedding);
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title, Guid ProviderId, string ProviderName);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);

@@ -302,9 +302,7 @@ public sealed class LlamaCppContextServiceTests
             ExecTool.Name,
             MemoryTools.SearchName,
             MemoryTools.GetName,
-            MemoryWikiTools.SearchName,
-            MemoryWikiTools.GetName,
-            MemoryWikiTools.UpsertName
+            MemoryTools.WriteName
         }, tools.Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
         Assert.Equal(JsonSerializer.Serialize(ExecTool.Definition), tools[0].GetRawText());
         Assert.Equal(

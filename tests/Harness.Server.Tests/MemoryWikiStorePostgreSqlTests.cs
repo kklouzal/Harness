@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
 
@@ -5,6 +9,212 @@ namespace Harness.Server.Tests;
 
 public sealed class MemoryWikiStorePostgreSqlTests
 {
+    [PostgreSqlFact]
+    public async Task CuratorWorkerApplyConflictTransitionsWholeCurrentLeaseToRetryOrFailure()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        foreach (var (attempts, expectedStatus, expectedAttempts) in new[]
+                 {
+                     (0, "pending", 1),
+                     (MemoryCuratorWorker.MaxAttempts - 1, "failed", MemoryCuratorWorker.MaxAttempts)
+                 })
+        {
+            var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"memory-worker-conflict-{attempts}-{Guid.NewGuid():N}", "Memory Worker Conflict"));
+            var agent = Guid.NewGuid();
+            try
+            {
+                await InsertAgent(connectionString, owner.Id, agent, $"conflict-agent-{attempts}");
+                var store = new MemoryWikiStore(connectionString);
+                var queue = new MemoryWriteQueue(connectionString);
+                await store.UpsertAsync(owner.Id, agent, "z-existing", "Existing", "old");
+                var first = await queue.EnqueueAsync(owner.Id, agent, "candidate one");
+                var second = await queue.EnqueueAsync(owner.Id, agent, "candidate two");
+                await SetAttempts(connectionString, [first.Id, second.Id], attempts);
+
+                var handler = new DelegateHandler(async (request, cancellationToken) =>
+                {
+                    using var requestJson = JsonDocument.Parse(
+                        await request.Content!.ReadAsByteArrayAsync(cancellationToken));
+                    using var sourceJson = JsonDocument.Parse(requestJson.RootElement
+                        .GetProperty("messages")[1].GetProperty("content").GetString()!);
+                    var observed = Assert.Single(sourceJson.RootElement.GetProperty("existingPages").EnumerateArray());
+                    await store.UpsertAsync(owner.Id, agent, "z-existing", "Concurrent", "concurrent", cancellationToken);
+                    return CuratorResponse(new
+                    {
+                        operations = new object[]
+                        {
+                            new
+                            {
+                                path = "a-new", title = "Must roll back", markdown = "body",
+                                existingPageId = (string?)null, existingUpdatedAt = (string?)null
+                            },
+                            new
+                            {
+                                path = "z-existing", title = "Stale", markdown = "stale",
+                                existingPageId = observed.GetProperty("id").GetString(),
+                                existingUpdatedAt = observed.GetProperty("updatedAt").GetString()
+                            }
+                        }
+                    });
+                });
+                var worker = CreateWorker(queue, store, owner.Id, handler);
+
+                Assert.Equal(2, await worker.ProcessAvailableAsync());
+                Assert.Null(await store.GetAsync(owner.Id, agent, "a-new"));
+                Assert.Equal("concurrent", (await store.GetAsync(owner.Id, agent, "z-existing"))!.Markdown);
+                await AssertCandidateState(
+                    connectionString, [first.Id, second.Id], expectedStatus, expectedAttempts, "write_conflict");
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CuratorWorkerApplyConflictLeavesStaleLeaseUntouchedAndWritesNothing()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-worker-stale-{Guid.NewGuid():N}", "Memory Worker Stale"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "stale-agent");
+            var store = new MemoryWikiStore(connectionString);
+            var queue = new MemoryWriteQueue(connectionString);
+            var queued = await queue.EnqueueAsync(owner.Id, agent, "candidate");
+            var replacementLease = Guid.NewGuid();
+            var handler = new DelegateHandler(async (_, cancellationToken) =>
+            {
+                await ReplaceLease(connectionString, queued.Id, replacementLease, cancellationToken);
+                return CuratorResponse(new
+                {
+                    operations = new[]
+                    {
+                        new
+                        {
+                            path = "must-not-write", title = "Must not write", markdown = "body",
+                            existingPageId = (string?)null, existingUpdatedAt = (string?)null
+                        }
+                    }
+                });
+            });
+            var worker = CreateWorker(queue, store, owner.Id, handler);
+
+            Assert.Equal(1, await worker.ProcessAvailableAsync());
+            Assert.Null(await store.GetAsync(owner.Id, agent, "must-not-write"));
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT status, attempts, lease_id, last_error
+                FROM memory_write_candidates WHERE id = @id;
+                """, connection);
+            command.Parameters.AddWithValue("id", queued.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("processing", reader.GetString(0));
+            Assert.Equal(0, reader.GetInt32(1));
+            Assert.Equal(replacementLease, reader.GetGuid(2));
+            Assert.True(reader.IsDBNull(3));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CuratorWorkerOmitsOversizedContextAndCannotReplaceOmittedPage()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-worker-context-{Guid.NewGuid():N}", "Memory Worker Context"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "context-agent");
+            var store = new MemoryWikiStore(connectionString);
+            var queue = new MemoryWriteQueue(connectionString);
+            var oversizedMarkdown = new string('x', MemoryCuratorWorker.MaxContextUtf8Bytes);
+            var oversized = await store.UpsertAsync(
+                owner.Id, agent, "oversized", "Oversized", oversizedMarkdown);
+            await queue.EnqueueAsync(owner.Id, agent, "candidate");
+            var handler = new DelegateHandler(async (request, cancellationToken) =>
+            {
+                using var requestJson = JsonDocument.Parse(
+                    await request.Content!.ReadAsByteArrayAsync(cancellationToken));
+                using var sourceJson = JsonDocument.Parse(requestJson.RootElement
+                    .GetProperty("messages")[1].GetProperty("content").GetString()!);
+                Assert.Empty(sourceJson.RootElement.GetProperty("existingPages").EnumerateArray());
+                return CuratorResponse(new
+                {
+                    operations = new[]
+                    {
+                        new
+                        {
+                            path = "oversized", title = "Destructive", markdown = "truncated replacement",
+                            existingPageId = oversized.Id.ToString("D"),
+                            existingUpdatedAt = MemoryCuratorWorker.CanonicalTimestamp(oversized.UpdatedAt)
+                        }
+                    }
+                });
+            });
+
+            Assert.Equal(1, await CreateWorker(queue, store, owner.Id, handler).ProcessAvailableAsync());
+            var unchanged = await store.GetAsync(owner.Id, agent, "oversized");
+            Assert.Equal(oversized.Id, unchanged!.Id);
+            Assert.Equal(oversizedMarkdown, unchanged.Markdown);
+            await AssertCandidateState(connectionString,
+                await CandidateIds(connectionString, owner.Id, agent), "pending", 1, "write_conflict");
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CuratorSweepDrainsMultipleBatchesAndScopesButStopsAtBound()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-worker-drain-{Guid.NewGuid():N}", "Memory Worker Drain"));
+        var agentA = Guid.NewGuid();
+        var agentB = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agentA, "drain-agent-a");
+            await InsertAgent(connectionString, owner.Id, agentB, "drain-agent-b");
+            var queue = new MemoryWriteQueue(connectionString);
+            var firstSweepCapacity = MemoryCuratorWorker.BatchSize * MemoryCuratorWorker.MaxBatchesPerSweep;
+            for (var index = 0; index <= firstSweepCapacity; index++)
+                await queue.EnqueueAsync(owner.Id, agentA, $"candidate-a-{index}");
+            await queue.EnqueueAsync(owner.Id, agentB, "candidate-b");
+            var providerCalls = 0;
+            var handler = new DelegateHandler((_, _) =>
+            {
+                providerCalls++;
+                return Task.FromResult(CuratorResponse(new { operations = Array.Empty<object>() }));
+            });
+            var worker = CreateWorker(queue, new MemoryWikiStore(connectionString), owner.Id, handler);
+
+            Assert.Equal(firstSweepCapacity, await worker.ProcessAvailableAsync());
+            Assert.Equal(MemoryCuratorWorker.MaxBatchesPerSweep, providerCalls);
+            Assert.Equal(2L, await CandidateCountByOwner(connectionString, owner.Id));
+
+            Assert.Equal(2, await worker.ProcessAvailableAsync());
+            Assert.Equal(MemoryCuratorWorker.MaxBatchesPerSweep + 2, providerCalls);
+            Assert.Equal(0L, await CandidateCountByOwner(connectionString, owner.Id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task UpsertPreservesIdentityAndCreation_AdvancesUpdate_AndScopesAllReads()
     {
@@ -127,6 +337,495 @@ public sealed class MemoryWikiStorePostgreSqlTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task MemoryWriteQueueDeduplicatesExactActiveContentWithinScopeOnly()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var ownerA = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-dedup-a-{Guid.NewGuid():N}", "Memory Dedup A"));
+        var ownerB = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-dedup-b-{Guid.NewGuid():N}", "Memory Dedup B"));
+        var agentA = Guid.NewGuid();
+        var agentB = Guid.NewGuid();
+        var agentOtherOwner = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, ownerA.Id, agentA, "agent-a");
+            await InsertAgent(connectionString, ownerA.Id, agentB, "agent-b");
+            await InsertAgent(connectionString, ownerB.Id, agentOtherOwner, "other-owner");
+            var queue = new MemoryWriteQueue(connectionString);
+
+            var first = await queue.EnqueueAsync(ownerA.Id, agentA, "same normalized content");
+            var sequential = await queue.EnqueueAsync(ownerA.Id, agentA, "same normalized content");
+            var concurrent = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ =>
+                queue.EnqueueAsync(ownerA.Id, agentA, "same normalized content")));
+
+            Assert.Equal(first, sequential);
+            Assert.All(concurrent, queued => Assert.Equal(first, queued));
+            Assert.Equal(1L, await CandidateCountByScopeContent(
+                connectionString, ownerA.Id, agentA, "same normalized content"));
+
+            var otherAgent = await queue.EnqueueAsync(
+                ownerA.Id, agentB, "same normalized content");
+            var otherOwner = await queue.EnqueueAsync(
+                ownerB.Id, agentOtherOwner, "same normalized content");
+            Assert.NotEqual(first.Id, otherAgent.Id);
+            Assert.NotEqual(first.Id, otherOwner.Id);
+            Assert.NotEqual(otherAgent.Id, otherOwner.Id);
+            Assert.Equal(1L, await CandidateCountByScopeContent(
+                connectionString, ownerA.Id, agentB, "same normalized content"));
+            Assert.Equal(1L, await CandidateCountByScopeContent(
+                connectionString, ownerB.Id, agentOtherOwner, "same normalized content"));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => queue.EnqueueAsync(
+                ownerB.Id, agentA, "unowned agent"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => queue.EnqueueAsync(
+                ownerA.Id, Guid.NewGuid(), "missing agent"));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, ownerA.Id, ownerB.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task MemoryWriteQueueClaimsInOrderAndUsesLeaseSafeCompletion()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-queue-{Guid.NewGuid():N}", "Memory Queue"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "queue-agent");
+            var queue = new MemoryWriteQueue(connectionString);
+            var first = await queue.EnqueueAsync(owner.Id, agent, "first");
+            var second = await queue.EnqueueAsync(owner.Id, agent, "second");
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    UPDATE memory_write_candidates
+                    SET available_at = CASE id
+                        WHEN @first THEN '2026-01-01T00:00:01Z'::timestamptz
+                        ELSE '2026-01-01T00:00:02Z'::timestamptz END
+                    WHERE id = ANY(@ids);
+                    """, connection);
+                command.Parameters.AddWithValue("first", first.Id);
+                command.Parameters.AddWithValue("ids", new[] { first.Id, second.Id });
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var claims = await queue.ClaimBatchAsync(10);
+            Assert.Equal(new[] { first.Id, second.Id }, claims.Select(item => item.Id));
+            Assert.All(claims, item => Assert.NotEqual(Guid.Empty, item.LeaseId));
+
+            await queue.CompleteAsync(first.Id, Guid.NewGuid());
+            var staleClaims = claims.Select(item => item with { LeaseId = Guid.NewGuid() }).ToArray();
+            Assert.False(await queue.RetryBatchAsync(staleClaims, "stale worker"));
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var count = new NpgsqlCommand(
+                    "SELECT count(*) FROM memory_write_candidates WHERE id = ANY(@ids) AND status = 'processing';",
+                    connection);
+                count.Parameters.AddWithValue("ids", new[] { first.Id, second.Id });
+                Assert.Equal(2L, await count.ExecuteScalarAsync());
+            }
+
+            await queue.CompleteAsync(first.Id, claims[0].LeaseId);
+            Assert.True(await queue.RetryBatchAsync([claims[1]], "retry"));
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT status, attempts, lease_id IS NULL, last_error
+                    FROM memory_write_candidates WHERE id = @second;
+                    """, connection);
+                command.Parameters.AddWithValue("second", second.Id);
+                await using var reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("pending", reader.GetString(0));
+                Assert.Equal(1, reader.GetInt32(1));
+                Assert.True(reader.GetBoolean(2));
+                Assert.Equal("retry", reader.GetString(3));
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CuratorBatchAppliesAndCompletesAtomicallyWithOptimisticPageGuards()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-atomic-{Guid.NewGuid():N}", "Memory Atomic"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "atomic-agent");
+            var store = new MemoryWikiStore(connectionString);
+            var queue = new MemoryWriteQueue(connectionString);
+            var existing = await store.UpsertAsync(owner.Id, agent, "existing", "Existing", "old");
+
+            await queue.EnqueueAsync(owner.Id, agent, "candidate one");
+            await queue.EnqueueAsync(owner.Id, agent, "candidate two");
+            var claims = await queue.ClaimBatchAsync(10);
+            Assert.Equal(2, claims.Count);
+            Assert.Single(claims.Select(item => item.LeaseId).Distinct());
+            var context = new[] { new MemoryWriteQueue.ContextPage(
+                existing.Path, existing.Id, existing.UpdatedAt) };
+            Assert.True(await queue.ApplyAndCompleteAsync(claims,
+            [
+                new("existing", "Updated", "new", existing.Id, existing.UpdatedAt),
+                new("created", "Created", "created body", null, null)
+            ], context));
+            Assert.Equal("new", (await store.GetAsync(owner.Id, agent, "existing"))!.Markdown);
+            Assert.Equal("created body", (await store.GetAsync(owner.Id, agent, "created"))!.Markdown);
+            Assert.Equal(0L, await CandidateCount(connectionString, claims.Select(item => item.Id).ToArray()));
+
+            await queue.EnqueueAsync(owner.Id, agent, "conflict candidate");
+            var conflictClaims = await queue.ClaimBatchAsync(10);
+            var observed = await store.GetAsync(owner.Id, agent, "existing");
+            await store.UpsertAsync(owner.Id, agent, "existing", "Concurrent", "concurrent");
+            Assert.False(await queue.ApplyAndCompleteAsync(conflictClaims,
+            [
+                new("new-before-conflict", "Must roll back", "body", null, null),
+                new("existing", "Stale", "stale", observed!.Id, observed.UpdatedAt)
+            ], [new(observed.Path, observed.Id, observed.UpdatedAt)]));
+            Assert.Null(await store.GetAsync(owner.Id, agent, "new-before-conflict"));
+            Assert.Equal(1L, await CandidateCount(connectionString,
+                conflictClaims.Select(item => item.Id).ToArray(), "processing"));
+
+            Assert.False(await queue.ApplyAndCompleteAsync(
+                conflictClaims.Select(item => item with { LeaseId = Guid.NewGuid() }).ToArray(),
+                [], []));
+            Assert.True(await queue.ApplyAndCompleteAsync(conflictClaims, [], []));
+            Assert.Equal(0L, await CandidateCount(connectionString,
+                conflictClaims.Select(item => item.Id).ToArray()));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task QueueClaimsDeterministicEarliestScopeAndGuardsWholeBatchTransitions()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-transitions-{Guid.NewGuid():N}", "Memory Transitions"));
+        var agentA = Guid.NewGuid();
+        var agentB = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agentA, "agent-a");
+            await InsertAgent(connectionString, owner.Id, agentB, "agent-b");
+            var queue = new MemoryWriteQueue(connectionString);
+            var laterScope = await queue.EnqueueAsync(owner.Id, agentA, "a-one");
+            var earlyOne = await queue.EnqueueAsync(owner.Id, agentB, "b-one");
+            var earlyTwo = await queue.EnqueueAsync(owner.Id, agentB, "b-two");
+            await SetCreatedAt(connectionString, laterScope.Id, new DateTime(2026, 1, 1, 0, 0, 3, DateTimeKind.Utc));
+            await SetCreatedAt(connectionString, earlyOne.Id, new DateTime(2026, 1, 1, 0, 0, 1, DateTimeKind.Utc));
+            await SetCreatedAt(connectionString, earlyTwo.Id, new DateTime(2026, 1, 1, 0, 0, 2, DateTimeKind.Utc));
+
+            var claims = await queue.ClaimBatchAsync(10);
+            Assert.Equal(new[] { earlyOne.Id, earlyTwo.Id }, claims.Select(item => item.Id));
+            Assert.All(claims, item => Assert.Equal(agentB, item.AgentId));
+            Assert.Single(claims.Select(item => item.LeaseId).Distinct());
+
+            var stale = claims.Select(item => item with { LeaseId = Guid.NewGuid() }).ToArray();
+            Assert.False(await queue.RetryBatchAsync(stale, "stale"));
+            Assert.Equal(2L, await CandidateCount(connectionString,
+                claims.Select(item => item.Id).ToArray(), "processing"));
+            Assert.True(await queue.RetryBatchAsync(claims, "retry"));
+            Assert.False(await queue.RetryBatchAsync(claims, "replay"));
+            await MakeAvailable(connectionString, claims.Select(item => item.Id).ToArray());
+
+            var retryClaims = await queue.ClaimBatchAsync(10);
+            Assert.Equal(2, retryClaims.Count);
+            Assert.False(await queue.ReleaseBatchAsync(
+                retryClaims.Select(item => item with { LeaseId = Guid.NewGuid() }).ToArray()));
+            Assert.True(await queue.ReleaseBatchAsync(retryClaims));
+            var failClaims = await queue.ClaimBatchAsync(10);
+            Assert.True(await queue.FailBatchAsync(failClaims, "terminal"));
+            Assert.False(await queue.FailBatchAsync(failClaims, "replay"));
+            Assert.Equal(2L, await CandidateCount(connectionString,
+                failClaims.Select(item => item.Id).ToArray(), "failed"));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task QueueMigrationReconcilesDuplicatesAndEnforcesActiveExactContentUniqueness()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var username = $"memory-partial-{Guid.NewGuid():N}";
+        var displayName = "Memory Partial";
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, username, displayName));
+        var agent = Guid.NewGuid();
+        await InsertAgent(connectionString, owner.Id, agent, "partial-agent");
+        var oldest = Guid.NewGuid();
+        var newer = Guid.NewGuid();
+        await using (var connection = new NpgsqlConnection(connectionString))
+        {
+            await connection.OpenAsync();
+            await using var drop = new NpgsqlCommand("DROP TABLE IF EXISTS memory_write_candidates;", connection);
+            await drop.ExecuteNonQueryAsync();
+            await using var create = new NpgsqlCommand("""
+                CREATE TABLE memory_write_candidates (
+                    id uuid PRIMARY KEY,
+                    owner_user_id uuid,
+                    agent_id uuid,
+                    content text,
+                    status text,
+                    created_at timestamp with time zone);
+                INSERT INTO memory_write_candidates
+                    (id, owner_user_id, agent_id, content, status, created_at)
+                VALUES
+                    (@oldest, @owner, @agent, 'duplicate', 'pending',
+                        '2026-01-01T00:00:00Z'::timestamptz),
+                    (@newer, @owner, @agent, 'duplicate', 'processing',
+                        '2026-01-02T00:00:00Z'::timestamptz);
+                """, connection);
+            create.Parameters.AddWithValue("oldest", oldest);
+            create.Parameters.AddWithValue("newer", newer);
+            create.Parameters.AddWithValue("owner", owner.Id);
+            create.Parameters.AddWithValue("agent", agent);
+            await create.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, username, displayName));
+            var queue = new MemoryWriteQueue(connectionString);
+            var queued = await queue.EnqueueAsync(owner.Id, agent, "duplicate");
+            Assert.Equal(oldest, queued.Id);
+            Assert.Equal(1L, await CandidateCountByScopeContent(
+                connectionString, owner.Id, agent, "duplicate"));
+
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT array_agg(column_name ORDER BY column_name), count(*) FILTER (WHERE indexname IN
+                    ('memory_write_candidates_available_idx', 'memory_write_candidates_scope_idx',
+                     'memory_write_candidates_active_content_idx'))
+                FROM information_schema.columns
+                CROSS JOIN pg_indexes
+                WHERE table_name = 'memory_write_candidates'
+                  AND tablename = 'memory_write_candidates'
+                GROUP BY tablename;
+                """, connection);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            var columns = reader.GetFieldValue<string[]>(0);
+            Assert.Contains("lease_id", columns);
+            Assert.Contains("attempts", columns);
+            Assert.Contains("updated_at", columns);
+            Assert.True(reader.GetInt64(1) >= 3);
+            await reader.CloseAsync();
+
+            await using var duplicate = new NpgsqlCommand("""
+                INSERT INTO memory_write_candidates
+                    (id, owner_user_id, agent_id, content)
+                VALUES (gen_random_uuid(), @owner, @agent, 'duplicate');
+                """, connection);
+            duplicate.Parameters.AddWithValue("owner", owner.Id);
+            duplicate.Parameters.AddWithValue("agent", agent);
+            var exception = await Assert.ThrowsAsync<PostgresException>(
+                () => duplicate.ExecuteNonQueryAsync());
+            Assert.Equal(PostgresErrorCodes.UniqueViolation, exception.SqlState);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    private static async Task<long> CandidateCount(
+        string connectionString, Guid[] ids, string? status = null)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT count(*) FROM memory_write_candidates WHERE id = ANY(@ids)" +
+            (status is null ? ";" : " AND status = @status;"), connection);
+        command.Parameters.AddWithValue("ids", ids);
+        if (status is not null) command.Parameters.AddWithValue("status", status);
+        return (long)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<long> CandidateCountByScopeContent(
+        string connectionString, Guid ownerId, Guid agentId, string content)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT count(*)
+            FROM memory_write_candidates
+            WHERE owner_user_id = @owner AND agent_id = @agent AND content = @content;
+            """, connection);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("content", content);
+        return (long)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<long> CandidateCountByOwner(string connectionString, Guid ownerId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT count(*) FROM memory_write_candidates WHERE owner_user_id = @owner;", connection);
+        command.Parameters.AddWithValue("owner", ownerId);
+        return (long)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<Guid[]> CandidateIds(
+        string connectionString, Guid ownerId, Guid agentId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT id FROM memory_write_candidates
+            WHERE owner_user_id = @owner AND agent_id = @agent ORDER BY id;
+            """, connection);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("agent", agentId);
+        var ids = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync()) ids.Add(reader.GetGuid(0));
+        return ids.ToArray();
+    }
+
+    private static MemoryCuratorWorker CreateWorker(
+        MemoryWriteQueue queue,
+        MemoryWikiStore store,
+        Guid ownerId,
+        HttpMessageHandler handler)
+    {
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), ownerId, "Curator", ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0);
+        return new MemoryCuratorWorker(
+            queue, store, new StaticProviderRegistryReader(provider), new HttpClientFactory(handler),
+            new DatabaseInitializationReadiness(), NullLogger<MemoryCuratorWorker>.Instance);
+    }
+
+    private static HttpResponseMessage CuratorResponse(object decision)
+    {
+        var content = JsonSerializer.Serialize(new
+        {
+            choices = new[]
+            {
+                new
+                {
+                    index = 0,
+                    finish_reason = "stop",
+                    message = new { role = "assistant", content = JsonSerializer.Serialize(decision) }
+                }
+            }
+        });
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(content)
+            {
+                Headers = { ContentType = new MediaTypeHeaderValue("application/json") }
+            }
+        };
+    }
+
+    private static async Task SetAttempts(string connectionString, Guid[] ids, int attempts)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "UPDATE memory_write_candidates SET attempts = @attempts WHERE id = ANY(@ids);", connection);
+        command.Parameters.AddWithValue("attempts", attempts);
+        command.Parameters.AddWithValue("ids", ids);
+        Assert.Equal(ids.Length, await command.ExecuteNonQueryAsync());
+    }
+
+    private static async Task ReplaceLease(
+        string connectionString,
+        Guid id,
+        Guid replacementLease,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE memory_write_candidates
+            SET lease_id = @lease_id, locked_at = clock_timestamp(), updated_at = clock_timestamp()
+            WHERE id = @id AND status = 'processing';
+            """, connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("lease_id", replacementLease);
+        Assert.Equal(1, await command.ExecuteNonQueryAsync(cancellationToken));
+    }
+
+    private static async Task AssertCandidateState(
+        string connectionString,
+        Guid[] ids,
+        string expectedStatus,
+        int expectedAttempts,
+        string expectedError)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT status, attempts, lease_id IS NULL, last_error
+            FROM memory_write_candidates
+            WHERE id = ANY(@ids)
+            ORDER BY id;
+            """, connection);
+        command.Parameters.AddWithValue("ids", ids);
+        await using var reader = await command.ExecuteReaderAsync();
+        var count = 0;
+        while (await reader.ReadAsync())
+        {
+            count++;
+            Assert.Equal(expectedStatus, reader.GetString(0));
+            Assert.Equal(expectedAttempts, reader.GetInt32(1));
+            Assert.True(reader.GetBoolean(2));
+            Assert.Equal(expectedError, reader.GetString(3));
+        }
+        Assert.Equal(ids.Length, count);
+    }
+
+    private static async Task SetCreatedAt(string connectionString, Guid id, DateTime createdAt)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "UPDATE memory_write_candidates SET created_at = @created_at, available_at = @created_at, updated_at = @created_at WHERE id = @id;",
+            connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("created_at", createdAt);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task MakeAvailable(string connectionString, Guid[] ids)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "UPDATE memory_write_candidates SET available_at = clock_timestamp() - interval '1 second' WHERE id = ANY(@ids);",
+            connection);
+        command.Parameters.AddWithValue("ids", ids);
+        await command.ExecuteNonQueryAsync();
+    }
+
     private static async Task InsertAgent(string connectionString, Guid ownerId, Guid agentId, string name)
     {
         await using var connection = new NpgsqlConnection(connectionString);
@@ -139,5 +838,36 @@ public sealed class MemoryWikiStorePostgreSqlTests
         command.Parameters.AddWithValue("owner", ownerId);
         command.Parameters.AddWithValue("name", name);
         Assert.Equal(1, await command.ExecuteNonQueryAsync());
+    }
+
+    private sealed class StaticProviderRegistryReader(ProviderConfig provider) : IProviderRegistryReader
+    {
+        public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(provider);
+
+        public Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(provider);
+
+        public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(provider);
+
+        public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(provider);
+    }
+
+    private sealed class HttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+    }
+
+    private sealed class DelegateHandler(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> response) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) => response(request, cancellationToken);
     }
 }

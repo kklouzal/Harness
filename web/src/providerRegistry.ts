@@ -10,6 +10,7 @@ export type ProviderRecord = {
   embeddingDimensions: number | null
   isDefaultChat: boolean
   isDefaultCompaction: boolean
+  isDefaultMemoryCurator: boolean
   isDefaultEmbedding: boolean
 }
 
@@ -41,6 +42,12 @@ export function providerStatusRequestIsCurrent(
     && request.providerId === selectedProviderId
 }
 
+export function defaultMemoryCuratorProviderPath(providerId?: string): string {
+  return providerId
+    ? `/api/providers/default-memory-curator/${providerId}`
+    : '/api/providers/default-memory-curator'
+}
+
 const requireString = (value: unknown, field: string) => {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`Provider ${field} is invalid.`)
   return value
@@ -63,13 +70,15 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
       throw new Error('Provider order is invalid.')
     }
     const embeddingDimensions = record.embeddingDimensions ?? null
+    const isDefaultMemoryCurator = record.isDefaultMemoryCurator
     const isDefaultEmbedding = record.isDefaultEmbedding ?? false
     if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
         || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
       throw new Error('Provider embedding dimensions are invalid.')
     }
     if (typeof record.enabled !== 'boolean' || typeof record.isDefaultChat !== 'boolean'
-        || typeof record.isDefaultCompaction !== 'boolean' || typeof isDefaultEmbedding !== 'boolean') {
+        || typeof record.isDefaultCompaction !== 'boolean' || typeof isDefaultMemoryCurator !== 'boolean'
+        || typeof isDefaultEmbedding !== 'boolean') {
       throw new Error('Provider state is invalid.')
     }
     return {
@@ -84,6 +93,7 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
       embeddingDimensions: embeddingDimensions as number | null,
       isDefaultChat: record.isDefaultChat,
       isDefaultCompaction: record.isDefaultCompaction,
+      isDefaultMemoryCurator,
       isDefaultEmbedding,
     }
   })

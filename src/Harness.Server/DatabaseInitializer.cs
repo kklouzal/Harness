@@ -3,6 +3,7 @@ using Npgsql;
 internal sealed class DatabaseInitializer(
     IConfiguration configuration,
     CurrentIdentity currentIdentity,
+    DatabaseInitializationReadiness readiness,
     ILogger<DatabaseInitializer> logger) : IHostedService
 {
     private const string BootstrapSql = """
@@ -55,18 +56,27 @@ internal sealed class DatabaseInitializer(
             owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
             default_chat_provider_id uuid NOT NULL,
             default_compaction_provider_id uuid,
+            default_memory_curator_provider_id uuid,
             default_embedding_provider_id uuid,
             FOREIGN KEY (default_chat_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id),
             FOREIGN KEY (default_compaction_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id),
+            FOREIGN KEY (default_memory_curator_provider_id, owner_user_id)
+                REFERENCES providers (id, owner_user_id),
             FOREIGN KEY (default_embedding_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id)
         );
 
+        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_memory_curator_provider_id uuid;
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_embedding_provider_id uuid;
         DO $migration$
         BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_memory_curator_fkey') THEN
+                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_memory_curator_fkey
+                    FOREIGN KEY (default_memory_curator_provider_id, owner_user_id)
+                    REFERENCES providers (id, owner_user_id);
+            END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_embedding_fkey') THEN
                 ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_embedding_fkey
                     FOREIGN KEY (default_embedding_provider_id, owner_user_id)
@@ -118,6 +128,163 @@ internal sealed class DatabaseInitializer(
 
         CREATE INDEX IF NOT EXISTS agent_memory_wiki_pages_scope_updated_idx
             ON agent_memory_wiki_pages (owner_user_id, agent_id, updated_at DESC, path);
+
+        CREATE TABLE IF NOT EXISTS memory_write_candidates (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            content text NOT NULL CHECK (
+                content = btrim(content) AND char_length(content) BETWEEN 1 AND 20000),
+            status text NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'processing', 'failed')),
+            attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            locked_at timestamp with time zone,
+            lease_id uuid,
+            last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 1000),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (agent_id, owner_user_id)
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (id, owner_user_id, agent_id),
+            CHECK (updated_at >= created_at),
+            CHECK ((status = 'processing') = (locked_at IS NOT NULL)),
+            CHECK ((status = 'processing') = (lease_id IS NOT NULL))
+        );
+
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS owner_user_id uuid;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS agent_id uuid;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS content text;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS status text;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS attempts integer;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS available_at timestamp with time zone;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS locked_at timestamp with time zone;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS lease_id uuid;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS last_error text;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS created_at timestamp with time zone;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS updated_at timestamp with time zone;
+
+        UPDATE memory_write_candidates SET status = 'pending' WHERE status IS NULL;
+        UPDATE memory_write_candidates SET attempts = 0 WHERE attempts IS NULL;
+        UPDATE memory_write_candidates SET available_at = clock_timestamp() WHERE available_at IS NULL;
+        UPDATE memory_write_candidates SET created_at = clock_timestamp() WHERE created_at IS NULL;
+        UPDATE memory_write_candidates SET updated_at = created_at WHERE updated_at IS NULL;
+        UPDATE memory_write_candidates
+        SET lease_id = gen_random_uuid()
+        WHERE status = 'processing' AND lease_id IS NULL;
+        UPDATE memory_write_candidates
+        SET locked_at = clock_timestamp()
+        WHERE status = 'processing' AND locked_at IS NULL;
+        UPDATE memory_write_candidates
+        SET locked_at = NULL, lease_id = NULL
+        WHERE status <> 'processing';
+
+        ALTER TABLE memory_write_candidates ALTER COLUMN owner_user_id SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN agent_id SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN content SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN status SET DEFAULT 'pending';
+        ALTER TABLE memory_write_candidates ALTER COLUMN status SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN attempts SET DEFAULT 0;
+        ALTER TABLE memory_write_candidates ALTER COLUMN attempts SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN available_at SET DEFAULT clock_timestamp();
+        ALTER TABLE memory_write_candidates ALTER COLUMN available_at SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN created_at SET DEFAULT clock_timestamp();
+        ALTER TABLE memory_write_candidates ALTER COLUMN created_at SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN updated_at SET DEFAULT clock_timestamp();
+        ALTER TABLE memory_write_candidates ALTER COLUMN updated_at SET NOT NULL;
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'memory_write_candidates'::regclass
+                  AND conname = 'memory_write_candidates_lease_state_check') THEN
+                ALTER TABLE memory_write_candidates
+                    ADD CONSTRAINT memory_write_candidates_lease_state_check
+                    CHECK ((status = 'processing') = (lease_id IS NOT NULL));
+            END IF;
+        END $$;
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_owner_fkey') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_owner_fkey
+                    FOREIGN KEY (owner_user_id) REFERENCES users (id) ON DELETE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_agent_fkey') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_agent_fkey
+                    FOREIGN KEY (agent_id, owner_user_id) REFERENCES agents (id, owner_user_id) ON DELETE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_scope_key') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_scope_key
+                    UNIQUE (id, owner_user_id, agent_id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_content_check') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_content_check
+                    CHECK (content = btrim(content) AND char_length(content) BETWEEN 1 AND 20000);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_attempts_check') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_attempts_check CHECK (attempts >= 0);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_last_error_check') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_last_error_check CHECK (last_error IS NULL OR char_length(last_error) <= 1000);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_updated_check') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_updated_check CHECK (updated_at >= created_at);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_locked_state_check') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_locked_state_check CHECK ((status = 'processing') = (locked_at IS NOT NULL));
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        DECLARE constraint_name text;
+        BEGIN
+            SELECT conname INTO constraint_name
+            FROM pg_constraint
+            WHERE conrelid = 'memory_write_candidates'::regclass
+              AND contype = 'c'
+              AND pg_get_constraintdef(oid) LIKE '%status%pending%processing%'
+              AND pg_get_constraintdef(oid) NOT LIKE '%failed%'
+            LIMIT 1;
+            IF constraint_name IS NOT NULL THEN
+                EXECUTE format('ALTER TABLE memory_write_candidates DROP CONSTRAINT %I', constraint_name);
+            END IF;
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'memory_write_candidates'::regclass
+                  AND conname = 'memory_write_candidates_status_check') THEN
+                ALTER TABLE memory_write_candidates
+                    ADD CONSTRAINT memory_write_candidates_status_check
+                    CHECK (status IN ('pending', 'processing', 'failed'));
+            END IF;
+        END
+        $migration$;
+
+        CREATE INDEX IF NOT EXISTS memory_write_candidates_available_idx
+            ON memory_write_candidates (available_at, created_at, id)
+            WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS memory_write_candidates_scope_idx
+            ON memory_write_candidates (owner_user_id, agent_id, created_at, id);
+
+        -- Keep the oldest active exact duplicate; terminal/deleted work does not block a new candidate.
+        WITH ranked_duplicates AS (
+            SELECT id, row_number() OVER (
+                PARTITION BY owner_user_id, agent_id, content
+                ORDER BY created_at, id) AS duplicate_rank
+            FROM memory_write_candidates
+            WHERE status IN ('pending', 'processing')
+        )
+        DELETE FROM memory_write_candidates queued
+        USING ranked_duplicates duplicate
+        WHERE queued.id = duplicate.id AND duplicate.duplicate_rank > 1;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS memory_write_candidates_active_content_idx
+            ON memory_write_candidates (
+                owner_user_id,
+                agent_id,
+                (sha256(content::bytea)))
+            WHERE status IN ('pending', 'processing');
 
         CREATE TABLE IF NOT EXISTS conversations (
             id uuid PRIMARY KEY,
@@ -1665,10 +1832,12 @@ internal sealed class DatabaseInitializer(
         {
             var user = await InitializeAsync(configuration, cancellationToken);
             currentIdentity.Set(user);
+            readiness.MarkReady();
             logger.LogInformation("Trusted-LAN user {UserId} initialized", user.Id);
         }
         catch (Exception exception)
         {
+            readiness.MarkFailed(exception);
             logger.LogCritical(exception, "Database and trusted-LAN identity initialization failed");
             throw;
         }
@@ -1719,4 +1888,17 @@ internal sealed class DatabaseInitializer(
 
         return value.Trim();
     }
+}
+
+internal sealed class DatabaseInitializationReadiness
+{
+    private readonly TaskCompletionSource _ready = new(
+        TaskCreationOptions.RunContinuationsAsynchronously);
+
+    internal Task WaitAsync(CancellationToken cancellationToken) =>
+        _ready.Task.WaitAsync(cancellationToken);
+
+    internal void MarkReady() => _ready.TrySetResult();
+
+    internal void MarkFailed(Exception exception) => _ready.TrySetException(exception);
 }
