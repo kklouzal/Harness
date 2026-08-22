@@ -7,9 +7,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "2137796"
+    app.kubernetes.io/version: "b078f59"
   annotations:
-    harness.openclaw.dev/source-commit: 2137796ba9e431de7076b943d24121251eecbc07
+    harness.openclaw.dev/source-commit: b078f595120101a80f4d41d10f4da968b8d50f80
 spec:
   replicas: 1
   selector:
@@ -22,15 +22,15 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: web
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "2137796"
+        app.kubernetes.io/version: "b078f59"
       annotations:
-        harness.openclaw.dev/source-commit: 2137796ba9e431de7076b943d24121251eecbc07
+        harness.openclaw.dev/source-commit: b078f595120101a80f4d41d10f4da968b8d50f80
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       containers:
         - name: web
-          image: harness-web:de3dac1
+          image: harness-web:b078f59
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -97,9 +97,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "2137796"
+    app.kubernetes.io/version: "b078f59"
   annotations:
-    harness.openclaw.dev/source-commit: 2137796ba9e431de7076b943d24121251eecbc07
+    harness.openclaw.dev/source-commit: b078f595120101a80f4d41d10f4da968b8d50f80
 spec:
   type: ClusterIP
   selector:
@@ -120,9 +120,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "2137796"
+    app.kubernetes.io/version: "b078f59"
   annotations:
-    harness.openclaw.dev/source-commit: 2137796ba9e431de7076b943d24121251eecbc07
+    harness.openclaw.dev/source-commit: b078f595120101a80f4d41d10f4da968b8d50f80
     io.cilium/lb-ipam-ips: 172.16.8.18
 spec:
   type: LoadBalancer
