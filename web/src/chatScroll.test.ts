@@ -3,7 +3,9 @@ import test from 'node:test'
 import {
   applyChatScrollLayout,
   createChatScrollState,
+  forceChatScrollToBottom,
   layoutChatScroll,
+  shouldForceChatScrollAfterSubmit,
   updateChatScrollFromUser,
   type ChatScrollMetrics,
   type ChatScrollState,
@@ -123,6 +125,38 @@ test('repeated unlocked content growth preserves the user position', () => {
     assert.equal(afterGrowth.state.bottomLocked, false)
     current = afterGrowth.state
   }
+})
+
+test('a valid send immediately forces an unlocked chat to full bottom and follows later growth', () => {
+  const initial = layout(createChatScrollState(), metrics(600))
+  const unlocked = updateChatScrollFromUser(initial.state, metrics(250))
+  assert.equal(unlocked.bottomLocked, false)
+  assert.equal(shouldForceChatScrollAfterSubmit('Send this'), true)
+
+  const submitted = forceChatScrollToBottom(
+    unlocked,
+    'conversation-a',
+    metrics(250, 1_400),
+  )
+  const viewport = { scrollTop: 250 }
+  const submittedState = applyChatScrollLayout(submitted, viewport)
+  assert.equal(viewport.scrollTop, 1_000)
+  assert.equal(submittedState.lastScrollTop, 1_000)
+  assert.equal(submittedState.bottomLocked, true)
+
+  const afterStreamGrowth = layout(submittedState, metrics(viewport.scrollTop, 1_650))
+  assert.equal(afterStreamGrowth.scrollTop, 1_250)
+  assert.equal(afterStreamGrowth.state.lastScrollTop, 1_250)
+  assert.equal(afterStreamGrowth.state.bottomLocked, true)
+})
+
+test('an empty submission does not request a force or change unlocked scroll state', () => {
+  const initial = layout(createChatScrollState(), metrics(600))
+  const unlocked = updateChatScrollFromUser(initial.state, metrics(250))
+
+  assert.equal(shouldForceChatScrollAfterSubmit('  \n '), false)
+  assert.equal(unlocked.bottomLocked, false)
+  assert.equal(unlocked.lastScrollTop, 250)
 })
 
 test('switching or reloading a conversation resets follow and settles at its bottom', () => {

@@ -8,7 +8,9 @@ import {
 import {
   applyChatScrollLayout,
   createChatScrollState,
+  forceChatScrollToBottom,
   layoutChatScroll,
+  shouldForceChatScrollAfterSubmit,
   updateChatScrollFromUser,
 } from './chatScroll.ts'
 import {
@@ -561,6 +563,26 @@ export function App() {
     )
     userScrollPendingRef.current = false
     chatScrollStateRef.current = applyChatScrollLayout(layout, element)
+  }
+
+  const forceMessagesScrollToBottom = () => {
+    userScrollPendingRef.current = false
+    const element = messagesRef.current
+    if (!element) {
+      chatScrollStateRef.current = {
+        ...chatScrollStateRef.current,
+        bottomLocked: true,
+      }
+      return
+    }
+    chatScrollStateRef.current = applyChatScrollLayout(
+      forceChatScrollToBottom(
+        chatScrollStateRef.current,
+        chatScrollKeyRef.current,
+        element,
+      ),
+      element,
+    )
   }
 
   useLayoutEffect(syncMessagesScroll)
@@ -1384,8 +1406,9 @@ export function App() {
   function postMessage(event: FormEvent) {
     event.preventDefault()
     const content = messageContent
-    if (!selectedConversationId || !content.trim()) return
+    if (!selectedConversationId || !shouldForceChatScrollAfterSubmit(content)) return
     const conversationId = selectedConversationId
+    forceMessagesScrollToBottom()
     const turn: QueuedTurn = {
       id: `queued-turn-${createQueueItemId()}`,
       content,
@@ -1428,6 +1451,7 @@ export function App() {
         [conversationId]: removeDispatchedHead(current[conversationId] ?? [], turn.id),
       }))
       if (selectedConversationIdRef.current === conversationId) {
+        forceMessagesScrollToBottom()
         setPartialAssistant(null)
         setPartialReasoning(null)
         setMessages((current) => mergeOrdered(current, [created.message]))

@@ -31,6 +31,9 @@ export const bottomScrollTop = ({ scrollHeight, clientHeight }: ChatScrollMetric
 export const isFullyScrolledDown = (metrics: ChatScrollMetrics): boolean =>
   metrics.scrollTop >= bottomScrollTop(metrics)
 
+export const shouldForceChatScrollAfterSubmit = (content: string): boolean =>
+  content.trim().length > 0
+
 export function applyChatScrollLayout(
   layout: ChatScrollLayout,
   target: ChatScrollTarget,
@@ -61,6 +64,18 @@ export function updateChatScrollFromUser(
   }
 }
 
+export function forceChatScrollToBottom(
+  state: ChatScrollState,
+  conversationKey: string,
+  metrics: ChatScrollMetrics,
+): ChatScrollLayout {
+  const scrollTop = bottomScrollTop(metrics)
+  return {
+    state: { ...state, conversationKey, bottomLocked: true, lastScrollTop: scrollTop },
+    scrollTop,
+  }
+}
+
 export function layoutChatScroll(
   state: ChatScrollState,
   conversationKey: string,
@@ -87,9 +102,5 @@ export function layoutChatScroll(
     }
   }
 
-  const scrollTop = bottomScrollTop(metrics)
-  return {
-    state: { conversationKey, bottomLocked: true, lastScrollTop: scrollTop },
-    scrollTop,
-  }
+  return forceChatScrollToBottom(state, conversationKey, metrics)
 }
