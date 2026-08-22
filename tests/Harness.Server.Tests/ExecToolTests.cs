@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Xunit;
 
@@ -99,6 +100,23 @@ public sealed class ExecToolTests : IDisposable
         Assert.True(ExecTool.TryParseArguments("{\"command\":\"printf hello\"}", out var command, out var error));
         Assert.Equal("printf hello", command);
         Assert.Null(error);
+    }
+
+    [Fact]
+    public void ArgumentsAcceptContractBoundaryAndRejectAnythingLonger()
+    {
+        var boundary = new string('x', ExecTool.MaxCommandLength);
+        var excessive = boundary + "x";
+
+        Assert.True(ExecTool.TryParseArguments(
+            JsonSerializer.Serialize(new { command = boundary }), out var command, out var error));
+        Assert.Equal(boundary, command);
+        Assert.Null(error);
+
+        Assert.False(ExecTool.TryParseArguments(
+            JsonSerializer.Serialize(new { command = excessive }), out command, out error));
+        Assert.Null(command);
+        Assert.Contains(ExecTool.MaxCommandLength.ToString(), error, StringComparison.Ordinal);
     }
 
     [Fact]

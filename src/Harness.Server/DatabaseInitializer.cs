@@ -1465,30 +1465,41 @@ internal sealed class DatabaseInitializer(
             agent_id uuid NOT NULL,
             conversation_id uuid NOT NULL,
             run_id uuid NOT NULL,
-            sequence integer NOT NULL CHECK (sequence > 0),
-            run_sequence integer NOT NULL CHECK (run_sequence >= 0),
+            sequence integer NOT NULL CONSTRAINT tool_executions_sequence_check
+                CHECK (sequence > 0),
+            run_sequence integer NOT NULL CONSTRAINT tool_executions_run_sequence_check
+                CHECK (run_sequence >= 0),
             provider_call_id text NOT NULL
-                CHECK (provider_call_id = btrim(provider_call_id)
-                       AND char_length(provider_call_id) BETWEEN 1 AND 200),
-            command text CHECK (
-                command IS NULL OR
-                (btrim(command) <> '' AND char_length(command) <= 8192)),
-            status text NOT NULL CHECK (status IN (
-                'running', 'succeeded', 'failed', 'timed_out',
-                'malformed_arguments', 'execution_failed')),
-            stdout text NOT NULL DEFAULT '' CHECK (char_length(stdout) <= 70000),
-            stderr text NOT NULL DEFAULT '' CHECK (char_length(stderr) <= 70000),
-            error text CHECK (error IS NULL OR char_length(error) <= 1000),
+                CONSTRAINT tool_executions_provider_call_id_check
+                    CHECK (provider_call_id = btrim(provider_call_id)
+                           AND char_length(provider_call_id) BETWEEN 1 AND 200),
+            command text CONSTRAINT tool_executions_command_check CHECK (
+                    command IS NULL OR
+                    (btrim(command) <> '' AND char_length(command) <= 16384)),
+            status text NOT NULL CONSTRAINT tool_executions_status_check CHECK (status IN (
+                    'pending', 'running', 'succeeded', 'failed', 'timed_out',
+                    'malformed_arguments', 'execution_failed')),
+            stdout text NOT NULL DEFAULT '' CONSTRAINT tool_executions_stdout_check
+                CHECK (char_length(stdout) <= 70000),
+            stderr text NOT NULL DEFAULT '' CONSTRAINT tool_executions_stderr_check
+                CHECK (char_length(stderr) <= 70000),
+            error text CONSTRAINT tool_executions_error_check
+                CHECK (error IS NULL OR char_length(error) <= 1000),
             exit_code integer,
-            started_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            requested_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            started_at timestamp with time zone,
             completed_at timestamp with time zone,
             FOREIGN KEY (conversation_id, owner_user_id, agent_id)
                 REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
             FOREIGN KEY (run_id, owner_user_id, conversation_id)
                 REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
-            CHECK ((status = 'running') = (completed_at IS NULL)),
-            CHECK ((status = 'malformed_arguments') = (command IS NULL)),
-            CHECK (status = 'running' OR completed_at >= started_at),
+            CONSTRAINT tool_executions_lifecycle_times_check CHECK (
+                (status = 'pending' AND started_at IS NULL AND completed_at IS NULL)
+                OR (status = 'running' AND started_at IS NOT NULL AND completed_at IS NULL)
+                OR (status NOT IN ('pending', 'running') AND completed_at IS NOT NULL
+                    AND completed_at >= COALESCE(started_at, requested_at))),
+            CONSTRAINT tool_executions_command_status_check
+                CHECK ((status = 'malformed_arguments') = (command IS NULL)),
             CONSTRAINT tool_executions_exit_code_terminal_status_check
                 CHECK ((status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL)),
             CONSTRAINT tool_executions_succeeded_exit_zero_check
@@ -1508,16 +1519,135 @@ internal sealed class DatabaseInitializer(
         WHERE run_sequence IS NULL;
         ALTER TABLE tool_executions ALTER COLUMN run_sequence SET NOT NULL;
 
+        ALTER TABLE tool_executions
+            ADD COLUMN IF NOT EXISTS requested_at timestamp with time zone;
+        UPDATE tool_executions
+        SET requested_at = started_at
+        WHERE requested_at IS NULL;
+        ALTER TABLE tool_executions
+            ALTER COLUMN requested_at SET DEFAULT clock_timestamp(),
+            ALTER COLUMN requested_at SET NOT NULL,
+            ALTER COLUMN started_at DROP NOT NULL,
+            ALTER COLUMN started_at DROP DEFAULT;
+
+        CREATE TEMPORARY TABLE expected_tool_execution_checks (
+            sequence integer,
+            run_sequence integer,
+            provider_call_id text,
+            command text,
+            status text,
+            stdout text,
+            stderr text,
+            error text,
+            exit_code integer,
+            requested_at timestamp with time zone,
+            started_at timestamp with time zone,
+            completed_at timestamp with time zone,
+            CONSTRAINT tool_executions_sequence_check CHECK (sequence > 0),
+            CONSTRAINT tool_executions_run_sequence_check CHECK (run_sequence >= 0),
+            CONSTRAINT tool_executions_provider_call_id_check CHECK (
+                provider_call_id = btrim(provider_call_id)
+                AND char_length(provider_call_id) BETWEEN 1 AND 200),
+            CONSTRAINT tool_executions_command_check CHECK (
+                command IS NULL OR
+                (btrim(command) <> '' AND char_length(command) <= 16384)),
+            CONSTRAINT tool_executions_status_check CHECK (status IN (
+                'pending', 'running', 'succeeded', 'failed', 'timed_out',
+                'malformed_arguments', 'execution_failed')),
+            CONSTRAINT tool_executions_stdout_check CHECK (char_length(stdout) <= 70000),
+            CONSTRAINT tool_executions_stderr_check CHECK (char_length(stderr) <= 70000),
+            CONSTRAINT tool_executions_error_check CHECK (
+                error IS NULL OR char_length(error) <= 1000),
+            CONSTRAINT tool_executions_lifecycle_times_check CHECK (
+                (status = 'pending' AND started_at IS NULL AND completed_at IS NULL)
+                OR (status = 'running' AND started_at IS NOT NULL AND completed_at IS NULL)
+                OR (status NOT IN ('pending', 'running') AND completed_at IS NOT NULL
+                    AND completed_at >= COALESCE(started_at, requested_at))),
+            CONSTRAINT tool_executions_command_status_check CHECK (
+                (status = 'malformed_arguments') = (command IS NULL)),
+            CONSTRAINT tool_executions_exit_code_terminal_status_check
+                CHECK ((status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL)),
+            CONSTRAINT tool_executions_succeeded_exit_zero_check
+                CHECK (status <> 'succeeded' OR exit_code = 0),
+            CONSTRAINT tool_executions_failed_exit_nonzero_check
+                CHECK (status <> 'failed' OR exit_code <> 0),
+            CONSTRAINT tool_executions_error_terminal_status_check
+                CHECK ((status IN ('malformed_arguments', 'execution_failed')) = (error IS NOT NULL))
+        ) ON COMMIT DROP;
+
+        CREATE TEMPORARY TABLE legacy_tool_execution_checks (
+            command text,
+            status text,
+            started_at timestamp with time zone,
+            completed_at timestamp with time zone,
+            CONSTRAINT legacy_tool_executions_lifecycle_check CHECK (
+                (status = 'running') = (completed_at IS NULL)),
+            CONSTRAINT legacy_tool_executions_command_status_check CHECK (
+                (status = 'malformed_arguments') = (command IS NULL)),
+            CONSTRAINT legacy_tool_executions_completion_order_check CHECK (
+                status = 'running' OR completed_at >= started_at)
+        ) ON COMMIT DROP;
+
         DO $migration$
+        DECLARE
+            expected record;
+            actual record;
         BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
+            FOR expected IN
+                SELECT conname, pg_get_constraintdef(oid, true) AS definition
+                FROM pg_constraint
+                WHERE conrelid = 'expected_tool_execution_checks'::regclass
+                  AND contype = 'c'
+                ORDER BY conname
+            LOOP
+                SELECT oid, pg_get_constraintdef(oid, true) AS definition, convalidated
+                INTO actual
+                FROM pg_constraint
                 WHERE conrelid = 'tool_executions'::regclass
-                  AND conname = 'tool_executions_run_sequence_check'
-            ) THEN
-                ALTER TABLE tool_executions
-                    ADD CONSTRAINT tool_executions_run_sequence_check CHECK (run_sequence >= 0);
-            END IF;
+                  AND contype = 'c'
+                  AND conname = expected.conname;
+
+                IF actual.oid IS NULL OR
+                   regexp_replace(actual.definition, '[[:space:]]+', '', 'g') <>
+                   regexp_replace(expected.definition, '[[:space:]]+', '', 'g') THEN
+                    IF actual.oid IS NOT NULL THEN
+                        EXECUTE format(
+                            'ALTER TABLE tool_executions DROP CONSTRAINT %I', expected.conname);
+                    END IF;
+                    EXECUTE format(
+                        'ALTER TABLE tool_executions ADD CONSTRAINT %I %s',
+                        expected.conname, expected.definition);
+                ELSIF NOT actual.convalidated THEN
+                    EXECUTE format(
+                        'ALTER TABLE tool_executions VALIDATE CONSTRAINT %I', expected.conname);
+                END IF;
+            END LOOP;
+
+            FOR actual IN
+                SELECT candidate.conname
+                FROM pg_constraint candidate
+                WHERE candidate.conrelid = 'tool_executions'::regclass
+                  AND candidate.contype = 'c'
+                  AND candidate.conname IN (
+                      'tool_executions_check',
+                      'tool_executions_check1',
+                      'tool_executions_check2',
+                      'tool_executions_check3')
+                  AND EXISTS (
+                      SELECT 1
+                      FROM pg_constraint legacy
+                      WHERE legacy.conrelid = 'legacy_tool_execution_checks'::regclass
+                        AND legacy.contype = 'c'
+                        AND regexp_replace(
+                                pg_get_constraintdef(candidate.oid, true),
+                                '[[:space:]]+', '', 'g') =
+                            regexp_replace(
+                                pg_get_constraintdef(legacy.oid, true),
+                                '[[:space:]]+', '', 'g'))
+            LOOP
+                EXECUTE format(
+                    'ALTER TABLE tool_executions DROP CONSTRAINT %I', actual.conname);
+            END LOOP;
         END
         $migration$;
 
@@ -1607,50 +1737,6 @@ internal sealed class DatabaseInitializer(
         CREATE UNIQUE INDEX IF NOT EXISTS messages_run_sequence_idx
             ON messages (run_id, run_sequence)
             WHERE run_id IS NOT NULL AND role = 'assistant';
-
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'tool_executions'::regclass
-                  AND conname = 'tool_executions_exit_code_terminal_status_check'
-            ) THEN
-                ALTER TABLE tool_executions
-                    ADD CONSTRAINT tool_executions_exit_code_terminal_status_check
-                    CHECK ((status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL));
-            END IF;
-
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'tool_executions'::regclass
-                  AND conname = 'tool_executions_succeeded_exit_zero_check'
-            ) THEN
-                ALTER TABLE tool_executions
-                    ADD CONSTRAINT tool_executions_succeeded_exit_zero_check
-                    CHECK (status <> 'succeeded' OR exit_code = 0);
-            END IF;
-
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'tool_executions'::regclass
-                  AND conname = 'tool_executions_failed_exit_nonzero_check'
-            ) THEN
-                ALTER TABLE tool_executions
-                    ADD CONSTRAINT tool_executions_failed_exit_nonzero_check
-                    CHECK (status <> 'failed' OR exit_code <> 0);
-            END IF;
-
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'tool_executions'::regclass
-                  AND conname = 'tool_executions_error_terminal_status_check'
-            ) THEN
-                ALTER TABLE tool_executions
-                    ADD CONSTRAINT tool_executions_error_terminal_status_check
-                    CHECK ((status IN ('malformed_arguments', 'execution_failed')) = (error IS NOT NULL));
-            END IF;
-        END
-        $migration$;
 
         DROP INDEX IF EXISTS tool_executions_owner_run_order_idx;
 

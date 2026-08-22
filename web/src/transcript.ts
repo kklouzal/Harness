@@ -7,7 +7,8 @@ export type SequencedMessage = {
 export type SequencedTool = {
   runId: string
   runSequence: number
-  startedAt: string
+  requestedAt: string
+  startedAt?: string | null
 }
 export type SequencedReasoning = { runId: string; runSequence: number; createdAt: string }
 export type SequencedFailedRun = {
@@ -37,8 +38,8 @@ export function orderedTranscriptItems<
     if (leftRunId !== null && leftRunId === rightRunId && leftSequence !== null && rightSequence !== null) {
       return leftSequence - rightSequence
     }
-    const leftAt = left.kind === 'message' ? left.message.createdAt : left.tool.startedAt
-    const rightAt = right.kind === 'message' ? right.message.createdAt : right.tool.startedAt
+    const leftAt = left.kind === 'message' ? left.message.createdAt : left.tool.requestedAt
+    const rightAt = right.kind === 'message' ? right.message.createdAt : right.tool.requestedAt
     return Date.parse(leftAt) - Date.parse(rightAt)
   })
 }
@@ -71,7 +72,7 @@ export function orderedTranscriptItemsWithReasoning<
       return leftSequence - rightSequence
     const at = (item: (typeof items)[number]) => item.kind === 'failure'
       ? item.run.completedAt ?? item.run.createdAt
-      : item.kind === 'tool' ? item.tool.startedAt : item.kind === 'message' ? item.message.createdAt : item.reasoning.createdAt
+      : item.kind === 'tool' ? item.tool.requestedAt : item.kind === 'message' ? item.message.createdAt : item.reasoning.createdAt
     return Date.parse(at(left)) - Date.parse(at(right))
   })
 }

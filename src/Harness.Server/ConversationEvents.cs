@@ -9,7 +9,6 @@ internal static class ConversationEvents
     internal const int MaxSnapshotBytes = 16 * 1024 * 1024;
     private const int MaxMessages = 50;
     private const int MaxRuns = 100;
-    internal const int MaxToolExecutionsPerRun = 8;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     internal static async Task StreamAsync(
@@ -225,7 +224,7 @@ internal static class ConversationEvents
 
             SELECT te.id, te.owner_user_id, te.agent_id, te.conversation_id, te.run_id,
                    te.sequence, te.run_sequence, te.provider_call_id, te.command, te.status,
-                   te.stdout, te.stderr, te.error, te.exit_code, te.started_at, te.completed_at
+                   te.stdout, te.stderr, te.error, te.exit_code, te.requested_at, te.started_at, te.completed_at
             FROM (
                 SELECT id, created_at
                 FROM runs
@@ -236,13 +235,12 @@ internal static class ConversationEvents
             CROSS JOIN LATERAL (
                 SELECT id, owner_user_id, agent_id, conversation_id, run_id,
                        sequence, run_sequence, provider_call_id, command, status, stdout, stderr,
-                       error, exit_code, started_at, completed_at
+                       error, exit_code, requested_at, started_at, completed_at
                 FROM tool_executions
                 WHERE run_id = recent_runs.id
                   AND owner_user_id = @owner_user_id
                   AND conversation_id = @conversation_id
                 ORDER BY run_sequence, id
-                LIMIT 8
             ) te
             ORDER BY recent_runs.created_at, recent_runs.id, te.run_sequence, te.id;
             """;
@@ -250,7 +248,7 @@ internal static class ConversationEvents
         var messages = new List<MessageState>(MaxMessages);
         var reasoningMessages = new List<ReasoningMessageState>(MaxMessages);
         var runs = new List<RunState>(MaxRuns);
-        var tools = new List<ToolExecutionState>(MaxRuns * MaxToolExecutionsPerRun);
+        var tools = new List<ToolExecutionState>();
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(
@@ -323,7 +321,8 @@ internal static class ConversationEvents
                 reader.IsDBNull(12) ? null : reader.GetString(12),
                 reader.IsDBNull(13) ? null : reader.GetInt32(13),
                 reader.GetDateTime(14),
-                reader.IsDBNull(15) ? null : reader.GetDateTime(15)));
+                reader.IsDBNull(15) ? null : reader.GetDateTime(15),
+                reader.IsDBNull(16) ? null : reader.GetDateTime(16)));
         }
 
         await reader.DisposeAsync();
@@ -384,6 +383,7 @@ internal static class ConversationEvents
         string Stderr,
         string? Error,
         int? ExitCode,
-        DateTime StartedAt,
+        DateTime RequestedAt,
+        DateTime? StartedAt,
         DateTime? CompletedAt);
 }

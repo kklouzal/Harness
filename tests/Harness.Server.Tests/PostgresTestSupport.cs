@@ -119,5 +119,6 @@ internal sealed record ToolExecutionResponse(
     string Stderr,
     string? Error,
     int? ExitCode,
-    DateTime StartedAt,
+    DateTime RequestedAt,
+    DateTime? StartedAt,
     DateTime? CompletedAt);

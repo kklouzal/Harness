@@ -1094,7 +1094,7 @@ internal static class FeatureEndpoints
 
             SELECT id, owner_user_id, agent_id, conversation_id, run_id,
                    sequence, run_sequence, provider_call_id, command, status, stdout, stderr,
-                   error, exit_code, started_at, completed_at
+                   error, exit_code, requested_at, started_at, completed_at
             FROM tool_executions
             WHERE run_id = @run_id AND owner_user_id = @owner_user_id
             ORDER BY run_sequence, id;
@@ -1132,7 +1132,8 @@ internal static class FeatureEndpoints
                 reader.IsDBNull(12) ? null : reader.GetString(12),
                 reader.IsDBNull(13) ? null : reader.GetInt32(13),
                 reader.GetDateTime(14),
-                reader.IsDBNull(15) ? null : reader.GetDateTime(15)));
+                reader.IsDBNull(15) ? null : reader.GetDateTime(15),
+                reader.IsDBNull(16) ? null : reader.GetDateTime(16)));
         }
 
         return Results.Ok(executions);
@@ -1152,18 +1153,17 @@ internal static class FeatureEndpoints
 
             SELECT te.id, te.owner_user_id, te.agent_id, te.conversation_id, te.run_id,
                    te.sequence, te.run_sequence, te.provider_call_id, te.command, te.status,
-                   te.stdout, te.stderr, te.error, te.exit_code, te.started_at, te.completed_at
+                   te.stdout, te.stderr, te.error, te.exit_code, te.requested_at, te.started_at, te.completed_at
             FROM runs recent_runs
             CROSS JOIN LATERAL (
                 SELECT id, owner_user_id, agent_id, conversation_id, run_id,
                        sequence, run_sequence, provider_call_id, command, status, stdout, stderr,
-                       error, exit_code, started_at, completed_at
+                       error, exit_code, requested_at, started_at, completed_at
                 FROM tool_executions
                 WHERE run_id = recent_runs.id
                   AND owner_user_id = @owner_user_id
                   AND conversation_id = @conversation_id
                 ORDER BY run_sequence, id
-                LIMIT 8
             ) te
             WHERE recent_runs.conversation_id = @conversation_id
               AND recent_runs.owner_user_id = @owner_user_id
@@ -1199,7 +1199,8 @@ internal static class FeatureEndpoints
                 reader.IsDBNull(12) ? null : reader.GetString(12),
                 reader.IsDBNull(13) ? null : reader.GetInt32(13),
                 reader.GetDateTime(14),
-                reader.IsDBNull(15) ? null : reader.GetDateTime(15)));
+                reader.IsDBNull(15) ? null : reader.GetDateTime(15),
+                reader.IsDBNull(16) ? null : reader.GetDateTime(16)));
         }
         return Results.Ok(executions);
     }
@@ -1215,9 +1216,13 @@ internal static class FeatureEndpoints
         const string cancelToolsSql = """
             UPDATE tool_executions
             SET status = 'execution_failed',
-                completed_at = GREATEST(clock_timestamp(), started_at),
-                error = 'Run was cancelled while this tool was executing.'
-            WHERE run_id = @id AND owner_user_id = @owner_user_id AND status = 'running';
+                completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, requested_at)),
+                error = CASE status
+                    WHEN 'pending' THEN 'Run was cancelled before this tool began.'
+                    ELSE 'Run was cancelled while this tool was executing.'
+                END
+            WHERE run_id = @id AND owner_user_id = @owner_user_id
+              AND status IN ('pending', 'running');
             """;
         const string cancelRunSql = """
             UPDATE runs
@@ -1332,6 +1337,7 @@ internal static class FeatureEndpoints
         string Stderr,
         string? Error,
         int? ExitCode,
-        DateTime StartedAt,
+        DateTime RequestedAt,
+        DateTime? StartedAt,
         DateTime? CompletedAt);
 }

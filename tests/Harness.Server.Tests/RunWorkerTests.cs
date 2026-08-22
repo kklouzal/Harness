@@ -881,7 +881,8 @@ public sealed class RunWorkerPostgreSqlTests
             collectorCancellation.Cancel();
             await collector;
 
-            Assert.Equal(3, durableNotifications);
+            // Accepted provider turn (pending bubble), running, completed, and run terminal.
+            Assert.Equal(4, durableNotifications);
         }
         finally
         {
@@ -1264,6 +1265,76 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task CompleteProviderTurnPersistsEveryRequestedToolPendingBeforeSequentialExecution()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            const int callCount = 9;
+            var providerCalls = 0;
+            var workspace = Workspace(fixture);
+            var releaseFirstTool = Path.Combine(
+                workspace.EnsureAgentWorkspace(fixture.AgentId), "release-first-tool");
+            var calls = Enumerable.Range(0, callCount).Select(index => new
+            {
+                index,
+                id = $"batch_{index}",
+                type = "function",
+                function = new
+                {
+                    name = "exec",
+                    arguments = JsonSerializer.Serialize(new
+                    {
+                        command = index == 0
+                            ? "while [ ! -f release-first-tool ]; do sleep 0.02; done"
+                            : "true"
+                    })
+                }
+            }).ToArray();
+            var firstTurn = "data: " + JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { index = 0, delta = new { role = "assistant", tool_calls = calls }, finish_reason = (string?)null } }
+            }) + "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+              + "data: [DONE]\n\n";
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(HttpStatusCode.OK, firstTurn)
+                : Sse(HttpStatusCode.OK, TextStream("finished")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var execution = RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspace,
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
+
+            ToolState[] accepted = [];
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                accepted = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+                if (accepted.Length == callCount && accepted[0].Status == "running") break;
+                await Task.Delay(20);
+            }
+
+            Assert.Equal(callCount, accepted.Length);
+            Assert.Equal("running", accepted[0].Status);
+            Assert.All(accepted.Skip(1), tool => Assert.Equal("pending", tool.Status));
+            Assert.Equal(Enumerable.Range(1, callCount), accepted.Select(tool => tool.Sequence));
+            Assert.Equal(Enumerable.Range(1, callCount), accepted.Select(tool => tool.RunSequence));
+
+            await File.WriteAllTextAsync(releaseFirstTool, "go");
+            await execution;
+            Assert.All(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId),
+                tool => Assert.Equal("succeeded", tool.Status));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderFailurePersistsFailureWithoutAssistantMessage()
     {
         var fixture = await CreateFixture();
@@ -1341,6 +1412,73 @@ public sealed class RunWorkerPostgreSqlTests
         {
             await RunWorker.ClaimAsync(fixture.ConnectionString);
             await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task StartupRecoveryTerminatesPendingAndRunningToolsWithDistinctTruthfulErrors()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await RunWorker.ClaimAsync(fixture.ConnectionString);
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO tool_executions (
+                        id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                        provider_call_id, command, status, requested_at, started_at)
+                    VALUES
+                        (@pending, @owner, @agent, @conversation, @run, 1, 1,
+                         'pending_restart', 'true', 'pending', clock_timestamp(), NULL),
+                        (@running, @owner, @agent, @conversation, @run, 2, 2,
+                         'running_restart', 'sleep 30', 'running', clock_timestamp(), clock_timestamp());
+                    """, connection);
+                command.Parameters.AddWithValue("pending", Guid.NewGuid());
+                command.Parameters.AddWithValue("running", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", fixture.UserId);
+                command.Parameters.AddWithValue("agent", fixture.AgentId);
+                command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                command.Parameters.AddWithValue("run", fixture.RunId);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
+
+            await using var verifyConnection = new NpgsqlConnection(fixture.ConnectionString);
+            await verifyConnection.OpenAsync();
+            await using var verify = new NpgsqlCommand("""
+                SELECT status, started_at, error, completed_at >= requested_at
+                FROM tool_executions
+                WHERE run_id = @run
+                ORDER BY sequence;
+                SELECT count(*) FROM tool_executions
+                WHERE run_id = @run AND status IN ('pending', 'running');
+                """, verifyConnection);
+            verify.Parameters.AddWithValue("run", fixture.RunId);
+            await using var reader = await verify.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("execution_failed", reader.GetString(0));
+            Assert.True(reader.IsDBNull(1));
+            Assert.Equal("Server restarted before this tool began.", reader.GetString(2));
+            Assert.True(reader.GetBoolean(3));
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("execution_failed", reader.GetString(0));
+            Assert.False(reader.IsDBNull(1));
+            Assert.Equal("Server restarted while this tool was executing.", reader.GetString(2));
+            Assert.True(reader.GetBoolean(3));
+            Assert.False(await reader.ReadAsync());
+            Assert.True(await reader.NextResultAsync());
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(0L, reader.GetInt64(0));
+
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("failed", state.Status);
         }
@@ -1437,7 +1575,8 @@ public sealed class RunWorkerPostgreSqlTests
             var definitions = new List<string>();
             while (await reader.ReadAsync()) definitions.Add(reader.GetString(0));
 
-            Assert.Contains(definitions, item => item.Contains("completed_at >= started_at", StringComparison.Ordinal));
+            Assert.Contains(definitions, item => item.Contains(
+                "completed_at >= COALESCE(started_at, requested_at)", StringComparison.Ordinal));
             Assert.Contains(definitions, item => item.Contains("(status = ANY (ARRAY['succeeded'", StringComparison.Ordinal)
                                                && item.Contains("exit_code IS NOT NULL", StringComparison.Ordinal));
             Assert.Contains(definitions, item => item.Contains("status <> 'succeeded'", StringComparison.Ordinal)

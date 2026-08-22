@@ -9,6 +9,18 @@ export const emptyErrors = (): ErrorChannels => ({
   mutation: null,
 })
 
+export const toolBubblePresentation = (tool: {
+  status: string
+  exitCode: number | null
+  command: string | null
+}) => ({
+  ariaLabel: `exec tool ${tool.status}`,
+  open: tool.status !== 'succeeded',
+  summary: `exec · ${tool.status}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${
+    tool.command ? ` · ${tool.command}` : ''
+  }`,
+})
+
 export function setErrorChannel(
   current: ErrorChannels,
   channel: ErrorChannel,
@@ -218,12 +230,13 @@ export type SnapshotToolExecution = {
   runSequence: number
   providerCallId: string
   command: string | null
-  status: 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
   stdout: string
   stderr: string
   error: string | null
   exitCode: number | null
-  startedAt: string
+  requestedAt: string
+  startedAt: string | null
   completedAt: string | null
 }
 export type ValidConversationState = {
@@ -236,13 +249,17 @@ export type ValidConversationState = {
 
 const runStatuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
 const toolStatuses = new Set([
-  'running', 'succeeded', 'failed', 'timed_out', 'malformed_arguments', 'execution_failed',
+  'pending', 'running', 'succeeded', 'failed', 'timed_out', 'malformed_arguments', 'execution_failed',
 ])
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0
 const isNullableString = (value: unknown): value is string | null =>
   value === null || typeof value === 'string'
+const isTimestamp = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim() !== '' && Number.isFinite(Date.parse(value))
+const isNullableTimestamp = (value: unknown): value is string | null =>
+  value === null || isTimestamp(value)
 const isNullableInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isInteger(value))
 
@@ -298,7 +315,8 @@ export function isConversationState(
         typeof tool.status !== 'string' || !toolStatuses.has(tool.status) ||
         typeof tool.stdout !== 'string' || typeof tool.stderr !== 'string' ||
         !isNullableString(tool.error) || !isNullableInteger(tool.exitCode) ||
-        typeof tool.startedAt !== 'string' || !isNullableString(tool.completedAt)) return false
+        !isTimestamp(tool.requestedAt) || !isNullableTimestamp(tool.startedAt) ||
+        !isNullableTimestamp(tool.completedAt)) return false
 
     const run = runById.get(tool.runId)
     if (!run || run.ownerUserId !== tool.ownerUserId ||

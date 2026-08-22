@@ -14,6 +14,7 @@ import {
   selectionMatches,
   setErrorChannel,
   shouldSubmitComposerKey,
+  toolBubblePresentation,
   transitionConversationDeletion,
   transitionConversationLoad,
 } from './appState.ts'
@@ -194,6 +195,7 @@ const representativeConversationState = () => ({
     stderr: '',
     error: null,
     exitCode: 0,
+    requestedAt: '2026-01-01T00:00:01Z',
     startedAt: '2026-01-01T00:00:01Z',
     completedAt: '2026-01-01T00:00:02Z',
   }],
@@ -223,6 +225,32 @@ test('conversation-state validation accepts tool executions from prior included 
   assert.equal(isConversationState(state, 'conversation-a'), true)
 })
 
+test('conversation-state validation accepts a pending tool with a request time but no start time', () => {
+  const state = representativeConversationState()
+  state.toolExecutions[0] = {
+    ...state.toolExecutions[0],
+    status: 'pending',
+    exitCode: null,
+    requestedAt: '2026-01-01T00:00:01Z',
+    startedAt: null,
+    completedAt: null,
+  }
+
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+})
+
+test('tool bubble presentation renders pending, running, and failed lifecycle states', () => {
+  assert.deepEqual(toolBubblePresentation({ status: 'pending', exitCode: null, command: 'pwd' }), {
+    ariaLabel: 'exec tool pending', open: true, summary: 'exec · pending · pwd',
+  })
+  assert.deepEqual(toolBubblePresentation({ status: 'running', exitCode: null, command: 'pwd' }), {
+    ariaLabel: 'exec tool running', open: true, summary: 'exec · running · pwd',
+  })
+  assert.deepEqual(toolBubblePresentation({ status: 'failed', exitCode: 7, command: 'exit 7' }), {
+    ariaLabel: 'exec tool failed', open: true, summary: 'exec · failed · exit 7 · exit 7',
+  })
+})
+
 test('conversation-state validation rejects malformed rendered message fields', () => {
   assert.equal(isConversationState(withMessage('content', { text: 'unsafe' }), 'conversation-a'), false)
   assert.equal(isConversationState(withMessage('role', ['assistant']), 'conversation-a'), false)
@@ -239,6 +267,9 @@ test('conversation-state validation rejects malformed run status and error field
 
 test('conversation-state validation rejects malformed rendered tool fields', () => {
   assert.equal(isConversationState(withTool('runSequence', -1), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('requestedAt', undefined), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('requestedAt', 'not-a-date'), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('startedAt', 42), 'conversation-a'), false)
   for (const field of ['command', 'stdout', 'stderr', 'error']) {
     assert.equal(isConversationState(withTool(field, { value: 'unsafe' }), 'conversation-a'), false)
   }

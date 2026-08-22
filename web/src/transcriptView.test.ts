@@ -10,7 +10,7 @@ test('renders tool bubbles inside chat history at their durable run-sequence pos
     { id: 'intro', runId: 'run-a', runSequence: 0, createdAt: '2026-01-01T00:00:03Z', content: 'Checking now.' },
   ]
   const tools = [
-    { id: 'tool', runId: 'run-a', runSequence: 1, startedAt: '2026-01-01T00:00:02Z', command: 'pwd' },
+    { id: 'tool', runId: 'run-a', runSequence: 1, requestedAt: '2026-01-01T00:00:02Z', command: 'pwd' },
   ]
 
   const html = renderToStaticMarkup(transcriptNodes(

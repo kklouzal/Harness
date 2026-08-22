@@ -549,6 +549,15 @@ public sealed class DatabaseInitializerTests
                 ALTER TABLE runs ADD CONSTRAINT operator_runs_status_policy
                     CHECK (status <> 'operator_reserved');
 
+                ALTER TABLE tool_executions ADD CONSTRAINT tool_executions_check
+                    CHECK ((status = 'running') = (completed_at IS NULL));
+                ALTER TABLE tool_executions ADD CONSTRAINT tool_executions_check1
+                    CHECK ((status = 'malformed_arguments') = (command IS NULL));
+                ALTER TABLE tool_executions ADD CONSTRAINT tool_executions_check2
+                    CHECK (status = 'running' OR completed_at >= started_at);
+                ALTER TABLE tool_executions ADD CONSTRAINT tool_executions_check3
+                    CHECK (sequence < 1000000000);
+
                 ALTER TABLE messages DROP CONSTRAINT messages_run_identity_fkey;
                 ALTER TABLE messages DROP CONSTRAINT messages_owner_conversation_fkey;
                 ALTER TABLE messages DROP CONSTRAINT messages_run_role_check;
@@ -561,6 +570,9 @@ public sealed class DatabaseInitializerTests
                 """, connection))
                 await addUnrelatedChecks.ExecuteNonQueryAsync();
 
+            var collidingCheckOid = await ReadConstraintOid(
+                connection, "tool_executions", "tool_executions_check3");
+
             await DatabaseInitializer.InitializeAsync(configuration);
             var before = await ReadInitializerStructure(connection);
             await DatabaseInitializer.InitializeAsync(configuration);
@@ -569,6 +581,14 @@ public sealed class DatabaseInitializerTests
             Assert.Equal(before, after);
             Assert.Contains(before, item => item.Name == "operator_messages_role_policy");
             Assert.Contains(before, item => item.Name == "operator_runs_status_policy");
+            Assert.DoesNotContain(before, item => item.Name is "tool_executions_check"
+                                                        or "tool_executions_check1"
+                                                        or "tool_executions_check2");
+            Assert.Contains(before, item => item.Name == "tool_executions_check3"
+                                               && item.ObjectId == collidingCheckOid
+                                               && item.Definition.Contains(
+                                                   "sequence < 1000000000",
+                                                   StringComparison.Ordinal));
             Assert.Single(before, item => item.Name == "messages_role_check");
             Assert.Single(before, item => item.Name == "runs_status_check");
             Assert.Contains(before, item => item.Name == "messages_owner_conversation_fkey"
@@ -589,12 +609,68 @@ public sealed class DatabaseInitializerTests
             Assert.DoesNotContain(before, item => item.Name == "tool_executions_owner_run_order_idx");
             Assert.Contains(before, item => item.Name == "tool_executions_run_id_sequence_key"
                                                && item.Definition.Contains("UNIQUE (run_id, sequence)", StringComparison.Ordinal));
+            var toolChecks = before
+                .Where(item => item.Kind == "constraint"
+                               && item.Name.StartsWith("tool_executions_", StringComparison.Ordinal)
+                               && item.Definition.StartsWith("CHECK ", StringComparison.Ordinal))
+                .ToArray();
+            Assert.Equal(
+                [
+                    "tool_executions_check3",
+                    "tool_executions_command_check",
+                    "tool_executions_command_status_check",
+                    "tool_executions_error_check",
+                    "tool_executions_error_terminal_status_check",
+                    "tool_executions_exit_code_terminal_status_check",
+                    "tool_executions_failed_exit_nonzero_check",
+                    "tool_executions_lifecycle_times_check",
+                    "tool_executions_provider_call_id_check",
+                    "tool_executions_run_sequence_check",
+                    "tool_executions_sequence_check",
+                    "tool_executions_status_check",
+                    "tool_executions_stderr_check",
+                    "tool_executions_stdout_check",
+                    "tool_executions_succeeded_exit_zero_check"
+                ],
+                toolChecks.Select(item => item.Name));
+            Assert.All(toolChecks, item => Assert.NotNull(item.ObjectId));
+            Assert.Contains(toolChecks, item => item.Name == "tool_executions_command_check"
+                                                && item.Definition.Contains(
+                                                    "char_length(command) <= 16384",
+                                                    StringComparison.Ordinal));
+            Assert.Contains(toolChecks, item => item.Name == "tool_executions_status_check"
+                                                && item.Definition.Contains("'pending'::text", StringComparison.Ordinal)
+                                                && item.Definition.Contains("'running'::text", StringComparison.Ordinal)
+                                                && item.Definition.Contains("'succeeded'::text", StringComparison.Ordinal));
+            Assert.Contains(toolChecks, item => item.Name == "tool_executions_lifecycle_times_check"
+                                                && item.Definition.Contains(
+                                                    "started_at IS NULL) AND (completed_at IS NULL)",
+                                                    StringComparison.Ordinal)
+                                                && item.Definition.Contains(
+                                                    "completed_at >= COALESCE(started_at, requested_at)",
+                                                    StringComparison.Ordinal));
         }
         finally
         {
             await using var dropSchema = new NpgsqlCommand($"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
             await dropSchema.ExecuteNonQueryAsync();
         }
+    }
+
+    private static async Task<long> ReadConstraintOid(
+        NpgsqlConnection connection,
+        string tableName,
+        string constraintName)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT oid::bigint
+            FROM pg_constraint
+            WHERE conrelid = @table_name::regclass
+              AND conname = @constraint_name;
+            """, connection);
+        command.Parameters.AddWithValue("table_name", tableName);
+        command.Parameters.AddWithValue("constraint_name", constraintName);
+        return (long)(await command.ExecuteScalarAsync())!;
     }
 
     [PostgreSqlFact]
@@ -794,6 +870,143 @@ public sealed class DatabaseInitializerTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task Initialize_ToolCommandLimitMatchesExecContractForFreshAndMigratedSchemas()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"tool_command_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var configuration = Configuration(
+            schemaConnectionString, "tool-command-user", "Tool Command User");
+        var agentId = Guid.NewGuid();
+        var conversationId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+        var acceptedCommand = new string('x', ExecTool.MaxCommandLength);
+
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand(
+                $"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            await using var connection = new NpgsqlConnection(schemaConnectionString);
+            await connection.OpenAsync();
+            await using (var seedLifecycle = new NpgsqlCommand("""
+                INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                VALUES (@agent, @owner, 'Tool agent', 'Tool prompt');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES (@conversation, @owner, @agent, 'Tool conversation');
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
+                VALUES (@run, @owner, @conversation, 'running', clock_timestamp());
+                """, connection))
+            {
+                seedLifecycle.Parameters.AddWithValue("agent", agentId);
+                seedLifecycle.Parameters.AddWithValue("owner", owner.Id);
+                seedLifecycle.Parameters.AddWithValue("conversation", conversationId);
+                seedLifecycle.Parameters.AddWithValue("run", runId);
+                await seedLifecycle.ExecuteNonQueryAsync();
+            }
+
+            await PersistToolLifecycle(connection, owner.Id, agentId, conversationId, runId,
+                Guid.NewGuid(), "fresh-limit", acceptedCommand, sequence: 1);
+
+            await using (var removeFreshBoundary = new NpgsqlCommand(
+                "DELETE FROM tool_executions WHERE run_id = @run", connection))
+            {
+                removeFreshBoundary.Parameters.AddWithValue("run", runId);
+                await removeFreshBoundary.ExecuteNonQueryAsync();
+            }
+
+            await using (var restoreLegacyLimit = new NpgsqlCommand("""
+                ALTER TABLE tool_executions DROP CONSTRAINT tool_executions_command_check;
+                ALTER TABLE tool_executions ADD CONSTRAINT tool_executions_command_check CHECK (
+                    command IS NULL OR
+                    (btrim(command) <> '' AND char_length(command) <= 8192));
+                """, connection))
+                await restoreLegacyLimit.ExecuteNonQueryAsync();
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await PersistToolLifecycle(connection, owner.Id, agentId, conversationId, runId,
+                Guid.NewGuid(), "migrated-limit", acceptedCommand, sequence: 2);
+
+            await using var rejectExcessive = new NpgsqlCommand("""
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, command, status, requested_at)
+                VALUES (
+                    @id, @owner, @agent, @conversation, @run, 3, 3,
+                    'schema-reject', @command, 'pending', clock_timestamp());
+                """, connection);
+            rejectExcessive.Parameters.AddWithValue("id", Guid.NewGuid());
+            rejectExcessive.Parameters.AddWithValue("owner", owner.Id);
+            rejectExcessive.Parameters.AddWithValue("agent", agentId);
+            rejectExcessive.Parameters.AddWithValue("conversation", conversationId);
+            rejectExcessive.Parameters.AddWithValue("run", runId);
+            rejectExcessive.Parameters.AddWithValue("command", acceptedCommand + "x");
+            var excessive = await Assert.ThrowsAsync<PostgresException>(
+                () => rejectExcessive.ExecuteNonQueryAsync());
+            Assert.Equal(PostgresErrorCodes.CheckViolation, excessive.SqlState);
+            Assert.Equal("tool_executions_command_check", excessive.ConstraintName);
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand(
+                $"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static async Task PersistToolLifecycle(
+        NpgsqlConnection connection,
+        Guid ownerId,
+        Guid agentId,
+        Guid conversationId,
+        Guid runId,
+        Guid toolId,
+        string providerCallId,
+        string command,
+        int sequence)
+    {
+        await using var persist = new NpgsqlCommand("""
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                provider_call_id, command, status, requested_at)
+            VALUES (
+                @id, @owner, @agent, @conversation, @run, @sequence, @sequence,
+                @provider_call_id, @command, 'pending', clock_timestamp());
+            UPDATE tool_executions
+            SET status = 'running', started_at = clock_timestamp()
+            WHERE id = @id;
+            UPDATE tool_executions
+            SET status = 'succeeded', stdout = 'done', exit_code = 0,
+                completed_at = clock_timestamp()
+            WHERE id = @id;
+            SELECT command, status, exit_code
+            FROM tool_executions
+            WHERE id = @id;
+            """, connection);
+        persist.Parameters.AddWithValue("id", toolId);
+        persist.Parameters.AddWithValue("owner", ownerId);
+        persist.Parameters.AddWithValue("agent", agentId);
+        persist.Parameters.AddWithValue("conversation", conversationId);
+        persist.Parameters.AddWithValue("run", runId);
+        persist.Parameters.AddWithValue("sequence", sequence);
+        persist.Parameters.AddWithValue("provider_call_id", providerCallId);
+        persist.Parameters.AddWithValue("command", command);
+        await using var reader = await persist.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal(ExecTool.MaxCommandLength, reader.GetString(0).Length);
+        Assert.Equal("succeeded", reader.GetString(1));
+        Assert.Equal(0, reader.GetInt32(2));
+    }
+
     private static async Task<StructureItem[]> ReadInitializerStructure(NpgsqlConnection connection)
     {
         await using var command = new NpgsqlCommand("""
@@ -805,7 +1018,7 @@ public sealed class DatabaseInitializerTests
                             'messages_owner_conversation_fkey',
                             'messages_run_identity_fkey')))
                OR (conrelid = 'tool_executions'::regclass
-                   AND contype = 'u')
+                   AND contype IN ('c', 'u'))
             UNION ALL
             SELECT 'index', indexname, indexdef, NULL::bigint
             FROM pg_indexes

@@ -667,6 +667,75 @@ public sealed class FeatureEndpointTests
     }
 
     [PostgreSqlFact]
+    public async Task CancelRun_TerminatesRunningAndNotYetStartedToolsTruthfully()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(connectionString, $"cancel-tools-{Guid.NewGuid():N}", "Cancel Tools User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = (await CreateTurn(client, conversation.Id, "Cancel tool batch")).Run;
+            await RunWorker.ClaimAsync(connectionString);
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO tool_executions (
+                        id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                        provider_call_id, command, status, requested_at, started_at)
+                    VALUES
+                        (@running, @owner, @agent, @conversation, @run, 1, 1,
+                         'running_call', 'sleep 30', 'running', clock_timestamp(), clock_timestamp()),
+                        (@pending, @owner, @agent, @conversation, @run, 2, 2,
+                         'pending_call', 'true', 'pending', clock_timestamp(), NULL);
+                    """, connection);
+                command.Parameters.AddWithValue("running", Guid.NewGuid());
+                command.Parameters.AddWithValue("pending", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", user.Id);
+                command.Parameters.AddWithValue("agent", conversation.AgentId);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                command.Parameters.AddWithValue("run", run.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            using var cancel = await client.PostAsync($"/api/runs/{run.Id}/cancel", null);
+            Assert.Equal(HttpStatusCode.OK, cancel.StatusCode);
+            var cancelled = (await cancel.Content.ReadFromJsonAsync<RunResponse>())!;
+            Assert.Equal("cancelled", cancelled.Status);
+
+            await using var verifyConnection = new NpgsqlConnection(connectionString);
+            await verifyConnection.OpenAsync();
+            await using var verify = new NpgsqlCommand("""
+                SELECT status, started_at, error, completed_at >= requested_at
+                FROM tool_executions
+                WHERE run_id = @run
+                ORDER BY sequence;
+                """, verifyConnection);
+            verify.Parameters.AddWithValue("run", run.Id);
+            await using var reader = await verify.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("execution_failed", reader.GetString(0));
+            Assert.False(reader.IsDBNull(1));
+            Assert.Equal("Run was cancelled while this tool was executing.", reader.GetString(2));
+            Assert.True(reader.GetBoolean(3));
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("execution_failed", reader.GetString(0));
+            Assert.True(reader.IsDBNull(1));
+            Assert.Equal("Run was cancelled before this tool began.", reader.GetString(2));
+            Assert.True(reader.GetBoolean(3));
+            Assert.False(await reader.ReadAsync());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ToolExecutions_AreOrderedVisibleToOwnerAndHiddenForMissingRun()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

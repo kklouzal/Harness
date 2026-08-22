@@ -115,9 +115,15 @@ internal sealed class RunWorker(
         const string sql = """
             UPDATE tool_executions
             SET status = 'execution_failed',
-                completed_at = GREATEST(clock_timestamp(), started_at),
-                error = 'Server restarted while this tool was executing.'
-            WHERE status = 'running';
+                completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, requested_at)),
+                error = CASE status
+                    WHEN 'pending' THEN 'Server restarted before this tool began.'
+                    ELSE 'Server restarted while this tool was executing.'
+                END
+            WHERE status IN ('pending', 'running')
+              AND EXISTS (
+                  SELECT 1 FROM runs
+                  WHERE runs.id = tool_executions.run_id AND runs.status = 'running');
 
             UPDATE runs
             SET status = 'failed',
@@ -348,18 +354,9 @@ internal sealed class RunWorker(
                 {
                     if (!ExecTool.TryParseArguments(toolCall.ArgumentsJson, out var command, out var argumentError))
                     {
-                        await PersistMalformedToolAsync(
-                            connectionString,
-                            claim,
-                            context.AgentId,
-                            toolSequence + index + 1,
-                            runSequence + index,
-                            toolCall.Id,
-                            argumentError!,
-                            cancellationToken);
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                        throw new InvalidOperationException(argumentError!);
+                        parsedCalls.Add(new ParsedToolCall(
+                            toolCall, null, null, null, null, ArgumentError: argumentError));
+                        continue;
                     }
                     parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null, null));
                 }
@@ -368,18 +365,9 @@ internal sealed class RunWorker(
                     if (!MemoryTools.TryParseSearchArguments(
                             toolCall.ArgumentsJson, out var arguments, out var argumentError))
                     {
-                        await PersistMalformedToolAsync(
-                            connectionString,
-                            claim,
-                            context.AgentId,
-                            toolSequence + index + 1,
-                            runSequence + index,
-                            toolCall.Id,
-                            argumentError!,
-                            cancellationToken);
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                        throw new InvalidOperationException(argumentError!);
+                        parsedCalls.Add(new ParsedToolCall(
+                            toolCall, null, null, null, null, ArgumentError: argumentError));
+                        continue;
                     }
                     parsedCalls.Add(new ParsedToolCall(toolCall, null, arguments, null, null));
                 }
@@ -388,18 +376,9 @@ internal sealed class RunWorker(
                     if (!MemoryTools.TryParseGetArguments(
                             toolCall.ArgumentsJson, out var arguments, out var argumentError))
                     {
-                        await PersistMalformedToolAsync(
-                            connectionString,
-                            claim,
-                            context.AgentId,
-                            toolSequence + index + 1,
-                            runSequence + index,
-                            toolCall.Id,
-                            argumentError!,
-                            cancellationToken);
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                        throw new InvalidOperationException(argumentError!);
+                        parsedCalls.Add(new ParsedToolCall(
+                            toolCall, null, null, null, null, ArgumentError: argumentError));
+                        continue;
                     }
                     parsedCalls.Add(new ParsedToolCall(toolCall, null, null, arguments, null));
                 }
@@ -408,34 +387,44 @@ internal sealed class RunWorker(
                     if (!MemoryTools.TryParseWriteArguments(
                             toolCall.ArgumentsJson, out var arguments, out var argumentError))
                     {
-                        await PersistMalformedToolAsync(
-                            connectionString, claim, context.AgentId,
-                            toolSequence + index + 1, runSequence + index,
-                            toolCall.Id, argumentError!, cancellationToken);
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                        throw new InvalidOperationException(argumentError!);
+                        parsedCalls.Add(new ParsedToolCall(
+                            toolCall, null, null, null, null, ArgumentError: argumentError));
+                        continue;
                     }
                     parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, arguments));
                 }
                 else
                 {
-                    throw new InvalidOperationException(
-                        $"llama.cpp requested unknown tool '{Bound(toolCall.Name, 100)}'.");
+                    parsedCalls.Add(new ParsedToolCall(
+                        toolCall, null, null, null, null,
+                        ArgumentError: $"llama.cpp requested unknown tool '{Bound(toolCall.Name, 100)}'."));
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(turn.ReasoningContent))
-            {
-                await PersistReasoningAsync(
-                    connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
-            }
+            var acceptedCalls = parsedCalls.Select(parsedCall =>
+                parsedCall with { ExecutionId = Guid.NewGuid() }).ToArray();
+            var reasoningSequence = !string.IsNullOrWhiteSpace(turn.ReasoningContent)
+                ? runSequence++
+                : (int?)null;
+            var assistantSequence = !string.IsNullOrWhiteSpace(turn.Content)
+                ? runSequence++
+                : (int?)null;
+            var firstToolSequence = toolSequence + 1;
+            var firstToolRunSequence = runSequence;
+            await PersistAcceptedProviderTurnAsync(
+                connectionString, claim, context.AgentId,
+                reasoningSequence, turn.ReasoningContent,
+                assistantSequence, turn.Content,
+                firstToolSequence, firstToolRunSequence, acceptedCalls,
+                cancellationToken);
+            toolSequence += acceptedCalls.Length;
+            runSequence += acceptedCalls.Length;
+            deltaBroadcaster?.NotifyDurableStateChanged(
+                claim.OwnerUserId, claim.ConversationId);
 
-            if (!string.IsNullOrWhiteSpace(turn.Content))
-            {
-                await PersistAssistantPartAsync(
-                    connectionString, claim, runSequence++, turn.Content, cancellationToken);
-            }
+            var rejectedCall = acceptedCalls.FirstOrDefault(call => call.ArgumentError is not null);
+            if (rejectedCall is not null)
+                throw new InvalidOperationException(rejectedCall.ArgumentError!);
 
             messages.Add(new Dictionary<string, object?>
             {
@@ -449,25 +438,15 @@ internal sealed class RunWorker(
                 }).ToArray()
             });
 
-            foreach (var parsedCall in parsedCalls)
+            foreach (var parsedCall in acceptedCalls)
             {
-                toolSequence++;
+                await PersistToolStartedAsync(
+                    connectionString, claim, parsedCall.ExecutionId, cancellationToken);
+                deltaBroadcaster?.NotifyDurableStateChanged(
+                    claim.OwnerUserId, claim.ConversationId);
                 string toolContent;
                 if (parsedCall.Command is not null)
                 {
-                    var executionId = await PersistToolStartedAsync(
-                        connectionString,
-                        claim,
-                        context.AgentId,
-                        toolSequence,
-                        runSequence++,
-                        parsedCall.Call.Id,
-                        parsedCall.Command,
-                        cancellationToken);
-                    // This semantic milestone also converges usage and the provider-turn
-                    // transcript persisted immediately before the tool began.
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
                     var result = await ExecTool.ExecuteAsync(
                         parsedCall.Command,
                         workspace,
@@ -475,7 +454,7 @@ internal sealed class RunWorker(
                     await PersistToolCompletedAsync(
                         connectionString,
                         claim,
-                        executionId,
+                        parsedCall.ExecutionId,
                         result,
                         cancellationToken);
                     deltaBroadcaster?.NotifyDurableStateChanged(
@@ -484,17 +463,6 @@ internal sealed class RunWorker(
                 }
                 else
                 {
-                    var executionId = await PersistToolStartedAsync(
-                        connectionString,
-                        claim,
-                        context.AgentId,
-                        toolSequence,
-                        runSequence++,
-                        parsedCall.Call.Id,
-                        parsedCall.Call.Name,
-                        cancellationToken);
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
                     try
                     {
                         if (parsedCall.Search is not null)
@@ -600,7 +568,7 @@ internal sealed class RunWorker(
                         await PersistToolCompletedAsync(
                             connectionString,
                             claim,
-                            executionId,
+                            parsedCall.ExecutionId,
                             new ExecTool.ExecResult("succeeded", toolContent, "", 0, null),
                             cancellationToken);
                         deltaBroadcaster?.NotifyDurableStateChanged(
@@ -615,7 +583,7 @@ internal sealed class RunWorker(
                         await PersistToolCompletedAsync(
                             connectionString,
                             claim,
-                            executionId,
+                            parsedCall.ExecutionId,
                             new ExecTool.ExecResult(
                                 "execution_failed", "", "", null,
                                 Bound(exception.Message, ExecTool.MaxErrorLength)),
@@ -715,9 +683,13 @@ internal sealed class RunWorker(
         const string sql = """
             UPDATE tool_executions
             SET status = 'execution_failed',
-                completed_at = GREATEST(clock_timestamp(), started_at),
-                error = @tool_error
-            WHERE run_id = @id AND status = 'running';
+                completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, requested_at)),
+                error = CASE status
+                    WHEN 'pending' THEN 'Run failed before this tool began.'
+                    ELSE 'Run failed while this tool was executing.'
+                END
+            WHERE run_id = @id AND status IN ('pending', 'running')
+              AND EXISTS (SELECT 1 FROM runs WHERE runs.id = @id AND runs.status = 'running');
 
             UPDATE runs
             SET status = 'failed', completed_at = GREATEST(clock_timestamp(), started_at), error = @error
@@ -731,7 +703,6 @@ internal sealed class RunWorker(
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("error", Bound(error, MaxErrorLength));
-        command.Parameters.AddWithValue("tool_error", "Run failed while this tool was executing.");
         Guid? ownerUserId = null;
         Guid? conversationId = null;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -828,75 +799,148 @@ internal sealed class RunWorker(
             LlamaCppRequestBuilder.CreateInitialMessages(systemPrompt, durableMessages));
     }
 
-    private static async Task<Guid> PersistToolStartedAsync(
+    private static async Task PersistToolStartedAsync(
         string connectionString,
         RunClaim claim,
-        Guid agentId,
-        int sequence,
-        int runSequence,
-        string providerCallId,
-        string commandText,
+        Guid executionId,
         CancellationToken cancellationToken)
     {
         const string sql = """
-            INSERT INTO tool_executions (
-                id, owner_user_id, agent_id, conversation_id, run_id,
-                sequence, run_sequence, provider_call_id, command, status)
-            SELECT @id, @owner_user_id, @agent_id, @conversation_id, @run_id,
-                   @sequence, @run_sequence, @provider_call_id, @command, 'running'
+            UPDATE tool_executions
+            SET status = 'running', started_at = clock_timestamp()
+            WHERE id = @id AND run_id = @run_id AND owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id AND status = 'pending'
+              AND EXISTS (
+                  SELECT 1 FROM runs
+                  WHERE runs.id = @run_id
+                    AND runs.owner_user_id = @owner_user_id
+                    AND runs.conversation_id = @conversation_id
+                    AND runs.status = 'running');
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", executionId);
+        command.Parameters.AddWithValue("run_id", claim.Id);
+        command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            throw new InvalidOperationException("Tool request was no longer pending in an active run.");
+        }
+    }
+
+    private static async Task PersistAcceptedProviderTurnAsync(
+        string connectionString,
+        RunClaim claim,
+        Guid agentId,
+        int? reasoningSequence,
+        string? reasoningContent,
+        int? assistantSequence,
+        string? assistantContent,
+        int firstToolSequence,
+        int firstToolRunSequence,
+        IReadOnlyList<ParsedToolCall> calls,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        await using (var lockRun = new NpgsqlCommand("""
+            SELECT 1
             FROM runs
             WHERE id = @run_id
               AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id
-              AND status = 'running';
-            """;
-        var id = Guid.NewGuid();
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        AddToolIdentityParameters(command, id, claim, agentId, sequence, runSequence, providerCallId);
-        command.Parameters.AddWithValue("command", commandText);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+              AND status = 'running'
+            FOR UPDATE;
+            """, connection, transaction))
         {
-            throw new InvalidOperationException("Run was no longer active while recording tool execution.");
+            AddActiveRunParameters(lockRun, claim);
+            if (await lockRun.ExecuteScalarAsync(cancellationToken) is null)
+                throw new InvalidOperationException(
+                    "Run was no longer active while saving its accepted provider turn.");
         }
 
-        return id;
+        if (reasoningSequence is int reasoningAt)
+        {
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO reasoning_messages (
+                    id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                SELECT @id, owner_user_id, conversation_id, id, @run_sequence, @content
+                FROM runs
+                WHERE id = @run_id AND owner_user_id = @owner_user_id
+                  AND conversation_id = @conversation_id AND status = 'running';
+                """, connection, transaction);
+            insert.Parameters.AddWithValue("id", Guid.NewGuid());
+            insert.Parameters.AddWithValue("run_sequence", reasoningAt);
+            insert.Parameters.AddWithValue("content", reasoningContent!);
+            AddActiveRunParameters(insert, claim);
+            if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("Run was no longer active while saving its accepted provider turn.");
+        }
+
+        if (assistantSequence is int assistantAt)
+        {
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO messages (
+                    id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                SELECT @id, owner_user_id, conversation_id, id, @run_sequence, 'assistant', @content
+                FROM runs
+                WHERE id = @run_id AND owner_user_id = @owner_user_id
+                  AND conversation_id = @conversation_id AND status = 'running';
+                """, connection, transaction);
+            insert.Parameters.AddWithValue("id", Guid.NewGuid());
+            insert.Parameters.AddWithValue("run_sequence", assistantAt);
+            insert.Parameters.AddWithValue("content", assistantContent!);
+            AddActiveRunParameters(insert, claim);
+            if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("Run was no longer active while saving its accepted provider turn.");
+        }
+
+        for (var index = 0; index < calls.Count; index++)
+        {
+            var parsedCall = calls[index];
+            await using var insert = new NpgsqlCommand("""
+                WITH accepted_at AS (SELECT clock_timestamp() AS value)
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id,
+                    sequence, run_sequence, provider_call_id, command, status, error,
+                    requested_at, completed_at)
+                SELECT @id, @owner_user_id, @agent_id, @conversation_id, @run_id,
+                       @sequence, @run_sequence, @provider_call_id, @command, @status, @error,
+                       accepted_at.value,
+                       CASE WHEN @status = 'malformed_arguments' THEN accepted_at.value ELSE NULL END
+                FROM runs, accepted_at
+                WHERE id = @run_id AND owner_user_id = @owner_user_id
+                  AND conversation_id = @conversation_id AND status = 'running';
+                """, connection, transaction);
+            AddToolIdentityParameters(
+                insert, parsedCall.ExecutionId, claim, agentId,
+                firstToolSequence + index, firstToolRunSequence + index, parsedCall.Call.Id);
+            insert.Parameters.AddWithValue(
+                "command", (object?)(parsedCall.ArgumentError is null
+                    ? parsedCall.Command ?? parsedCall.Call.Name
+                    : null) ?? DBNull.Value);
+            insert.Parameters.AddWithValue(
+                "status", parsedCall.ArgumentError is null ? "pending" : "malformed_arguments");
+            insert.Parameters.AddWithValue(
+                "error", (object?)(parsedCall.ArgumentError is null
+                    ? null
+                    : Bound(parsedCall.ArgumentError, ExecTool.MaxErrorLength)) ?? DBNull.Value);
+            if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("Run was no longer active while saving its accepted provider turn.");
+        }
+
+        await transaction.CommitAsync(cancellationToken);
     }
 
-    private static async Task PersistMalformedToolAsync(
-        string connectionString,
-        RunClaim claim,
-        Guid agentId,
-        int sequence,
-        int runSequence,
-        string providerCallId,
-        string error,
-        CancellationToken cancellationToken)
+    private static void AddActiveRunParameters(NpgsqlCommand command, RunClaim claim)
     {
-        const string sql = """
-            WITH terminal_time AS (SELECT clock_timestamp() AS at)
-            INSERT INTO tool_executions (
-                id, owner_user_id, agent_id, conversation_id, run_id,
-                sequence, run_sequence, provider_call_id, command, status, error, started_at, completed_at)
-            SELECT @id, @owner_user_id, @agent_id, @conversation_id, @run_id,
-                   @sequence, @run_sequence, @provider_call_id, NULL, 'malformed_arguments', @error,
-                   terminal_time.at, terminal_time.at
-            FROM runs, terminal_time
-            WHERE id = @run_id
-              AND owner_user_id = @owner_user_id
-              AND conversation_id = @conversation_id
-              AND status = 'running';
-            """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        AddToolIdentityParameters(command, Guid.NewGuid(), claim, agentId, sequence, runSequence, providerCallId);
-        command.Parameters.AddWithValue("error", Bound(error, ExecTool.MaxErrorLength));
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-        {
-            throw new InvalidOperationException("Run was no longer active while recording malformed tool arguments.");
-        }
+        command.Parameters.AddWithValue("run_id", claim.Id);
+        command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
     }
 
     private static async Task PersistToolCompletedAsync(
@@ -917,7 +961,11 @@ internal sealed class RunWorker(
             WHERE id = @id
               AND run_id = @run_id
               AND owner_user_id = @owner_user_id
-              AND status = 'running';
+              AND status = 'running'
+              AND EXISTS (
+                  SELECT 1 FROM runs
+                  WHERE runs.id = @run_id AND runs.owner_user_id = @owner_user_id
+                    AND runs.status = 'running');
             """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -1187,5 +1235,7 @@ internal sealed class RunWorker(
         string? Command,
         MemoryTools.MemorySearchArguments? Search,
         MemoryTools.MemoryGetArguments? Get,
-        MemoryTools.MemoryWriteArguments? Write);
+        MemoryTools.MemoryWriteArguments? Write,
+        string? ArgumentError = null,
+        Guid ExecutionId = default);
 }

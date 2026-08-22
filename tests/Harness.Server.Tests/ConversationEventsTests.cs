@@ -245,6 +245,51 @@ public sealed class ConversationEventsTests
     }
 
     [PostgreSqlFact]
+    public async Task RestAndReconnectSnapshotsProjectAllNineToolsOnceInStableRunOrder()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(connectionString, $"sse-nine-tools-{Guid.NewGuid():N}", "SSE Nine Tools User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var expectedIds = await InsertNinePendingTools(
+                connectionString, user.Id, conversation.Id, conversation.AgentId);
+
+            var rest = await client.GetFromJsonAsync<JsonElement[]>(
+                $"/api/conversations/{conversation.Id}/tool-executions");
+            AssertNinePendingTools(rest!, expectedIds);
+
+            var first = await OpenStream(client, conversation.Id, null);
+            await using var firstStream = first.Stream;
+            using var firstReader = new StreamReader(firstStream);
+            var firstState = await ReadNamedFrame(
+                firstReader, "conversation-state", first.Cancellation.Token);
+            AssertBaselineId(firstState.Id);
+            AssertNinePendingTools(
+                firstState.Data.GetProperty("toolExecutions").EnumerateArray().ToArray(), expectedIds);
+            first.Dispose();
+
+            var reconnect = await OpenStream(client, conversation.Id, firstState.Id);
+            await using var reconnectStream = reconnect.Stream;
+            using var reconnectReader = new StreamReader(reconnectStream);
+            var reconnectState = await ReadNamedFrame(
+                reconnectReader, "conversation-state", reconnect.Cancellation.Token);
+            AssertSameEpochAndIncreasing(firstState.Id!, reconnectState.Id!);
+            AssertNinePendingTools(
+                reconnectState.Data.GetProperty("toolExecutions").EnumerateArray().ToArray(), expectedIds);
+            reconnect.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task Stream_EmitsFailedTerminalStateOnlyAfterFailureCommit()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -473,6 +518,66 @@ public sealed class ConversationEventsTests
         using var response = await client.PostAsJsonAsync(
             $"/api/agents/{agents[0].Id}/conversations", new { title = "Other conversation" });
         return (await response.Content.ReadFromJsonAsync<ConversationResponse>())!;
+    }
+
+    private static async Task<Guid[]> InsertNinePendingTools(
+        string connectionString,
+        Guid ownerId,
+        Guid conversationId,
+        Guid agentId)
+    {
+        var runId = Guid.NewGuid();
+        var toolIds = Enumerable.Range(0, 9).Select(_ => Guid.NewGuid()).ToArray();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using (var run = new NpgsqlCommand("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
+            VALUES (@run, @owner, @conversation, 'running', clock_timestamp());
+            """, connection))
+        {
+            run.Parameters.AddWithValue("run", runId);
+            run.Parameters.AddWithValue("owner", ownerId);
+            run.Parameters.AddWithValue("conversation", conversationId);
+            await run.ExecuteNonQueryAsync();
+        }
+
+        for (var index = 0; index < toolIds.Length; index++)
+        {
+            await using var tool = new NpgsqlCommand("""
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, command, status, requested_at)
+                VALUES (
+                    @id, @owner, @agent, @conversation, @run, @sequence, @run_sequence,
+                    @provider_call_id, 'true', 'pending', clock_timestamp());
+                """, connection);
+            tool.Parameters.AddWithValue("id", toolIds[index]);
+            tool.Parameters.AddWithValue("owner", ownerId);
+            tool.Parameters.AddWithValue("agent", agentId);
+            tool.Parameters.AddWithValue("conversation", conversationId);
+            tool.Parameters.AddWithValue("run", runId);
+            tool.Parameters.AddWithValue("sequence", index + 1);
+            tool.Parameters.AddWithValue("run_sequence", index + 1);
+            tool.Parameters.AddWithValue("provider_call_id", $"call_{index + 1}");
+            await tool.ExecuteNonQueryAsync();
+        }
+        return toolIds;
+    }
+
+    private static void AssertNinePendingTools(JsonElement[] tools, Guid[] expectedIds)
+    {
+        Assert.Equal(9, tools.Length);
+        Assert.Equal(expectedIds, tools.Select(tool => tool.GetProperty("id").GetGuid()));
+        Assert.Equal(Enumerable.Range(1, 9),
+            tools.Select(tool => tool.GetProperty("runSequence").GetInt32()));
+        Assert.All(tools, tool =>
+        {
+            Assert.Equal("pending", tool.GetProperty("status").GetString());
+            Assert.Equal(JsonValueKind.String, tool.GetProperty("requestedAt").ValueKind);
+            Assert.Equal(JsonValueKind.Null, tool.GetProperty("startedAt").ValueKind);
+            Assert.Equal(JsonValueKind.Null, tool.GetProperty("completedAt").ValueKind);
+        });
+        Assert.Equal(9, tools.Select(tool => tool.GetProperty("id").GetGuid()).Distinct().Count());
     }
 
     private static async Task<StateFixture> InsertInitialState(

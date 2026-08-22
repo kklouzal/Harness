@@ -5,7 +5,7 @@ import { orderedTranscriptItems, orderedTranscriptItemsWithReasoning } from './t
 test('orders durable reasoning independently in its run sequence', () => {
   const items = orderedTranscriptItemsWithReasoning(
     [{ id: 'answer', runId: 'run-a', runSequence: 3, createdAt: '2026-01-01T00:00:01Z' }],
-    [{ id: 'tool', runId: 'run-a', runSequence: 2, startedAt: '2026-01-01T00:00:02Z' }],
+    [{ id: 'tool', runId: 'run-a', runSequence: 2, requestedAt: '2026-01-01T00:00:02Z' }],
     [{ id: 'reasoning', runId: 'run-a', runSequence: 1, createdAt: '2026-01-01T00:00:03Z' }],
   )
   assert.deepEqual(items.map((item) => item.kind), ['reasoning', 'tool', 'message'])
@@ -17,7 +17,7 @@ test('places a failed-run item after its last durable item and before a later ru
       { id: 'partial', runId: 'run-a', runSequence: 3, createdAt: '2026-01-01T00:00:03Z' },
       { id: 'next', runId: 'run-b', runSequence: 0, createdAt: '2026-01-01T00:00:05Z' },
     ],
-    [{ id: 'tool', runId: 'run-a', runSequence: 1, startedAt: '2026-01-01T00:00:01Z' }],
+    [{ id: 'tool', runId: 'run-a', runSequence: 1, requestedAt: '2026-01-01T00:00:01Z' }],
     [{ id: 'reasoning', runId: 'run-a', runSequence: 2, createdAt: '2026-01-01T00:00:02Z' }],
     [{ id: 'run-a', status: 'failed', createdAt: '2026-01-01T00:00:00Z', completedAt: '2026-01-01T00:00:04Z', error: 'timed out' }],
   )
@@ -31,8 +31,8 @@ test('orders mixed assistant text and tool executions by durable run sequence', 
     { id: 'intro', runId: 'run-a', runSequence: 0, createdAt: '2026-01-01T00:00:04Z' },
   ]
   const tools = [
-    { id: 'second-tool', runId: 'run-a', runSequence: 3, startedAt: '2026-01-01T00:00:02Z' },
-    { id: 'first-tool', runId: 'run-a', runSequence: 1, startedAt: '2026-01-01T00:00:03Z' },
+    { id: 'second-tool', runId: 'run-a', runSequence: 3, requestedAt: '2026-01-01T00:00:02Z' },
+    { id: 'first-tool', runId: 'run-a', runSequence: 1, requestedAt: '2026-01-01T00:00:03Z' },
   ]
 
   assert.deepEqual(
@@ -47,7 +47,7 @@ test('preserves tool bubbles from an older run after a later run is present', ()
     { id: 'later-user', runId: 'run-b', runSequence: 0, createdAt: '2026-01-01T00:00:03Z' },
   ]
   const tools = [
-    { id: 'older-tool', runId: 'run-a', runSequence: 1, startedAt: '2026-01-01T00:00:01Z' },
+    { id: 'older-tool', runId: 'run-a', runSequence: 1, requestedAt: '2026-01-01T00:00:01Z' },
   ]
 
   assert.deepEqual(

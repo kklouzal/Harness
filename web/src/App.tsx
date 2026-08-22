@@ -105,6 +105,7 @@ import {
   relevantError,
   setErrorChannel,
   shouldSubmitComposerKey,
+  toolBubblePresentation,
   transitionConversationDeletion,
   transitionConversationLoad,
   type ConversationDeletionConfirmation,
@@ -163,12 +164,13 @@ type ToolExecution = {
   runSequence: number
   providerCallId: string
   command: string | null
-  status: 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
   stdout: string
   stderr: string
   error: string | null
   exitCode: number | null
-  startedAt: string
+  requestedAt: string
+  startedAt: string | null
   completedAt: string | null
 }
 
@@ -221,13 +223,12 @@ function WorkspaceHeader({
 }
 
 function ToolBubble({ tool }: { tool: ToolExecution }) {
+  const presentation = toolBubblePresentation(tool)
   return (
-    <article className="tool-bubble" aria-label={`exec tool ${tool.status}`}>
-      <details open={tool.status !== 'succeeded'}>
+    <article className="tool-bubble" aria-label={presentation.ariaLabel}>
+      <details open={presentation.open}>
         <summary>
-          <code>exec</code> · {tool.status}
-          {tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}
-          {tool.command ? ` · ${tool.command}` : ''}
+          {presentation.summary}
         </summary>
         {tool.stdout && <pre><strong>stdout</strong>{'\n'}{tool.stdout}</pre>}
         {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
@@ -938,8 +939,8 @@ export function App() {
       setRuns((current) => merge ? mergeOrdered(current, snapshot.runs) : snapshot.runs)
       setToolExecutions((current) => merge
         ? mergeOrdered(
-            current.map((tool) => ({ ...tool, createdAt: tool.startedAt })),
-            snapshot.toolExecutions.map((tool) => ({ ...tool, createdAt: tool.startedAt })),
+            current.map((tool) => ({ ...tool, createdAt: tool.requestedAt })),
+            snapshot.toolExecutions.map((tool) => ({ ...tool, createdAt: tool.requestedAt })),
           ).map(({ createdAt: _createdAt, ...tool }) => tool)
         : snapshot.toolExecutions)
     }
