@@ -669,7 +669,7 @@ public sealed class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "memory_search", "memory_get", "memory_write"
+                "exec", "read_file", "edit_file", "memory_search", "memory_get", "memory_write"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -764,6 +764,187 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Contains("Workspace ready", state.Messages);
             Assert.Equal((17L, 5L, 22L), (state.PromptTokens, state.CompletionTokens, state.TotalTokens));
             Assert.Equal(7, state.CachedPromptTokens);
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task NativeFileToolsUseDurableOrderedLoopAndExactFollowupResults()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var original = Encoding.UTF8.GetBytes("alpha\r\nbeta\r\n");
+            await File.WriteAllBytesAsync(Path.Combine(workspace, "state.txt"), original);
+            var expectedHash = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(original)).ToLowerInvariant();
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                providerCalls++;
+                if (providerCalls == 2)
+                {
+                    await File.WriteAllTextAsync(
+                        Path.Combine(workspace, "state.txt"), "inserted\r\nalpha\r\nbeta\r\n",
+                        new UTF8Encoding(false));
+                }
+                return providerCalls switch
+                {
+                    1 => Sse(HttpStatusCode.OK, ToolStream(
+                        "read_1", FileTools.ReadName, "{\"path\":\"state.txt\",\"start_line\":2}")),
+                    2 => Sse(HttpStatusCode.OK, ToolStream(
+                        "edit_1", FileTools.EditName, JsonSerializer.Serialize(new
+                        {
+                            path = "state.txt",
+                            old_text = "beta",
+                            new_text = "gamma",
+                            expected_sha256 = expectedHash
+                        }))),
+                    _ => Sse(HttpStatusCode.OK, TextStream("File tools complete"))
+                };
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings,
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
+
+            Assert.Equal(3, requests.Count);
+            var secondMessages = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            using (var readResult = JsonDocument.Parse(secondMessages[^1].GetProperty("content").GetString()!))
+            {
+                Assert.Equal("read_1", secondMessages[^1].GetProperty("tool_call_id").GetString());
+                Assert.Equal("success", readResult.RootElement.GetProperty("outcome").GetString());
+                Assert.Equal("beta\r\n", readResult.RootElement.GetProperty("content").GetString());
+                Assert.Equal(expectedHash,
+                    readResult.RootElement.GetProperty("metadata").GetProperty("sha256").GetString());
+            }
+            var thirdMessages = requests[2].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            Assert.Equal(new[] { "read_1", "edit_1" }, ToolResultIds(requests[2]));
+            using (var editResult = JsonDocument.Parse(thirdMessages[^1].GetProperty("content").GetString()!))
+            {
+                Assert.Equal("success", editResult.RootElement.GetProperty("outcome").GetString());
+                Assert.Equal("unique_relocation", editResult.RootElement.GetProperty("strategy").GetString());
+                Assert.True(editResult.RootElement.GetProperty("changed").GetBoolean());
+            }
+            Assert.Equal("inserted\r\nalpha\r\ngamma\r\n",
+                await File.ReadAllTextAsync(Path.Combine(workspace, "state.txt")));
+
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[] { FileTools.ReadName, FileTools.EditName },
+                executions.Select(execution => execution.Command));
+            Assert.Equal(new[] { "succeeded", "succeeded" },
+                executions.Select(execution => execution.Status));
+            Assert.Equal(new[] { 1, 2 }, executions.Select(execution => execution.Sequence));
+            Assert.All(executions, execution => Assert.Equal(0, execution.ExitCode));
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task NativeExactMissingAndStaleDuplicateConflictsReportTheirEvaluatedStrategies()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            await File.WriteAllTextAsync(
+                Path.Combine(workspace, "missing.txt"), "current", new UTF8Encoding(false));
+            await File.WriteAllTextAsync(
+                Path.Combine(workspace, "duplicate.txt"), "target target", new UTF8Encoding(false));
+            var missingBefore = await File.ReadAllBytesAsync(Path.Combine(workspace, "missing.txt"));
+            var duplicateBefore = await File.ReadAllBytesAsync(Path.Combine(workspace, "duplicate.txt"));
+            var exactMissingHash = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(missingBefore)).ToLowerInvariant();
+            var staleHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                Encoding.UTF8.GetBytes("target"))).ToLowerInvariant();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count switch
+                {
+                    1 => Sse(HttpStatusCode.OK, ToolStream(
+                        "edit_missing", FileTools.EditName, JsonSerializer.Serialize(new
+                        {
+                            path = "missing.txt",
+                            old_text = "target",
+                            new_text = "changed",
+                            expected_sha256 = exactMissingHash
+                        }))),
+                    2 => Sse(HttpStatusCode.OK, ToolStream(
+                        "edit_duplicate", FileTools.EditName, JsonSerializer.Serialize(new
+                        {
+                            path = "duplicate.txt",
+                            old_text = "target",
+                            new_text = "changed",
+                            expected_sha256 = staleHash
+                        }))),
+                    _ => Sse(HttpStatusCode.OK, TextStream("Conflicts handled"))
+                };
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings,
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
+
+            var missingFollowup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            using (var result = JsonDocument.Parse(missingFollowup[^1].GetProperty("content").GetString()!))
+            {
+                Assert.Equal("conflict", result.RootElement.GetProperty("outcome").GetString());
+                Assert.Equal("missing_match", result.RootElement.GetProperty("code").GetString());
+                Assert.Equal("exact_revision", result.RootElement.GetProperty("strategy").GetString());
+                Assert.Equal(exactMissingHash,
+                    result.RootElement.GetProperty("current_sha256").GetString());
+                Assert.Contains("read the file", result.RootElement.GetProperty("error").GetString(),
+                    StringComparison.Ordinal);
+            }
+            var duplicateFollowup = requests[2].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            using (var result = JsonDocument.Parse(duplicateFollowup[^1].GetProperty("content").GetString()!))
+            {
+                Assert.Equal("conflict", result.RootElement.GetProperty("outcome").GetString());
+                Assert.Equal("duplicate_match", result.RootElement.GetProperty("code").GetString());
+                Assert.Equal("unique_relocation", result.RootElement.GetProperty("strategy").GetString());
+                Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(duplicateBefore))
+                    .ToLowerInvariant(), result.RootElement.GetProperty("current_sha256").GetString());
+                Assert.Contains("longer exact unique target", result.RootElement.GetProperty("error").GetString(),
+                    StringComparison.Ordinal);
+            }
+            Assert.Equal(missingBefore, await File.ReadAllBytesAsync(Path.Combine(workspace, "missing.txt")));
+            Assert.Equal(duplicateBefore, await File.ReadAllBytesAsync(Path.Combine(workspace, "duplicate.txt")));
+
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(2, executions.Length);
+            Assert.All(executions, execution =>
+            {
+                Assert.Equal(FileTools.EditName, execution.Command);
+                Assert.Equal("execution_failed", execution.Status);
+                Assert.Null(execution.ExitCode);
+            });
+            Assert.Contains("read the file", executions[0].Error, StringComparison.Ordinal);
+            Assert.Contains("longer exact unique target", executions[1].Error, StringComparison.Ordinal);
             foreach (var request in requests) request.Dispose();
         }
         finally

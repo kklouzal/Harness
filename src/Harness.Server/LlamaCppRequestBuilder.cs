@@ -211,6 +211,8 @@ internal static class LlamaCppRequestBuilder
     private static readonly object[] ToolDefinitions =
     [
         ExecTool.Definition,
+        FileTools.ReadDefinition,
+        FileTools.EditDefinition,
         MemoryTools.SearchDefinition,
         MemoryTools.GetDefinition,
         MemoryTools.WriteDefinition

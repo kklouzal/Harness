@@ -1,0 +1,280 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class FileToolsTests : IDisposable
+{
+    private readonly string _workspace = System.IO.Path.Combine(
+        System.IO.Path.GetTempPath(), "harness-file-tools", Guid.NewGuid().ToString("N"));
+
+    public FileToolsTests() => Directory.CreateDirectory(_workspace);
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"path\":\"x\",\"start_line\":0}")]
+    [InlineData("{\"path\":\"x\",\"start_line\":3,\"end_line\":2}")]
+    [InlineData("{\"path\":\"x\",\"extra\":true}")]
+    [InlineData("{\"path\":\"x\",\"path\":\"y\"}")]
+    [InlineData("not-json")]
+    public void ReadArgumentsAreStrict(string json)
+    {
+        Assert.False(FileTools.TryParseReadArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"path\":\"x\",\"old_text\":\"\",\"new_text\":\"y\",\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}")]
+    [InlineData("{\"path\":\"x\",\"old_text\":\"x\",\"new_text\":\"y\",\"expected_sha256\":\"ABCDEF\"}")]
+    [InlineData("{\"path\":\"x\",\"old_text\":\"x\",\"new_text\":\"y\",\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"extra\":1}")]
+    public void EditArgumentsAreStrict(string json)
+    {
+        Assert.False(FileTools.TryParseEditArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    [Fact]
+    public async Task ReadDefaultsRangesAndReportsWholeFileMetadataExactly()
+    {
+        var bytes = Encoding.UTF8.GetBytes("alpha\r\nbéta\r\nlast");
+        await File.WriteAllBytesAsync(Path("sample.txt"), bytes);
+        var before = DateTime.UtcNow.AddSeconds(-2);
+
+        var all = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("sample.txt", 1, null), _workspace);
+        var range = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("sample.txt", 2, 2), _workspace);
+
+        Assert.Equal("success", all.Outcome);
+        Assert.Equal("alpha\r\nbéta\r\nlast", all.Content);
+        Assert.Equal((1, (int?)3), (all.ReturnedStartLine, all.ReturnedEndLine));
+        Assert.False(all.HasMore);
+        Assert.NotNull(all.Metadata);
+        Assert.Equal(bytes.Length, all.Metadata.SizeBytes);
+        Assert.Equal(Sha(bytes), all.Metadata.Sha256);
+        Assert.Equal(3, all.Metadata.TotalLines);
+        Assert.False(all.Metadata.FinalNewline);
+        Assert.False(all.Metadata.Bom);
+        Assert.True(all.Metadata.ModifiedUtc.UtcDateTime >= before);
+
+        Assert.Equal("béta\r\n", range.Content);
+        Assert.Equal((2, (int?)2, true, (int?)3),
+            (range.ReturnedStartLine, range.ReturnedEndLine, range.HasMore, range.NextLine));
+        Assert.Equal(all.Metadata, range.Metadata);
+    }
+
+    [Fact]
+    public async Task ReadPreservesLfCrLfBomAndMissingFinalNewline()
+    {
+        var bom = new byte[] { 0xef, 0xbb, 0xbf };
+        var bytes = bom.Concat(Encoding.UTF8.GetBytes("one\ntwo\r\nthree")).ToArray();
+        await File.WriteAllBytesAsync(Path("mixed.txt"), bytes);
+
+        var result = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("mixed.txt", 1, null), _workspace);
+
+        Assert.Equal("\ufeffone\ntwo\r\nthree", result.Content);
+        Assert.True(result.Metadata!.Bom);
+        Assert.False(result.Metadata.FinalNewline);
+        Assert.Equal(3, result.Metadata.TotalLines);
+    }
+
+    [Fact]
+    public async Task ReadBoundsAtCompleteLinesAndRejectsOneOversizedLine()
+    {
+        var line = new string('é', 30_000) + "\n";
+        await File.WriteAllTextAsync(Path("bounded.txt"), line + line + line, new UTF8Encoding(false));
+
+        var bounded = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("bounded.txt", 1, null), _workspace);
+        Assert.Equal(line + line, bounded.Content);
+        Assert.Equal(Encoding.UTF8.GetByteCount(line + line), Encoding.UTF8.GetByteCount(bounded.Content));
+        Assert.Equal((true, (int?)3), (bounded.HasMore, bounded.NextLine));
+
+        await File.WriteAllTextAsync(
+            Path("huge.txt"), new string('界', FileTools.MaxReadContentBytes), new UTF8Encoding(false));
+        var huge = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("huge.txt", 1, null), _workspace);
+        Assert.Equal(("error", "line_too_large", "", true, (int?)1),
+            (huge.Outcome, huge.Code, huge.Content, huge.HasMore, huge.NextLine));
+    }
+
+    [Fact]
+    public async Task ReadRejectsInvalidUtf8AndInvalidPaths()
+    {
+        await File.WriteAllBytesAsync(Path("binary.bin"), new byte[] { 0xff, 0xfe, 0x00 });
+        Directory.CreateDirectory(Path("dir"));
+
+        Assert.Equal("invalid_utf8", (await Read("binary.bin")).Code);
+        Assert.Equal("invalid_path", (await Read(Path("binary.bin"))).Code);
+        Assert.Equal("path_outside_workspace", (await Read("../outside")).Code);
+        Assert.Equal("not_file", (await Read("dir")).Code);
+        Assert.Equal("not_found", (await Read("missing")).Code);
+    }
+
+    [Fact]
+    public async Task EditWithExpectedHashReplacesOneExactOrdinalOccurrenceAndPreservesBytesAndMode()
+    {
+        var original = new byte[] { 0xef, 0xbb, 0xbf }
+            .Concat(Encoding.UTF8.GetBytes("Alpha\r\nbeta\r\nlast"))
+            .ToArray();
+        var path = Path("edit.txt");
+        await File.WriteAllBytesAsync(path, original);
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+        var result = await FileTools.EditAsync(
+            new FileTools.EditFileArguments("edit.txt", "beta", "BÉTA", Sha(original)), _workspace);
+
+        var actual = await File.ReadAllBytesAsync(path);
+        Assert.Equal(("success", "edited", "exact_revision", true),
+            (result.Outcome, result.Code, result.Strategy, result.Changed));
+        Assert.Equal(Sha(original), result.CurrentSha256);
+        Assert.Equal(result.NewSha256, Sha(actual));
+        Assert.Equal("\ufeffAlpha\r\nBÉTA\r\nlast", Encoding.UTF8.GetString(actual));
+        Assert.False(actual[^1] == (byte)'\n');
+        if (!OperatingSystem.IsWindows())
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+        Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+    }
+
+    [Fact]
+    public async Task EditRelocatesOneExactOrdinalMatchWhenExpectedRevisionIsStale()
+    {
+        var expected = Encoding.UTF8.GetBytes("target here\n");
+        await File.WriteAllBytesAsync(Path("stale.txt"), Encoding.UTF8.GetBytes("unrelated\ntarget here\n"));
+        var currentBefore = await File.ReadAllBytesAsync(Path("stale.txt"));
+
+        var result = await Edit("stale.txt", "target", "changed", Sha(expected));
+
+        var actual = await File.ReadAllBytesAsync(Path("stale.txt"));
+        Assert.Equal(("success", "edited", "unique_relocation", true),
+            (result.Outcome, result.Code, result.Strategy, result.Changed));
+        Assert.Equal(Sha(currentBefore), result.CurrentSha256);
+        Assert.Equal(Sha(actual), result.NewSha256);
+        Assert.Equal("unrelated\nchanged here\n", Encoding.UTF8.GetString(actual));
+    }
+
+    [Fact]
+    public async Task EditStaleMissingAndDuplicateTargetsConflictWithoutWriting()
+    {
+        var staleExpectedHash = Sha(Encoding.UTF8.GetBytes("target here\n"));
+
+        await File.WriteAllTextAsync(Path("missing.txt"), "TARGET", new UTF8Encoding(false));
+        var missingBefore = await File.ReadAllBytesAsync(Path("missing.txt"));
+        var missing = await Edit("missing.txt", "target", "changed", staleExpectedHash);
+        Assert.Equal(("conflict", "missing_match", "unique_relocation", false, Sha(missingBefore)),
+            (missing.Outcome, missing.Code, missing.Strategy, missing.Changed, missing.CurrentSha256));
+        Assert.Contains("read the current file", missing.Error, StringComparison.Ordinal);
+        Assert.Equal(missingBefore, await File.ReadAllBytesAsync(Path("missing.txt")));
+
+        await File.WriteAllTextAsync(Path("duplicate.txt"), "target target", new UTF8Encoding(false));
+        var duplicateBefore = await File.ReadAllBytesAsync(Path("duplicate.txt"));
+        var duplicate = await Edit("duplicate.txt", "target", "changed", staleExpectedHash);
+        Assert.Equal(("conflict", "duplicate_match", "unique_relocation", false, Sha(duplicateBefore)),
+            (duplicate.Outcome, duplicate.Code, duplicate.Strategy, duplicate.Changed, duplicate.CurrentSha256));
+        Assert.Contains("longer exact unique target", duplicate.Error, StringComparison.Ordinal);
+        Assert.Equal(duplicateBefore, await File.ReadAllBytesAsync(Path("duplicate.txt")));
+    }
+
+    [Fact]
+    public async Task EditRequiresOneExactOrdinalMatchAtTheExactRevision()
+    {
+        await File.WriteAllTextAsync(Path("missing.txt"), "TARGET", new UTF8Encoding(false));
+        var missingBefore = await File.ReadAllBytesAsync(Path("missing.txt"));
+        var missing = await Edit("missing.txt", "target", "changed", Sha(missingBefore));
+        Assert.Equal(("conflict", "missing_match", "exact_revision", false),
+            (missing.Outcome, missing.Code, missing.Strategy, missing.Changed));
+        Assert.Equal(missingBefore, await File.ReadAllBytesAsync(Path("missing.txt")));
+
+        await File.WriteAllTextAsync(Path("duplicate.txt"), "target target", new UTF8Encoding(false));
+        var duplicateBefore = await File.ReadAllBytesAsync(Path("duplicate.txt"));
+        var duplicate = await Edit("duplicate.txt", "target", "changed", Sha(duplicateBefore));
+        Assert.Equal(("conflict", "duplicate_match", "exact_revision", false),
+            (duplicate.Outcome, duplicate.Code, duplicate.Strategy, duplicate.Changed));
+        Assert.Equal(duplicateBefore, await File.ReadAllBytesAsync(Path("duplicate.txt")));
+
+        await File.WriteAllTextAsync(Path("overlap.txt"), "aaa", new UTF8Encoding(false));
+        var overlapBefore = await File.ReadAllBytesAsync(Path("overlap.txt"));
+        var overlap = await Edit("overlap.txt", "aa", "changed", Sha(overlapBefore));
+        Assert.Equal("duplicate_match", overlap.Code);
+        Assert.Equal(overlapBefore, await File.ReadAllBytesAsync(Path("overlap.txt")));
+    }
+
+    [Fact]
+    public async Task EditDoesNotFuzzyMatchAndIdenticalReplacementIsNoopWithoutRewrite()
+    {
+        var path = Path("exact.txt");
+        await File.WriteAllTextAsync(path, "one  two\n", new UTF8Encoding(false));
+        var bytes = await File.ReadAllBytesAsync(path);
+        var fuzzy = await Edit("exact.txt", "one two", "changed", Sha(bytes));
+        Assert.Equal(("conflict", "missing_match", "exact_revision", false),
+            (fuzzy.Outcome, fuzzy.Code, fuzzy.Strategy, fuzzy.Changed));
+
+        var modified = File.GetLastWriteTimeUtc(path);
+        var noop = await Edit("exact.txt", "one  two", "one  two", Sha(bytes));
+        Assert.Equal(("noop", "already_applied", "exact_revision", false),
+            (noop.Outcome, noop.Code, noop.Strategy, noop.Changed));
+        Assert.Equal(modified, File.GetLastWriteTimeUtc(path));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(path));
+
+        var staleNoop = await Edit(
+            "exact.txt", "one  two", "one  two", Sha(Encoding.UTF8.GetBytes("stale")));
+        Assert.Equal(("noop", "already_applied", "unique_relocation", false),
+            (staleNoop.Outcome, staleNoop.Code, staleNoop.Strategy, staleNoop.Changed));
+        Assert.Equal(modified, File.GetLastWriteTimeUtc(path));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(path));
+    }
+
+    [Fact]
+    public async Task EditRejectsInvalidUtf8AndPathsWithoutWriting()
+    {
+        await File.WriteAllBytesAsync(Path("bad.bin"), new byte[] { 0xff, 0x00 });
+        var invalid = await Edit("bad.bin", "x", "y", new string('a', 64));
+        Assert.Equal(("error", "invalid_utf8", false), (invalid.Outcome, invalid.Code, invalid.Changed));
+        Assert.Equal(new byte[] { 0xff, 0x00 }, await File.ReadAllBytesAsync(Path("bad.bin")));
+
+        Assert.Equal("invalid_path", (await Edit(Path("bad.bin"), "x", "y", new string('a', 64))).Code);
+        Assert.Equal("path_outside_workspace", (await Edit("../bad", "x", "y", new string('a', 64))).Code);
+    }
+
+    [Theory]
+    [InlineData(false, "exact_revision")]
+    [InlineData(true, "unique_relocation")]
+    public async Task EditRevalidationDetectsDeterministicConcurrentChangeWithoutOverwrite(
+        bool staleExpectedHash,
+        string expectedStrategy)
+    {
+        var relativePath = $"race-{staleExpectedHash}.txt";
+        var path = Path(relativePath);
+        await File.WriteAllTextAsync(path, "before target after", new UTF8Encoding(false));
+        var before = await File.ReadAllBytesAsync(path);
+        var expectedHash = staleExpectedHash ? Sha(Encoding.UTF8.GetBytes("stale")) : Sha(before);
+
+        var result = await FileTools.EditAsync(
+            new FileTools.EditFileArguments(relativePath, "target", "replacement", expectedHash),
+            _workspace,
+            beforeRevalidation: () => File.WriteAllTextAsync(path, "external change", new UTF8Encoding(false)));
+
+        Assert.Equal(("conflict", "race_conflict", expectedStrategy, false),
+            (result.Outcome, result.Code, result.Strategy, result.Changed));
+        Assert.Equal("external change", await File.ReadAllTextAsync(path));
+        Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+    }
+
+    private async Task<FileTools.ReadFileResult> Read(string path) => await FileTools.ReadAsync(
+        new FileTools.ReadFileArguments(path, 1, null), _workspace);
+
+    private async Task<FileTools.EditFileResult> Edit(
+        string path, string oldText, string newText, string expectedHash) => await FileTools.EditAsync(
+        new FileTools.EditFileArguments(path, oldText, newText, expectedHash), _workspace);
+
+    private string Path(string relative) => System.IO.Path.Combine(_workspace, relative);
+    private static string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    public void Dispose() => Directory.Delete(_workspace, recursive: true);
+}

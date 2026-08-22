@@ -300,11 +300,15 @@ public sealed class LlamaCppContextServiceTests
         Assert.Equal(new[]
         {
             ExecTool.Name,
+            FileTools.ReadName,
+            FileTools.EditName,
             MemoryTools.SearchName,
             MemoryTools.GetName,
             MemoryTools.WriteName
         }, tools.Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
         Assert.Equal(JsonSerializer.Serialize(ExecTool.Definition), tools[0].GetRawText());
+        Assert.Equal(JsonSerializer.Serialize(FileTools.ReadDefinition), tools[1].GetRawText());
+        Assert.Equal(JsonSerializer.Serialize(FileTools.EditDefinition), tools[2].GetRawText());
         Assert.Equal(
             new[] { ("system", "system"), ("user", "durable"), ("user", "candidate") },
             apply.RootElement.GetProperty("messages").EnumerateArray()

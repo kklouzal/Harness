@@ -376,10 +376,37 @@ internal sealed class RunWorker(
                     if (!ExecTool.TryParseArguments(toolCall.ArgumentsJson, out var command, out var argumentError))
                     {
                         parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, ArgumentError: argumentError));
+                            toolCall, null, null, null, null, null, null,
+                            ArgumentError: argumentError));
                         continue;
                     }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null, null));
+                    parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null, null, null, null));
+                }
+                else if (toolCall.Name == FileTools.ReadName)
+                {
+                    if (!FileTools.TryParseReadArguments(
+                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
+                    {
+                        parsedCalls.Add(new ParsedToolCall(
+                            toolCall, null, null, null, null, null, null,
+                            ArgumentError: argumentError));
+                        continue;
+                    }
+                    parsedCalls.Add(new ParsedToolCall(
+                        toolCall, null, arguments, null, null, null, null));
+                }
+                else if (toolCall.Name == FileTools.EditName)
+                {
+                    if (!FileTools.TryParseEditArguments(
+                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
+                    {
+                        parsedCalls.Add(new ParsedToolCall(
+                            toolCall, null, null, null, null, null, null,
+                            ArgumentError: argumentError));
+                        continue;
+                    }
+                    parsedCalls.Add(new ParsedToolCall(
+                        toolCall, null, null, arguments, null, null, null));
                 }
                 else if (toolCall.Name == MemoryTools.SearchName)
                 {
@@ -387,10 +414,12 @@ internal sealed class RunWorker(
                             toolCall.ArgumentsJson, out var arguments, out var argumentError))
                     {
                         parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, ArgumentError: argumentError));
+                            toolCall, null, null, null, null, null, null,
+                            ArgumentError: argumentError));
                         continue;
                     }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, null, arguments, null, null));
+                    parsedCalls.Add(new ParsedToolCall(
+                        toolCall, null, null, null, arguments, null, null));
                 }
                 else if (toolCall.Name == MemoryTools.GetName)
                 {
@@ -398,10 +427,12 @@ internal sealed class RunWorker(
                             toolCall.ArgumentsJson, out var arguments, out var argumentError))
                     {
                         parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, ArgumentError: argumentError));
+                            toolCall, null, null, null, null, null, null,
+                            ArgumentError: argumentError));
                         continue;
                     }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, arguments, null));
+                    parsedCalls.Add(new ParsedToolCall(
+                        toolCall, null, null, null, null, arguments, null));
                 }
                 else if (toolCall.Name == MemoryTools.WriteName)
                 {
@@ -409,15 +440,17 @@ internal sealed class RunWorker(
                             toolCall.ArgumentsJson, out var arguments, out var argumentError))
                     {
                         parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, ArgumentError: argumentError));
+                            toolCall, null, null, null, null, null, null,
+                            ArgumentError: argumentError));
                         continue;
                     }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, arguments));
+                    parsedCalls.Add(new ParsedToolCall(
+                        toolCall, null, null, null, null, null, arguments));
                 }
                 else
                 {
                     parsedCalls.Add(new ParsedToolCall(
-                        toolCall, null, null, null, null,
+                        toolCall, null, null, null, null, null, null,
                         ArgumentError: $"llama.cpp requested unknown tool '{Bound(toolCall.Name, 100)}'."));
                 }
             }
@@ -479,6 +512,34 @@ internal sealed class RunWorker(
                         parsedCall.ExecutionId,
                         result,
                         toolContent,
+                        cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
+                }
+                else if (parsedCall.ReadFile is not null)
+                {
+                    var result = await FileTools.ReadAsync(
+                        parsedCall.ReadFile, workspace, cancellationToken);
+                    toolContent = FileTools.ProviderContent(result);
+                    await PersistStructuredToolCompletedAsync(
+                        connectionString, claim, parsedCall.ExecutionId,
+                        toolContent,
+                        result.Outcome is "success" ? "succeeded" : "execution_failed",
+                        result.Outcome is "success" ? null : result.Error ?? result.Code,
+                        cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
+                }
+                else if (parsedCall.EditFile is not null)
+                {
+                    var result = await FileTools.EditAsync(
+                        parsedCall.EditFile, workspace, cancellationToken);
+                    toolContent = FileTools.ProviderContent(result);
+                    await PersistStructuredToolCompletedAsync(
+                        connectionString, claim, parsedCall.ExecutionId,
+                        toolContent,
+                        result.Outcome is "success" or "noop" ? "succeeded" : "execution_failed",
+                        result.Outcome is "success" or "noop" ? null : result.Error ?? result.Code,
                         cancellationToken);
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
@@ -1088,6 +1149,27 @@ internal sealed class RunWorker(
         }
     }
 
+    private static Task PersistStructuredToolCompletedAsync(
+        string connectionString,
+        RunClaim claim,
+        Guid executionId,
+        string providerResultContent,
+        string status,
+        string? error,
+        CancellationToken cancellationToken) =>
+        PersistToolCompletedAsync(
+            connectionString,
+            claim,
+            executionId,
+            new ExecTool.ExecResult(
+                status,
+                providerResultContent,
+                "",
+                status == "succeeded" ? 0 : null,
+                error is null ? null : Bound(error, ExecTool.MaxErrorLength)),
+            providerResultContent,
+            cancellationToken);
+
     private static string ProviderToolResultContent(ExecTool.ExecResult result) =>
         result.Status is "succeeded" or "failed"
             ? JsonSerializer.Serialize(ExecTool.ToProviderPayload(result))
@@ -1342,6 +1424,8 @@ internal sealed class RunWorker(
     private sealed record ParsedToolCall(
         OpenAiChatStreamParser.ProviderToolCall Call,
         string? Command,
+        FileTools.ReadFileArguments? ReadFile,
+        FileTools.EditFileArguments? EditFile,
         MemoryTools.MemorySearchArguments? Search,
         MemoryTools.MemoryGetArguments? Get,
         MemoryTools.MemoryWriteArguments? Write,
