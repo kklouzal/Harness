@@ -167,7 +167,7 @@ spec:
               memory: 256Mi
             limits:
               cpu: "2"
-              memory: 1Gi
+              memory: 2Gi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -195,7 +195,7 @@ spec:
         - name: temporary-files
           emptyDir:
             medium: Memory
-            sizeLimit: 128Mi
+            sizeLimit: 1Gi
 ---
 apiVersion: v1
 kind: Service

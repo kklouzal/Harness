@@ -11,6 +11,7 @@ COPY --from=build /app .
 USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+        bash \
         curl \
         fd-find \
         file \

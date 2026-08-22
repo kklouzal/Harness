@@ -773,6 +773,82 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ExecSpillMetadataIsSentToProviderAndPersistedDurably()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream(
+                        "spill_1", "exec",
+                        "{\"command\":\"head -c 65537 /dev/zero | tr '\\\\0' x\"}"))
+                    : Sse(HttpStatusCode.OK, TextStream("spill recorded"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var workspaceSettings = Workspace(fixture);
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings,
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
+
+            var followup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            var providerContent = followup[^1].GetProperty("content").GetString()!;
+            using var payload = JsonDocument.Parse(providerContent);
+            Assert.Equal(65_537, payload.RootElement.GetProperty("stdout_bytes").GetInt64());
+            Assert.True(payload.RootElement.GetProperty("stdout_truncated").GetBoolean());
+            Assert.True(payload.RootElement.GetProperty("stdout_spilled").GetBoolean());
+            Assert.False(payload.RootElement.GetProperty("stderr_truncated").GetBoolean());
+            Assert.False(payload.RootElement.GetProperty("stderr_spilled").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, payload.RootElement.GetProperty("stderr_spill_path").ValueKind);
+            var path = payload.RootElement.GetProperty("stdout_spill_path").GetString()!;
+            Assert.StartsWith(".harness/exec-output/", path, StringComparison.Ordinal);
+            Assert.EndsWith("/stdout.log", path, StringComparison.Ordinal);
+            Assert.False(Path.IsPathFullyQualified(path));
+            Assert.Equal("/bin/bash --noprofile --norc -c",
+                payload.RootElement.GetProperty("environment").GetProperty("shell").GetString());
+            Assert.Equal("022",
+                payload.RootElement.GetProperty("environment").GetProperty("umask").GetString());
+            Assert.False(payload.RootElement.GetProperty("environment").GetProperty("sourced_files").GetBoolean());
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            Assert.Equal(65_537, new FileInfo(Path.Combine(workspace, path)).Length);
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT stdout, provider_result_content
+                FROM tool_executions
+                WHERE run_id = @run_id AND provider_call_id = 'spill_1';
+                """, connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            var persistedStdout = reader.GetString(0);
+            Assert.True(Encoding.UTF8.GetByteCount(persistedStdout) <= ExecTool.MaxOutputBytes);
+            Assert.Contains("[full output spilled to .harness/exec-output/", persistedStdout,
+                StringComparison.Ordinal);
+            Assert.Equal(providerContent, reader.GetString(1));
+            using var persistedPayload = JsonDocument.Parse(reader.GetString(1));
+            Assert.True(persistedPayload.RootElement.GetProperty("stdout_truncated").GetBoolean());
+            Assert.True(persistedPayload.RootElement.GetProperty("stdout_spilled").GetBoolean());
+            Assert.False(persistedPayload.RootElement.GetProperty("stderr_truncated").GetBoolean());
+            Assert.False(persistedPayload.RootElement.GetProperty("stderr_spilled").GetBoolean());
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task NativeFileToolsUseDurableOrderedLoopAndExactFollowupResults()
     {
         var fixture = await CreateFixture();

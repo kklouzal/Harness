@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -12,6 +13,9 @@ internal static class ExecTool
     internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(300);
 
     private const string SetsidPath = "/usr/bin/setsid";
+    private const string BashPath = "/bin/bash";
+    private const string SystemPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    private const string OutputRoot = ".harness/exec-output";
     private const int SigTerm = 15;
     private const int SigKill = 9;
     private static readonly TimeSpan ProcessGroupShutdownGrace = TimeSpan.FromSeconds(2);
@@ -23,7 +27,7 @@ internal static class ExecTool
         function = new
         {
             name = Name,
-            description = "Execute one shell command in this agent's persistent workspace.",
+            description = "Execute one Bash command in this agent's persistent workspace with a fixed environment and 022 umask.",
             strict = true,
             parameters = new
             {
@@ -35,7 +39,7 @@ internal static class ExecTool
                         type = "string",
                         minLength = 1,
                         maxLength = MaxCommandLength,
-                        description = "Nonblank command to execute through /bin/sh."
+                        description = "Nonblank command to execute through non-login, non-interactive Bash."
                     }
                 },
                 required = new[] { "command" },
@@ -118,17 +122,28 @@ internal static class ExecTool
         string command,
         string workingDirectory,
         TimeSpan? timeout = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Guid? executionId = null)
     {
-        var stdout = new BoundedUtf8Capture(MaxOutputBytes);
-        var stderr = new BoundedUtf8Capture(MaxOutputBytes);
+        var outputDirectory = $"{OutputRoot}/{(executionId ?? Guid.NewGuid()):N}";
+        var stdout = new BoundedUtf8Capture(
+            MaxOutputBytes, workingDirectory, outputDirectory, "stdout.log");
+        var stderr = new BoundedUtf8Capture(
+            MaxOutputBytes, workingDirectory, outputDirectory, "stderr.log");
         if (!File.Exists(SetsidPath))
         {
             return Failure($"Required process-session helper '{SetsidPath}' was not found.");
         }
 
+        if (!File.Exists(BashPath))
+        {
+            return Failure($"Required shell '{BashPath}' was not found.");
+        }
+
         try
         {
+            var toolsBin = Path.Combine(workingDirectory, ".tools", "bin");
+            Directory.CreateDirectory(toolsBin);
             using var process = new Process
             {
                 StartInfo = new ProcessStartInfo
@@ -142,9 +157,19 @@ internal static class ExecTool
                 },
                 EnableRaisingEvents = true
             };
-            process.StartInfo.ArgumentList.Add("/bin/sh");
+            process.StartInfo.ArgumentList.Add(BashPath);
+            process.StartInfo.ArgumentList.Add("--noprofile");
+            process.StartInfo.ArgumentList.Add("--norc");
             process.StartInfo.ArgumentList.Add("-c");
-            process.StartInfo.ArgumentList.Add(command);
+            process.StartInfo.ArgumentList.Add("umask 022\n" + command);
+            process.StartInfo.Environment.Clear();
+            process.StartInfo.Environment["SHELL"] = BashPath;
+            process.StartInfo.Environment["PATH"] = $"{toolsBin}:{SystemPath}";
+            process.StartInfo.Environment["LANG"] = "C.UTF-8";
+            process.StartInfo.Environment["LC_ALL"] = "C.UTF-8";
+            process.StartInfo.Environment["TMPDIR"] = "/tmp";
+            process.StartInfo.Environment.Remove("BASH_ENV");
+            process.StartInfo.Environment.Remove("ENV");
 
             if (!process.Start())
             {
@@ -170,12 +195,7 @@ internal static class ExecTool
             {
                 await TerminateProcessGroupAsync(processGroupId);
                 await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
-                return new ExecResult(
-                    "timed_out",
-                    stdout.GetText(),
-                    stderr.GetText(),
-                    null,
-                    null);
+                return Result("timed_out", null, null, stdout, stderr);
             }
             catch (OperationCanceledException)
             {
@@ -188,22 +208,19 @@ internal static class ExecTool
             if (remaining.Count > 0)
             {
                 await TerminateProcessGroupAsync(processGroupId);
-                return new ExecResult(
-                    "execution_failed",
-                    stdout.GetText(),
-                    stderr.GetText(),
-                    null,
+                return Result(
+                    "execution_failed", null,
                     Bound(
                         $"Command left background process(es) running in process group {processGroupId}; Harness terminated them.",
-                        MaxErrorLength));
+                        MaxErrorLength),
+                    stdout, stderr);
             }
 
-            return new ExecResult(
+            return Result(
                 process.ExitCode == 0 ? "succeeded" : "failed",
-                stdout.GetText(),
-                stderr.GetText(),
                 process.ExitCode,
-                null);
+                null,
+                stdout, stderr);
         }
         catch (OperationCanceledException)
         {
@@ -221,6 +238,26 @@ internal static class ExecTool
         exit_code = result.ExitCode,
         stdout = result.Stdout,
         stderr = result.Stderr,
+        stdout_bytes = result.StdoutByteCount,
+        stdout_truncated = result.StdoutTruncated,
+        stdout_spilled = result.StdoutSpilled,
+        stdout_spill_path = result.StdoutSpillPath,
+        stdout_spill_error = result.StdoutSpillError,
+        stderr_bytes = result.StderrByteCount,
+        stderr_truncated = result.StderrTruncated,
+        stderr_spilled = result.StderrSpilled,
+        stderr_spill_path = result.StderrSpillPath,
+        stderr_spill_error = result.StderrSpillError,
+        environment = new
+        {
+            shell = "/bin/bash --noprofile --norc -c",
+            path = "$WORKSPACE/.tools/bin:" + SystemPath,
+            lang = "C.UTF-8",
+            lc_all = "C.UTF-8",
+            tmpdir = "/tmp",
+            umask = "022",
+            sourced_files = false
+        },
         error = result.Error
     };
 
@@ -230,6 +267,33 @@ internal static class ExecTool
         "",
         null,
         Bound(error, MaxErrorLength));
+
+    private static ExecResult Result(
+        string status,
+        int? exitCode,
+        string? error,
+        BoundedUtf8Capture stdout,
+        BoundedUtf8Capture stderr)
+    {
+        var stdoutResult = stdout.GetResult();
+        var stderrResult = stderr.GetResult();
+        return new ExecResult(
+            status,
+            stdoutResult.Preview,
+            stderrResult.Preview,
+            exitCode,
+            error,
+            stdoutResult.ByteCount,
+            stdoutResult.Truncated,
+            stdoutResult.Spilled,
+            stdoutResult.SpillPath,
+            stdoutResult.SpillError,
+            stderrResult.ByteCount,
+            stderrResult.Truncated,
+            stderrResult.Spilled,
+            stderrResult.SpillPath,
+            stderrResult.SpillError);
+    }
 
     private static async Task TerminateProcessGroupAsync(int processGroupId)
     {
@@ -361,42 +425,216 @@ internal static class ExecTool
         string Stdout,
         string Stderr,
         int? ExitCode,
-        string? Error);
+        string? Error,
+        long StdoutByteCount = 0,
+        bool StdoutTruncated = false,
+        bool StdoutSpilled = false,
+        string? StdoutSpillPath = null,
+        string? StdoutSpillError = null,
+        long StderrByteCount = 0,
+        bool StderrTruncated = false,
+        bool StderrSpilled = false,
+        string? StderrSpillPath = null,
+        string? StderrSpillError = null);
 
-    private sealed class BoundedUtf8Capture(int maxBytes)
+    private sealed class BoundedUtf8Capture(
+        int maxBytes,
+        string workspace,
+        string outputDirectory,
+        string fileName)
     {
         private readonly MemoryStream _bytes = new(maxBytes);
-        private bool _truncated;
+        private FileStream? _spill;
+        private long _byteCount;
+        private string? _spillError;
+
+        private string RelativePath => $"{outputDirectory}/{fileName}";
 
         internal async Task CopyFromAsync(Stream source)
         {
             var buffer = new byte[8_192];
-            while (true)
+            try
             {
-                var read = await source.ReadAsync(buffer);
-                if (read == 0)
+                while (true)
                 {
-                    return;
-                }
+                    var read = await source.ReadAsync(buffer);
+                    if (read == 0)
+                    {
+                        return;
+                    }
 
-                var remaining = maxBytes - (int)_bytes.Length;
-                if (remaining > 0)
-                {
-                    _bytes.Write(buffer, 0, Math.Min(remaining, read));
-                }
+                    _byteCount += read;
+                    var remaining = maxBytes - (int)_bytes.Length;
+                    if (remaining > 0)
+                    {
+                        _bytes.Write(buffer, 0, Math.Min(remaining, read));
+                    }
 
-                if (read > remaining)
+                    if (_byteCount > maxBytes && _spill is null && _spillError is null)
+                    {
+                        try
+                        {
+                            Directory.CreateDirectory(Path.Combine(workspace, outputDirectory));
+                            _spill = new FileStream(
+                                Path.Combine(workspace, RelativePath),
+                                FileMode.CreateNew,
+                                FileAccess.Write,
+                                FileShare.Read,
+                                8_192,
+                                useAsync: true);
+                            _bytes.Position = 0;
+                            await _bytes.CopyToAsync(_spill);
+                            if (read > remaining)
+                            {
+                                await _spill.WriteAsync(buffer.AsMemory(Math.Max(remaining, 0), read - Math.Max(remaining, 0)));
+                            }
+                        }
+                        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                        {
+                            _spillError = Bound($"Full output could not be preserved: {exception.Message}", MaxErrorLength);
+                            if (_spill is not null)
+                            {
+                                await _spill.DisposeAsync();
+                                _spill = null;
+                            }
+                        }
+                    }
+                    else if (_spill is not null)
+                    {
+                        try
+                        {
+                            await _spill.WriteAsync(buffer.AsMemory(0, read));
+                        }
+                        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                        {
+                            _spillError = Bound($"Full output preservation failed: {exception.Message}", MaxErrorLength);
+                            await _spill.DisposeAsync();
+                            _spill = null;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (_spill is not null)
                 {
-                    _truncated = true;
+                    try
+                    {
+                        await _spill.FlushAsync();
+                        await _spill.DisposeAsync();
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        _spillError = Bound($"Full output finalization failed: {exception.Message}", MaxErrorLength);
+                    }
+                    finally
+                    {
+                        _spill = null;
+                    }
                 }
             }
         }
 
-        internal string GetText()
+        internal StreamResult GetResult()
         {
             var bytes = _bytes.ToArray();
-            var text = new UTF8Encoding(false, false).GetString(bytes);
-            return _truncated ? text + "\n[output truncated]" : text;
+            if (_byteCount <= maxBytes)
+            {
+                return new StreamResult(
+                    DecodeUtf8Prefix(bytes, maxBytes, sourceComplete: true),
+                    _byteCount,
+                    false,
+                    false,
+                    null,
+                    null);
+            }
+
+            if (_spillError is null)
+            {
+                var marker = $"\n[full output spilled to {RelativePath}]";
+                return new StreamResult(
+                    PreviewWithMarker(bytes, marker),
+                    _byteCount,
+                    true,
+                    true,
+                    RelativePath,
+                    null);
+            }
+
+            const string failedMarker = "\n[inline output truncated; full output was not preserved]";
+            return new StreamResult(
+                PreviewWithMarker(bytes, failedMarker),
+                _byteCount,
+                true,
+                false,
+                null,
+                _spillError);
+        }
+
+        private static string DecodeUtf8Prefix(
+            ReadOnlySpan<byte> bytes,
+            int utf8ByteBudget,
+            bool sourceComplete)
+        {
+            var builder = new StringBuilder(Math.Min(bytes.Length, utf8ByteBudget));
+            var encodedBytes = 0;
+            var offset = 0;
+            while (offset < bytes.Length)
+            {
+                var status = Rune.DecodeFromUtf8(bytes[offset..], out var rune, out var consumed);
+                if (status == OperationStatus.Done)
+                {
+                    if (encodedBytes + rune.Utf8SequenceLength > utf8ByteBudget)
+                    {
+                        break;
+                    }
+
+                    builder.Append(rune);
+                    encodedBytes += rune.Utf8SequenceLength;
+                    offset += consumed;
+                    continue;
+                }
+
+                if (status == OperationStatus.NeedMoreData)
+                {
+                    if (sourceComplete && encodedBytes + Rune.ReplacementChar.Utf8SequenceLength <= utf8ByteBudget)
+                    {
+                        builder.Append(Rune.ReplacementChar);
+                    }
+
+                    break;
+                }
+
+                if (encodedBytes + Rune.ReplacementChar.Utf8SequenceLength > utf8ByteBudget)
+                {
+                    break;
+                }
+
+                builder.Append(Rune.ReplacementChar);
+                encodedBytes += Rune.ReplacementChar.Utf8SequenceLength;
+                offset += Math.Max(consumed, 1);
+            }
+
+            return builder.ToString();
+        }
+
+        private string PreviewWithMarker(ReadOnlySpan<byte> bytes, string marker)
+        {
+            var markerBytes = Encoding.UTF8.GetByteCount(marker);
+            if (markerBytes > maxBytes)
+            {
+                throw new InvalidOperationException("Exec output marker exceeded the inline output limit.");
+            }
+
+            return DecodeUtf8Prefix(bytes, maxBytes - markerBytes, sourceComplete: false) + marker;
         }
     }
+
+    private sealed record StreamResult(
+        string Preview,
+        long ByteCount,
+        bool Truncated,
+        bool Spilled,
+        string? SpillPath,
+        string? SpillError);
 }

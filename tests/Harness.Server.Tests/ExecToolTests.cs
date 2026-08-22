@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Xunit;
@@ -30,6 +31,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
         Assert.Equal(first, second);
         Assert.Equal(agentId.ToString("D"), Path.GetFileName(first));
         Assert.True(Directory.Exists(first));
+        Assert.True(Directory.Exists(Path.Combine(first, ".tools", "bin")));
     }
 
     [Fact]
@@ -74,6 +76,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
     }
 }
 
+[Collection("Process environment tests")]
 public sealed class ExecToolTests : IDisposable
 {
     private readonly string _workspace = Path.Combine(Path.GetTempPath(), "harness-exec", Guid.NewGuid().ToString("N"));
@@ -133,7 +136,63 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
-    public async Task ExecuteDistinguishesNonzeroTimeoutAndBoundsBothOutputs()
+    public async Task ExecuteUsesExactControlledBashEnvironmentWithoutSourcingFiles()
+    {
+        var toolsBin = Path.Combine(_workspace, ".tools", "bin");
+        Directory.CreateDirectory(toolsBin);
+        var tool = Path.Combine(toolsBin, "workspace-tool");
+        await File.WriteAllTextAsync(tool, "#!/bin/bash\nprintf tool-ok");
+#pragma warning disable CA1416
+        File.SetUnixFileMode(tool,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+#pragma warning restore CA1416
+        var bashEnv = Path.Combine(_workspace, "bash-env");
+        var env = Path.Combine(_workspace, "env");
+        await File.WriteAllTextAsync(bashEnv, "export SOURCED_BASH_ENV=yes\n");
+        await File.WriteAllTextAsync(env, "export SOURCED_ENV=yes\n");
+        var oldBashEnv = Environment.GetEnvironmentVariable("BASH_ENV");
+        var oldEnv = Environment.GetEnvironmentVariable("ENV");
+        var oldUnexpected = Environment.GetEnvironmentVariable("HARNESS_EXEC_UNEXPECTED");
+        try
+        {
+            Environment.SetEnvironmentVariable("BASH_ENV", bashEnv);
+            Environment.SetEnvironmentVariable("ENV", env);
+            Environment.SetEnvironmentVariable("HARNESS_EXEC_UNEXPECTED", "inherited");
+            var result = await ExecTool.ExecuteAsync(
+                "printf '%s\\n' \"$SHELL\" \"$PATH\" \"$LANG\" \"$LC_ALL\" \"$TMPDIR\"; " +
+                "umask; printf '%s\\n' \"${SOURCED_BASH_ENV-unset}\" \"${SOURCED_ENV-unset}\" \"${HARNESS_EXEC_UNEXPECTED-unset}\"; " +
+                "shopt -q login_shell; printf 'login=%s interactive=%s tool=' \"$?\" \"$([[ $- == *i* ]]; echo $?)\"; workspace-tool",
+                _workspace);
+
+            Assert.Equal("succeeded", result.Status);
+            Assert.Equal(
+                string.Join('\n', new[]
+                {
+                    "/bin/bash",
+                    $"{toolsBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    "C.UTF-8",
+                    "C.UTF-8",
+                    "/tmp",
+                    "0022",
+                    "unset",
+                    "unset",
+                    "unset",
+                    "login=1 interactive=1 tool=tool-ok"
+                }),
+                result.Stdout);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("BASH_ENV", oldBashEnv);
+            Environment.SetEnvironmentVariable("ENV", oldEnv);
+            Environment.SetEnvironmentVariable("HARNESS_EXEC_UNEXPECTED", oldUnexpected);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteDistinguishesNonzeroAndTimeout()
     {
         var nonzero = await ExecTool.ExecuteAsync("printf problem >&2; exit 7", _workspace);
         Assert.Equal("failed", nonzero.Status);
@@ -146,15 +205,157 @@ public sealed class ExecToolTests : IDisposable
             TimeSpan.FromMilliseconds(100));
         Assert.Equal("timed_out", timedOut.Status);
         Assert.Null(timedOut.ExitCode);
+    }
 
-        var bounded = await ExecTool.ExecuteAsync(
-            "head -c 70000 /dev/zero | tr '\\0' x; head -c 70000 /dev/zero | tr '\\0' y >&2",
+    [Fact]
+    public async Task ExactInlineBoundaryDoesNotSpill()
+    {
+        var result = await ExecTool.ExecuteAsync(
+            $"head -c {ExecTool.MaxOutputBytes} /dev/zero | tr '\\0' x",
             _workspace);
-        Assert.Equal("succeeded", bounded.Status);
-        Assert.Contains("[output truncated]", bounded.Stdout, StringComparison.Ordinal);
-        Assert.Contains("[output truncated]", bounded.Stderr, StringComparison.Ordinal);
-        Assert.True(bounded.Stdout.Length < 70_000);
-        Assert.True(bounded.Stderr.Length < 70_000);
+
+        Assert.Equal("succeeded", result.Status);
+        Assert.Equal(ExecTool.MaxOutputBytes, result.StdoutByteCount);
+        Assert.Equal(new string('x', ExecTool.MaxOutputBytes), result.Stdout);
+        Assert.Equal(ExecTool.MaxOutputBytes, Encoding.UTF8.GetByteCount(result.Stdout));
+        Assert.False(result.StdoutTruncated);
+        Assert.False(result.StdoutSpilled);
+        Assert.Null(result.StdoutSpillPath);
+        Assert.Null(result.StdoutSpillError);
+        Assert.False(Directory.Exists(Path.Combine(_workspace, ".harness", "exec-output")));
+    }
+
+    [Fact]
+    public async Task BoundaryPlusOneSpillsCompleteRawBytesAtWorkspaceRelativePath()
+    {
+        var executionId = Guid.NewGuid();
+        var result = await ExecTool.ExecuteAsync(
+            $"head -c {ExecTool.MaxOutputBytes + 1} /dev/zero | tr '\\0' x",
+            _workspace,
+            executionId: executionId);
+
+        Assert.Equal(ExecTool.MaxOutputBytes + 1, result.StdoutByteCount);
+        Assert.True(result.StdoutTruncated);
+        Assert.True(result.StdoutSpilled);
+        Assert.Equal($".harness/exec-output/{executionId:N}/stdout.log", result.StdoutSpillPath);
+        Assert.False(Path.IsPathFullyQualified(result.StdoutSpillPath!));
+        Assert.Contains($"[full output spilled to {result.StdoutSpillPath}]", result.Stdout,
+            StringComparison.Ordinal);
+        Assert.True(Encoding.UTF8.GetByteCount(result.Stdout) <= ExecTool.MaxOutputBytes);
+        Assert.Equal(
+            Enumerable.Repeat((byte)'x', ExecTool.MaxOutputBytes + 1),
+            await File.ReadAllBytesAsync(Path.Combine(_workspace, result.StdoutSpillPath!)));
+        Assert.False(result.StderrSpilled);
+        Assert.Null(result.StderrSpillPath);
+        Assert.False(File.Exists(Path.Combine(
+            _workspace, ".harness", "exec-output", executionId.ToString("N"), "stderr.log")));
+    }
+
+    [Fact]
+    public async Task SimultaneousStreamsSpillSeparatelyAndPreserveNonzeroResult()
+    {
+        var result = await ExecTool.ExecuteAsync(
+            "head -c 70000 /dev/zero | tr '\\0' x; head -c 71000 /dev/zero | tr '\\0' y >&2; exit 7",
+            _workspace);
+
+        Assert.Equal("failed", result.Status);
+        Assert.Equal(7, result.ExitCode);
+        Assert.Equal(70_000, result.StdoutByteCount);
+        Assert.Equal(71_000, result.StderrByteCount);
+        Assert.True(result.StdoutTruncated);
+        Assert.True(result.StderrTruncated);
+        Assert.True(result.StdoutSpilled);
+        Assert.True(result.StderrSpilled);
+        Assert.True(Encoding.UTF8.GetByteCount(result.Stdout) <= ExecTool.MaxOutputBytes);
+        Assert.True(Encoding.UTF8.GetByteCount(result.Stderr) <= ExecTool.MaxOutputBytes);
+        Assert.NotEqual(result.StdoutSpillPath, result.StderrSpillPath);
+        Assert.Equal(70_000, new FileInfo(Path.Combine(_workspace, result.StdoutSpillPath!)).Length);
+        Assert.Equal(71_000, new FileInfo(Path.Combine(_workspace, result.StderrSpillPath!)).Length);
+        Assert.All(await File.ReadAllBytesAsync(Path.Combine(_workspace, result.StdoutSpillPath!)),
+            value => Assert.Equal((byte)'x', value));
+        Assert.All(await File.ReadAllBytesAsync(Path.Combine(_workspace, result.StderrSpillPath!)),
+            value => Assert.Equal((byte)'y', value));
+    }
+
+    [Fact]
+    public async Task Utf8SplitAtPreviewBoundaryDoesNotChangeCompleteSpillBytes()
+    {
+        var executionId = Guid.NewGuid();
+        var relativePath = $".harness/exec-output/{executionId:N}/stdout.log";
+        var marker = $"\n[full output spilled to {relativePath}]";
+        var previewBudget = ExecTool.MaxOutputBytes - Encoding.UTF8.GetByteCount(marker);
+        var output = Path.Combine(_workspace, "utf8.bin");
+        var expected = Enumerable.Repeat((byte)'a', previewBudget - 1)
+            .Concat(new byte[] { 0xE2, 0x82, 0xAC })
+            .Concat(Enumerable.Repeat((byte)'b', ExecTool.MaxOutputBytes - previewBudget))
+            .ToArray();
+        await File.WriteAllBytesAsync(output, expected);
+
+        var result = await ExecTool.ExecuteAsync(
+            "cat utf8.bin", _workspace, executionId: executionId);
+
+        Assert.True(result.StdoutTruncated);
+        Assert.True(result.StdoutSpilled);
+        Assert.Equal(expected.Length, result.StdoutByteCount);
+        Assert.DoesNotContain('\uFFFD', result.Stdout);
+        Assert.Equal(new string('a', previewBudget - 1) + marker, result.Stdout);
+        Assert.True(Encoding.UTF8.GetByteCount(result.Stdout) <= ExecTool.MaxOutputBytes);
+        Assert.Equal(expected, await File.ReadAllBytesAsync(
+            Path.Combine(_workspace, result.StdoutSpillPath!)));
+    }
+
+    [Fact]
+    public async Task InvalidBinaryPreviewAccountsForReplacementEncodingWithinByteLimit()
+    {
+        var output = Path.Combine(_workspace, "invalid.bin");
+        var expected = Enumerable.Repeat((byte)0xFF, ExecTool.MaxOutputBytes + 1).ToArray();
+        await File.WriteAllBytesAsync(output, expected);
+
+        var result = await ExecTool.ExecuteAsync("cat invalid.bin", _workspace);
+
+        Assert.True(result.StdoutTruncated);
+        Assert.True(result.StdoutSpilled);
+        Assert.Contains('\uFFFD', result.Stdout);
+        Assert.True(Encoding.UTF8.GetByteCount(result.Stdout) <= ExecTool.MaxOutputBytes);
+        Assert.Equal(expected, await File.ReadAllBytesAsync(
+            Path.Combine(_workspace, result.StdoutSpillPath!)));
+    }
+
+    [Fact]
+    public async Task SpillFailureReportsTruncatedWithoutClaimingPreservation()
+    {
+        var executionId = Guid.NewGuid();
+        var blockedPath = Path.Combine(
+            _workspace, ".harness", "exec-output", executionId.ToString("N"), "stdout.log");
+        Directory.CreateDirectory(blockedPath);
+
+        var result = await ExecTool.ExecuteAsync(
+            $"head -c {ExecTool.MaxOutputBytes + 1} /dev/zero | tr '\\0' x",
+            _workspace,
+            executionId: executionId);
+
+        Assert.Equal(ExecTool.MaxOutputBytes + 1, result.StdoutByteCount);
+        Assert.True(result.StdoutTruncated);
+        Assert.False(result.StdoutSpilled);
+        Assert.Null(result.StdoutSpillPath);
+        Assert.False(string.IsNullOrWhiteSpace(result.StdoutSpillError));
+        Assert.Contains("full output was not preserved", result.Stdout, StringComparison.Ordinal);
+        Assert.True(Encoding.UTF8.GetByteCount(result.Stdout) <= ExecTool.MaxOutputBytes);
+    }
+
+    [Fact]
+    public async Task TimeoutPreservesOutputSpilledBeforeTermination()
+    {
+        var result = await ExecTool.ExecuteAsync(
+            "head -c 70000 /dev/zero | tr '\\0' z; sleep 30",
+            _workspace,
+            TimeSpan.FromMilliseconds(200));
+
+        Assert.Equal("timed_out", result.Status);
+        Assert.True(result.StdoutTruncated);
+        Assert.True(result.StdoutSpilled);
+        Assert.Equal(70_000, result.StdoutByteCount);
+        Assert.Equal(70_000, new FileInfo(Path.Combine(_workspace, result.StdoutSpillPath!)).Length);
     }
 
     [Fact]
@@ -209,3 +410,6 @@ public sealed class ExecToolTests : IDisposable
 
     public void Dispose() => Directory.Delete(_workspace, recursive: true);
 }
+
+[CollectionDefinition("Process environment tests", DisableParallelization = true)]
+public sealed class ProcessEnvironmentTestCollection;

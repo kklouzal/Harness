@@ -36,7 +36,7 @@ services:
     volumes:
       - workspace-data:/var/lib/harness/workspaces
     tmpfs:
-      - /tmp:size=134217728,mode=1777
+      - /tmp:size=1073741824,mode=1777
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

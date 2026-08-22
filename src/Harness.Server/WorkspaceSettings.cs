@@ -47,6 +47,13 @@ internal sealed record WorkspaceSettings(string RootPath)
         }
 
         Directory.CreateDirectory(path);
+        var toolsBin = Path.Combine(path, ".tools", "bin");
+        if (File.Exists(toolsBin))
+        {
+            throw new InvalidOperationException("Derived agent workspace tools path points to a file.");
+        }
+
+        Directory.CreateDirectory(toolsBin);
         return path;
     }
 }

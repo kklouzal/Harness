@@ -504,7 +504,8 @@ internal sealed class RunWorker(
                     var result = await ExecTool.ExecuteAsync(
                         parsedCall.Command,
                         workspace,
-                        cancellationToken: cancellationToken);
+                        cancellationToken: cancellationToken,
+                        executionId: parsedCall.ExecutionId);
                     toolContent = ProviderToolResultContent(result);
                     await PersistToolCompletedAsync(
                         connectionString,
@@ -1171,9 +1172,7 @@ internal sealed class RunWorker(
             cancellationToken);
 
     private static string ProviderToolResultContent(ExecTool.ExecResult result) =>
-        result.Status is "succeeded" or "failed"
-            ? JsonSerializer.Serialize(ExecTool.ToProviderPayload(result))
-            : JsonSerializer.Serialize(new { error = result.Error });
+        JsonSerializer.Serialize(ExecTool.ToProviderPayload(result));
 
     private static void AddToolIdentityParameters(
         NpgsqlCommand command,
