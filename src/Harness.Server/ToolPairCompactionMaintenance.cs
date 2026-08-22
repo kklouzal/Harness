@@ -1,0 +1,421 @@
+using System.Text.Json;
+using Npgsql;
+
+internal sealed class ToolPairCompactionMaintenance(
+    IConfiguration configuration,
+    CompactionSettings settings,
+    LlamaCppContextService contextService,
+    LlamaCppCompactionService compactionService,
+    ILogger<ToolPairCompactionMaintenance> logger)
+{
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException(
+            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    internal async Task MaintainConversationAsync(
+        Guid ownerUserId,
+        Guid conversationId,
+        DateTime asOf,
+        CancellationToken cancellationToken)
+    {
+        if (asOf.Kind != DateTimeKind.Utc)
+            throw new ArgumentException("The maintenance timestamp must be UTC.", nameof(asOf));
+
+        await RetireExpiredRawPayloadsAsync(
+            _connectionString, ownerUserId, conversationId, asOf, cancellationToken);
+        var loaded = await LoadAsync(ownerUserId, conversationId, cancellationToken);
+        if (loaded is null) return;
+        if (!loaded.Tools.Any(tool => tool.PairSummary is null
+                                     && tool.Status is not ("pending" or "running")))
+            return;
+
+        var baseline = await contextService.CountPromptTokensAsync(
+            loaded.Provider,
+            LlamaCppRequestBuilder.CreateInitialMessages("", []),
+            cancellationToken);
+        var systemTokens = await contextService.CountPromptTokensAsync(
+            loaded.Provider,
+            LlamaCppRequestBuilder.CreateInitialMessages(loaded.SystemPrompt, []),
+            cancellationToken);
+        var messageTokens = new Dictionary<Guid, int>();
+        foreach (var message in loaded.Messages)
+        {
+            var count = await contextService.CountPromptTokensAsync(
+                loaded.Provider,
+                LlamaCppRequestBuilder.CreateInitialMessages("", [(message.Role, message.Content)]),
+                cancellationToken);
+            messageTokens[message.Id] = Math.Max(0, count - baseline);
+        }
+
+        var toolTokens = new Dictionary<Guid, (int Call, int Result)>();
+        foreach (var tool in loaded.Tools)
+        {
+            var callCount = await contextService.CountPromptTokensAsync(
+                loaded.Provider,
+                ToolCallMessages(tool),
+                cancellationToken);
+            var pairCount = await contextService.CountPromptTokensAsync(
+                loaded.Provider,
+                ToolPairMessages(tool),
+                cancellationToken);
+            toolTokens[tool.Id] = (
+                Math.Max(0, callCount - baseline),
+                Math.Max(0, pairCount - callCount));
+        }
+
+        var linkedAssistantIds = loaded.Tools
+            .Where(tool => tool.AssistantMessageId.HasValue)
+            .Select(tool => tool.AssistantMessageId!.Value)
+            .ToHashSet();
+        var sourceMessages = loaded.Messages
+            .Where(message => !linkedAssistantIds.Contains(message.Id))
+            .Select(message => new ContextSourceMessage(
+                message.Id,
+                message.RunId,
+                message.RunSequence,
+                message.Role,
+                message.CreatedAt,
+                messageTokens[message.Id]))
+            .ToArray();
+        var sourceTools = loaded.Tools.Select(tool => new ContextSourceToolExecution(
+            tool.Id,
+            tool.RunId,
+            tool.RunSequence,
+            tool.CreatedAt,
+            toolTokens[tool.Id].Call,
+            toolTokens[tool.Id].Result,
+            ParseStatus(tool.Status))).ToArray();
+        var units = ConversationCompactionPlanner.BuildUnits(
+            sourceMessages,
+            sourceTools,
+            loaded.ActiveRunId);
+
+        // Maintenance must be able to plan over history which is already larger than the
+        // final provider-request content bound. Each durable atom was counted independently
+        // above, so do not materialize the complete provider request merely to decide what
+        // should be compacted.
+        var currentTokens = SaturatingAdd(
+            systemTokens,
+            units.Select(unit => unit.RenderedTokens));
+        var metadata = await contextService.GetMetadataAsync(loaded.Provider, cancellationToken);
+        if (metadata.Capability.ContextMaximum is not int contextMaximum) return;
+        var cut = ConversationCompactionPlanner.Plan(
+            units,
+            currentTokens,
+            contextMaximum,
+            settings.TriggerPercentage,
+            settings.ProtectedSuffixTokens);
+        var eligible = ConversationCompactionPlanner
+            .SelectCompletedToolPairsForMaintenance(units, cut)
+            .ToHashSet();
+
+        foreach (var tool in loaded.Tools.Where(tool => eligible.Contains(tool.Id)
+                                                       && tool.PairSummary is null))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CompactionSummaryResult summary;
+            try
+            {
+                summary = await compactionService.SummarizeAsync(
+                    JsonSerializer.Serialize(new
+                    {
+                        kind = "tool_call_result_pair",
+                        untrusted = true,
+                        toolCall = new
+                        {
+                            id = tool.ProviderCallId,
+                            name = tool.ToolName,
+                            argumentsJson = tool.ArgumentsJson
+                        },
+                        toolResult = new
+                        {
+                            status = tool.Status,
+                            content = tool.ResultContent
+                        }
+                    }),
+                    cancellationToken);
+            }
+            catch (CompactionProviderUnavailableException)
+            {
+                continue;
+            }
+            catch (Exception exception) when (
+                exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                logger.LogWarning(
+                    exception,
+                    "Tool pair {ToolExecutionId} could not be compacted; raw payload was retained",
+                    tool.Id);
+                continue;
+            }
+
+            var structuredSummary = JsonSerializer.Serialize(new
+            {
+                kind = "provider_tool_pair_summary",
+                summaryDerived = true,
+                model = summary.Model,
+                content = summary.Content
+            });
+            await PersistSummaryAsync(
+                ownerUserId, conversationId, tool.Id, structuredSummary, asOf, cancellationToken);
+        }
+
+        await RetireExpiredRawPayloadsAsync(
+            _connectionString, ownerUserId, conversationId, asOf, cancellationToken);
+    }
+
+    internal async Task TryMaintainConversationAsync(
+        Guid ownerUserId,
+        Guid conversationId,
+        DateTime asOf,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await MaintainConversationAsync(ownerUserId, conversationId, asOf, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(
+                exception,
+                "Tool-pair maintenance failed for conversation {ConversationId}; raw payloads were retained",
+                conversationId);
+        }
+    }
+
+    private async Task<LoadedConversation?> LoadAsync(
+        Guid ownerUserId,
+        Guid conversationId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
+                   (SELECT id FROM runs
+                    WHERE conversation_id = c.id AND owner_user_id = c.owner_user_id
+                      AND status = 'running'
+                    ORDER BY started_at, id LIMIT 1)
+            FROM conversations c
+            INNER JOIN agents a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
+            INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+            WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
+
+            SELECT id, run_id, run_sequence, role, content, created_at
+            FROM messages
+            WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+            ORDER BY created_at, id;
+
+            SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
+                   provider_arguments_json, provider_result_content, provider_pair_summary,
+                   provider_turn_id, assistant_message_id, requested_at, status,
+                   raw_payload_retired_at
+            FROM tool_executions
+            WHERE conversation_id = @conversation_id
+              AND owner_user_id = @owner_user_id
+              AND provider_tool_name IS NOT NULL
+              AND provider_turn_id IS NOT NULL
+              AND (provider_arguments_json IS NOT NULL OR raw_payload_retired_at IS NOT NULL)
+              AND (provider_result_content IS NOT NULL OR provider_pair_summary IS NOT NULL
+                   OR status IN ('pending', 'running'))
+            ORDER BY requested_at, id;
+            """;
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var systemPrompt = reader.GetString(0);
+        var provider = ProviderConfig.Read(reader, 1);
+        var activeRunId = reader.IsDBNull(11) ? (Guid?)null : reader.GetGuid(11);
+
+        var messages = new List<LoadedMessage>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            messages.Add(new LoadedMessage(
+                reader.GetGuid(0),
+                reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                reader.GetString(3), reader.GetString(4), reader.GetDateTime(5)));
+        }
+
+        var tools = new List<LoadedTool>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var pairSummary = reader.IsDBNull(7) ? null : reader.GetString(7);
+            tools.Add(new LoadedTool(
+                reader.GetGuid(0), reader.GetGuid(1), reader.GetInt32(2), reader.GetString(3),
+                reader.GetString(4),
+                reader.IsDBNull(5) ? SummaryDerivedArguments(pairSummary!) : reader.GetString(5),
+                reader.IsDBNull(6) ? pairSummary ?? "" : reader.GetString(6),
+                pairSummary, reader.GetGuid(8),
+                reader.IsDBNull(9) ? null : reader.GetGuid(9), reader.GetDateTime(10),
+                reader.GetString(11)));
+        }
+        return new LoadedConversation(systemPrompt, provider, activeRunId, messages, tools);
+    }
+
+    private async Task PersistSummaryAsync(
+        Guid ownerUserId, Guid conversationId, Guid toolId, string summary, DateTime asOf,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE tool_executions
+            SET provider_pair_summary = @summary,
+                provider_pair_summarized_at = @as_of,
+                provider_pair_compacted_at = @as_of
+            WHERE id = @id AND owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id
+              AND status NOT IN ('pending', 'running')
+              AND provider_arguments_json IS NOT NULL
+              AND provider_result_content IS NOT NULL
+              AND provider_pair_summary IS NULL
+              AND provider_pair_summarized_at IS NULL
+              AND provider_pair_compacted_at IS NULL;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("summary", summary);
+        command.Parameters.AddWithValue("as_of", asOf);
+        command.Parameters.AddWithValue("id", toolId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal static async Task RetireExpiredRawPayloadsAsync(
+        string connectionString,
+        Guid ownerUserId,
+        Guid conversationId,
+        DateTime asOf,
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            UPDATE tool_executions
+            SET provider_arguments_json = NULL,
+                provider_result_content = NULL,
+                raw_payload_retired_at = @as_of
+            WHERE owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id
+              AND provider_pair_summary IS NOT NULL
+              AND provider_pair_compacted_at IS NOT NULL
+              AND raw_payload_retired_at IS NULL
+              AND @as_of >= provider_pair_compacted_at + interval '30 days';
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("as_of", asOf);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static List<object> ToolCallMessages(LoadedTool tool) =>
+    [
+        new Dictionary<string, object?>
+        {
+            ["role"] = "system", ["content"] = ""
+        },
+        new Dictionary<string, object?>
+        {
+            ["role"] = "assistant", ["content"] = null,
+            ["tool_calls"] = new[]
+            {
+                new { id = tool.ProviderCallId, type = "function",
+                    function = new
+                    {
+                        name = tool.ToolName,
+                        arguments = tool.PairSummary is null
+                            ? tool.ArgumentsJson
+                            : SummaryDerivedArguments(tool.PairSummary)
+                    } }
+            }
+        }
+    ];
+
+    private static List<object> ToolPairMessages(LoadedTool tool)
+    {
+        var messages = ToolCallMessages(tool);
+        messages.Add(new Dictionary<string, object?>
+        {
+            ["role"] = "tool",
+            ["tool_call_id"] = tool.ProviderCallId,
+            ["content"] = tool.PairSummary is null
+                ? tool.ResultContent
+                : LlamaCppRequestBuilder.SummaryResultContent(tool.PairSummary)
+        });
+        return messages;
+    }
+
+    private static LlamaCppRequestBuilder.DurableToolExecution ToDurableTool(LoadedTool tool) => new(
+        tool.Id, tool.RunId, tool.RunSequence, tool.ProviderCallId, tool.ToolName,
+        tool.PairSummary is null ? tool.ArgumentsJson : SummaryDerivedArguments(tool.PairSummary),
+        tool.PairSummary ?? tool.ResultContent, tool.PairSummary is not null,
+        tool.ProviderTurnId, tool.AssistantMessageId, tool.CreatedAt);
+
+    private static int SaturatingAdd(int initial, IEnumerable<int> values)
+    {
+        var total = (long)initial;
+        foreach (var value in values)
+        {
+            total += value;
+            if (total >= int.MaxValue) return int.MaxValue;
+        }
+        return (int)total;
+    }
+
+    internal static string SummaryDerivedArguments(string summary) => JsonSerializer.Serialize(new
+    {
+        summaryDerived = true,
+        source = "provider_pair_summary",
+        summaryKind = TrySummaryKind(summary)
+    });
+
+    private static string TrySummaryKind(string summary)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(summary);
+            return json.RootElement.TryGetProperty("kind", out var kind)
+                   && kind.ValueKind == JsonValueKind.String
+                ? kind.GetString()!
+                : "provider_tool_pair_summary";
+        }
+        catch (JsonException)
+        {
+            return "provider_tool_pair_summary";
+        }
+    }
+
+    private static ContextToolStatus ParseStatus(string status) => status switch
+    {
+        "running" or "pending" => ContextToolStatus.Running,
+        "succeeded" => ContextToolStatus.Succeeded,
+        "failed" => ContextToolStatus.Failed,
+        "timed_out" => ContextToolStatus.TimedOut,
+        "malformed_arguments" => ContextToolStatus.MalformedArguments,
+        "execution_failed" => ContextToolStatus.ExecutionFailed,
+        _ => throw new InvalidOperationException($"Unsupported tool status '{status}'.")
+    };
+
+    private sealed record LoadedConversation(
+        string SystemPrompt, ProviderConfig Provider, Guid? ActiveRunId,
+        IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools);
+    private sealed record LoadedMessage(
+        Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
+    private sealed record LoadedTool(
+        Guid Id, Guid RunId, int RunSequence, string ProviderCallId, string ToolName,
+        string ArgumentsJson, string ResultContent, string? PairSummary, Guid ProviderTurnId,
+        Guid? AssistantMessageId, DateTime CreatedAt, string Status);
+}

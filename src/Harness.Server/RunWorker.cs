@@ -17,6 +17,8 @@ internal sealed class RunWorker(
     MemoryStore memoryStore,
     MemoryWikiStore memoryWikiStore,
     MemoryWriteQueue memoryWriteQueue,
+    ToolPairCompactionMaintenance toolPairCompactionMaintenance,
+    TimeProvider timeProvider,
     ILogger<RunWorker> logger) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = 1_048_576;
@@ -71,7 +73,9 @@ internal sealed class RunWorker(
                         cancellation.Token,
                         memoryStore,
                         memoryWikiStore,
-                        memoryWriteQueue);
+                        memoryWriteQueue,
+                        toolPairCompactionMaintenance,
+                        timeProvider.GetUtcNow().UtcDateTime);
                     deltaBroadcaster.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -119,6 +123,13 @@ internal sealed class RunWorker(
                 error = CASE status
                     WHEN 'pending' THEN 'Server restarted before this tool began.'
                     ELSE 'Server restarted while this tool was executing.'
+                END,
+                provider_result_content = CASE
+                    WHEN provider_turn_id IS NULL THEN provider_result_content
+                    ELSE jsonb_build_object('error', CASE status
+                        WHEN 'pending' THEN 'Server restarted before this tool began.'
+                        ELSE 'Server restarted while this tool was executing.'
+                    END)::text
                 END
             WHERE status IN ('pending', 'running')
               AND EXISTS (
@@ -194,8 +205,18 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken = default,
         MemoryStore? memoryStore = null,
         MemoryWikiStore? memoryWikiStore = null,
-        MemoryWriteQueue? memoryWriteQueue = null)
+        MemoryWriteQueue? memoryWriteQueue = null,
+        ToolPairCompactionMaintenance? toolPairCompactionMaintenance = null,
+        DateTime? maintenanceAsOf = null)
     {
+        if (toolPairCompactionMaintenance is not null)
+        {
+            await toolPairCompactionMaintenance.TryMaintainConversationAsync(
+                claim.OwnerUserId,
+                claim.ConversationId,
+                maintenanceAsOf ?? DateTime.UtcNow,
+                cancellationToken);
+        }
         var context = await LoadContextAsync(connectionString, claim, cancellationToken);
         var providerSettings = new LlamaCppSettings(claim.ProviderBaseUrl, claim.ProviderModel, claim.ProviderRequestTimeout);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
@@ -451,15 +472,16 @@ internal sealed class RunWorker(
                         parsedCall.Command,
                         workspace,
                         cancellationToken: cancellationToken);
+                    toolContent = ProviderToolResultContent(result);
                     await PersistToolCompletedAsync(
                         connectionString,
                         claim,
                         parsedCall.ExecutionId,
                         result,
+                        toolContent,
                         cancellationToken);
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
-                    toolContent = JsonSerializer.Serialize(ExecTool.ToProviderPayload(result));
                 }
                 else
                 {
@@ -485,14 +507,14 @@ internal sealed class RunWorker(
                             toolContent = JsonSerializer.Serialize(new
                             {
                                 results = wikiResults.Select(result => (object)new
-                                    {
-                                        id = MemoryTools.StableId("wiki", result.Id),
-                                        source = "wiki",
-                                        path = result.Path,
-                                        title = result.Title,
-                                        updatedAt = result.UpdatedAt,
-                                        snippet = result.Snippet
-                                    })
+                                {
+                                    id = MemoryTools.StableId("wiki", result.Id),
+                                    source = "wiki",
+                                    path = result.Path,
+                                    title = result.Title,
+                                    updatedAt = result.UpdatedAt,
+                                    snippet = result.Snippet
+                                })
                                     .Concat(messageResults.Select(result => (object)new
                                     {
                                         id = MemoryTools.StableId("message", result.Id),
@@ -528,9 +550,13 @@ internal sealed class RunWorker(
                                     found = true,
                                     memory = (object?)new
                                     {
-                                        id = MemoryTools.StableId("wiki", page.Id), source = "wiki", path = page.Path,
-                                        title = page.Title, content = page.Markdown,
-                                        createdAt = page.CreatedAt, updatedAt = page.UpdatedAt
+                                        id = MemoryTools.StableId("wiki", page.Id),
+                                        source = "wiki",
+                                        path = page.Path,
+                                        title = page.Title,
+                                        content = page.Markdown,
+                                        createdAt = page.CreatedAt,
+                                        updatedAt = page.UpdatedAt
                                     }
                                 }
                                 : result is null
@@ -558,7 +584,9 @@ internal sealed class RunWorker(
                                 claim.OwnerUserId, context.AgentId, parsedCall.Write.Content, cancellationToken);
                             toolContent = JsonSerializer.Serialize(new
                             {
-                                queued = true, candidateId = queued.Id, queuedAt = queued.CreatedAt
+                                queued = true,
+                                candidateId = queued.Id,
+                                queuedAt = queued.CreatedAt
                             });
                         }
                         else throw new InvalidOperationException("Memory tool was not parsed.");
@@ -570,6 +598,7 @@ internal sealed class RunWorker(
                             claim,
                             parsedCall.ExecutionId,
                             new ExecTool.ExecResult("succeeded", toolContent, "", 0, null),
+                            toolContent,
                             cancellationToken);
                         deltaBroadcaster?.NotifyDurableStateChanged(
                             claim.OwnerUserId, claim.ConversationId);
@@ -580,13 +609,15 @@ internal sealed class RunWorker(
                     }
                     catch (Exception exception)
                     {
+                        var failure = new ExecTool.ExecResult(
+                            "execution_failed", "", "", null,
+                            Bound(exception.Message, ExecTool.MaxErrorLength));
                         await PersistToolCompletedAsync(
                             connectionString,
                             claim,
                             parsedCall.ExecutionId,
-                            new ExecTool.ExecResult(
-                                "execution_failed", "", "", null,
-                                Bound(exception.Message, ExecTool.MaxErrorLength)),
+                            failure,
+                            ProviderToolResultContent(failure),
                             cancellationToken);
                         deltaBroadcaster?.NotifyDurableStateChanged(
                             claim.OwnerUserId, claim.ConversationId);
@@ -687,6 +718,13 @@ internal sealed class RunWorker(
                 error = CASE status
                     WHEN 'pending' THEN 'Run failed before this tool began.'
                     ELSE 'Run failed while this tool was executing.'
+                END,
+                provider_result_content = CASE
+                    WHEN provider_turn_id IS NULL THEN provider_result_content
+                    ELSE jsonb_build_object('error', CASE status
+                        WHEN 'pending' THEN 'Run failed before this tool began.'
+                        ELSE 'Run failed while this tool was executing.'
+                    END)::text
                 END
             WHERE run_id = @id AND status IN ('pending', 'running')
               AND EXISTS (SELECT 1 FROM runs WHERE runs.id = @id AND runs.status = 'running');
@@ -764,13 +802,30 @@ internal sealed class RunWorker(
               AND r.conversation_id = @conversation_id
               AND r.status = 'running';
 
-            SELECT m.role, m.content
+            SELECT m.id, m.run_id, m.run_sequence, m.role, m.content, m.created_at
             FROM messages m
             INNER JOIN runs r ON r.conversation_id = m.conversation_id
             WHERE r.id = @run_id
               AND r.owner_user_id = @owner_user_id
               AND r.status = 'running'
             ORDER BY m.created_at, m.id;
+
+            SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
+                   te.provider_tool_name, te.provider_arguments_json,
+                   te.provider_result_content, te.provider_pair_summary,
+                   te.provider_turn_id,
+                   te.assistant_message_id, te.requested_at
+            FROM tool_executions te
+            INNER JOIN runs active_run ON active_run.conversation_id = te.conversation_id
+            WHERE active_run.id = @run_id
+              AND active_run.owner_user_id = @owner_user_id
+              AND active_run.status = 'running'
+              AND te.status NOT IN ('pending', 'running')
+              AND te.provider_tool_name IS NOT NULL
+              AND (te.provider_arguments_json IS NOT NULL OR te.raw_payload_retired_at IS NOT NULL)
+              AND (te.provider_result_content IS NOT NULL OR te.provider_pair_summary IS NOT NULL)
+              AND te.provider_turn_id IS NOT NULL
+            ORDER BY te.requested_at, te.id;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -787,16 +842,43 @@ internal sealed class RunWorker(
 
         var agentId = reader.GetGuid(0);
         var systemPrompt = reader.GetString(1);
-        var durableMessages = new List<(string Role, string Content)>();
+        var durableMessages = new List<LlamaCppRequestBuilder.DurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            durableMessages.Add((reader.GetString(0), reader.GetString(1)));
+            durableMessages.Add(new LlamaCppRequestBuilder.DurableMessage(
+                reader.GetGuid(0),
+                reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetDateTime(5)));
+        }
+
+        var durableTools = new List<LlamaCppRequestBuilder.DurableToolExecution>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var pairSummary = reader.IsDBNull(7) ? null : reader.GetString(7);
+            durableTools.Add(new LlamaCppRequestBuilder.DurableToolExecution(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                reader.GetInt32(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                pairSummary is not null
+                    ? ToolPairCompactionMaintenance.SummaryDerivedArguments(pairSummary)
+                    : reader.GetString(5),
+                pairSummary ?? reader.GetString(6),
+                pairSummary is not null,
+                reader.GetGuid(8),
+                reader.IsDBNull(9) ? null : reader.GetGuid(9),
+                reader.GetDateTime(10)));
         }
 
         return new RunContext(
             agentId,
-            LlamaCppRequestBuilder.CreateInitialMessages(systemPrompt, durableMessages));
+            LlamaCppRequestBuilder.CreateInitialMessages(systemPrompt, durableMessages, durableTools));
     }
 
     private static async Task PersistToolStartedAsync(
@@ -846,6 +928,8 @@ internal sealed class RunWorker(
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var providerTurnId = Guid.NewGuid();
+        Guid? assistantMessageId = null;
 
         await using (var lockRun = new NpgsqlCommand("""
             SELECT 1
@@ -883,6 +967,7 @@ internal sealed class RunWorker(
 
         if (assistantSequence is int assistantAt)
         {
+            assistantMessageId = Guid.NewGuid();
             await using var insert = new NpgsqlCommand("""
                 INSERT INTO messages (
                     id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
@@ -891,7 +976,7 @@ internal sealed class RunWorker(
                 WHERE id = @run_id AND owner_user_id = @owner_user_id
                   AND conversation_id = @conversation_id AND status = 'running';
                 """, connection, transaction);
-            insert.Parameters.AddWithValue("id", Guid.NewGuid());
+            insert.Parameters.AddWithValue("id", assistantMessageId.Value);
             insert.Parameters.AddWithValue("run_sequence", assistantAt);
             insert.Parameters.AddWithValue("content", assistantContent!);
             AddActiveRunParameters(insert, claim);
@@ -906,10 +991,14 @@ internal sealed class RunWorker(
                 WITH accepted_at AS (SELECT clock_timestamp() AS value)
                 INSERT INTO tool_executions (
                     id, owner_user_id, agent_id, conversation_id, run_id,
-                    sequence, run_sequence, provider_call_id, command, status, error,
+                    sequence, run_sequence, provider_call_id, provider_turn_id,
+                    provider_tool_name, provider_arguments_json, assistant_message_id,
+                    command, status, error, provider_result_content,
                     requested_at, completed_at)
                 SELECT @id, @owner_user_id, @agent_id, @conversation_id, @run_id,
-                       @sequence, @run_sequence, @provider_call_id, @command, @status, @error,
+                       @sequence, @run_sequence, @provider_call_id, @provider_turn_id,
+                       @provider_tool_name, @provider_arguments_json, @assistant_message_id,
+                       @command, @status, @error, @provider_result_content,
                        accepted_at.value,
                        CASE WHEN @status = 'malformed_arguments' THEN accepted_at.value ELSE NULL END
                 FROM runs, accepted_at
@@ -919,6 +1008,11 @@ internal sealed class RunWorker(
             AddToolIdentityParameters(
                 insert, parsedCall.ExecutionId, claim, agentId,
                 firstToolSequence + index, firstToolRunSequence + index, parsedCall.Call.Id);
+            insert.Parameters.AddWithValue("provider_turn_id", providerTurnId);
+            insert.Parameters.AddWithValue("provider_tool_name", parsedCall.Call.Name);
+            insert.Parameters.AddWithValue("provider_arguments_json", parsedCall.Call.ArgumentsJson);
+            insert.Parameters.AddWithValue(
+                "assistant_message_id", (object?)assistantMessageId ?? DBNull.Value);
             insert.Parameters.AddWithValue(
                 "command", (object?)(parsedCall.ArgumentError is null
                     ? parsedCall.Command ?? parsedCall.Call.Name
@@ -929,6 +1023,13 @@ internal sealed class RunWorker(
                 "error", (object?)(parsedCall.ArgumentError is null
                     ? null
                     : Bound(parsedCall.ArgumentError, ExecTool.MaxErrorLength)) ?? DBNull.Value);
+            insert.Parameters.AddWithValue(
+                "provider_result_content", parsedCall.ArgumentError is null
+                    ? DBNull.Value
+                    : JsonSerializer.Serialize(new
+                    {
+                        error = Bound(parsedCall.ArgumentError, ExecTool.MaxErrorLength)
+                    }));
             if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Run was no longer active while saving its accepted provider turn.");
         }
@@ -948,6 +1049,7 @@ internal sealed class RunWorker(
         RunClaim claim,
         Guid executionId,
         ExecTool.ExecResult result,
+        string providerResultContent,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -957,6 +1059,7 @@ internal sealed class RunWorker(
                 stderr = @stderr,
                 error = @error,
                 exit_code = @exit_code,
+                provider_result_content = @provider_result_content,
                 completed_at = GREATEST(clock_timestamp(), started_at)
             WHERE id = @id
               AND run_id = @run_id
@@ -978,11 +1081,17 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("stderr", result.Stderr);
         command.Parameters.AddWithValue("error", (object?)result.Error ?? DBNull.Value);
         command.Parameters.AddWithValue("exit_code", (object?)result.ExitCode ?? DBNull.Value);
+        command.Parameters.AddWithValue("provider_result_content", providerResultContent);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
         {
             throw new InvalidOperationException("Tool execution was no longer active while saving its result.");
         }
     }
+
+    private static string ProviderToolResultContent(ExecTool.ExecResult result) =>
+        result.Status is "succeeded" or "failed"
+            ? JsonSerializer.Serialize(ExecTool.ToProviderPayload(result))
+            : JsonSerializer.Serialize(new { error = result.Error });
 
     private static void AddToolIdentityParameters(
         NpgsqlCommand command,

@@ -249,7 +249,8 @@ public sealed class RunWorkerPostgreSqlTests
                 {
                     Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
                 }
-            }))) { Timeout = Timeout.InfiniteTimeSpan };
+            })))
+            { Timeout = Timeout.InfiniteTimeSpan };
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var started = DateTime.UtcNow;
@@ -291,7 +292,8 @@ public sealed class RunWorkerPostgreSqlTests
                         Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
                     }
                 };
-            })) { Timeout = Timeout.InfiniteTimeSpan };
+            }))
+            { Timeout = Timeout.InfiniteTimeSpan };
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             await RunWorker.ExecuteClaimedRunAsync(
@@ -326,7 +328,8 @@ public sealed class RunWorkerPostgreSqlTests
                     {
                         Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
                     }
-                }))) { Timeout = Timeout.InfiniteTimeSpan };
+                })))
+            { Timeout = Timeout.InfiniteTimeSpan };
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamCanceledException>(() =>
@@ -1167,6 +1170,98 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.All(executions, execution => Assert.Equal("succeeded", execution.Status));
             Assert.Contains("\"results\":[]", executions[0].Stdout, StringComparison.Ordinal);
             Assert.Contains("\"found\":false", executions[1].Stdout, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task MemoryToolResultIsReconstructedByteExactlyAfterContextReload()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            const string expectedResult = "{\"results\":[]}";
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK,
+                        ToolStream("memory_search_restart", MemoryTools.SearchName,
+                            "{\"query\":\"alpha\",\"limit\":3}"))
+                    : Sse(HttpStatusCode.OK, TextStream("done"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService(),
+                memoryStore: CreateMemoryStore(fixture),
+                memoryWikiStore: new MemoryWikiStore(fixture.ConnectionString));
+
+            var liveFollowup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            var liveToolResult = liveFollowup[^1];
+            Assert.Equal(expectedResult, liveToolResult.GetProperty("content").GetString());
+
+            var restartedRunId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT provider_result_content
+                    FROM tool_executions
+                    WHERE run_id = @run_id;
+
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                    VALUES (@restarted_run_id, @owner_user_id, @conversation_id, 'queued');
+                    INSERT INTO messages (
+                        id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                    VALUES (
+                        @message_id, @owner_user_id, @conversation_id,
+                        @restarted_run_id, 0, 'user', 'after restart');
+                    """, connection);
+                command.Parameters.AddWithValue("run_id", fixture.RunId);
+                command.Parameters.AddWithValue("restarted_run_id", restartedRunId);
+                command.Parameters.AddWithValue("owner_user_id", fixture.UserId);
+                command.Parameters.AddWithValue("conversation_id", fixture.ConversationId);
+                command.Parameters.AddWithValue("message_id", Guid.NewGuid());
+                await using var reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal(expectedResult, reader.GetString(0));
+            }
+
+            JsonDocument? restartedRequest = null;
+            using (var restartedClient = new HttpClient(new StubHandler(async request =>
+                   {
+                       restartedRequest = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                       return Sse(HttpStatusCode.OK, TextStream("continued"));
+                   })))
+            {
+                var restartedClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                Assert.Equal(restartedRunId, restartedClaim.Id);
+                await RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(
+                        new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture), restartedClient, restartedClaim,
+                    providerContextService: CreateProviderContextService());
+            }
+
+            Assert.NotNull(restartedRequest);
+            var reconstructedResult = Assert.Single(
+                restartedRequest.RootElement.GetProperty("messages").EnumerateArray(),
+                message => message.GetProperty("role").GetString() == "tool");
+            Assert.Equal("memory_search_restart",
+                reconstructedResult.GetProperty("tool_call_id").GetString());
+            Assert.Equal(expectedResult, reconstructedResult.GetProperty("content").GetString());
+
+            restartedRequest.Dispose();
+            foreach (var request in requests) request.Dispose();
         }
         finally
         {

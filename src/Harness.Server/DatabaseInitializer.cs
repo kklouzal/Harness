@@ -1473,6 +1473,24 @@ internal sealed class DatabaseInitializer(
                 CONSTRAINT tool_executions_provider_call_id_check
                     CHECK (provider_call_id = btrim(provider_call_id)
                            AND char_length(provider_call_id) BETWEEN 1 AND 200),
+            provider_turn_id uuid,
+            provider_tool_name text CONSTRAINT tool_executions_provider_tool_name_check
+                CHECK (provider_tool_name IS NULL OR
+                       (provider_tool_name = btrim(provider_tool_name)
+                        AND char_length(provider_tool_name) BETWEEN 1 AND 100)),
+            provider_arguments_json text CONSTRAINT tool_executions_provider_arguments_json_check
+                CHECK (provider_arguments_json IS NULL OR
+                       octet_length(provider_arguments_json) BETWEEN 1 AND 1048576),
+            provider_result_content text CONSTRAINT tool_executions_provider_result_content_check
+                CHECK (provider_result_content IS NULL OR
+                       octet_length(provider_result_content) BETWEEN 1 AND 1048576),
+            assistant_message_id uuid,
+            provider_pair_summary text CONSTRAINT tool_executions_provider_pair_summary_check
+                CHECK (provider_pair_summary IS NULL OR
+                       octet_length(provider_pair_summary) BETWEEN 1 AND 1048576),
+            provider_pair_summarized_at timestamp with time zone,
+            provider_pair_compacted_at timestamp with time zone,
+            raw_payload_retired_at timestamp with time zone,
             command text CONSTRAINT tool_executions_command_check CHECK (
                     command IS NULL OR
                     (btrim(command) <> '' AND char_length(command) <= 16384)),
@@ -1508,12 +1526,98 @@ internal sealed class DatabaseInitializer(
                 CHECK (status <> 'failed' OR exit_code <> 0),
             CONSTRAINT tool_executions_error_terminal_status_check
                 CHECK ((status IN ('malformed_arguments', 'execution_failed')) = (error IS NOT NULL)),
+            CONSTRAINT tool_executions_provider_payload_check CHECK (
+                (provider_turn_id IS NULL
+                 AND provider_tool_name IS NULL
+                 AND provider_arguments_json IS NULL
+                 AND assistant_message_id IS NULL)
+                OR (provider_turn_id IS NOT NULL
+                    AND provider_tool_name IS NOT NULL
+                    AND (provider_arguments_json IS NOT NULL
+                         OR raw_payload_retired_at IS NOT NULL))),
+            CONSTRAINT tool_executions_provider_result_lifecycle_check CHECK (
+                provider_result_content IS NULL
+                OR status NOT IN ('pending', 'running')),
+            CONSTRAINT tool_executions_provider_summary_lifecycle_check CHECK (
+                (provider_pair_summary IS NULL) = (provider_pair_summarized_at IS NULL)
+                AND (provider_pair_summary IS NULL) = (provider_pair_compacted_at IS NULL)
+                AND (provider_pair_compacted_at IS NULL
+                     OR provider_pair_summarized_at = provider_pair_compacted_at)
+                AND (raw_payload_retired_at IS NULL
+                     OR (provider_pair_summary IS NOT NULL
+                         AND provider_arguments_json IS NULL
+                         AND provider_result_content IS NULL
+                         AND raw_payload_retired_at >= provider_pair_compacted_at + interval '30 days'))),
             UNIQUE (run_id, sequence),
             UNIQUE (run_id, run_sequence),
             UNIQUE (run_id, provider_call_id)
         );
 
         ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS run_sequence integer;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_turn_id uuid;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_tool_name text;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_arguments_json text;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_result_content text;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS assistant_message_id uuid;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_pair_summary text;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_pair_summarized_at timestamp with time zone;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_pair_compacted_at timestamp with time zone;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS raw_payload_retired_at timestamp with time zone;
+        UPDATE tool_executions
+        SET provider_pair_compacted_at = provider_pair_summarized_at
+        WHERE provider_pair_summary IS NOT NULL
+          AND provider_pair_summarized_at IS NOT NULL
+          AND provider_pair_compacted_at IS DISTINCT FROM provider_pair_summarized_at;
+
+        UPDATE tool_executions te
+        SET assistant_message_id = NULL
+        WHERE assistant_message_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM messages m
+              WHERE m.id = te.assistant_message_id
+                AND m.owner_user_id = te.owner_user_id
+                AND m.conversation_id = te.conversation_id
+                AND m.run_id = te.run_id
+                AND m.role = 'assistant');
+
+        DO $migration$
+        BEGIN
+            IF EXISTS (
+                SELECT 1
+                FROM pg_constraint
+                WHERE conrelid = 'tool_executions'::regclass
+                  AND conname = 'tool_executions_assistant_message_fkey'
+            ) THEN
+                ALTER TABLE tool_executions
+                    DROP CONSTRAINT tool_executions_assistant_message_fkey;
+            END IF;
+        END
+        $migration$;
+
+        CREATE OR REPLACE FUNCTION harness_validate_tool_execution_assistant_message()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $function$
+        BEGIN
+            IF NEW.assistant_message_id IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.id = NEW.assistant_message_id
+                     AND m.owner_user_id = NEW.owner_user_id
+                     AND m.conversation_id = NEW.conversation_id
+                     AND m.run_id = NEW.run_id
+                     AND m.role = 'assistant') THEN
+                RAISE EXCEPTION 'tool execution assistant message does not match its owner, conversation, run, and role';
+            END IF;
+            RETURN NEW;
+        END
+        $function$;
+
+        DROP TRIGGER IF EXISTS tool_executions_assistant_message_valid ON tool_executions;
+        CREATE TRIGGER tool_executions_assistant_message_valid
+        BEFORE INSERT OR UPDATE OF assistant_message_id, owner_user_id, conversation_id, run_id
+        ON tool_executions
+        FOR EACH ROW EXECUTE FUNCTION harness_validate_tool_execution_assistant_message();
         UPDATE tool_executions
         SET run_sequence = sequence
         WHERE run_sequence IS NULL;
@@ -1534,6 +1638,15 @@ internal sealed class DatabaseInitializer(
             sequence integer,
             run_sequence integer,
             provider_call_id text,
+            provider_tool_name text,
+            provider_arguments_json text,
+            provider_result_content text,
+            provider_pair_summary text,
+            provider_turn_id uuid,
+            assistant_message_id uuid,
+            provider_pair_summarized_at timestamp with time zone,
+            provider_pair_compacted_at timestamp with time zone,
+            raw_payload_retired_at timestamp with time zone,
             command text,
             status text,
             stdout text,
@@ -1548,6 +1661,19 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT tool_executions_provider_call_id_check CHECK (
                 provider_call_id = btrim(provider_call_id)
                 AND char_length(provider_call_id) BETWEEN 1 AND 200),
+            CONSTRAINT tool_executions_provider_tool_name_check CHECK (
+                provider_tool_name IS NULL OR
+                (provider_tool_name = btrim(provider_tool_name)
+                 AND char_length(provider_tool_name) BETWEEN 1 AND 100)),
+            CONSTRAINT tool_executions_provider_arguments_json_check CHECK (
+                provider_arguments_json IS NULL OR
+                octet_length(provider_arguments_json) BETWEEN 1 AND 1048576),
+            CONSTRAINT tool_executions_provider_result_content_check CHECK (
+                provider_result_content IS NULL OR
+                octet_length(provider_result_content) BETWEEN 1 AND 1048576),
+            CONSTRAINT tool_executions_provider_pair_summary_check CHECK (
+                provider_pair_summary IS NULL OR
+                octet_length(provider_pair_summary) BETWEEN 1 AND 1048576),
             CONSTRAINT tool_executions_command_check CHECK (
                 command IS NULL OR
                 (btrim(command) <> '' AND char_length(command) <= 16384)),
@@ -1572,7 +1698,29 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT tool_executions_failed_exit_nonzero_check
                 CHECK (status <> 'failed' OR exit_code <> 0),
             CONSTRAINT tool_executions_error_terminal_status_check
-                CHECK ((status IN ('malformed_arguments', 'execution_failed')) = (error IS NOT NULL))
+                CHECK ((status IN ('malformed_arguments', 'execution_failed')) = (error IS NOT NULL)),
+            CONSTRAINT tool_executions_provider_payload_check CHECK (
+                (provider_turn_id IS NULL
+                 AND provider_tool_name IS NULL
+                 AND provider_arguments_json IS NULL
+                 AND assistant_message_id IS NULL)
+                OR (provider_turn_id IS NOT NULL
+                    AND provider_tool_name IS NOT NULL
+                    AND (provider_arguments_json IS NOT NULL
+                         OR raw_payload_retired_at IS NOT NULL))),
+            CONSTRAINT tool_executions_provider_result_lifecycle_check CHECK (
+                provider_result_content IS NULL
+                OR status NOT IN ('pending', 'running')),
+            CONSTRAINT tool_executions_provider_summary_lifecycle_check CHECK (
+                (provider_pair_summary IS NULL) = (provider_pair_summarized_at IS NULL)
+                AND (provider_pair_summary IS NULL) = (provider_pair_compacted_at IS NULL)
+                AND (provider_pair_compacted_at IS NULL
+                     OR provider_pair_summarized_at = provider_pair_compacted_at)
+                AND (raw_payload_retired_at IS NULL
+                     OR (provider_pair_summary IS NOT NULL
+                         AND provider_arguments_json IS NULL
+                         AND provider_result_content IS NULL
+                         AND raw_payload_retired_at >= provider_pair_compacted_at + interval '30 days')))
         ) ON COMMIT DROP;
 
         CREATE TEMPORARY TABLE legacy_tool_execution_checks (

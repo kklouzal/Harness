@@ -2,6 +2,27 @@ using System.Text.Json;
 
 internal static class LlamaCppRequestBuilder
 {
+    internal sealed record DurableMessage(
+        Guid Id,
+        Guid? RunId,
+        int? RunSequence,
+        string Role,
+        string Content,
+        DateTime CreatedAt);
+
+    internal sealed record DurableToolExecution(
+        Guid Id,
+        Guid RunId,
+        int RunSequence,
+        string ProviderCallId,
+        string ToolName,
+        string ArgumentsJson,
+        string ResultContent,
+        bool IsSummary,
+        Guid ProviderTurnId,
+        Guid? AssistantMessageId,
+        DateTime CreatedAt);
+
     internal static List<object> CreateInitialMessages(
         string systemPrompt,
         IEnumerable<(string Role, string Content)> durableMessages,
@@ -28,6 +49,141 @@ internal static class LlamaCppRequestBuilder
 
         return messages;
     }
+
+    internal static List<object> CreateInitialMessages(
+        string systemPrompt,
+        IReadOnlyList<DurableMessage> durableMessages,
+        IReadOnlyList<DurableToolExecution> durableTools)
+    {
+        ArgumentNullException.ThrowIfNull(durableMessages);
+        ArgumentNullException.ThrowIfNull(durableTools);
+
+        var aggregateContentBytes = 0;
+        AddContextContentBytes(ref aggregateContentBytes, systemPrompt);
+        var result = new List<object> { Message("system", systemPrompt) };
+        var linkedAssistantIds = durableTools
+            .Where(tool => tool.AssistantMessageId.HasValue)
+            .Select(tool => tool.AssistantMessageId!.Value)
+            .ToHashSet();
+
+        var ordinary = durableMessages.Where(message => message.RunId is null)
+            .Select(message => new DurableEnvelope(
+                message.CreatedAt, 0, message.Id,
+                [new DurableEntry(message.RunSequence ?? 0, 0, message.Id, message, null)]));
+        var runMessages = durableMessages.Where(message => message.RunId.HasValue)
+            .GroupBy(message => message.RunId!.Value)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+        var runTools = durableTools.GroupBy(tool => tool.RunId)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+        var envelopes = ordinary.ToList();
+
+        foreach (var runId in runMessages.Keys.Concat(runTools.Keys).Distinct().Order())
+        {
+            var messages = runMessages.GetValueOrDefault(runId) ?? [];
+            var tools = runTools.GetValueOrDefault(runId) ?? [];
+            if (messages.Length == 0 || messages.Count(message => message.RunSequence == 0) != 1)
+            {
+                throw new InvalidOperationException(
+                    $"Durable run '{runId}' must contain exactly one run-sequence-zero message.");
+            }
+            var createdAt = messages.FirstOrDefault(message => message.RunSequence == 0)?.CreatedAt
+                ?? throw new InvalidOperationException(
+                    $"Durable run '{runId}' has no run-sequence-zero message.");
+            foreach (var group in tools.GroupBy(tool => tool.ProviderTurnId))
+            {
+                var assistantIds = group.Select(tool => tool.AssistantMessageId).Distinct().ToArray();
+                if (assistantIds.Length != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Durable provider turn '{group.Key}' has inconsistent assistant linkage.");
+                }
+                if (assistantIds[0] is Guid assistantId
+                    && durableMessages.Count(message => message.Id == assistantId) != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Durable provider turn '{group.Key}' references a missing assistant message.");
+                }
+            }
+            var entries = messages
+                .Where(message => !linkedAssistantIds.Contains(message.Id))
+                .Select(message => new DurableEntry(
+                    message.RunSequence ?? throw new InvalidOperationException(
+                        $"Durable run message '{message.Id}' has no run sequence."),
+                    0, message.Id, message, null))
+                .Concat(tools.GroupBy(tool => tool.ProviderTurnId)
+                    .Select(group =>
+                    {
+                        var ordered = group.OrderBy(tool => tool.RunSequence).ThenBy(tool => tool.Id).ToArray();
+                        return new DurableEntry(
+                            ordered[0].RunSequence, 1, ordered[0].Id, null, ordered);
+                    }))
+                .OrderBy(entry => entry.RunSequence)
+                .ThenBy(entry => entry.TieBreak)
+                .ThenBy(entry => entry.Id)
+                .ToArray();
+            envelopes.Add(new DurableEnvelope(createdAt, 1, runId, entries));
+        }
+
+        foreach (var entry in envelopes.OrderBy(envelope => envelope.CreatedAt)
+                     .ThenBy(envelope => envelope.TieBreak)
+                     .ThenBy(envelope => envelope.Id)
+                     .SelectMany(envelope => envelope.Entries))
+        {
+            if (entry.Message is { } message)
+            {
+                AddContextContentBytes(ref aggregateContentBytes, message.Content);
+                result.Add(Message(message.Role, message.Content));
+                continue;
+            }
+
+            var tools = entry.Tools!;
+            var assistantId = tools[0].AssistantMessageId;
+            var assistantContent = assistantId.HasValue
+                ? durableMessages.Single(message => message.Id == assistantId.Value).Content
+                : null;
+            if (assistantContent is not null)
+                AddContextContentBytes(ref aggregateContentBytes, assistantContent);
+            result.Add(new Dictionary<string, object?>
+            {
+                ["role"] = "assistant",
+                ["content"] = assistantContent,
+                ["tool_calls"] = tools.Select(tool => new
+                {
+                    id = tool.ProviderCallId,
+                    type = "function",
+                    function = new { name = tool.ToolName, arguments = tool.ArgumentsJson }
+                }).ToArray()
+            });
+            foreach (var tool in tools)
+            {
+                var resultContent = tool.IsSummary
+                    ? SummaryResultContent(tool.ResultContent)
+                    : tool.ResultContent;
+                AddContextContentBytes(ref aggregateContentBytes, resultContent);
+                result.Add(new Dictionary<string, object?>
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = tool.ProviderCallId,
+                    ["content"] = resultContent
+                });
+            }
+        }
+
+        return result;
+    }
+
+    private sealed record DurableEnvelope(
+        DateTime CreatedAt,
+        int TieBreak,
+        Guid Id,
+        IReadOnlyList<DurableEntry> Entries);
+
+    private sealed record DurableEntry(
+        int RunSequence,
+        int TieBreak,
+        Guid Id,
+        DurableMessage? Message,
+        IReadOnlyList<DurableToolExecution>? Tools);
 
     internal static byte[] SerializeChatRequest(
         string model,
@@ -71,6 +227,9 @@ internal static class LlamaCppRequestBuilder
 
         aggregateBytes += contentBytes;
     }
+
+    internal static string SummaryResultContent(string summary) =>
+        "Durable summary of the earlier tool call/result pair: " + summary;
 
     private static Dictionary<string, object?> Message(string role, string content) => new()
     {

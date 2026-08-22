@@ -1220,6 +1220,13 @@ internal static class FeatureEndpoints
                 error = CASE status
                     WHEN 'pending' THEN 'Run was cancelled before this tool began.'
                     ELSE 'Run was cancelled while this tool was executing.'
+                END,
+                provider_result_content = CASE
+                    WHEN provider_turn_id IS NULL THEN provider_result_content
+                    ELSE jsonb_build_object('error', CASE status
+                        WHEN 'pending' THEN 'Run was cancelled before this tool began.'
+                        ELSE 'Run was cancelled while this tool was executing.'
+                    END)::text
                 END
             WHERE run_id = @id AND owner_user_id = @owner_user_id
               AND status IN ('pending', 'running');

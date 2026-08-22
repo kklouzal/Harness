@@ -313,6 +313,60 @@ public sealed class ConversationCompactionPlannerTests
     }
 
     [Fact]
+    public void Plan_ProtectsNewestEightCompletedToolPairsBeyondTokenSuffix()
+    {
+        var oldest = Unit(At(1), 100);
+        var tools = Enumerable.Range(2, 9)
+            .Select(minute => ToolUnit(At(minute), 10))
+            .ToArray();
+        var newest = Unit(At(11), 100);
+
+        var plan = ConversationCompactionPlanner.Plan(
+            [oldest, .. tools, newest], 900, 1_000, 80, 100);
+
+        Assert.NotNull(plan);
+        Assert.Equal([oldest, tools[0]], plan.Prefix);
+        Assert.Equal(tools[0], plan.Cutoff);
+        Assert.Equal(180, plan.ProtectedSuffixRenderedTokens);
+    }
+
+    [Fact]
+    public void Plan_DoesNotCountRunningToolPairTowardNewestEightCompletedPairs()
+    {
+        var oldest = Unit(At(1), 100);
+        var completed = Enumerable.Range(2, 8)
+            .Select(minute => ToolUnit(At(minute), 10))
+            .ToArray();
+        var running = ToolUnit(At(10), 10, completed: false);
+        var newest = Unit(At(11), 100);
+
+        var plan = ConversationCompactionPlanner.Plan(
+            [oldest, .. completed, running, newest], 900, 1_000, 80, 100);
+
+        Assert.NotNull(plan);
+        Assert.Equal([oldest], plan.Prefix);
+        Assert.Equal(190, plan.ProtectedSuffixRenderedTokens);
+    }
+
+    [Fact]
+    public void MaintenanceEligibilityRequiresCutAndNewestEightProtectionAndExcludesActiveIncomplete()
+    {
+        var outsideCut = ToolUnit(At(1), 10);
+        var insideCut = Enumerable.Range(2, 9)
+            .Select(minute => ToolUnit(At(minute), 10))
+            .ToArray();
+        var incomplete = ToolUnit(At(11), 10, completed: false);
+        var active = ToolUnit(At(12), 10) with { IsCurrentActiveRun = true };
+        ContextUnit[] units = [outsideCut, .. insideCut, incomplete, active];
+        var cut = new CompactionCutPlan(units, active, 120, 0);
+
+        var selected = ConversationCompactionPlanner.SelectCompletedToolPairsForMaintenance(units, cut);
+
+        Assert.Equal([outsideCut.Id, insideCut[0].Id, insideCut[1].Id], selected);
+        Assert.Empty(ConversationCompactionPlanner.SelectCompletedToolPairsForMaintenance(units, null));
+    }
+
+    [Fact]
     public void Plan_UsesCeilingTriggerBoundaryAndRequiresACompleteProtectedSuffix()
     {
         var units = new[] { Unit(At(1), 100), Unit(At(2), 200), Unit(At(3), 300) };
@@ -358,11 +412,124 @@ public sealed class ConversationCompactionPlannerTests
         Guid.NewGuid(), "ordinary_turn", createdAt, active,
         [new ContextItem(ContextItemKind.Message, Guid.NewGuid(), null, tokens)], tokens);
 
+    private static ContextUnit ToolUnit(DateTime createdAt, int tokens, bool completed = true)
+    {
+        var id = Guid.NewGuid();
+        var status = completed ? ContextToolStatus.Succeeded : ContextToolStatus.Running;
+        return new ContextUnit(id, "tool_execution", createdAt, false,
+            [
+                new ContextItem(ContextItemKind.ToolCall, id, 1, tokens / 2, status),
+                new ContextItem(
+                    completed ? ContextItemKind.ToolResult : ContextItemKind.MissingToolResult,
+                    id, 1, tokens - tokens / 2, status)
+            ], tokens);
+    }
+
     private static DateTime At(int minute) => new(2026, 8, 16, 0, minute, 0, DateTimeKind.Utc);
 }
 
 public sealed class ConversationCompactionPostgreSqlTests
 {
+    [PostgreSqlFact]
+    public async Task ToolPairLifecycleMigrationBackfillsOnceAndRetiresAtExactBoundaryIdempotently()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"tool_pair_lifecycle_{Guid.NewGuid():N}";
+        var connectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var identityKey = $"tool-pair-lifecycle-{Guid.NewGuid():N}";
+        var configuration = PostgresTestSupport.Configuration(connectionString, identityKey, "Owner");
+
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand(
+                             $"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            var conversation = await InsertConversation(connection, owner.Id, "Owner agent");
+            var run = await InsertRun(connection, owner.Id, conversation);
+            var tool = Guid.NewGuid();
+            var summarizedAt = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+            await using (var removeNewLifecycleColumn = new NpgsqlCommand(
+                             "ALTER TABLE tool_executions DROP COLUMN provider_pair_compacted_at CASCADE",
+                             connection))
+                await removeNewLifecycleColumn.ExecuteNonQueryAsync();
+
+            const string insert = """
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, provider_turn_id, provider_tool_name,
+                    provider_arguments_json, provider_result_content, provider_pair_summary,
+                    provider_pair_summarized_at, command, status, stdout, stderr, exit_code,
+                    requested_at, started_at, completed_at)
+                SELECT @id, @owner, c.agent_id, c.id, @run, 1, 1,
+                       'call_1', @turn, 'exec', '{}', 'raw result', '{"kind":"provider_tool_pair_summary"}',
+                       @summarized_at, 'true', 'succeeded', '', '', 0,
+                       @summarized_at, @summarized_at, @summarized_at
+                FROM conversations c WHERE c.id = @conversation;
+                """;
+            await using (var insertCommand = new NpgsqlCommand(insert, connection))
+            {
+                insertCommand.Parameters.AddWithValue("id", tool);
+                insertCommand.Parameters.AddWithValue("owner", owner.Id);
+                insertCommand.Parameters.AddWithValue("run", run);
+                insertCommand.Parameters.AddWithValue("turn", Guid.NewGuid());
+                insertCommand.Parameters.AddWithValue("summarized_at", summarizedAt);
+                insertCommand.Parameters.AddWithValue("conversation", conversation);
+                await insertCommand.ExecuteNonQueryAsync();
+            }
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            Assert.Equal(summarizedAt, await Scalar<DateTime>(connection,
+                "SELECT provider_pair_compacted_at FROM tool_executions WHERE id = @id", tool));
+            await DatabaseInitializer.InitializeAsync(configuration);
+            Assert.Equal(summarizedAt, await Scalar<DateTime>(connection,
+                "SELECT provider_pair_compacted_at FROM tool_executions WHERE id = @id", tool));
+
+            await ToolPairCompactionMaintenance.RetireExpiredRawPayloadsAsync(
+                connectionString, owner.Id, conversation, summarizedAt.AddDays(30).AddTicks(-1));
+            Assert.Equal(0, await Scalar<int>(connection, """
+                SELECT count(*)::integer FROM tool_executions
+                WHERE id = @id AND raw_payload_retired_at IS NOT NULL
+                """, tool));
+
+            var boundary = summarizedAt.AddDays(30);
+            await ToolPairCompactionMaintenance.RetireExpiredRawPayloadsAsync(
+                connectionString, owner.Id, conversation, boundary);
+            await ToolPairCompactionMaintenance.RetireExpiredRawPayloadsAsync(
+                connectionString, owner.Id, conversation, boundary.AddDays(1));
+            await using var check = new NpgsqlCommand("""
+                SELECT provider_arguments_json, provider_result_content, raw_payload_retired_at,
+                       provider_pair_compacted_at, provider_pair_summary, status, stdout, stderr
+                FROM tool_executions WHERE id = @id
+                """, connection);
+            check.Parameters.AddWithValue("id", tool);
+            await using var reader = await check.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.True(reader.IsDBNull(0));
+            Assert.True(reader.IsDBNull(1));
+            Assert.Equal(boundary, reader.GetDateTime(2));
+            Assert.Equal(summarizedAt, reader.GetDateTime(3));
+            Assert.Contains("provider_tool_pair_summary", reader.GetString(4), StringComparison.Ordinal);
+            Assert.Equal("succeeded", reader.GetString(5));
+            Assert.Equal("", reader.GetString(6));
+            Assert.Equal("", reader.GetString(7));
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand(
+                $"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
     [PostgreSqlFact]
     public async Task SchemaIsIdempotentAndEnforcesLifecycleIntegrityAndCasPublication()
     {

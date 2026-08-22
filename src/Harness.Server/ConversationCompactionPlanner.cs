@@ -56,6 +56,8 @@ internal sealed record CompactionCutPlan(
 
 internal static class ConversationCompactionPlanner
 {
+    internal const int ProtectedCompletedToolPairs = 8;
+
     private sealed record ContextEnvelope(
         Guid Id,
         DateTime CreatedAt,
@@ -227,7 +229,19 @@ internal static class ConversationCompactionPlanner
             suffixTokens = checked(suffixTokens + units[suffixStart].RenderedTokens);
         }
 
-        if (suffixTokens < protectedSuffixTokens || suffixStart == 0) return null;
+        if (suffixTokens < protectedSuffixTokens) return null;
+
+        var protectedCompletedPairs = 0;
+        for (var index = units.Count - 1;
+             index >= 0 && protectedCompletedPairs < ProtectedCompletedToolPairs;
+             index--)
+        {
+            if (!IsCompletedToolPair(units[index])) continue;
+            suffixStart = Math.Min(suffixStart, index);
+            protectedCompletedPairs++;
+        }
+
+        if (suffixStart == 0) return null;
 
         var prefixEnd = suffixStart;
         for (var index = 0; index < prefixEnd; index++)
@@ -247,6 +261,25 @@ internal static class ConversationCompactionPlanner
             prefix[^1],
             SumTokens(prefix.Select(unit => unit.RenderedTokens)),
             SumTokens(units.Skip(prefixEnd).Select(unit => unit.RenderedTokens)));
+    }
+
+    internal static IReadOnlyList<Guid> SelectCompletedToolPairsForMaintenance(
+        IReadOnlyList<ContextUnit> units,
+        CompactionCutPlan? cut)
+    {
+        ArgumentNullException.ThrowIfNull(units);
+        if (cut is null) return [];
+
+        var newestCompleted = units.Where(IsCompletedToolPair)
+            .TakeLast(ProtectedCompletedToolPairs)
+            .Select(unit => unit.Id)
+            .ToHashSet();
+        return cut.Prefix
+            .Where(unit => !unit.IsCurrentActiveRun
+                           && IsCompletedToolPair(unit)
+                           && !newestCompleted.Contains(unit.Id))
+            .Select(unit => unit.Id)
+            .ToArray();
     }
 
     private static List<ContextUnit> BuildOrdinaryTurnUnits(IEnumerable<ContextSourceMessage> source)
@@ -309,6 +342,12 @@ internal static class ConversationCompactionPlanner
         var duplicate = ids.GroupBy(id => id).FirstOrDefault(group => group.Count() > 1);
         if (duplicate is not null) throw new ArgumentException($"Duplicate {sourceName} id '{duplicate.Key}'.");
     }
+
+    private static bool IsCompletedToolPair(ContextUnit unit) =>
+        unit.Kind == "tool_execution"
+        && unit.Items.Count == 2
+        && unit.Items[0].Kind == ContextItemKind.ToolCall
+        && unit.Items[1].Kind == ContextItemKind.ToolResult;
 
     private static int SumTokens(IEnumerable<int> costs)
     {

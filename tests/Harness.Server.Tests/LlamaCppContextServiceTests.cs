@@ -282,7 +282,7 @@ public sealed class LlamaCppContextServiceTests
             }
 
             tokenizeBody = await request.Content!.ReadAsStringAsync();
-            return Json("{\"tokens\":[1,2,3,4]}" );
+            return Json("{\"tokens\":[1,2,3,4]}");
         });
         var messages = LlamaCppRequestBuilder.CreateInitialMessages(
             "system",
@@ -312,6 +312,95 @@ public sealed class LlamaCppContextServiceTests
         using var tokenize = JsonDocument.Parse(tokenizeBody!);
         Assert.Equal("rendered exact prompt", tokenize.RootElement.GetProperty("content").GetString());
         Assert.True(tokenize.RootElement.GetProperty("add_special").GetBoolean());
+    }
+
+    [Fact]
+    public void DurableHistory_ReconstructsToolTurnsAndChronologyDeterministically()
+    {
+        var runId = Guid.Parse("10000000-0000-0000-0000-000000000000");
+        var toolTurnId = Guid.Parse("20000000-0000-0000-0000-000000000000");
+        var assistantToolMessageId = Guid.Parse("30000000-0000-0000-0000-000000000000");
+        var at = DateTime.UnixEpoch;
+        var messages = new[]
+        {
+            new LlamaCppRequestBuilder.DurableMessage(
+                Guid.Parse("00000000-0000-0000-0000-000000000004"), runId, 3,
+                "assistant", "after tool", at.AddSeconds(4)),
+            new LlamaCppRequestBuilder.DurableMessage(
+                assistantToolMessageId, runId, 1,
+                "assistant", "calling tool", at.AddSeconds(3)),
+            new LlamaCppRequestBuilder.DurableMessage(
+                Guid.Parse("00000000-0000-0000-0000-000000000002"), runId, 0,
+                "user", "run user", at.AddSeconds(2)),
+            new LlamaCppRequestBuilder.DurableMessage(
+                Guid.Parse("00000000-0000-0000-0000-000000000001"), null, null,
+                "user", "ordinary user", at.AddSeconds(1))
+        };
+        var tools = new[]
+        {
+            new LlamaCppRequestBuilder.DurableToolExecution(
+                Guid.Parse("00000000-0000-0000-0000-000000000003"), runId, 1,
+                "call_1", "exec", "{\"command\":\"pwd\"}", "done",
+                false, toolTurnId, assistantToolMessageId, at.AddSeconds(3))
+        };
+
+        var first = LlamaCppRequestBuilder.CreateInitialMessages("system", messages, tools);
+        var restarted = LlamaCppRequestBuilder.CreateInitialMessages(
+            "system", messages.Reverse().ToArray(), tools.Reverse().ToArray());
+        var firstJson = JsonSerializer.Serialize(first);
+
+        Assert.Equal(firstJson, JsonSerializer.Serialize(restarted));
+        using var json = JsonDocument.Parse(firstJson);
+        var reconstructed = json.RootElement.EnumerateArray().ToArray();
+        Assert.Equal(["system", "user", "user", "assistant", "tool", "assistant"],
+            reconstructed.Select(message => message.GetProperty("role").GetString()));
+        Assert.Equal("ordinary user", reconstructed[1].GetProperty("content").GetString());
+        Assert.Equal("run user", reconstructed[2].GetProperty("content").GetString());
+        Assert.Equal("calling tool", reconstructed[3].GetProperty("content").GetString());
+        Assert.Equal("call_1", reconstructed[3].GetProperty("tool_calls")[0].GetProperty("id").GetString());
+        Assert.Equal("call_1", reconstructed[4].GetProperty("tool_call_id").GetString());
+        Assert.Equal("done", reconstructed[4].GetProperty("content").GetString());
+        Assert.Equal("after tool", reconstructed[5].GetProperty("content").GetString());
+    }
+
+    [Fact]
+    public void RetiredToolPairProjectionUsesProviderValidSummaryDerivedCallAndResult()
+    {
+        const string summary =
+            "{\"kind\":\"provider_tool_pair_summary\",\"summaryDerived\":true,\"content\":\"listed files\"}";
+        var runId = Guid.NewGuid();
+        var toolId = Guid.NewGuid();
+        var messages = new[]
+        {
+            new LlamaCppRequestBuilder.DurableMessage(
+                Guid.NewGuid(), runId, 0, "user", "continue", DateTime.UnixEpoch)
+        };
+        var tools = new[]
+        {
+            new LlamaCppRequestBuilder.DurableToolExecution(
+                toolId, runId, 1, "call_retired", "exec",
+                ToolPairCompactionMaintenance.SummaryDerivedArguments(summary),
+                summary, true, Guid.NewGuid(), null, DateTime.UnixEpoch)
+        };
+
+        var projected = LlamaCppRequestBuilder.CreateInitialMessages("system", messages, tools);
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(projected));
+        var turns = json.RootElement.EnumerateArray().ToArray();
+        var argumentsJson = turns[2].GetProperty("tool_calls")[0]
+            .GetProperty("function").GetProperty("arguments").GetString()!;
+        using var arguments = JsonDocument.Parse(argumentsJson);
+
+        Assert.Equal("assistant", turns[2].GetProperty("role").GetString());
+        Assert.Equal("exec", turns[2].GetProperty("tool_calls")[0]
+            .GetProperty("function").GetProperty("name").GetString());
+        Assert.True(arguments.RootElement.GetProperty("summaryDerived").GetBoolean());
+        Assert.Equal("provider_pair_summary", arguments.RootElement.GetProperty("source").GetString());
+        Assert.Equal("tool", turns[3].GetProperty("role").GetString());
+        Assert.StartsWith(
+            "Durable summary of the earlier tool call/result pair: ",
+            turns[3].GetProperty("content").GetString(),
+            StringComparison.Ordinal);
+        Assert.Contains("listed files", turns[3].GetProperty("content").GetString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -384,12 +473,12 @@ public sealed class LlamaCppContextServiceTests
     private static HttpResponseMessage Json(
         string content,
         string contentType = "application/json") => new(HttpStatusCode.OK)
-    {
-        Content = new StringContent(content)
         {
-            Headers = { ContentType = MediaTypeHeaderValue.Parse(contentType) }
-        }
-    };
+            Content = new StringContent(content)
+            {
+                Headers = { ContentType = MediaTypeHeaderValue.Parse(contentType) }
+            }
+        };
 
     private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
     {
