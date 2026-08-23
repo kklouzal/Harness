@@ -1,13 +1,13 @@
 # Kubernetes deployment
 
-These manifests deploy source commit `606f40c5d2ce08e5abab8d693ff4c4cfb220c31b` as one Harness server and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
+These manifests deploy source commit `32da1acd06b2c10b11b6101360734abc49052744` as one Harness server and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
 
 ## Assumptions
 
-- `harness-server:606f40c` and `harness-web:606f40c` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
+- `harness-server:32da1ac` and `harness-web:32da1ac` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
 - PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value. The target database must already have the `vector` extension installed by a privileged database migration; the non-superuser Harness role only verifies that prerequisite at startup.
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
-- The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `/models/Qwen3-Embedding-4B-Q8_0.gguf`, and returns 2560-dimensional vectors.
+- The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `gte-Qwen2-1.5B-instruct-Q8_0.gguf`, and returns 1536-dimensional vectors.
 - Compaction uses its own `Compaction__*` settings even when their current values match `LlamaCpp__*`. `Compaction__BaseUrl` must point to a generation-capable llama.cpp endpoint (currently port `18080`), never the embeddings endpoint on port `18081`.
 - Node `k8s-cp-01` has at least 10 GiB available beneath `/srv/harness/workspaces`. The static hostPath PV pins the server there and retains data after PVC deletion.
 - `172.16.8.18` remains free in the Cilium LB pool immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
