@@ -44,10 +44,11 @@ internal static class ExecTool
                     background = new
                     {
                         type = "boolean",
+                        @default = false,
                         description = "Queue the command as a durable conversation-scoped background job instead of waiting for it."
                     }
                 },
-                required = new[] { "command", "background" },
+                required = new[] { "command" },
                 additionalProperties = false
             }
         }
@@ -129,13 +130,6 @@ internal static class ExecTool
             {
                 command = null;
                 error = "Exec argument 'command' is required and must be nonblank.";
-                return false;
-            }
-
-            if (!seenBackground)
-            {
-                command = null;
-                error = "Exec argument 'background' is required and must be a boolean.";
                 return false;
             }
 

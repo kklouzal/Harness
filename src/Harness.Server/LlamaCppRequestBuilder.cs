@@ -189,7 +189,8 @@ internal static class LlamaCppRequestBuilder
         string model,
         IReadOnlyList<object> messages,
         bool stream,
-        int maxCompletionTokens) => SerializeAndBound(new
+        int maxCompletionTokens,
+        string toolChoice = "auto") => SerializeAndBound(new
         {
             model,
             stream,
@@ -197,16 +198,25 @@ internal static class LlamaCppRequestBuilder
             stream_options = stream ? new { include_usage = true } : null,
             messages,
             tools = ToolDefinitions,
-            tool_choice = "auto"
+            tool_choice = ValidateToolChoice(toolChoice)
         });
 
-    internal static byte[] SerializeApplyTemplateRequest(IReadOnlyList<object> messages) =>
+    internal static byte[] SerializeApplyTemplateRequest(
+        IReadOnlyList<object> messages,
+        string toolChoice = "auto") =>
         SerializeAndBound(new
         {
             messages,
             tools = ToolDefinitions,
-            tool_choice = "auto"
+            tool_choice = ValidateToolChoice(toolChoice)
         });
+
+    private static string ValidateToolChoice(string toolChoice) => toolChoice switch
+    {
+        "auto" or "required" => toolChoice,
+        _ => throw new ArgumentOutOfRangeException(nameof(toolChoice), toolChoice,
+            "Tool choice must be 'auto' or 'required'.")
+    };
 
     private static readonly object[] ToolDefinitions =
     [

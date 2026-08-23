@@ -85,7 +85,6 @@ public sealed class ExecToolTests : IDisposable
 
     [Theory]
     [InlineData("{}")]
-    [InlineData("{\"command\":\"pwd\"}")]
     [InlineData("{\"background\":false}")]
     [InlineData("{\"command\":\"   \",\"background\":false}")]
     [InlineData("{\"command\":1,\"background\":false}")]
@@ -101,15 +100,17 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
-    public void ArgumentsAcceptOneNonblankCommandAndRequiredBackgroundFlag()
+    public void ArgumentsAcceptOneNonblankCommandAndDefaultBackgroundFalse()
     {
-        Assert.True(ExecTool.TryParseArguments("{\"command\":\"printf hello\",\"background\":false}", out var command, out var error));
+        Assert.True(ExecTool.TryParseArguments(
+            "{\"command\":\"printf hello\"}", out var command, out var background, out var error));
         Assert.Equal("printf hello", command);
+        Assert.False(background);
         Assert.Null(error);
     }
 
     [Fact]
-    public void ArgumentsAcceptStrictRequiredBackgroundFlag()
+    public void ArgumentsAcceptStrictOptionalBackgroundFlag()
     {
         Assert.True(ExecTool.TryParseArguments(
             "{\"command\":\"printf hello\",\"background\":true}",

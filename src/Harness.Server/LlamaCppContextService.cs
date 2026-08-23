@@ -53,6 +53,13 @@ internal sealed class LlamaCppContextService(
         LlamaCppSettings provider,
         IReadOnlyList<object> messages,
         CancellationToken cancellationToken)
+        => await GetAdmissionAsync(provider, messages, "auto", cancellationToken);
+
+    internal async Task<ProviderAdmission> GetAdmissionAsync(
+        LlamaCppSettings provider,
+        IReadOnlyList<object> messages,
+        string toolChoice,
+        CancellationToken cancellationToken)
     {
         var metadata = await GetMetadataAsync(provider, cancellationToken);
         var capability = metadata.Capability;
@@ -69,7 +76,7 @@ internal sealed class LlamaCppContextService(
                     : "llama.cpp context metadata was unavailable.");
         }
 
-        var promptTokens = await CountPromptTokensAsync(provider, messages, cancellationToken);
+        var promptTokens = await CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
         var reservedHeadroomTokens = (await runtimeSettingsStore.GetAsync(cancellationToken)).ReservedCompletionTokens;
         var availableCompletionTokens = (long)contextMaximum - promptTokens - reservedHeadroomTokens;
         if (availableCompletionTokens < 1)
@@ -95,13 +102,20 @@ internal sealed class LlamaCppContextService(
     private async Task<int> CountPromptTokensAsync(
         LlamaCppSettings provider,
         IReadOnlyList<object> messages,
+        CancellationToken cancellationToken) =>
+        await CountPromptTokensAsync(provider, messages, "auto", cancellationToken);
+
+    private async Task<int> CountPromptTokensAsync(
+        LlamaCppSettings provider,
+        IReadOnlyList<object> messages,
+        string toolChoice,
         CancellationToken cancellationToken)
     {
         try
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             templateTimeout.CancelAfter(CapabilityTimeout);
-            var rendered = await ApplyTemplateAsync(provider, messages, templateTimeout.Token);
+            var rendered = await ApplyTemplateAsync(provider, messages, toolChoice, templateTimeout.Token);
             using var tokenizeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             tokenizeTimeout.CancelAfter(CapabilityTimeout);
             return await TokenizeAsync(provider, rendered, tokenizeTimeout.Token);
@@ -193,9 +207,10 @@ internal sealed class LlamaCppContextService(
     private async Task<string> ApplyTemplateAsync(
         LlamaCppSettings provider,
         IReadOnlyList<object> messages,
+        string toolChoice,
         CancellationToken cancellationToken)
     {
-        var requestBytes = LlamaCppRequestBuilder.SerializeApplyTemplateRequest(messages);
+        var requestBytes = LlamaCppRequestBuilder.SerializeApplyTemplateRequest(messages, toolChoice);
         using var document = await SendJsonAsync(
             provider,
             HttpMethod.Post,

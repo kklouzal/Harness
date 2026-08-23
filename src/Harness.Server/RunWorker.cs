@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -30,6 +31,22 @@ internal sealed class RunWorker(
     internal const int MaxProviderStreamBytes = 67_108_864;
     internal const int ProviderStreamBytesPerCompletionToken = 512;
     private const int MaxErrorLength = 1_000;
+    internal const int MaxTerminalPreambleRetries = 1;
+    internal const string TerminalPreambleCorrection =
+        "Your previous assistant turn ended with an action preamble but made no tool call. " +
+        "Do not announce or promise work without doing it. Use an available tool now to perform the promised " +
+        "check, run, inspection, or probe. After the tool result, give a complete answer; do not emit another preamble.";
+    private static readonly Regex ActionPreamblePattern = new(
+        @"(?ix)(?:^|[.!?]\s+|\n)\s*(?:" +
+        @"(?:(?:i(?:['’]m|\s+am)|we(?:['’]re|\s+are))\s+)?" +
+        @"(?:checking|running|inspecting|reviewing|verifying|testing|probing|investigating|auditing|examining|validating|looking\s+(?:at|into))\b" +
+        @"|(?:i|we)(?:\s+(?:will|am\s+going\s+to|are\s+going\s+to)|['’]ll)\s+" +
+        @"(?:check|run|inspect|review|verify|test|probe|investigate|audit|examine|validate|look\s+(?:at|into))\b" +
+        @"|let\s+me\s+(?:check|run|inspect|review|verify|test|probe|investigate|audit|examine|validate|look\s+(?:at|into))\b)",
+        RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex ExactOutputRequestPattern = new(
+        @"(?ix)\b(?:respond|reply|return|output|say)\s+(?:with\s+)?exactly\b|\bverbatim\b|\bexact\s+output\b|\bonly\s+(?:respond|reply|return|output|say)\b",
+        RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
     private static readonly TimeSpan IdlePollInterval = TimeSpan.FromSeconds(2);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -77,7 +94,8 @@ internal sealed class RunWorker(
                         memoryWriteQueue,
                         toolPairCompactionMaintenance,
                         timeProvider.GetUtcNow().UtcDateTime,
-                        execJobStore);
+                        execJobStore,
+                        logger);
                     deltaBroadcaster.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -210,7 +228,8 @@ internal sealed class RunWorker(
         MemoryWriteQueue? memoryWriteQueue = null,
         ToolPairCompactionMaintenance? toolPairCompactionMaintenance = null,
         DateTime? maintenanceAsOf = null,
-        ExecJobStore? execJobStore = null)
+        ExecJobStore? execJobStore = null,
+        ILogger<RunWorker>? logger = null)
     {
         if (toolPairCompactionMaintenance is not null)
         {
@@ -233,14 +252,17 @@ internal sealed class RunWorker(
         long cachedPromptTokens = 0;
         var cachedUsageKnown = true;
         var usageKnown = true;
+        var terminalPreambleRetries = 0;
+        var requireToolOnNextTurn = false;
 
         while (true)
         {
             if (providerContextService is null)
                 throw new InvalidOperationException(
                     "Provider context admission is required before chat generation.");
+            var toolChoice = requireToolOnNextTurn ? "required" : "auto";
             var maxCompletionTokens = (await providerContextService.GetAdmissionAsync(
-                providerSettings, messages, cancellationToken)).CompletionTokens;
+                providerSettings, messages, toolChoice, cancellationToken)).CompletionTokens;
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(providerSettings.RequestTimeout);
             void ResetProviderInactivityDeadline(int _) =>
@@ -254,6 +276,7 @@ internal sealed class RunWorker(
                     providerSettings.Model,
                     messages,
                     maxCompletionTokens,
+                    toolChoice,
                     delta =>
                     {
                         deltaBroadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
@@ -266,6 +289,7 @@ internal sealed class RunWorker(
                     },
                     providerTimeout.Token,
                     ResetProviderInactivityDeadline);
+                requireToolOnNextTurn = false;
             }
             catch (Exception exception) when (
                 exception is OpenAiChatStreamParser.IProviderStreamFailure failure
@@ -338,6 +362,9 @@ internal sealed class RunWorker(
                 usageKnown = false;
                 await PersistUsageAsync(connectionString, claim, null, null, null, cancellationToken);
             }
+            logger?.LogInformation(
+                "Run {RunId} provider turn finished with reason {FinishReason} and {ToolCallCount} tool calls",
+                claim.Id, turn.FinishReason, turn.ToolCalls.Count);
             if (turn.ToolCalls.Count == 0)
             {
                 if (string.IsNullOrWhiteSpace(turn.Content))
@@ -349,6 +376,36 @@ internal sealed class RunWorker(
                 {
                     throw new InvalidOperationException(
                         $"llama.cpp assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
+                }
+
+                if (IsToolFreeActionPreamble(turn.Content, messages))
+                {
+                    const string reason = "tool-free action preamble";
+                    if (terminalPreambleRetries >= MaxTerminalPreambleRetries)
+                    {
+                        throw new InvalidOperationException(
+                            $"llama.cpp repeatedly returned a {reason} after {MaxTerminalPreambleRetries} corrective retry.");
+                    }
+
+                    terminalPreambleRetries++;
+                    logger?.LogWarning(
+                        "Run {RunId} retrying terminal provider turn ({Retry}/{MaxRetries}): {Reason}; finish reason {FinishReason}, tool count {ToolCallCount}",
+                        claim.Id, terminalPreambleRetries, MaxTerminalPreambleRetries, reason,
+                        turn.FinishReason, turn.ToolCalls.Count);
+                    messages.Add(new Dictionary<string, object?>
+                    {
+                        ["role"] = "assistant",
+                        ["content"] = turn.Content
+                    });
+                    messages.Add(new Dictionary<string, object?>
+                    {
+                        ["role"] = "user",
+                        ["content"] = TerminalPreambleCorrection
+                    });
+                    requireToolOnNextTurn = true;
+                    deltaBroadcaster?.ResetProviderTurn(
+                        claim.OwnerUserId, claim.ConversationId, claim.Id);
+                    continue;
                 }
 
                 if (!string.IsNullOrWhiteSpace(turn.ReasoningContent))
@@ -752,6 +809,7 @@ internal sealed class RunWorker(
         string model,
         IReadOnlyList<object> messages,
         int maxCompletionTokens,
+        string toolChoice,
         Func<string, ValueTask> onContentDelta,
         Func<string, ValueTask> onReasoningDelta,
         CancellationToken cancellationToken,
@@ -762,7 +820,8 @@ internal sealed class RunWorker(
             model,
             messages,
             stream: true,
-            maxCompletionTokens);
+            maxCompletionTokens,
+            toolChoice);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
@@ -805,6 +864,34 @@ internal sealed class RunWorker(
         var calculated = OpenAiChatStreamParser.DefaultMaxStreamBytes
             + (long)maxCompletionTokens * ProviderStreamBytesPerCompletionToken;
         return (int)Math.Min(calculated, MaxProviderStreamBytes);
+    }
+
+    internal static bool IsToolFreeActionPreamble(
+        string content,
+        IReadOnlyList<object> messages)
+    {
+        var trimmed = content.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 600)
+            return false;
+
+        var lastUserContent = messages
+            .OfType<IReadOnlyDictionary<string, object?>>()
+            .Where(message => string.Equals(message.GetValueOrDefault("role") as string, "user", StringComparison.Ordinal))
+            .Select(message => message.GetValueOrDefault("content") as string)
+            .LastOrDefault(value => value is not null);
+        if (lastUserContent is not null && ExactOutputRequestPattern.IsMatch(lastUserContent))
+            return false;
+
+        var match = ActionPreamblePattern.Match(trimmed);
+        if (!match.Success)
+            return false;
+
+        var promisedAction = trimmed[match.Index..];
+        var wordCount = Regex.Matches(promisedAction, @"\b[\p{L}\p{N}_'-]+\b").Count;
+        return promisedAction.EndsWith(':')
+            || promisedAction.EndsWith("...", StringComparison.Ordinal)
+            || Regex.IsMatch(promisedAction, @"(?i)\b(?:now|next|first|shortly)\s*[.!:]?$")
+            || wordCount <= 24;
     }
 
     internal static async Task MarkFailedAsync(

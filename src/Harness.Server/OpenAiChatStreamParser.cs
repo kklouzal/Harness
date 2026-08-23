@@ -87,7 +87,8 @@ internal static class OpenAiChatStreamParser
                 throw Protocol("returned a finish reason inconsistent with terminal content.");
 
             var reasoningContent = reasoning.Length == 0 ? null : reasoning.ToString();
-            if (!hasCalls) return new ProviderTurn(content.ToString(), reasoningContent, [], state.Usage);
+            if (!hasCalls) return new ProviderTurn(
+                content.ToString(), reasoningContent, [], state.FinishReason!, state.Usage);
 
             var result = new List<ProviderToolCall>(calls.Count);
             var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -98,7 +99,8 @@ internal static class OpenAiChatStreamParser
                 if (!ids.Add(call.Id)) throw Protocol($"returned duplicate tool-call ID '{Bound(call.Id)}'.");
                 result.Add(new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
             }
-            return new ProviderTurn(hasContent ? content.ToString() : null, reasoningContent, result, state.Usage);
+            return new ProviderTurn(
+                hasContent ? content.ToString() : null, reasoningContent, result, state.FinishReason!, state.Usage);
         }
         catch (OperationCanceledException exception)
         {
@@ -364,6 +366,7 @@ internal static class OpenAiChatStreamParser
         string? Content,
         string? ReasoningContent,
         IReadOnlyList<ProviderToolCall> ToolCalls,
+        string FinishReason,
         ProviderUsage? Usage);
     internal sealed record PartialProviderTurn(string? Content, string? ReasoningContent);
     internal interface IProviderStreamFailure

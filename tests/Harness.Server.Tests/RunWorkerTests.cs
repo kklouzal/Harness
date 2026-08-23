@@ -102,6 +102,31 @@ public sealed class RunWorkerFailureTextTests
         Assert.Throws<ArgumentOutOfRangeException>(() => RunWorker.CalculateProviderStreamByteLimit(0));
     }
 
+    [Theory]
+    [InlineData("I’m checking the repository state and the failing test first.")]
+    [InlineData("I'll inspect the relevant files next.")]
+    [InlineData("Let me run a focused probe:")]
+    public void ToolFreeActionPreambleRecognizesLiveShortActionShapes(string content)
+    {
+        Assert.True(RunWorker.IsToolFreeActionPreamble(content, Messages("Fix the regression.")));
+    }
+
+    [Theory]
+    [InlineData("The focused tests pass and the change is complete.")]
+    [InlineData("I inspected the files. The defect is in the terminal-state transition.")]
+    [InlineData("I recommend inspecting the files because the defect is in the terminal-state transition.")]
+    public void ToolFreeActionPreambleAllowsCompleteAnswers(string content)
+    {
+        Assert.False(RunWorker.IsToolFreeActionPreamble(content, Messages("Fix the regression.")));
+    }
+
+    [Fact]
+    public void ToolFreeActionPreambleAllowsExplicitExactOutputRequests()
+    {
+        Assert.False(RunWorker.IsToolFreeActionPreamble(
+            "I'll inspect it next.", Messages("Reply exactly with: I'll inspect it next.")));
+    }
+
     [Fact]
     public void ProviderTimeoutWithoutPartialOutputNamesTheProviderCall()
     {
@@ -173,6 +198,11 @@ public sealed class RunWorkerFailureTextTests
     private static OpenAiChatStreamParser.ProviderStreamCanceledException ProviderTimeout(
         OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
         new(partialTurn, new OperationCanceledException(), new CancellationToken(canceled: true));
+
+    private static IReadOnlyList<object> Messages(string userContent) =>
+    [
+        new Dictionary<string, object?> { ["role"] = "user", ["content"] = userContent }
+    ];
 }
 
 public sealed class RunWorkerWakeSignalTests
@@ -681,8 +711,10 @@ public sealed class RunWorkerPostgreSqlTests
                     .GetProperty("additionalProperties").GetBoolean());
             }
             var execSchema = tools[0].GetProperty("function").GetProperty("parameters");
-            Assert.Equal(new[] { "command", "background" }, execSchema.GetProperty("required")
+            Assert.Equal(new[] { "command" }, execSchema.GetProperty("required")
                 .EnumerateArray().Select(x => x.GetString()).ToArray());
+            Assert.False(execSchema.GetProperty("properties").GetProperty("background")
+                .GetProperty("default").GetBoolean());
             Assert.Equal(
                 new[]
                 {
@@ -700,6 +732,94 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(new[] { "First user", "Earlier assistant", "Second user", "Assistant answer" }, state.Messages);
             Assert.Equal(2, state.AssistantCount);
             Assert.Equal(fixture.RunId, state.PersistedAssistantRunId);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ToolFreeActionPreambleRetriesWithVisibleCorrectionAndRequiredToolChoice()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count switch
+                {
+                    1 => Sse(HttpStatusCode.OK,
+                        TextStream("I’m checking the repository state and the failing test first.")),
+                    2 => Sse(HttpStatusCode.OK,
+                        ToolStream("call_1", "exec", "{\"command\":\"true\"}")),
+                    _ => Sse(HttpStatusCode.OK, TextStream("The regression is fixed and the focused test passes."))
+                };
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService());
+
+            Assert.Equal(3, requests.Count);
+            Assert.Equal("auto", requests[0].RootElement.GetProperty("tool_choice").GetString());
+            Assert.Equal("required", requests[1].RootElement.GetProperty("tool_choice").GetString());
+            Assert.Equal("auto", requests[2].RootElement.GetProperty("tool_choice").GetString());
+            var correctionMessages = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            Assert.Equal("assistant", correctionMessages[^2].GetProperty("role").GetString());
+            Assert.Equal("I’m checking the repository state and the failing test first.",
+                correctionMessages[^2].GetProperty("content").GetString());
+            Assert.Equal("user", correctionMessages[^1].GetProperty("role").GetString());
+            Assert.Equal(RunWorker.TerminalPreambleCorrection,
+                correctionMessages[^1].GetProperty("content").GetString());
+            Assert.DoesNotContain("I’m checking the repository state and the failing test first.",
+                (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Messages);
+            Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Contains("The regression is fixed and the focused test passes.", state.Messages);
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task RepeatedToolFreeActionPreambleFailsAfterOneCorrectiveRetryWithoutPersistence()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
+                Sse(HttpStatusCode.OK, TextStream(++providerCalls == 1
+                    ? "I'll inspect the relevant files next."
+                    : "Let me run a focused probe:")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture), client, claim,
+                    providerContextService: CreateProviderContextService()));
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+
+            Assert.Equal(2, providerCalls);
+            Assert.Contains("repeatedly returned a tool-free action preamble", exception.Message,
+                StringComparison.Ordinal);
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+            Assert.Equal(1, state.AssistantCount);
+            Assert.DoesNotContain("I'll inspect the relevant files next.", state.Messages);
+            Assert.DoesNotContain("Let me run a focused probe:", state.Messages);
         }
         finally
         {
