@@ -24,7 +24,7 @@ public sealed class ExecJobPostgreSqlTests
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
                 ? Sse(ToolStream("background_1", ExecTool.Name,
-                    "{\"command\":\"printf exact-out; printf exact-err >&2; exit 7\",\"background\":true}"))
+                    "{\"command\":\"test -w \\\"$HOME\\\"; printf persistent > \\\"$HOME/background-state\\\"; printf '%s' \\\"$HOME\\\"; printf exact-err >&2; exit 7\",\"background\":true}"))
                 : Sse(TextStream("done")))));
 
             await RunWorker.ExecuteClaimedRunAsync(
@@ -49,20 +49,22 @@ public sealed class ExecJobPostgreSqlTests
             job = await ReadOnlyJob(fixture.ConnectionString);
             Assert.Equal("failed", job.Status);
             Assert.Equal(7, job.ExitCode);
-            Assert.Equal(9, job.StdoutBytes);
+            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            var expectedHome = Path.Combine(agentWorkspace, ".home");
+            Assert.Equal(expectedHome.Length, job.StdoutBytes);
             Assert.Equal(9, job.StderrBytes);
             Assert.Equal($".harness/exec-jobs/{fixture.ConversationId:D}/{job.Id:D}/stdout.log", job.StdoutPath);
             Assert.Equal($".harness/exec-jobs/{fixture.ConversationId:D}/{job.Id:D}/stderr.log", job.StderrPath);
-            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
-            Assert.Equal("exact-out", await File.ReadAllTextAsync(Path.Combine(agentWorkspace, job.StdoutPath!)));
+            Assert.Equal(expectedHome, await File.ReadAllTextAsync(Path.Combine(agentWorkspace, job.StdoutPath!)));
             Assert.Equal("exact-err", await File.ReadAllTextAsync(Path.Combine(agentWorkspace, job.StderrPath!)));
+            Assert.Equal("persistent", await File.ReadAllTextAsync(Path.Combine(expectedHome, "background-state")));
 
             var payload = JsonSerializer.Serialize(await store.GetProviderPayloadAsync(
                 fixture.UserId, fixture.ConversationId, job.Id, CancellationToken.None));
             using var payloadJson = JsonDocument.Parse(payload);
             Assert.Equal("failed", payloadJson.RootElement.GetProperty("status").GetString());
             Assert.Equal(7, payloadJson.RootElement.GetProperty("exit_code").GetInt32());
-            Assert.Equal("exact-out", payloadJson.RootElement.GetProperty("stdout_tail").GetString());
+            Assert.Equal(expectedHome, payloadJson.RootElement.GetProperty("stdout_tail").GetString());
             Assert.Equal("exact-err", payloadJson.RootElement.GetProperty("stderr_tail").GetString());
             Assert.Equal(job.StdoutPath, payloadJson.RootElement.GetProperty("stdout_path").GetString());
             Assert.Equal(job.StderrPath, payloadJson.RootElement.GetProperty("stderr_path").GetString());

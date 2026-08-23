@@ -16,6 +16,7 @@ internal static class ExecTool
     private const string SetsidPath = "/usr/bin/setsid";
     private const string BashPath = "/bin/bash";
     private const string SystemPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    private const string HomeDirectory = ".home";
     private const string OutputRoot = ".harness/exec-output";
     private const int SigTerm = 15;
     private const int SigKill = 9;
@@ -196,8 +197,6 @@ internal static class ExecTool
 
         try
         {
-            var toolsBin = Path.Combine(workingDirectory, ".tools", "bin");
-            Directory.CreateDirectory(toolsBin);
             using var process = new Process
             {
                 StartInfo = new ProcessStartInfo
@@ -216,14 +215,7 @@ internal static class ExecTool
             process.StartInfo.ArgumentList.Add("--norc");
             process.StartInfo.ArgumentList.Add("-c");
             process.StartInfo.ArgumentList.Add("umask 022\n" + command);
-            process.StartInfo.Environment.Clear();
-            process.StartInfo.Environment["SHELL"] = BashPath;
-            process.StartInfo.Environment["PATH"] = $"{toolsBin}:{SystemPath}";
-            process.StartInfo.Environment["LANG"] = "C.UTF-8";
-            process.StartInfo.Environment["LC_ALL"] = "C.UTF-8";
-            process.StartInfo.Environment["TMPDIR"] = "/tmp";
-            process.StartInfo.Environment.Remove("BASH_ENV");
-            process.StartInfo.Environment.Remove("ENV");
+            ApplyEnvironment(process.StartInfo, workingDirectory);
 
             if (!process.Start())
             {
@@ -310,6 +302,7 @@ internal static class ExecTool
         {
             shell = "/bin/bash --noprofile --norc -c",
             path = "$WORKSPACE/.tools/bin:" + SystemPath,
+            home = "$WORKSPACE/.home",
             lang = "C.UTF-8",
             lc_all = "C.UTF-8",
             tmpdir = "/tmp",
@@ -318,6 +311,31 @@ internal static class ExecTool
         },
         error = result.Error
     };
+
+    internal static void ApplyEnvironment(
+        ProcessStartInfo startInfo,
+        string workingDirectory)
+    {
+        var toolsBin = Path.Combine(workingDirectory, ".tools", "bin");
+        var home = EnsureExecutionDirectories(workingDirectory);
+        startInfo.Environment.Clear();
+        startInfo.Environment["SHELL"] = BashPath;
+        startInfo.Environment["PATH"] = $"{toolsBin}:{SystemPath}";
+        startInfo.Environment["HOME"] = home;
+        startInfo.Environment["LANG"] = "C.UTF-8";
+        startInfo.Environment["LC_ALL"] = "C.UTF-8";
+        startInfo.Environment["TMPDIR"] = "/tmp";
+    }
+
+    internal static string EnsureExecutionDirectories(string workingDirectory)
+    {
+        Directory.CreateDirectory(Path.Combine(workingDirectory, ".tools", "bin"));
+        var home = Path.Combine(workingDirectory, HomeDirectory);
+        if (File.Exists(home))
+            throw new InvalidOperationException("Agent workspace home path points to a file.");
+        Directory.CreateDirectory(home);
+        return home;
+    }
 
     private static ExecResult Failure(string error) => new(
         "execution_failed",

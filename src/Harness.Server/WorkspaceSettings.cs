@@ -47,6 +47,13 @@ internal sealed record WorkspaceSettings(string RootPath)
         }
 
         Directory.CreateDirectory(path);
+        var home = Path.Combine(path, ".home");
+        if (File.Exists(home))
+        {
+            throw new InvalidOperationException("Derived agent workspace home path points to a file.");
+        }
+
+        Directory.CreateDirectory(home);
         var toolsBin = Path.Combine(path, ".tools", "bin");
         if (File.Exists(toolsBin))
         {

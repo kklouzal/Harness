@@ -34,9 +34,9 @@ The web composer consumes that endpoint with a debounced, abortable request keye
 
 ## Native execution and workspaces
 
-`exec` runs `/bin/sh -c` in a persistent UUID-derived per-agent workspace. Harness bounds command length (16,384 characters), execution time (300 seconds), output, and persisted errors; records durable tool audit state; and terminates the Linux process/session group on timeout or cancellation. Provider calls and tool executions have no arbitrary run-wide count caps.
+`exec` runs non-login, non-rc `/bin/bash` in a persistent UUID-derived per-agent workspace. Foreground and durable background commands receive the same fixed cleared environment, including a writable `HOME=$WORKSPACE/.home` that persists on the existing workspace volume; Harness does not source profiles or persist arbitrary environment variables. Harness bounds command length (16,384 characters), execution time (300 seconds), output, and persisted errors; records durable tool audit state; and terminates the Linux process/session group on timeout or cancellation. Provider calls and tool executions have no arbitrary run-wide count caps.
 
-This is operational containment, not a security sandbox. Commands inherit the backend process user, environment, network, mounts, and permissions. A command that deliberately escapes its session is outside the process-group containment. Operators who require isolation must place it around the Harness deployment, container, or host. Native `exec` is also the remote-operation primitive when deployment-provided tools such as SSH are available.
+This is operational containment, not a security sandbox. Commands use the backend process user, network, mounts, and permissions. A command that deliberately escapes its session is outside the process-group containment. Operators who require isolation must place it around the Harness deployment, container, or host. Native `exec` is also the remote-operation primitive when deployment-provided tools such as SSH are available.
 
 Approval frameworks, a Harness SSH subsystem or host agent, and stronger execution sandboxing inside Harness are permanent product non-goals. PTY and an arbitrary tool registry are not implemented. Background native exec is deliberately a small durable PostgreSQL-backed API rather than a general process/session API.
 

@@ -105,7 +105,6 @@ internal sealed class ExecJobWorker(
             _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
             stdoutPath = Path.Combine(workspace, stdoutRelative);
             stderrPath = Path.Combine(workspace, stderrRelative);
-            var toolsBin = Path.Combine(workspace, ".tools", "bin");
             using var process = new Process
             {
                 StartInfo = new ProcessStartInfo
@@ -118,11 +117,7 @@ internal sealed class ExecJobWorker(
             process.StartInfo.ArgumentList.Add("/bin/bash");
             process.StartInfo.ArgumentList.Add("--noprofile"); process.StartInfo.ArgumentList.Add("--norc");
             process.StartInfo.ArgumentList.Add("-c"); process.StartInfo.ArgumentList.Add("umask 022\n" + claim.Command);
-            process.StartInfo.Environment.Clear();
-            process.StartInfo.Environment["SHELL"] = "/bin/bash";
-            process.StartInfo.Environment["PATH"] = $"{toolsBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-            process.StartInfo.Environment["LANG"] = "C.UTF-8"; process.StartInfo.Environment["LC_ALL"] = "C.UTF-8";
-            process.StartInfo.Environment["TMPDIR"] = "/tmp";
+            ExecTool.ApplyEnvironment(process.StartInfo, workspace);
             linked.Token.ThrowIfCancellationRequested();
             process.Start(); process.StandardInput.Close();
             await using var stdout = new FileStream(stdoutPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 8192, true);

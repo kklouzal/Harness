@@ -984,6 +984,8 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.False(Path.IsPathFullyQualified(path));
             Assert.Equal("/bin/bash --noprofile --norc -c",
                 payload.RootElement.GetProperty("environment").GetProperty("shell").GetString());
+            Assert.Equal("$WORKSPACE/.home",
+                payload.RootElement.GetProperty("environment").GetProperty("home").GetString());
             Assert.Equal("022",
                 payload.RootElement.GetProperty("environment").GetProperty("umask").GetString());
             Assert.False(payload.RootElement.GetProperty("environment").GetProperty("sourced_files").GetBoolean());

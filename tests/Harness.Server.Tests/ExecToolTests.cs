@@ -31,6 +31,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
         Assert.Equal(first, second);
         Assert.Equal(agentId.ToString("D"), Path.GetFileName(first));
         Assert.True(Directory.Exists(first));
+        Assert.True(Directory.Exists(Path.Combine(first, ".home")));
         Assert.True(Directory.Exists(Path.Combine(first, ".tools", "bin")));
     }
 
@@ -202,7 +203,7 @@ public sealed class ExecToolTests : IDisposable
             Environment.SetEnvironmentVariable("ENV", env);
             Environment.SetEnvironmentVariable("HARNESS_EXEC_UNEXPECTED", "inherited");
             var result = await ExecTool.ExecuteAsync(
-                "printf '%s\\n' \"$SHELL\" \"$PATH\" \"$LANG\" \"$LC_ALL\" \"$TMPDIR\"; " +
+                "printf '%s\\n' \"$SHELL\" \"$PATH\" \"$HOME\" \"$LANG\" \"$LC_ALL\" \"$TMPDIR\"; " +
                 "umask; printf '%s\\n' \"${SOURCED_BASH_ENV-unset}\" \"${SOURCED_ENV-unset}\" \"${HARNESS_EXEC_UNEXPECTED-unset}\"; " +
                 "shopt -q login_shell; printf 'login=%s interactive=%s tool=' \"$?\" \"$([[ $- == *i* ]]; echo $?)\"; workspace-tool",
                 _workspace);
@@ -213,6 +214,7 @@ public sealed class ExecToolTests : IDisposable
                 {
                     "/bin/bash",
                     $"{toolsBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    Path.Combine(_workspace, ".home"),
                     "C.UTF-8",
                     "C.UTF-8",
                     "/tmp",
@@ -230,6 +232,19 @@ public sealed class ExecToolTests : IDisposable
             Environment.SetEnvironmentVariable("ENV", oldEnv);
             Environment.SetEnvironmentVariable("HARNESS_EXEC_UNEXPECTED", oldUnexpected);
         }
+    }
+
+    [Fact]
+    public async Task ExecuteHomePersistsAcrossCalls()
+    {
+        var first = await ExecTool.ExecuteAsync(
+            "test -w \"$HOME\"; printf stable > \"$HOME/state.txt\"", _workspace);
+        var second = await ExecTool.ExecuteAsync(
+            "test \"$HOME\" = \"$PWD/.home\"; cat \"$HOME/state.txt\"", _workspace);
+
+        Assert.Equal("succeeded", first.Status);
+        Assert.Equal("succeeded", second.Status);
+        Assert.Equal("stable", second.Stdout);
     }
 
     [Fact]
