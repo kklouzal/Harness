@@ -38,7 +38,7 @@ The web composer consumes that endpoint with a debounced, abortable request keye
 
 This is operational containment, not a security sandbox. Commands inherit the backend process user, environment, network, mounts, and permissions. A command that deliberately escapes its session is outside the process-group containment. Operators who require isolation must place it around the Harness deployment, container, or host. Native `exec` is also the remote-operation primitive when deployment-provided tools such as SSH are available.
 
-Approval frameworks, a Harness SSH subsystem or host agent, and stronger execution sandboxing inside Harness are permanent product non-goals. PTY/background APIs and an arbitrary tool registry are not implemented.
+Approval frameworks, a Harness SSH subsystem or host agent, and stronger execution sandboxing inside Harness are permanent product non-goals. PTY and an arbitrary tool registry are not implemented. Background native exec is deliberately a small durable PostgreSQL-backed API rather than a general process/session API.
 
 ## PostgreSQL state and concurrency
 
@@ -46,7 +46,7 @@ PostgreSQL persists all meaningful state, including provider records, defaults, 
 
 Owned conversation deletion locks the conversation and rejects active work before using foreign-key cascades. Owned agent deletion locks the agent and its conversations in ID order, rejects active descendant work, and uses the same cascades. Message and run ordering is creation timestamp then ID; tool ordering is sequence then ID.
 
-A background worker claims queued runs through PostgreSQL. Successful final assistant insertion and run completion commit atomically, tool terminal state is durable before provider continuation, and startup recovery fails interrupted running rows. Cancellation commits a conditional terminal database transition, then signals the process-local provider/exec cancellation coordinator; completion and cancellation race to one terminal winner.
+A background worker claims queued runs through PostgreSQL. Successful final assistant insertion and run completion commit atomically, tool terminal state is durable before provider continuation, and startup recovery fails interrupted running rows. The strict exec contract requires both a nonblank `command` string and boolean `background`; false runs synchronously and true queues a durable job. Job status exposes independent valid-UTF-8 stdout/stderr tails bounded to 32,768 encoded bytes and reports whether each tail was truncated. Cancellation commits a conditional terminal database transition, then signals the process-local provider/exec cancellation coordinator; completion and cancellation race to one terminal winner.
 
 ## REST and SSE UI
 
@@ -72,7 +72,7 @@ Current source intentionally has no:
 - provider retry or non-streaming fallback;
 - runtime compaction orchestration/consumption (only isolated provider primitives exist), pricing, usage backfill, or per-tool token allocation;
 - cross-instance cancellation delivery, durable invalidation signaling, or transient fan-out;
-- PTY/background process API;
+- PTY or interactive process/session API;
 - generalized deletion, pagination, or metadata framework; or
 - production deployment orchestration beyond the supplied Docker Compose baseline.
 

@@ -1,0 +1,161 @@
+using System.Text;
+using System.Text.Json;
+using Npgsql;
+
+internal sealed class ExecJobStore(
+    IConfiguration configuration,
+    WorkspaceSettings workspaceSettings,
+    ExecJobWakeSignal wakeSignal,
+    AssistantDeltaBroadcaster deltaBroadcaster)
+{
+    internal const int TailBytes = 32_768;
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
+
+    internal async Task<Guid> EnqueueAsync(
+        RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string command,
+        NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken token)
+    {
+        var id = Guid.NewGuid();
+        await using var insert = new NpgsqlCommand("""
+            INSERT INTO exec_jobs (
+                id, owner_user_id, agent_id, conversation_id, originating_run_id,
+                tool_execution_id, command, status)
+            VALUES (@id, @owner, @agent, @conversation, @run, @tool, @command, 'queued');
+            """, connection, transaction);
+        insert.Parameters.AddWithValue("id", id);
+        insert.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        insert.Parameters.AddWithValue("agent", agentId);
+        insert.Parameters.AddWithValue("conversation", claim.ConversationId);
+        insert.Parameters.AddWithValue("run", claim.Id);
+        insert.Parameters.AddWithValue("tool", toolExecutionId);
+        insert.Parameters.AddWithValue("command", command);
+        await insert.ExecuteNonQueryAsync(token);
+        return id;
+    }
+
+    internal void NotifyQueued(Guid ownerId, Guid conversationId)
+    {
+        wakeSignal.Signal();
+        deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
+    }
+
+    internal async Task<object> GetProviderPayloadAsync(Guid ownerId, Guid conversationId, Guid jobId, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id
+            FROM exec_jobs
+            WHERE id = @id AND owner_user_id = @owner AND conversation_id = @conversation;
+            """, connection);
+        command.Parameters.AddWithValue("id", jobId);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        if (!await reader.ReadAsync(token)) return new { error = "Background exec job was not found in this conversation." };
+        var stdoutPath = VisibleOutputPath(
+            conversationId, jobId, reader.IsDBNull(10) ? null : reader.GetString(10), "stdout.log");
+        var stderrPath = VisibleOutputPath(
+            conversationId, jobId, reader.IsDBNull(11) ? null : reader.GetString(11), "stderr.log");
+        var agentWorkspace = workspaceSettings.EnsureAgentWorkspace(reader.GetGuid(12));
+        var stdoutTail = ReadTail(agentWorkspace, conversationId, jobId, stdoutPath, "stdout.log");
+        var stderrTail = ReadTail(agentWorkspace, conversationId, jobId, stderrPath, "stderr.log");
+        return new
+        {
+            job_id = reader.GetGuid(0), command = reader.GetString(1), status = reader.GetString(2),
+            created_at = reader.GetDateTime(3), started_at = reader.IsDBNull(4) ? (DateTime?)null : reader.GetDateTime(4),
+            completed_at = reader.IsDBNull(5) ? (DateTime?)null : reader.GetDateTime(5),
+            exit_code = reader.IsDBNull(6) ? (int?)null : reader.GetInt32(6),
+            error = reader.IsDBNull(7) ? null : reader.GetString(7),
+            stdout_bytes = reader.GetInt64(8), stderr_bytes = reader.GetInt64(9),
+            stdout_tail = stdoutTail.Text,
+            stderr_tail = stderrTail.Text,
+            stdout_truncated = reader.GetInt64(8) > TailBytes,
+            stderr_truncated = reader.GetInt64(9) > TailBytes,
+            stdout_path = stdoutPath, stderr_path = stderrPath
+        };
+    }
+
+    internal static TailResult ReadTail(
+        string agentWorkspace, Guid conversationId, Guid jobId, string? relativePath, string fileName)
+    {
+        if (relativePath is null) return new("", false);
+        try
+        {
+            if (VisibleOutputPath(conversationId, jobId, relativePath, fileName) is null) return new("", false);
+            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(agentWorkspace));
+            var path = Path.GetFullPath(Path.Combine(root, relativePath));
+            var expectedPrefix = root + Path.DirectorySeparatorChar;
+            if (!path.StartsWith(expectedPrefix, StringComparison.Ordinal)
+                || !File.Exists(path)
+                || HasLinkInPath(root, path)) return new("", false);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var truncated = stream.Length > TailBytes;
+            stream.Seek(Math.Max(0, stream.Length - TailBytes), SeekOrigin.Begin);
+            var bytes = new byte[Math.Min(stream.Length, TailBytes)];
+            stream.ReadExactly(bytes);
+            return new(DecodeUtf8Tail(bytes), truncated);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return new("", false); }
+    }
+
+    internal static string JobOutputPath(Guid conversationId, Guid jobId, string fileName) =>
+        $".harness/exec-jobs/{conversationId:D}/{jobId:D}/{fileName}";
+
+    internal static string? VisibleOutputPath(
+        Guid conversationId, Guid jobId, string? storedPath, string fileName)
+    {
+        var expected = JobOutputPath(conversationId, jobId, fileName);
+        return string.Equals(storedPath, expected, StringComparison.Ordinal) ? expected : null;
+    }
+
+    internal static string EnsureJobDirectory(string agentWorkspace, Guid conversationId, Guid jobId)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(agentWorkspace));
+        EnsureDirectory(root);
+        var directory = root;
+        foreach (var segment in new[] { ".harness", "exec-jobs", conversationId.ToString("D"), jobId.ToString("D") })
+        {
+            directory = Path.Combine(directory, segment);
+            EnsureDirectory(directory);
+        }
+        return directory;
+    }
+
+    private static void EnsureDirectory(string path)
+    {
+        if (File.Exists(path)) throw new IOException($"Background exec output directory '{path}' points to a file.");
+        Directory.CreateDirectory(path);
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException($"Background exec output directory '{path}' must not be a symbolic link.");
+    }
+
+    private static bool HasLinkInPath(string root, string path)
+    {
+        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return true;
+        var relative = Path.GetRelativePath(root, path);
+        var current = root;
+        foreach (var segment in relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+        {
+            current = Path.Combine(current, segment);
+            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return true;
+        }
+        return false;
+    }
+
+    private static string DecodeUtf8Tail(ReadOnlySpan<byte> bytes)
+    {
+        // A bounded tail can begin or end inside a multibyte scalar, and command
+        // output can contain malformed bytes. Dropping invalid boundary/interior
+        // bytes guarantees valid UTF-8 without ever expanding past TailBytes.
+        var encoding = Encoding.GetEncoding(
+            Encoding.UTF8.CodePage,
+            EncoderFallback.ExceptionFallback,
+            new DecoderReplacementFallback(""));
+        return encoding.GetString(bytes);
+    }
+
+    internal sealed record TailResult(string Text, bool Truncated);
+}

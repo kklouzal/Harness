@@ -40,17 +40,27 @@ internal static class ExecTool
                         minLength = 1,
                         maxLength = MaxCommandLength,
                         description = "Nonblank command to execute through non-login, non-interactive Bash."
+                    },
+                    background = new
+                    {
+                        type = "boolean",
+                        description = "Queue the command as a durable conversation-scoped background job instead of waiting for it."
                     }
                 },
-                required = new[] { "command" },
+                required = new[] { "command", "background" },
                 additionalProperties = false
             }
         }
     };
 
-    internal static bool TryParseArguments(string argumentsJson, out string? command, out string? error)
+    internal static bool TryParseArguments(
+        string argumentsJson,
+        out string? command,
+        out bool background,
+        out string? error)
     {
         command = null;
+        background = false;
         error = null;
         try
         {
@@ -68,8 +78,28 @@ internal static class ExecTool
             }
 
             var seenCommand = false;
+            var seenBackground = false;
             foreach (var property in root.EnumerateObject())
             {
+                if (property.Name == "background")
+                {
+                    if (seenBackground)
+                    {
+                        command = null;
+                        error = "Exec arguments contain duplicate property 'background'.";
+                        return false;
+                    }
+                    seenBackground = true;
+                    if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    {
+                        command = null;
+                        error = "Exec argument 'background' must be a boolean.";
+                        return false;
+                    }
+                    background = property.Value.GetBoolean();
+                    continue;
+                }
+
                 if (property.Name != "command")
                 {
                     command = null;
@@ -102,6 +132,13 @@ internal static class ExecTool
                 return false;
             }
 
+            if (!seenBackground)
+            {
+                command = null;
+                error = "Exec argument 'background' is required and must be a boolean.";
+                return false;
+            }
+
             if (command.Length > MaxCommandLength)
             {
                 command = null;
@@ -117,6 +154,9 @@ internal static class ExecTool
             return false;
         }
     }
+
+    internal static bool TryParseArguments(string argumentsJson, out string? command, out string? error) =>
+        TryParseArguments(argumentsJson, out command, out _, out error);
 
     internal static async Task<ExecResult> ExecuteAsync(
         string command,

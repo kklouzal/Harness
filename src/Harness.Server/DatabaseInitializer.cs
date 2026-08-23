@@ -2106,6 +2106,45 @@ internal sealed class DatabaseInitializer(
             FOR EACH ROW
             EXECUTE FUNCTION harness_validate_active_compaction();
 
+        CREATE TABLE IF NOT EXISTS exec_jobs (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            originating_run_id uuid NOT NULL,
+            tool_execution_id uuid NOT NULL UNIQUE REFERENCES tool_executions (id) ON DELETE CASCADE,
+            command text NOT NULL CHECK (btrim(command) <> '' AND char_length(command) <= 16384),
+            status text NOT NULL CHECK (status IN (
+                'queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled',
+                'execution_failed', 'interrupted')),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            started_at timestamp with time zone,
+            completed_at timestamp with time zone,
+            exit_code integer,
+            error text CHECK (error IS NULL OR char_length(error) <= 1000),
+            stdout_path text,
+            stderr_path text,
+            stdout_bytes bigint NOT NULL DEFAULT 0 CHECK (stdout_bytes >= 0),
+            stderr_bytes bigint NOT NULL DEFAULT 0 CHECK (stderr_bytes >= 0),
+            FOREIGN KEY (conversation_id, owner_user_id, agent_id)
+                REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
+            FOREIGN KEY (originating_run_id, owner_user_id, conversation_id)
+                REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            CONSTRAINT exec_jobs_lifecycle_check CHECK (
+                (status = 'queued' AND started_at IS NULL AND completed_at IS NULL)
+                OR (status = 'running' AND started_at IS NOT NULL AND completed_at IS NULL)
+                OR (status NOT IN ('queued', 'running') AND completed_at IS NOT NULL)),
+            CONSTRAINT exec_jobs_exit_check CHECK (
+                (status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL)),
+            CONSTRAINT exec_jobs_zero_check CHECK (status <> 'succeeded' OR exit_code = 0),
+            CONSTRAINT exec_jobs_nonzero_check CHECK (status <> 'failed' OR exit_code <> 0)
+        );
+
+        CREATE INDEX IF NOT EXISTS exec_jobs_claim_idx
+            ON exec_jobs (created_at, id) WHERE status = 'queued';
+        CREATE INDEX IF NOT EXISTS exec_jobs_conversation_idx
+            ON exec_jobs (conversation_id, created_at DESC, id DESC);
+
         INSERT INTO users (id, trusted_lan_identity_key, display_name)
         VALUES (@id, @identity_key, @display_name)
         ON CONFLICT (trusted_lan_identity_key) DO UPDATE

@@ -199,6 +199,20 @@ const representativeConversationState = () => ({
     startedAt: '2026-01-01T00:00:01Z',
     completedAt: '2026-01-01T00:00:02Z',
   }],
+  execJobs: [{
+    id: 'job-a',
+    command: 'sleep 1',
+    status: 'running',
+    createdAt: '2026-01-01T00:00:01Z',
+    startedAt: '2026-01-01T00:00:01Z',
+    completedAt: null,
+    exitCode: null,
+    error: null,
+    stdoutBytes: 3,
+    stderrBytes: 0,
+    stdoutPath: '/tmp/job-a.stdout',
+    stderrPath: '/tmp/job-a.stderr',
+  }],
 })
 
 const withMessage = (field: string, value: unknown) => {
@@ -213,9 +227,19 @@ const withTool = (field: string, value: unknown) => {
   const state = representativeConversationState()
   return { ...state, toolExecutions: [{ ...state.toolExecutions[0], [field]: value }] }
 }
+const withExecJob = (field: string, value: unknown) => {
+  const state = representativeConversationState()
+  return { ...state, execJobs: [{ ...state.execJobs[0], [field]: value }] }
+}
 
 test('conversation-state validation accepts a complete representative payload', () => {
   assert.equal(isConversationState(representativeConversationState(), 'conversation-a'), true)
+})
+
+test('conversation-state validation rejects malformed exec job metadata', () => {
+  assert.equal(isConversationState(withExecJob('status', 'unknown'), 'conversation-a'), false)
+  assert.equal(isConversationState(withExecJob('stdoutBytes', -1), 'conversation-a'), false)
+  assert.equal(isConversationState(withExecJob('createdAt', 'not-a-timestamp'), 'conversation-a'), false)
 })
 
 test('conversation-state validation accepts tool executions from prior included runs', () => {

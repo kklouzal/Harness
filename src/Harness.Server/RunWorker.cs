@@ -18,6 +18,7 @@ internal sealed class RunWorker(
     MemoryWikiStore memoryWikiStore,
     MemoryWriteQueue memoryWriteQueue,
     ToolPairCompactionMaintenance toolPairCompactionMaintenance,
+    ExecJobStore execJobStore,
     TimeProvider timeProvider,
     ILogger<RunWorker> logger) : BackgroundService
 {
@@ -75,7 +76,8 @@ internal sealed class RunWorker(
                         memoryWikiStore,
                         memoryWriteQueue,
                         toolPairCompactionMaintenance,
-                        timeProvider.GetUtcNow().UtcDateTime);
+                        timeProvider.GetUtcNow().UtcDateTime,
+                        execJobStore);
                     deltaBroadcaster.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -207,7 +209,8 @@ internal sealed class RunWorker(
         MemoryWikiStore? memoryWikiStore = null,
         MemoryWriteQueue? memoryWriteQueue = null,
         ToolPairCompactionMaintenance? toolPairCompactionMaintenance = null,
-        DateTime? maintenanceAsOf = null)
+        DateTime? maintenanceAsOf = null,
+        ExecJobStore? execJobStore = null)
     {
         if (toolPairCompactionMaintenance is not null)
         {
@@ -373,14 +376,27 @@ internal sealed class RunWorker(
                 var toolCall = turn.ToolCalls[index];
                 if (toolCall.Name == ExecTool.Name)
                 {
-                    if (!ExecTool.TryParseArguments(toolCall.ArgumentsJson, out var command, out var argumentError))
+                    if (!ExecTool.TryParseArguments(toolCall.ArgumentsJson, out var command, out var background, out var argumentError))
                     {
                         parsedCalls.Add(new ParsedToolCall(
                             toolCall, null, null, null, null, null, null,
                             ArgumentError: argumentError));
                         continue;
                     }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null, null, null, null));
+                    parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null, null, null, null,
+                        Background: background));
+                }
+                else if (toolCall.Name == ExecStatusTool.Name)
+                {
+                    if (!ExecStatusTool.TryParseArguments(toolCall.ArgumentsJson, out var jobId, out var argumentError))
+                    {
+                        parsedCalls.Add(new ParsedToolCall(
+                            toolCall, null, null, null, null, null, null,
+                            ArgumentError: argumentError));
+                        continue;
+                    }
+                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, null, null, null,
+                        ExecStatusJobId: jobId));
                 }
                 else if (toolCall.Name == FileTools.ReadName)
                 {
@@ -499,7 +515,21 @@ internal sealed class RunWorker(
                 deltaBroadcaster?.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 string toolContent;
-                if (parsedCall.Command is not null)
+                if (parsedCall.Command is not null && parsedCall.Background)
+                {
+                    if (execJobStore is null)
+                        throw new InvalidOperationException("Background exec storage is unavailable.");
+                    var jobId = await PersistBackgroundExecQueuedAsync(
+                        connectionString, claim, context.AgentId, parsedCall.ExecutionId,
+                        parsedCall.Command, execJobStore, cancellationToken);
+                    toolContent = JsonSerializer.Serialize(new
+                    {
+                        status = "queued", background = true, job_id = jobId
+                    });
+                    execJobStore.NotifyQueued(claim.OwnerUserId, claim.ConversationId);
+                    deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                }
+                else if (parsedCall.Command is not null)
                 {
                     var result = await ExecTool.ExecuteAsync(
                         parsedCall.Command,
@@ -516,6 +546,17 @@ internal sealed class RunWorker(
                         cancellationToken);
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
+                }
+                else if (parsedCall.ExecStatusJobId is Guid jobId)
+                {
+                    if (execJobStore is null)
+                        throw new InvalidOperationException("Background exec storage is unavailable.");
+                    var payload = await execJobStore.GetProviderPayloadAsync(
+                        claim.OwnerUserId, claim.ConversationId, jobId, cancellationToken);
+                    toolContent = JsonSerializer.Serialize(payload);
+                    await PersistStructuredToolCompletedAsync(
+                        connectionString, claim, parsedCall.ExecutionId, toolContent,
+                        "succeeded", null, cancellationToken);
                 }
                 else if (parsedCall.ReadFile is not null)
                 {
@@ -1150,6 +1191,38 @@ internal sealed class RunWorker(
         }
     }
 
+    private static async Task<Guid> PersistBackgroundExecQueuedAsync(
+        string connectionString, RunClaim claim, Guid agentId, Guid executionId,
+        string commandText, ExecJobStore store, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var jobId = await store.EnqueueAsync(
+            claim, agentId, executionId, commandText, connection, transaction, cancellationToken);
+        var providerContent = JsonSerializer.Serialize(new
+        {
+            status = "queued", background = true, job_id = jobId
+        });
+        await using var complete = new NpgsqlCommand("""
+            UPDATE tool_executions
+            SET status = 'succeeded', stdout = @stdout, exit_code = 0,
+                provider_result_content = @stdout,
+                completed_at = GREATEST(clock_timestamp(), started_at)
+            WHERE id = @id AND run_id = @run_id AND owner_user_id = @owner
+              AND conversation_id = @conversation AND status = 'running';
+            """, connection, transaction);
+        complete.Parameters.AddWithValue("id", executionId);
+        complete.Parameters.AddWithValue("run_id", claim.Id);
+        complete.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        complete.Parameters.AddWithValue("conversation", claim.ConversationId);
+        complete.Parameters.AddWithValue("stdout", providerContent);
+        if (await complete.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Background exec enqueue lost its active tool execution.");
+        await transaction.CommitAsync(cancellationToken);
+        return jobId;
+    }
+
     private static Task PersistStructuredToolCompletedAsync(
         string connectionString,
         RunClaim claim,
@@ -1429,5 +1502,7 @@ internal sealed class RunWorker(
         MemoryTools.MemoryGetArguments? Get,
         MemoryTools.MemoryWriteArguments? Write,
         string? ArgumentError = null,
-        Guid ExecutionId = default);
+        Guid ExecutionId = default,
+        bool Background = false,
+        Guid? ExecStatusJobId = null);
 }

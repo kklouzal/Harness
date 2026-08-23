@@ -243,12 +243,23 @@ internal static class ConversationEvents
                 ORDER BY run_sequence, id
             ) te
             ORDER BY recent_runs.created_at, recent_runs.id, te.run_sequence, te.id;
+
+            SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path
+            FROM (
+                SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
+                       stdout_bytes, stderr_bytes, stdout_path, stderr_path
+                FROM exec_jobs
+                WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+                ORDER BY created_at DESC, id DESC LIMIT 20
+            ) recent_jobs ORDER BY created_at, id;
             """;
 
         var messages = new List<MessageState>(MaxMessages);
         var reasoningMessages = new List<ReasoningMessageState>(MaxMessages);
         var runs = new List<RunState>(MaxRuns);
         var tools = new List<ToolExecutionState>();
+        var execJobs = new List<ExecJobState>();
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(
@@ -325,9 +336,22 @@ internal static class ConversationEvents
                 reader.IsDBNull(16) ? null : reader.GetDateTime(16)));
         }
 
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            execJobs.Add(new ExecJobState(
+                reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetDateTime(3),
+                reader.IsDBNull(4) ? null : reader.GetDateTime(4),
+                reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+                reader.IsDBNull(6) ? null : reader.GetInt32(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7), reader.GetInt64(8), reader.GetInt64(9),
+                reader.IsDBNull(10) ? null : reader.GetString(10),
+                reader.IsDBNull(11) ? null : reader.GetString(11)));
+        }
+
         await reader.DisposeAsync();
         await transaction.CommitAsync(cancellationToken);
-        return new ConversationStateSnapshot(conversationId, messages, reasoningMessages, runs, tools);
+        return new ConversationStateSnapshot(conversationId, messages, reasoningMessages, runs, tools, execJobs);
     }
 
     private sealed record ConversationStateSnapshot(
@@ -335,7 +359,8 @@ internal static class ConversationEvents
         IReadOnlyList<MessageState> Messages,
         IReadOnlyList<ReasoningMessageState> ReasoningMessages,
         IReadOnlyList<RunState> Runs,
-        IReadOnlyList<ToolExecutionState> ToolExecutions);
+        IReadOnlyList<ToolExecutionState> ToolExecutions,
+        IReadOnlyList<ExecJobState> ExecJobs);
 
     private sealed record MessageState(
         Guid Id,
@@ -386,4 +411,8 @@ internal static class ConversationEvents
         DateTime RequestedAt,
         DateTime? StartedAt,
         DateTime? CompletedAt);
+    private sealed record ExecJobState(
+        Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,
+        DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,
+        string? StdoutPath, string? StderrPath);
 }

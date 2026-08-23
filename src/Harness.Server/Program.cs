@@ -37,6 +37,10 @@ builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());
 builder.Services.AddSingleton<RunWorkerWakeSignal>();
 builder.Services.AddSingleton<RunCancellationCoordinator>();
 builder.Services.AddHostedService<RunWorker>();
+builder.Services.AddSingleton<ExecJobWakeSignal>();
+builder.Services.AddSingleton<ExecJobCancellationCoordinator>();
+builder.Services.AddSingleton<ExecJobStore>();
+builder.Services.AddHostedService<ExecJobWorker>();
 
 var app = builder.Build();
 app.UseApiErrors();

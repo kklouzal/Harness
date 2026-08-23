@@ -1,0 +1,354 @@
+using System.Text.Json;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class ExecJobPostgreSqlTests
+{
+    [PostgreSqlFact]
+    public async Task BackgroundExecAtomicallyCreatesScopedJobAndStatusReportsExactStreamsAndExit()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspace = Workspace(fixture);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var wake = new ExecJobWakeSignal();
+            var store = Store(fixture, workspace, wake, broadcaster);
+            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(ToolStream("background_1", ExecTool.Name,
+                    "{\"command\":\"printf exact-out; printf exact-err >&2; exit 7\",\"background\":true}"))
+                : Sse(TextStream("done")))));
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/prefix/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspace, client, claim,
+                providerContextService: CreateProviderContextService(), execJobStore: store);
+
+            var job = await ReadOnlyJob(fixture.ConnectionString);
+            Assert.Equal(fixture.UserId, job.OwnerId);
+            Assert.Equal(fixture.AgentId, job.AgentId);
+            Assert.Equal(fixture.ConversationId, job.ConversationId);
+            Assert.Equal(fixture.RunId, job.RunId);
+            Assert.Equal("queued", job.Status);
+            Assert.Equal(1L, await Scalar<long>(fixture.ConnectionString,
+                "SELECT count(*) FROM exec_jobs j JOIN tool_executions t ON t.id=j.tool_execution_id WHERE j.id=@id AND t.status='succeeded'", job.Id));
+
+            var claimed = await worker.ClaimAsync();
+            Assert.NotNull(claimed);
+            await worker.RunAsync(claimed!);
+
+            job = await ReadOnlyJob(fixture.ConnectionString);
+            Assert.Equal("failed", job.Status);
+            Assert.Equal(7, job.ExitCode);
+            Assert.Equal(9, job.StdoutBytes);
+            Assert.Equal(9, job.StderrBytes);
+            Assert.Equal($".harness/exec-jobs/{fixture.ConversationId:D}/{job.Id:D}/stdout.log", job.StdoutPath);
+            Assert.Equal($".harness/exec-jobs/{fixture.ConversationId:D}/{job.Id:D}/stderr.log", job.StderrPath);
+            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            Assert.Equal("exact-out", await File.ReadAllTextAsync(Path.Combine(agentWorkspace, job.StdoutPath!)));
+            Assert.Equal("exact-err", await File.ReadAllTextAsync(Path.Combine(agentWorkspace, job.StderrPath!)));
+
+            var payload = JsonSerializer.Serialize(await store.GetProviderPayloadAsync(
+                fixture.UserId, fixture.ConversationId, job.Id, CancellationToken.None));
+            using var payloadJson = JsonDocument.Parse(payload);
+            Assert.Equal("failed", payloadJson.RootElement.GetProperty("status").GetString());
+            Assert.Equal(7, payloadJson.RootElement.GetProperty("exit_code").GetInt32());
+            Assert.Equal("exact-out", payloadJson.RootElement.GetProperty("stdout_tail").GetString());
+            Assert.Equal("exact-err", payloadJson.RootElement.GetProperty("stderr_tail").GetString());
+            Assert.Equal(job.StdoutPath, payloadJson.RootElement.GetProperty("stdout_path").GetString());
+            Assert.Equal(job.StderrPath, payloadJson.RootElement.GetProperty("stderr_path").GetString());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task BackgroundExecReportsTimeoutAndCancellationTruthfully()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspace = Workspace(fixture);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var wake = new ExecJobWakeSignal();
+            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
+
+            var timeoutJob = await InsertJob(fixture, "printf before-timeout; sleep 30");
+            var timeoutClaim = await worker.ClaimAsync();
+            Assert.Equal(timeoutJob, timeoutClaim?.Id);
+            await worker.RunAsync(timeoutClaim!, timeoutOverride: TimeSpan.FromMilliseconds(100));
+            var timedOut = await ReadJob(fixture.ConnectionString, timeoutJob);
+            Assert.Equal("timed_out", timedOut.Status);
+            Assert.Null(timedOut.ExitCode);
+            Assert.Equal("before-timeout", await File.ReadAllTextAsync(Path.Combine(
+                workspace.EnsureAgentWorkspace(fixture.AgentId), timedOut.StdoutPath!)));
+
+            var cancelledJob = await InsertJob(fixture, "printf before-cancel; sleep 30");
+            var cancelledClaim = await worker.ClaimAsync();
+            Assert.Equal(cancelledJob, cancelledClaim?.Id);
+            cancellations.Cancel(cancelledJob);
+            await worker.RunAsync(cancelledClaim!);
+            var cancelled = await ReadJob(fixture.ConnectionString, cancelledJob);
+            Assert.Equal("cancelled", cancelled.Status);
+            Assert.Null(cancelled.ExitCode);
+            Assert.Contains("cancelled", cancelled.Error, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
+    [Fact]
+    public async Task TailReadsRequireTheExactJobPathInsideTheOwningAgentWorkspace()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "harness-exec-tail-tests", Guid.NewGuid().ToString("N"));
+        var workspace = new WorkspaceSettings(root);
+        var owningAgent = workspace.EnsureAgentWorkspace(Guid.NewGuid());
+        var otherAgent = workspace.EnsureAgentWorkspace(Guid.NewGuid());
+        var conversationId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        var relativePath = ExecJobStore.JobOutputPath(conversationId, jobId, "stdout.log");
+        var owningPath = Path.Combine(owningAgent, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(owningPath)!);
+        await File.WriteAllTextAsync(owningPath, "owner-output");
+        var otherPath = Path.Combine(otherAgent, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(otherPath)!);
+        await File.WriteAllTextAsync(otherPath, "other-output");
+        var outsidePath = Path.Combine(root, "outside.log");
+        await File.WriteAllTextAsync(outsidePath, "outside-output");
+
+        try
+        {
+            Assert.Equal("owner-output", ExecJobStore.ReadTail(
+                owningAgent, conversationId, jobId, relativePath, "stdout.log").Text);
+            Assert.Equal("other-output", ExecJobStore.ReadTail(
+                otherAgent, conversationId, jobId, relativePath, "stdout.log").Text);
+            File.Delete(owningPath);
+            Assert.Equal("", ExecJobStore.ReadTail(
+                owningAgent, conversationId, jobId, relativePath, "stdout.log").Text);
+            Assert.Equal("", ExecJobStore.ReadTail(
+                owningAgent, conversationId, jobId, $"../{Path.GetFileName(outsidePath)}", "stdout.log").Text);
+            Assert.Equal("", ExecJobStore.ReadTail(
+                owningAgent, conversationId, jobId, Path.GetFullPath(outsidePath), "stdout.log").Text);
+            Assert.Equal("", ExecJobStore.ReadTail(
+                owningAgent, Guid.NewGuid(), jobId, relativePath, "stdout.log").Text);
+            Assert.Equal("", ExecJobStore.ReadTail(
+                owningAgent, conversationId, Guid.NewGuid(), relativePath, "stdout.log").Text);
+            Assert.Equal("", ExecJobStore.ReadTail(
+                owningAgent, conversationId, jobId, relativePath, "stderr.log").Text);
+
+            var linkedJobId = Guid.NewGuid();
+            var linkedDirectory = Path.Combine(
+                owningAgent, ".harness", "exec-jobs", conversationId.ToString("D"), linkedJobId.ToString("D"));
+            Directory.CreateDirectory(Path.GetDirectoryName(linkedDirectory)!);
+            Directory.CreateSymbolicLink(linkedDirectory, Path.GetDirectoryName(outsidePath)!);
+            Assert.Equal("", ExecJobStore.ReadTail(
+                owningAgent, conversationId, linkedJobId,
+                ExecJobStore.JobOutputPath(conversationId, linkedJobId, Path.GetFileName(outsidePath)),
+                Path.GetFileName(outsidePath)).Text);
+            Assert.Throws<IOException>(() => ExecJobStore.EnsureJobDirectory(
+                owningAgent, conversationId, linkedJobId));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    private static async Task<Fixture> CreateFixture()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"exec-job-{Guid.NewGuid():N}", "Exec Job User",
+            "http://stub/prefix/", "test-model"));
+        var agentId = Guid.NewGuid();
+        var conversationId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO agents (id, owner_user_id, name, system_prompt)
+            VALUES (@agent, @owner, 'Worker', 'Exact system prompt');
+            INSERT INTO conversations (id, owner_user_id, agent_id, title)
+            VALUES (@conversation, @owner, @agent, 'Conversation');
+            INSERT INTO runs (id, owner_user_id, conversation_id, status)
+            VALUES (@run, @owner, @conversation, 'queued');
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+            VALUES (@message, @owner, @conversation, @run, 0, 'user', 'Run background command');
+            """, connection);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("owner", user.Id);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("message", Guid.NewGuid());
+        await command.ExecuteNonQueryAsync();
+        return new Fixture(connectionString, user.Id, agentId, conversationId, runId);
+    }
+
+    private static async Task<Guid> InsertJob(Fixture fixture, string commandText)
+    {
+        var toolId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        var sequence = (int)(await Scalar<long>(fixture.ConnectionString,
+            "SELECT count(*) FROM tool_executions WHERE run_id=@id", fixture.RunId) + 1);
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            WITH lifecycle_time AS (SELECT clock_timestamp() AS value)
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                provider_call_id, command, status, stdout, stderr, exit_code, requested_at, completed_at)
+            SELECT @tool, @owner, @agent, @conversation, @run, @sequence, @sequence,
+                   @call, @command, 'succeeded', '{}', '', 0, value, value
+            FROM lifecycle_time;
+            INSERT INTO exec_jobs (
+                id, owner_user_id, agent_id, conversation_id, originating_run_id,
+                tool_execution_id, command, status)
+            VALUES (@job, @owner, @agent, @conversation, @run, @tool, @command, 'queued');
+            """, connection);
+        command.Parameters.AddWithValue("tool", toolId);
+        command.Parameters.AddWithValue("job", jobId);
+        command.Parameters.AddWithValue("owner", fixture.UserId);
+        command.Parameters.AddWithValue("agent", fixture.AgentId);
+        command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+        command.Parameters.AddWithValue("run", fixture.RunId);
+        command.Parameters.AddWithValue("sequence", sequence);
+        command.Parameters.AddWithValue("call", $"job_{sequence}");
+        command.Parameters.AddWithValue("command", commandText);
+        await command.ExecuteNonQueryAsync();
+        return jobId;
+    }
+
+    private static ExecJobStore Store(Fixture fixture, WorkspaceSettings workspace,
+        ExecJobWakeSignal wake, AssistantDeltaBroadcaster broadcaster) => new(
+        PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
+        workspace, wake, broadcaster);
+
+    private static ExecJobWorker Worker(Fixture fixture, WorkspaceSettings workspace,
+        ExecJobWakeSignal wake, ExecJobCancellationCoordinator cancellations,
+        AssistantDeltaBroadcaster broadcaster)
+    {
+        var readiness = new DatabaseInitializationReadiness();
+        readiness.MarkReady();
+        return new ExecJobWorker(
+            PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
+            workspace, wake, cancellations, readiness, broadcaster,
+            NullLogger<ExecJobWorker>.Instance);
+    }
+
+    private static WorkspaceSettings Workspace(Fixture fixture)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "harness-exec-job-tests", fixture.RunId.ToString("N"));
+        Directory.CreateDirectory(root);
+        return new WorkspaceSettings(root);
+    }
+
+    private static async Task<JobState> ReadOnlyJob(string connectionString)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("SELECT id FROM exec_jobs", connection);
+        var ids = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync()) ids.Add(reader.GetGuid(0));
+        Assert.Single(ids);
+        return await ReadJob(connectionString, ids[0]);
+    }
+
+    private static async Task<JobState> ReadJob(string connectionString, Guid id)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT id, owner_user_id, agent_id, conversation_id, originating_run_id, status,
+                   exit_code, error, stdout_bytes, stderr_bytes, stdout_path, stderr_path
+            FROM exec_jobs WHERE id=@id;
+            """, connection);
+        command.Parameters.AddWithValue("id", id);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return new JobState(
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3), reader.GetGuid(4),
+            reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetInt32(6),
+            reader.IsDBNull(7) ? null : reader.GetString(7), reader.GetInt64(8), reader.GetInt64(9),
+            reader.IsDBNull(10) ? null : reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11));
+    }
+
+    private static async Task<T> Scalar<T>(string connectionString, string sql, Guid id)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", id);
+        return (T)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static LlamaCppContextService CreateProviderContextService() => new(
+        new StubHttpClientFactory(new StubHandler(request => Task.FromResult(
+            request.RequestUri!.AbsolutePath switch
+            {
+                "/prefix/props" => Json("{\"default_generation_settings\":{\"n_ctx\":8195},\"chat_template_caps\":{\"supports_tools\":true,\"supports_tool_calls\":true,\"supports_system_role\":true}}"),
+                "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"test-model\",\"n_ctx\":8195}]}"),
+                "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+                "/prefix/tokenize" => Json("{\"tokens\":[1,2,3]}"),
+                _ => throw new InvalidOperationException(request.RequestUri.AbsolutePath)
+            }))),
+        new LlamaCppSettings(new Uri("http://stub/prefix/"), "test-model", TimeSpan.FromSeconds(10)),
+        new StaticRuntimeSettingsAccessor(4096));
+
+    private static HttpResponseMessage Json(string content) =>
+        new(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(content, System.Text.Encoding.UTF8, "application/json")
+        };
+
+    private static HttpResponseMessage Sse(string content) =>
+        new(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(content, System.Text.Encoding.UTF8, "text/event-stream")
+        };
+
+    private static string ToolStream(string id, string name, string arguments) =>
+        "data: " + JsonSerializer.Serialize(new
+        {
+            choices = new[] { new { index = 0, delta = new { role = "assistant", tool_calls = new[] { new { index = 0, id, type = "function", function = new { name, arguments } } } }, finish_reason = (string?)null } }
+        }) + "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+
+    private static string TextStream(string text) =>
+        "data: " + JsonSerializer.Serialize(new { choices = new[] { new { index = 0, delta = new { role = "assistant", content = text }, finish_reason = "stop" } } })
+        + "\n\ndata: [DONE]\n\n";
+
+    private sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken) => handler(request);
+    }
+
+    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+    }
+
+    private sealed record Fixture(string ConnectionString, Guid UserId, Guid AgentId, Guid ConversationId, Guid RunId);
+    private sealed record JobState(
+        Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, Guid RunId, string Status,
+        int? ExitCode, string? Error, long StdoutBytes, long StderrBytes, string? StdoutPath, string? StderrPath);
+}

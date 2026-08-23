@@ -73,6 +73,18 @@ import { compactModelName, shellHealthLabel } from './shellStatus.ts'
 import { agentDraftIsDirty, agentPromptPreview } from './agentView.ts'
 import { reservePercentage, tokensFromPercentage, validateReservedCompletionTokens } from './runtimeSettings.ts'
 import {
+  ExecJobsInspector,
+  execJobDetailRequestMatches,
+  execJobDetailPath,
+  execJobDetailRevision,
+  execJobsPath,
+  reconcileExecJobs,
+  requestExecJobCancellation,
+  type ExecJob,
+  type ExecJobDetail,
+  type ExecJobDetailRequest,
+} from './execJobs.ts'
+import {
   decodeProviders,
   defaultMemoryCuratorProviderPath,
   providerDraft,
@@ -243,6 +255,7 @@ type ConversationState = {
   reasoningMessages: ReasoningMessage[]
   runs: Run[]
   toolExecutions: ToolExecution[]
+  execJobs: ExecJob[]
 }
 
 class ApiError extends Error {
@@ -362,6 +375,15 @@ export function App() {
   const conversationListGenerationRef = useRef(0)
   const dispatchingConversationIdsRef = useRef(new Set<string>())
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
+  const [execJobsOpen, setExecJobsOpen] = useState(false)
+  const [execJobs, setExecJobs] = useState<ExecJob[]>([])
+  const [execJobsConversationId, setExecJobsConversationId] = useState<string | null>(null)
+  const [selectedExecJobId, setSelectedExecJobId] = useState<string | null>(null)
+  const [execJobDetail, setExecJobDetail] = useState<ExecJobDetail | null>(null)
+  const [execJobDetailLoading, setExecJobDetailLoading] = useState(false)
+  const [execJobError, setExecJobError] = useState<string | null>(null)
+  const [cancellingExecJobId, setCancellingExecJobId] = useState<string | null>(null)
+  const execJobDetailRequestRef = useRef<ExecJobDetailRequest | null>(null)
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
   const [createAgentOpen, setCreateAgentOpen] = useState(false)
@@ -427,6 +449,9 @@ export function App() {
   const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
+  const visibleExecJobs = execJobsConversationId === selectedConversationId ? execJobs : []
+  const selectedExecJob = visibleExecJobs.find((job) => job.id === selectedExecJobId) ?? null
+  const selectedExecJobRevision = execJobDetailRevision(selectedExecJob)
   const enabledProviders = providers.filter((provider) => provider.enabled)
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
@@ -875,6 +900,11 @@ export function App() {
     setReasoningMessages([])
     setRuns([])
     setToolExecutions([])
+    setExecJobs([])
+    setExecJobsConversationId(null)
+    setSelectedExecJobId(null)
+    setExecJobDetail(null)
+    setExecJobError(null)
     setPartialAssistant(null)
     setPartialReasoning(null)
     if (!selectedAgentId) return
@@ -917,6 +947,14 @@ export function App() {
     setReasoningMessages([])
     setRuns([])
     setToolExecutions([])
+    setExecJobs([])
+    setExecJobsConversationId(null)
+    setSelectedExecJobId(null)
+    setExecJobDetail(null)
+    setExecJobDetailLoading(false)
+    setExecJobError(null)
+    setCancellingExecJobId(null)
+    execJobDetailRequestRef.current = null
     setPartialAssistant(null)
     setPartialReasoning(null)
     if (!selectedConversationId) return
@@ -943,6 +981,8 @@ export function App() {
             snapshot.toolExecutions.map((tool) => ({ ...tool, createdAt: tool.requestedAt })),
           ).map(({ createdAt: _createdAt, ...tool }) => tool)
         : snapshot.toolExecutions)
+      setExecJobs((current) => merge ? reconcileExecJobs(current, snapshot.execJobs) : snapshot.execJobs)
+      setExecJobsConversationId(conversationId)
     }
     const setupFailureTimer = window.setTimeout(() => {
       if (!receivedSnapshot && isCurrentLifecycle()) {
@@ -1019,7 +1059,7 @@ export function App() {
 
     const loadInitialState = async () => {
       try {
-        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools] = await Promise.all([
+        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs] = await Promise.all([
           api<Message[]>(`/api/conversations/${conversationId}/messages`, {
             signal: controller.signal,
           }),
@@ -1032,6 +1072,9 @@ export function App() {
           api<ToolExecution[]>(`/api/conversations/${conversationId}/tool-executions`, {
             signal: controller.signal,
           }),
+          api<ExecJob[]>(execJobsPath(conversationId), {
+            signal: controller.signal,
+          }),
         ])
         if (isCurrentLifecycle()) {
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
@@ -1040,6 +1083,8 @@ export function App() {
           setReasoningMessages(loadedReasoning)
           setRuns(loadedRuns)
           setToolExecutions(loadedTools)
+          setExecJobs(loadedExecJobs)
+          setExecJobsConversationId(conversationId)
           if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
           if (!reportedSetupFailure) setChannelError('conversation', null)
         }
@@ -1068,6 +1113,62 @@ export function App() {
       if (conversationLifecycleRef.current === lifecycle) conversationLifecycleRef.current += 1
     }
   }, [selectedConversationId, conversationReload])
+
+  useEffect(() => {
+    const narrowScreen = window.matchMedia('(max-width: 800px)')
+    const collapse = (event: MediaQueryListEvent | MediaQueryList) => {
+      if (event.matches) setExecJobsOpen(false)
+    }
+    collapse(narrowScreen)
+    narrowScreen.addEventListener('change', collapse)
+    return () => narrowScreen.removeEventListener('change', collapse)
+  }, [])
+
+  useEffect(() => {
+    if (!execJobsOpen || visibleExecJobs.length === 0) return
+    if (!selectedExecJobId || !visibleExecJobs.some((job) => job.id === selectedExecJobId)) {
+      setSelectedExecJobId(visibleExecJobs[0].id)
+    }
+  }, [execJobsOpen, visibleExecJobs, selectedExecJobId])
+
+  useEffect(() => {
+    if (!execJobsOpen || !selectedConversationId || !selectedExecJob) {
+      execJobDetailRequestRef.current = null
+      setExecJobDetail(null)
+      setExecJobDetailLoading(false)
+      return
+    }
+    const controller = new AbortController()
+    const conversationId = selectedConversationId
+    const jobId = selectedExecJob.id
+    const request = { conversationId, jobId, revision: selectedExecJobRevision }
+    execJobDetailRequestRef.current = request
+    setExecJobDetailLoading(true)
+    setExecJobError(null)
+    api<ExecJobDetail>(execJobDetailPath(conversationId, jobId), { signal: controller.signal })
+      .then((detail) => {
+        if (!controller.signal.aborted && execJobDetailRequestMatches(request, execJobDetailRequestRef.current)) {
+          setExecJobDetail(detail)
+        }
+      })
+      .catch((reason: Error) => {
+        if (!controller.signal.aborted && execJobDetailRequestMatches(request, execJobDetailRequestRef.current)) {
+          setExecJobDetail(null)
+          setExecJobError(reason.message || 'Could not load job output tails.')
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && execJobDetailRequestMatches(request, execJobDetailRequestRef.current)) {
+          setExecJobDetailLoading(false)
+        }
+      })
+    return () => {
+      controller.abort()
+      if (execJobDetailRequestMatches(request, execJobDetailRequestRef.current)) {
+        execJobDetailRequestRef.current = null
+      }
+    }
+  }, [execJobsOpen, selectedConversationId, selectedExecJobId, selectedExecJobRevision])
 
   useEffect(() => {
     const sequence = ++contextEstimateSequenceRef.current
@@ -1832,6 +1933,38 @@ export function App() {
     }
   }
 
+  async function cancelExecJob(job: ExecJob) {
+    if (!selectedConversationId || cancellingExecJobId) return
+    const conversationId = selectedConversationId
+    setCancellingExecJobId(job.id)
+    setExecJobError(null)
+    try {
+      const cancelled = await requestExecJobCancellation<ExecJob>(api, conversationId, job.id)
+      if (selectedConversationIdRef.current === conversationId) {
+        setExecJobs((current) => reconcileExecJobs(current, [cancelled]))
+      }
+    } catch (reason) {
+      if (selectedConversationIdRef.current === conversationId) {
+        const conflict = reason instanceof ApiError && reason.status === 409
+        if (conflict) {
+          setExecJobError('This job is already terminal. Refreshing its durable state…')
+          try {
+            const durable = await api<ExecJob>(execJobDetailPath(conversationId, job.id))
+            if (selectedConversationIdRef.current === conversationId) {
+              setExecJobs((current) => reconcileExecJobs(current, [durable]))
+            }
+          } catch {
+            // SSE remains the durable reconciliation path if the one-shot refresh fails.
+          }
+        } else {
+          setExecJobError(reason instanceof Error ? reason.message : 'Could not cancel background job.')
+        }
+      }
+    } finally {
+      if (selectedConversationIdRef.current === conversationId) setCancellingExecJobId(null)
+    }
+  }
+
   return (
     <main>
       <header className="topbar">
@@ -2474,6 +2607,18 @@ export function App() {
             </form>
           )}
         </section>
+        <ExecJobsInspector
+          cancellingJobId={cancellingExecJobId}
+          detail={execJobDetail}
+          detailLoading={execJobDetailLoading}
+          error={execJobError}
+          jobs={visibleExecJobs}
+          onCancel={(job) => void cancelExecJob(job)}
+          onSelect={setSelectedExecJobId}
+          onToggle={() => setExecJobsOpen((open) => !open)}
+          open={execJobsOpen}
+          selectedJobId={selectedExecJobId}
+        />
       </WorkspaceFrame>
         ),
       })}

@@ -239,17 +239,35 @@ export type SnapshotToolExecution = {
   startedAt: string | null
   completedAt: string | null
 }
+export type SnapshotExecJob = {
+  id: string
+  command: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'execution_failed' | 'interrupted'
+  createdAt: string
+  startedAt: string | null
+  completedAt: string | null
+  exitCode: number | null
+  error: string | null
+  stdoutBytes: number
+  stderrBytes: number
+  stdoutPath: string | null
+  stderrPath: string | null
+}
 export type ValidConversationState = {
   conversationId: string
   messages: SnapshotMessage[]
   reasoningMessages: SnapshotReasoningMessage[]
   runs: SnapshotRun[]
   toolExecutions: SnapshotToolExecution[]
+  execJobs: SnapshotExecJob[]
 }
 
 const runStatuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
 const toolStatuses = new Set([
   'pending', 'running', 'succeeded', 'failed', 'timed_out', 'malformed_arguments', 'execution_failed',
+])
+const execJobStatuses = new Set([
+  'queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'execution_failed', 'interrupted',
 ])
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -269,7 +287,8 @@ export function isConversationState(
 ): value is ValidConversationState {
   if (!isRecord(value) || value.conversationId !== conversationId ||
       !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
-      !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions)) return false
+      !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
+      !Array.isArray(value.execJobs)) return false
 
   const messagesValid = value.messages.every((message) => isRecord(message) &&
     isId(message.id) && message.conversationId === conversationId &&
@@ -299,7 +318,15 @@ export function isConversationState(
     typeof message.runSequence === 'number' && Number.isInteger(message.runSequence) &&
     message.runSequence >= 0 && typeof message.content === 'string' &&
     message.content.length > 0 && typeof message.createdAt === 'string')
-  if (!messagesValid || !reasoningValid || !runsValid) return false
+  const execJobsValid = value.execJobs.every((job) => isRecord(job) && isId(job.id) &&
+    typeof job.command === 'string' && typeof job.status === 'string' && execJobStatuses.has(job.status) &&
+    isTimestamp(job.createdAt) && isNullableTimestamp(job.startedAt) &&
+    isNullableTimestamp(job.completedAt) && isNullableInteger(job.exitCode) &&
+    isNullableString(job.error) && typeof job.stdoutBytes === 'number' &&
+    Number.isSafeInteger(job.stdoutBytes) && job.stdoutBytes >= 0 &&
+    typeof job.stderrBytes === 'number' && Number.isSafeInteger(job.stderrBytes) &&
+    job.stderrBytes >= 0 && isNullableString(job.stdoutPath) && isNullableString(job.stderrPath))
+  if (!messagesValid || !reasoningValid || !runsValid || !execJobsValid) return false
 
   const runs = value.runs as SnapshotRun[]
   if (new Set(runs.map((run) => run.ownerUserId)).size > 1) return false

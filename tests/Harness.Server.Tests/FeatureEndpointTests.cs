@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
 
@@ -504,7 +505,7 @@ public sealed class FeatureEndpointTests
             Assert.Equal(hiddenError, (await absent.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
             using var conflict = await client.DeleteAsync($"/api/agents/{agent.Id}");
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
-            Assert.Equal("Cannot delete an agent while one of its conversations has a queued or running run.", (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
+            Assert.Equal("Cannot delete an agent while one of its conversations has a queued or running run or background exec job.", (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
             Assert.Equal(2, (await client.GetFromJsonAsync<ConversationResponse[]>($"/api/agents/{agent.Id}/conversations"))!.Length);
             await SetRunStatus(connectionString, activeRun.Id, "succeeded");
             await InsertToolExecutions(connectionString, owner.Id, conversations[0], activeRun.Id);
@@ -550,7 +551,7 @@ public sealed class FeatureEndpointTests
 
             using var conflict = await client.DeleteAsync($"/api/conversations/{conversation.Id}");
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
-            Assert.Equal("Cannot delete a conversation while it has a queued or running run.",
+            Assert.Equal("Cannot delete a conversation while it has a queued or running run or background exec job.",
                 (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
             await SetRunStatus(connectionString, run.Id, "succeeded");
             await InsertToolExecutions(connectionString, owner.Id, conversation, run.Id);
@@ -570,6 +571,151 @@ public sealed class FeatureEndpointTests
             Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task DeleteConversationAndAgentRejectQueuedAndRunningExecJobsButAllowTerminalJobs()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"delete-exec-{Guid.NewGuid():N}", "Owner"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = (await CreateTurn(client, conversation.Id, "background owner")).Run;
+            await SetRunStatus(connectionString, run.Id, "succeeded");
+            var toolId = await InsertExecToolExecution(
+                connectionString, owner.Id, conversation, run.Id, 1);
+            var jobId = await InsertExecJob(
+                connectionString, owner.Id, conversation, run.Id, toolId, "queued");
+
+            using (var conversationConflict = await client.DeleteAsync($"/api/conversations/{conversation.Id}"))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, conversationConflict.StatusCode);
+                Assert.Contains("background exec job",
+                    (await conversationConflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error,
+                    StringComparison.Ordinal);
+            }
+
+            await SetExecJobStatus(connectionString, jobId, "running");
+            using (var agentConflict = await client.DeleteAsync($"/api/agents/{conversation.AgentId}"))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, agentConflict.StatusCode);
+                Assert.Contains("background exec job",
+                    (await agentConflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error,
+                    StringComparison.Ordinal);
+            }
+
+            await SetExecJobStatus(connectionString, jobId, "cancelled");
+            using var deleted = await client.DeleteAsync($"/api/agents/{conversation.AgentId}");
+            Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ExecJobDetailsExposeRelativePathsAndReadOnlyTheOwningAgentWorkspace()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"exec-details-{Guid.NewGuid():N}", "Owner"));
+        var root = Path.Combine(Path.GetTempPath(), "harness-exec-endpoint-tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, root);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = (await CreateTurn(client, conversation.Id, "background owner")).Run;
+            await SetRunStatus(connectionString, run.Id, "succeeded");
+            var toolId = await InsertExecToolExecution(connectionString, owner.Id, conversation, run.Id, 1);
+            var jobId = await InsertExecJob(
+                connectionString, owner.Id, conversation, run.Id, toolId, "succeeded");
+            var relativePath = ExecJobStore.JobOutputPath(conversation.Id, jobId, "stdout.log");
+            await SetExecJobOutput(connectionString, jobId, relativePath);
+
+            var owningPath = Path.Combine(root, conversation.AgentId.ToString("D"), relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(owningPath)!);
+            await File.WriteAllTextAsync(owningPath, "owning-agent-output");
+            var decoyPath = Path.Combine(root, Guid.NewGuid().ToString("N"), relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(decoyPath)!);
+            await File.WriteAllTextAsync(decoyPath, "wrong-agent-output");
+
+            var detail = await client.GetFromJsonAsync<ExecJobResponse>(
+                $"/api/conversations/{conversation.Id}/exec-jobs/{jobId}");
+            Assert.NotNull(detail);
+            Assert.Equal(relativePath, detail.StdoutPath);
+            Assert.Equal("owning-agent-output", detail.StdoutTail);
+            Assert.DoesNotContain(root, detail.StdoutPath, StringComparison.Ordinal);
+
+            await SetExecJobOutput(connectionString, jobId, Path.GetFullPath(owningPath));
+            detail = await client.GetFromJsonAsync<ExecJobResponse>(
+                $"/api/conversations/{conversation.Id}/exec-jobs/{jobId}");
+            Assert.NotNull(detail);
+            Assert.Null(detail.StdoutPath);
+            Assert.Equal("", detail.StdoutTail);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CancelExecJobRetainsOnlyRunningRaceTombstonesAndHasOneTerminalWinner()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"cancel-exec-{Guid.NewGuid():N}", "Owner"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var coordinator = factory.Services.GetRequiredService<ExecJobCancellationCoordinator>();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = (await CreateTurn(client, conversation.Id, "background owner")).Run;
+            await SetRunStatus(connectionString, run.Id, "succeeded");
+
+            for (var sequence = 1; sequence <= 3; sequence++)
+            {
+                var queuedToolId = await InsertExecToolExecution(
+                    connectionString, owner.Id, conversation, run.Id, sequence);
+                var queuedJobId = await InsertExecJob(
+                    connectionString, owner.Id, conversation, run.Id, queuedToolId, "queued");
+                var queuedUrl = $"/api/conversations/{conversation.Id}/exec-jobs/{queuedJobId}/cancel";
+
+                using (var cancelled = await client.PostAsync(queuedUrl, null))
+                    Assert.Equal(HttpStatusCode.OK, cancelled.StatusCode);
+                using (var repeated = await client.PostAsync(queuedUrl, null))
+                    Assert.Equal(HttpStatusCode.Conflict, repeated.StatusCode);
+                using (var registration = coordinator.Register(queuedJobId, CancellationToken.None))
+                    Assert.False(registration.IsCancellationRequested);
+                coordinator.Complete(queuedJobId);
+            }
+
+            var runningToolId = await InsertExecToolExecution(
+                connectionString, owner.Id, conversation, run.Id, 4);
+            var runningJobId = await InsertExecJob(
+                connectionString, owner.Id, conversation, run.Id, runningToolId, "running");
+            var runningUrl = $"/api/conversations/{conversation.Id}/exec-jobs/{runningJobId}/cancel";
+
+            using (var cancelled = await client.PostAsync(runningUrl, null))
+                Assert.Equal(HttpStatusCode.OK, cancelled.StatusCode);
+            using (var repeated = await client.PostAsync(runningUrl, null))
+                Assert.Equal(HttpStatusCode.Conflict, repeated.StatusCode);
+            using (var delayedRegistration = coordinator.Register(runningJobId, CancellationToken.None))
+                Assert.True(delayedRegistration.IsCancellationRequested);
+            coordinator.Complete(runningJobId);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
     }
 
     [PostgreSqlFact]
@@ -1030,6 +1176,96 @@ public sealed class FeatureEndpointTests
         await command.ExecuteNonQueryAsync();
     }
 
+    private static async Task<Guid> InsertExecToolExecution(
+        string connectionString, Guid ownerId, ConversationResponse conversation,
+        Guid runId, int sequence)
+    {
+        var id = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            WITH lifecycle_time AS (SELECT clock_timestamp() AS value)
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                provider_call_id, command, status, stdout, stderr, exit_code, requested_at, completed_at)
+            SELECT @id, @owner, @agent, @conversation, @run, @sequence, @sequence,
+                   @call, 'sleep 30', 'succeeded', '{}', '', 0, value, value
+            FROM lifecycle_time;
+            """, connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("agent", conversation.AgentId);
+        command.Parameters.AddWithValue("conversation", conversation.Id);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("sequence", sequence);
+        command.Parameters.AddWithValue("call", $"background_{sequence}");
+        await command.ExecuteNonQueryAsync();
+        return id;
+    }
+
+    private static async Task<Guid> InsertExecJob(
+        string connectionString, Guid ownerId, ConversationResponse conversation,
+        Guid runId, Guid toolId, string status)
+    {
+        var id = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO exec_jobs (
+                id, owner_user_id, agent_id, conversation_id, originating_run_id,
+                tool_execution_id, command, status, started_at, completed_at, exit_code)
+            VALUES (@id, @owner, @agent, @conversation, @run, @tool, 'sleep 30', @status,
+                    CASE WHEN @status = 'running' THEN clock_timestamp() ELSE NULL END,
+                    CASE WHEN @status NOT IN ('queued', 'running') THEN clock_timestamp() ELSE NULL END,
+                    CASE WHEN @status = 'succeeded' THEN 0 ELSE NULL END);
+            """, connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("agent", conversation.AgentId);
+        command.Parameters.AddWithValue("conversation", conversation.Id);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("tool", toolId);
+        command.Parameters.AddWithValue("status", status);
+        await command.ExecuteNonQueryAsync();
+        return id;
+    }
+
+    private static async Task SetExecJobStatus(string connectionString, Guid jobId, string status)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            UPDATE exec_jobs
+            SET status = @status,
+                started_at = CASE
+                    WHEN @status = 'running' THEN COALESCE(started_at, clock_timestamp())
+                    ELSE started_at END,
+                completed_at = CASE
+                    WHEN @status NOT IN ('queued', 'running')
+                        THEN GREATEST(clock_timestamp(), COALESCE(started_at, created_at))
+                    ELSE NULL END,
+                exit_code = NULL
+            WHERE id = @id;
+            """, connection);
+        command.Parameters.AddWithValue("id", jobId);
+        command.Parameters.AddWithValue("status", status);
+        Assert.Equal(1, await command.ExecuteNonQueryAsync());
+    }
+
+    private static async Task SetExecJobOutput(string connectionString, Guid jobId, string stdoutPath)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            UPDATE exec_jobs
+            SET stdout_path = @path, stdout_bytes = 19
+            WHERE id = @id;
+            """, connection);
+        command.Parameters.AddWithValue("id", jobId);
+        command.Parameters.AddWithValue("path", stdoutPath);
+        Assert.Equal(1, await command.ExecuteNonQueryAsync());
+    }
+
     private static async Task WaitForLockWaiters(
         string connectionString,
         string applicationName,
@@ -1068,4 +1304,9 @@ public sealed class FeatureEndpointTests
 
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
     private sealed record ErrorResponse(string Error);
+    private sealed record ExecJobResponse(
+        Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,
+        DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,
+        string? StdoutPath, string? StderrPath, string StdoutTail, string StderrTail,
+        bool StdoutTruncated, bool StderrTruncated);
 }

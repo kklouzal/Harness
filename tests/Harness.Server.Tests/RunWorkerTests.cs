@@ -320,7 +320,7 @@ public sealed class RunWorkerPostgreSqlTests
         {
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
-                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\"}"))
+                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\",\"background\":false}"))
                 : new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StreamContent(new PrefixThenBlockingStream(Encoding.UTF8.GetBytes(
@@ -522,7 +522,7 @@ public sealed class RunWorkerPostgreSqlTests
                 + "data: [DONE]\n\n";
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
-                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\"}"))
+                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\",\"background\":false}"))
                 : Sse(HttpStatusCode.OK, lengthStream))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
@@ -669,7 +669,7 @@ public sealed class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "read_file", "edit_file", "memory_search", "memory_get", "memory_write"
+                "exec", "exec_status", "read_file", "edit_file", "memory_search", "memory_get", "memory_write"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -681,7 +681,7 @@ public sealed class RunWorkerPostgreSqlTests
                     .GetProperty("additionalProperties").GetBoolean());
             }
             var execSchema = tools[0].GetProperty("function").GetProperty("parameters");
-            Assert.Equal(new[] { "command" }, execSchema.GetProperty("required")
+            Assert.Equal(new[] { "command", "background" }, execSchema.GetProperty("required")
                 .EnumerateArray().Select(x => x.GetString()).ToArray());
             Assert.Equal(
                 new[]
@@ -718,7 +718,7 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
                 return requests.Count == 1
-                    ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"printf persistent > state.txt; pwd\"}", 10, 2, 4))
+                    ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"printf persistent > state.txt; pwd\",\"background\":false}", 10, 2, 4))
                     : Sse(HttpStatusCode.OK, TextStream("Workspace ready", 7, 3, 3));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
@@ -740,7 +740,7 @@ public sealed class RunWorkerPostgreSqlTests
             var call = Assert.Single(assistantToolCall.GetProperty("tool_calls").EnumerateArray());
             Assert.Equal("call_1", call.GetProperty("id").GetString());
             Assert.Equal("exec", call.GetProperty("function").GetProperty("name").GetString());
-            Assert.Equal("{\"command\":\"printf persistent > state.txt; pwd\"}", call.GetProperty("function").GetProperty("arguments").GetString());
+            Assert.Equal("{\"command\":\"printf persistent > state.txt; pwd\",\"background\":false}", call.GetProperty("function").GetProperty("arguments").GetString());
 
             var toolResult = followup[^1];
             Assert.Equal("tool", toolResult.GetProperty("role").GetString());
@@ -785,7 +785,7 @@ public sealed class RunWorkerPostgreSqlTests
                 return requests.Count == 1
                     ? Sse(HttpStatusCode.OK, ToolStream(
                         "spill_1", "exec",
-                        "{\"command\":\"head -c 65537 /dev/zero | tr '\\\\0' x\"}"))
+                        "{\"command\":\"head -c 65537 /dev/zero | tr '\\\\0' x\",\"background\":false}"))
                     : Sse(HttpStatusCode.OK, TextStream("spill recorded"));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
@@ -1039,7 +1039,7 @@ public sealed class RunWorkerPostgreSqlTests
             var releaseFirstProviderTurn = new TaskCompletionSource(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             var firstProviderTurn = ToolStream(
-                "call_1", "exec", "{\"command\":\"true\"}", assistantContent: "I will inspect it.");
+                "call_1", "exec", "{\"command\":\"true\",\"background\":false}", assistantContent: "I will inspect it.");
             var firstEventEnd = firstProviderTurn.IndexOf("\n\n", StringComparison.Ordinal) + 2;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
                 ? Sse(HttpStatusCode.OK, new GatedSegmentedStream(
@@ -1099,7 +1099,7 @@ public sealed class RunWorkerPostgreSqlTests
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
                 ? Sse(HttpStatusCode.OK, ToolStream(
-                    "call_1", "exec", "{\"command\":\"sleep 0.15\"}", 10, 2, 4,
+                    "call_1", "exec", "{\"command\":\"sleep 0.15\",\"background\":false}", 10, 2, 4,
                     assistantContent: "I will inspect it.", reasoningContent: "planning"))
                 : Sse(HttpStatusCode.OK, TextStream(
                     "Inspection complete.", 7, 3, 3, reasoningContent: "done")))));
@@ -1162,7 +1162,7 @@ public sealed class RunWorkerPostgreSqlTests
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
                 return requests.Count == 1
                     ? Sse(HttpStatusCode.OK, ToolStream(
-                        "call_1", "exec", "{\"command\":\"true\"}",
+                        "call_1", "exec", "{\"command\":\"true\",\"background\":false}",
                         reasoningContent: "private analysis", assistantContent: "I will inspect it."))
                     : Sse(HttpStatusCode.OK, TextStream(
                         "Inspection complete.", reasoningContent: "private conclusion"));
@@ -1232,7 +1232,7 @@ public sealed class RunWorkerPostgreSqlTests
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
                 return requests.Count == 1
                     ? Sse(HttpStatusCode.OK, ToolStream(
-                        "call_1", "exec", "{\"command\":\"true\"}", assistantContent: "I will inspect it."))
+                        "call_1", "exec", "{\"command\":\"true\",\"background\":false}", assistantContent: "I will inspect it."))
                     : Sse(HttpStatusCode.OK, TextStream("Inspection complete."));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
@@ -1285,7 +1285,7 @@ public sealed class RunWorkerPostgreSqlTests
         {
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
-                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\"}", 10, 2))
+                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\",\"background\":false}", 10, 2))
                 : Sse(HttpStatusCode.OK, TextStream("done")))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
@@ -1310,7 +1310,7 @@ public sealed class RunWorkerPostgreSqlTests
         {
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
-                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\"}", 10, 2))
+                ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"true\",\"background\":false}", 10, 2))
                 : Sse(HttpStatusCode.InternalServerError, "provider failed"))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
@@ -1592,7 +1592,7 @@ public sealed class RunWorkerPostgreSqlTests
                 providerCalls++;
                 return Task.FromResult(providerCalls < 9
                     ? Sse(HttpStatusCode.OK,
-                        ToolStream($"loop_{providerCalls}", "exec", "{\"command\":\"true\"}"))
+                        ToolStream($"loop_{providerCalls}", "exec", "{\"command\":\"true\",\"background\":false}"))
                     : Sse(HttpStatusCode.OK, TextStream("finished after nine provider calls")));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
@@ -1639,7 +1639,8 @@ public sealed class RunWorkerPostgreSqlTests
                     {
                         command = index == 0
                             ? "while [ ! -f release-first-tool ]; do sleep 0.02; done"
-                            : "true"
+                            : "true",
+                        background = false
                     })
                 }
             }).ToArray();

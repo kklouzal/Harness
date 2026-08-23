@@ -85,10 +85,13 @@ public sealed class ExecToolTests : IDisposable
 
     [Theory]
     [InlineData("{}")]
-    [InlineData("{\"command\":\"   \"}")]
-    [InlineData("{\"command\":1}")]
-    [InlineData("{\"command\":\"pwd\",\"extra\":true}")]
-    [InlineData("{\"command\":\"pwd\",\"command\":\"ls\"}")]
+    [InlineData("{\"command\":\"pwd\"}")]
+    [InlineData("{\"background\":false}")]
+    [InlineData("{\"command\":\"   \",\"background\":false}")]
+    [InlineData("{\"command\":1,\"background\":false}")]
+    [InlineData("{\"command\":\"pwd\",\"background\":false,\"extra\":true}")]
+    [InlineData("{\"command\":\"pwd\",\"command\":\"ls\",\"background\":false}")]
+    [InlineData("{\"command\":\"pwd\",\"background\":false,\"background\":true}")]
     [InlineData("not-json")]
     public void ArgumentsRejectMalformedOrNonStrictObjects(string json)
     {
@@ -98,11 +101,27 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
-    public void ArgumentsAcceptOneNonblankCommandOnly()
+    public void ArgumentsAcceptOneNonblankCommandAndRequiredBackgroundFlag()
     {
-        Assert.True(ExecTool.TryParseArguments("{\"command\":\"printf hello\"}", out var command, out var error));
+        Assert.True(ExecTool.TryParseArguments("{\"command\":\"printf hello\",\"background\":false}", out var command, out var error));
         Assert.Equal("printf hello", command);
         Assert.Null(error);
+    }
+
+    [Fact]
+    public void ArgumentsAcceptStrictRequiredBackgroundFlag()
+    {
+        Assert.True(ExecTool.TryParseArguments(
+            "{\"command\":\"printf hello\",\"background\":true}",
+            out var command, out var background, out var error));
+        Assert.Equal("printf hello", command);
+        Assert.True(background);
+        Assert.Null(error);
+
+        Assert.False(ExecTool.TryParseArguments(
+            "{\"command\":\"printf hello\",\"background\":1}",
+            out _, out _, out error));
+        Assert.Contains("boolean", error, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -112,12 +131,12 @@ public sealed class ExecToolTests : IDisposable
         var excessive = boundary + "x";
 
         Assert.True(ExecTool.TryParseArguments(
-            JsonSerializer.Serialize(new { command = boundary }), out var command, out var error));
+            JsonSerializer.Serialize(new { command = boundary, background = false }), out var command, out var error));
         Assert.Equal(boundary, command);
         Assert.Null(error);
 
         Assert.False(ExecTool.TryParseArguments(
-            JsonSerializer.Serialize(new { command = excessive }), out command, out error));
+            JsonSerializer.Serialize(new { command = excessive, background = false }), out command, out error));
         Assert.Null(command);
         Assert.Contains(ExecTool.MaxCommandLength.ToString(), error, StringComparison.Ordinal);
     }

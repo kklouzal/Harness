@@ -26,6 +26,9 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions", ListConversationToolExecutionsAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs", ListExecJobsAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}", GetExecJobAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}/cancel", CancelExecJobAsync);
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);
         app.MapPost("/api/runs/{runId:guid}/cancel", CancelRunAsync);
         app.MapGet("/api/runs/{runId:guid}/tool-executions", ListToolExecutionsAsync);
@@ -524,7 +527,17 @@ internal static class FeatureEndpoints
     {
         const string lockAgentSql = "SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string lockConversationsSql = "SELECT id FROM conversations WHERE agent_id = @agent_id AND owner_user_id = @owner_user_id ORDER BY id FOR UPDATE";
-        const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs r JOIN conversations c ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id AND r.status IN ('queued', 'running'))";
+        const string activeSql = """
+            SELECT EXISTS (
+                SELECT 1 FROM runs r
+                JOIN conversations c ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
+                WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id
+                  AND r.status IN ('queued', 'running')
+                UNION ALL
+                SELECT 1 FROM exec_jobs j
+                WHERE j.agent_id = @agent_id AND j.owner_user_id = @owner_user_id
+                  AND j.status IN ('queued', 'running'));
+            """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -545,7 +558,7 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("agent_id", agentId);
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
-                return Results.Conflict(new { error = "Cannot delete an agent while one of its conversations has a queued or running run." });
+                return Results.Conflict(new { error = "Cannot delete an agent while one of its conversations has a queued or running run or background exec job." });
         }
         await using (var command = new NpgsqlCommand("DELETE FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
@@ -766,7 +779,14 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
-        const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
+        const string activeSql = """
+            SELECT EXISTS (
+                SELECT 1 FROM runs
+                WHERE conversation_id = @conversation_id AND status IN ('queued', 'running')
+                UNION ALL
+                SELECT 1 FROM exec_jobs
+                WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'));
+            """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -780,7 +800,7 @@ internal static class FeatureEndpoints
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
             if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
-                return Results.Conflict(new { error = "Cannot delete a conversation while it has a queued or running run." });
+                return Results.Conflict(new { error = "Cannot delete a conversation while it has a queued or running run or background exec job." });
         }
         await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
@@ -1284,6 +1304,121 @@ internal static class FeatureEndpoints
         return Results.Ok(response);
     }
 
+    private static async Task<IResult> ListExecJobsAsync(
+        Guid conversationId, IConfiguration configuration, CurrentIdentity identity,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT EXISTS (SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner);
+            SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path
+            FROM exec_jobs WHERE conversation_id=@conversation AND owner_user_id=@owner
+            ORDER BY created_at DESC, id DESC LIMIT 100;
+            """;
+        var rows = new List<ExecJobResponse>();
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", identity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return Results.NotFound();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) rows.Add(ReadExecJob(reader, conversationId));
+        return Results.Ok(rows);
+    }
+
+    private static async Task<IResult> GetExecJobAsync(
+        Guid conversationId, Guid jobId, IConfiguration configuration, CurrentIdentity identity,
+        WorkspaceSettings workspaceSettings, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id
+            FROM exec_jobs WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner;
+            """;
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", jobId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", identity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+        var response = ReadExecJob(reader, conversationId);
+        var agentWorkspace = workspaceSettings.EnsureAgentWorkspace(reader.GetGuid(12));
+        var stdoutTail = ExecJobStore.ReadTail(
+            agentWorkspace, conversationId, jobId, response.StdoutPath, "stdout.log");
+        var stderrTail = ExecJobStore.ReadTail(
+            agentWorkspace, conversationId, jobId, response.StderrPath, "stderr.log");
+        return Results.Ok(response with
+        {
+            StdoutTail = stdoutTail.Text,
+            StderrTail = stderrTail.Text,
+            StdoutTruncated = response.StdoutBytes > ExecJobStore.TailBytes,
+            StderrTruncated = response.StderrBytes > ExecJobStore.TailBytes
+        });
+    }
+
+    private static async Task<IResult> CancelExecJobAsync(
+        Guid conversationId, Guid jobId, IConfiguration configuration, CurrentIdentity identity,
+        ExecJobWakeSignal wakeSignal, ExecJobCancellationCoordinator cancellationCoordinator,
+        AssistantDeltaBroadcaster broadcaster, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE exec_jobs SET status='cancelled', completed_at=GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
+                error=CASE status WHEN 'queued' THEN 'Background command was cancelled before execution.'
+                                      ELSE 'Background command was cancelled.' END
+            WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner
+              AND status IN ('queued', 'running')
+            RETURNING id, command, status, created_at, started_at, completed_at, exit_code, error,
+                      stdout_bytes, stderr_bytes, stdout_path, stderr_path;
+            """;
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", jobId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", identity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            await reader.DisposeAsync();
+            await using var existence = new NpgsqlCommand("""
+                SELECT status FROM exec_jobs
+                WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner;
+                """, connection);
+            existence.Parameters.AddWithValue("id", jobId);
+            existence.Parameters.AddWithValue("conversation", conversationId);
+            existence.Parameters.AddWithValue("owner", identity.User.Id);
+            var status = await existence.ExecuteScalarAsync(cancellationToken);
+            return status is null
+                ? Results.NotFound()
+                : Results.Conflict(new { error = "Background exec job is already terminal.", status = (string)status });
+        }
+        var response = ReadExecJob(reader, conversationId);
+        // A non-null start time means claim won before cancellation. Cancel also records a
+        // short-lived tombstone so registration immediately observes a claim/register race.
+        // Queued jobs never register, so creating a tombstone for them would leak it forever.
+        if (response.StartedAt is not null) cancellationCoordinator.Cancel(jobId);
+        wakeSignal.Signal(); broadcaster.NotifyDurableStateChanged(identity.User.Id, conversationId);
+        return Results.Ok(response);
+    }
+
+    private static ExecJobResponse ReadExecJob(NpgsqlDataReader reader, Guid conversationId)
+    {
+        var jobId = reader.GetGuid(0);
+        return new(
+        jobId, reader.GetString(1), reader.GetString(2), reader.GetDateTime(3),
+        reader.IsDBNull(4) ? null : reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+        reader.IsDBNull(6) ? null : reader.GetInt32(6), reader.IsDBNull(7) ? null : reader.GetString(7),
+        reader.GetInt64(8), reader.GetInt64(9),
+        ExecJobStore.VisibleOutputPath(conversationId, jobId, reader.IsDBNull(10) ? null : reader.GetString(10), "stdout.log"),
+        ExecJobStore.VisibleOutputPath(conversationId, jobId, reader.IsDBNull(11) ? null : reader.GetString(11), "stderr.log"), "", "",
+        reader.GetInt64(8) > ExecJobStore.TailBytes, reader.GetInt64(9) > ExecJobStore.TailBytes);
+    }
+
     private static RunResponse ReadRun(NpgsqlDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset),
         reader.GetGuid(offset + 1),
@@ -1347,4 +1482,9 @@ internal static class FeatureEndpoints
         DateTime RequestedAt,
         DateTime? StartedAt,
         DateTime? CompletedAt);
+    private sealed record ExecJobResponse(
+        Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,
+        DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,
+        string? StdoutPath, string? StderrPath, string StdoutTail = "", string StderrTail = "",
+        bool StdoutTruncated = false, bool StderrTruncated = false);
 }

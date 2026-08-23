@@ -58,13 +58,18 @@ internal static class PostgresTestSupport
     }
 }
 
-internal sealed class DatabaseApplicationFactory(string connectionString, CurrentUser user)
+internal sealed class DatabaseApplicationFactory(
+    string connectionString, CurrentUser user, string? workspaceRoot = null)
     : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.ConfigureAppConfiguration(configuration => configuration.AddInMemoryCollection(
-            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }));
+            new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = connectionString,
+                ["Workspaces:RootPath"] = workspaceRoot
+            }));
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IHostedService>();
