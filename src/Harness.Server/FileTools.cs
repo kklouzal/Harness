@@ -7,12 +7,14 @@ internal static class FileTools
 {
     internal const string ReadName = "read_file";
     internal const string EditName = "edit_file";
+    internal const string CreateName = "create_file";
     internal const int MaxPathLength = 4_096;
     internal const int MaxEditTextLength = 30_000;
+    internal const int MaxCreateContentLength = 30_000;
     internal const int MaxReadContentBytes = 131_072;
 
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> EditLocks =
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> PathLocks =
         new(StringComparer.Ordinal);
 
     internal static readonly object ReadDefinition = new
@@ -108,6 +110,47 @@ internal static class FileTools
         }
     };
 
+    internal static readonly object CreateDefinition = new
+    {
+        type = "function",
+        function = new
+        {
+            name = CreateName,
+            description = "Atomically create a UTF-8 text file relative to this agent's workspace, creating safe missing parent directories. Without expected_sha256, an existing target is rejected. Supply expected_sha256 to replace only that exact existing revision.",
+            strict = true,
+            parameters = new
+            {
+                type = "object",
+                properties = new
+                {
+                    path = new
+                    {
+                        type = "string",
+                        minLength = 1,
+                        maxLength = MaxPathLength,
+                        description = "File path relative to the agent workspace."
+                    },
+                    content = new
+                    {
+                        type = "string",
+                        maxLength = MaxCreateContentLength,
+                        description = "Complete UTF-8 text content to write."
+                    },
+                    expected_sha256 = new
+                    {
+                        type = "string",
+                        minLength = 64,
+                        maxLength = 64,
+                        pattern = "^[0-9a-f]{64}$",
+                        description = "Optional lowercase SHA-256 of the existing UTF-8 file; stale or missing revisions are not overwritten."
+                    }
+                },
+                required = new[] { "path", "content" },
+                additionalProperties = false
+            }
+        }
+    };
+
     internal static bool TryParseReadArguments(
         string json,
         out ReadFileArguments? arguments,
@@ -198,6 +241,45 @@ internal static class FileTools
             }
 
             arguments = new EditFileArguments(path!, oldText!, newText!, expectedHash);
+            return true;
+        }
+    }
+
+    internal static bool TryParseCreateArguments(
+        string json,
+        out CreateFileArguments? arguments,
+        out string? error)
+    {
+        arguments = null;
+        if (!TryParseObject(json, CreateName, out var document, out error)) return false;
+        using (document)
+        {
+            var allowed = new HashSet<string>(StringComparer.Ordinal)
+                { "path", "content", "expected_sha256" };
+            if (!ValidateProperties(document.RootElement, CreateName, allowed, out error)) return false;
+            if (!TryRequiredString(document.RootElement, CreateName, "path", MaxPathLength,
+                    allowEmpty: false, out var path, out error)
+                || !TryRequiredString(document.RootElement, CreateName, "content", MaxCreateContentLength,
+                    allowEmpty: true, out var content, out error))
+                return false;
+
+            string? expectedHash = null;
+            if (document.RootElement.TryGetProperty("expected_sha256", out var expectedValue))
+            {
+                if (expectedValue.ValueKind != JsonValueKind.String)
+                {
+                    error = "create_file argument 'expected_sha256' must be a string.";
+                    return false;
+                }
+                expectedHash = expectedValue.GetString();
+                if (!IsLowerSha256(expectedHash))
+                {
+                    error = "create_file argument 'expected_sha256' must be exactly 64 lowercase hexadecimal characters.";
+                    return false;
+                }
+            }
+
+            arguments = new CreateFileArguments(path!, content!, expectedHash);
             return true;
         }
     }
@@ -317,8 +399,10 @@ internal static class FileTools
     {
         if (!TryResolveFile(arguments.Path, workspace, out var fullPath, out var code, out var message))
             return EditError(arguments, code!, message!);
+        if (HasReparsePoint(fullPath!, workspace))
+            return EditError(arguments, "invalid_path", "Path contains a symbolic link or reparse point.");
 
-        var editLock = EditLocks.GetOrAdd(fullPath!, _ => new SemaphoreSlim(1, 1));
+        var editLock = PathLocks.GetOrAdd(fullPath!, _ => new SemaphoreSlim(1, 1));
         await editLock.WaitAsync(cancellationToken);
         try
         {
@@ -408,7 +492,8 @@ internal static class FileTools
                 if (!TryResolveFile(
                         arguments.Path, workspace, out var revalidatedPath,
                         out var revalidatedCode, out var revalidatedMessage)
-                    || !StringComparer.Ordinal.Equals(revalidatedPath, fullPath))
+                    || !StringComparer.Ordinal.Equals(revalidatedPath, fullPath)
+                    || HasReparsePoint(revalidatedPath!, workspace))
                 {
                     return new EditFileResult(
                         "conflict", "race_conflict", arguments.Path, arguments.ExpectedSha256,
@@ -443,6 +528,151 @@ internal static class FileTools
         finally
         {
             editLock.Release();
+        }
+    }
+
+    internal static async Task<CreateFileResult> CreateAsync(
+        CreateFileArguments arguments,
+        string workspace,
+        CancellationToken cancellationToken = default,
+        Func<Task>? beforePublish = null)
+    {
+        if (!TryResolveWritePath(
+                arguments.Path, workspace, out var fullPath, out var code, out var message))
+            return CreateError(arguments, code!, message!);
+
+        var targetPath = fullPath!;
+        byte[] newBytes;
+        try { newBytes = StrictUtf8.GetBytes(arguments.Content); }
+        catch (EncoderFallbackException)
+        {
+            return CreateError(arguments, "invalid_utf8", "Content is not valid UTF-8 text.");
+        }
+
+        var pathLock = PathLocks.GetOrAdd(targetPath, _ => new SemaphoreSlim(1, 1));
+        await pathLock.WaitAsync(cancellationToken);
+        try
+        {
+            var existed = File.Exists(targetPath);
+            byte[]? currentBytes = null;
+            string? currentHash = null;
+            if (existed)
+            {
+                try
+                {
+                    currentBytes = await File.ReadAllBytesAsync(targetPath, cancellationToken);
+                    currentHash = Sha256(currentBytes);
+                    if (arguments.ExpectedSha256 is not null)
+                        _ = StrictUtf8.GetString(currentBytes);
+                }
+                catch (DecoderFallbackException)
+                {
+                    return CreateError(
+                        arguments, "invalid_utf8",
+                        "Existing file is not valid UTF-8 text.", currentHash);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    return CreateError(arguments, "read_failed", Bound(exception.Message));
+                }
+            }
+
+            if (arguments.ExpectedSha256 is not null)
+            {
+                if (!existed)
+                {
+                    return new CreateFileResult(
+                        "conflict", "stale_sha", arguments.Path, arguments.ExpectedSha256,
+                        null, null, null, null,
+                        "expected_sha256 requires an existing file; no file was written.");
+                }
+                if (currentHash != arguments.ExpectedSha256)
+                {
+                    return new CreateFileResult(
+                        "conflict", "stale_sha", arguments.Path, arguments.ExpectedSha256,
+                        currentHash, null, null, null,
+                        "expected_sha256 does not match the current file; no file was written.");
+                }
+            }
+            else if (existed)
+            {
+                return new CreateFileResult(
+                    "conflict", "already_exists", arguments.Path, null,
+                    currentHash, null, null, null,
+                    "Target already exists; create-only mode does not overwrite files. Read the file and retry with its current SHA-256 to replace it.");
+            }
+
+            if (!TryCreateAndValidateParentDirectories(
+                    targetPath, workspace, out code, out message)
+                || !TryResolveWritePath(
+                    arguments.Path, workspace, out var validatedPath, out code, out message)
+                || !StringComparer.Ordinal.Equals(validatedPath, targetPath))
+                return CreateError(arguments, code ?? "race_conflict", message ?? "File path changed.");
+
+            var directory = Path.GetDirectoryName(targetPath)!;
+            var tempPath = Path.Combine(directory, $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                await File.WriteAllBytesAsync(tempPath, newBytes, cancellationToken);
+                if (existed) PreserveMode(targetPath, tempPath);
+                if (beforePublish is not null) await beforePublish();
+
+                if (!TryResolveWritePath(
+                        arguments.Path, workspace, out var revalidatedPath,
+                        out var revalidatedCode, out var revalidatedMessage)
+                    || !StringComparer.Ordinal.Equals(revalidatedPath, targetPath))
+                {
+                    return new CreateFileResult(
+                        "conflict", "race_conflict", arguments.Path, arguments.ExpectedSha256,
+                        currentHash, null, null, null,
+                        revalidatedCode is null
+                            ? "File path changed while the write was being prepared."
+                            : $"File path changed while the write was being prepared: {revalidatedMessage}");
+                }
+
+                var existsNow = File.Exists(targetPath);
+                byte[]? revalidatedBytes = null;
+                if (existsNow)
+                {
+                    try { revalidatedBytes = await File.ReadAllBytesAsync(targetPath, cancellationToken); }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        return CreateError(
+                            arguments, "race_conflict", Bound(exception.Message), currentHash);
+                    }
+                }
+                if (existsNow != existed
+                    || (existed && !revalidatedBytes!.AsSpan().SequenceEqual(currentBytes)))
+                {
+                    return new CreateFileResult(
+                        "conflict", "race_conflict", arguments.Path, arguments.ExpectedSha256,
+                        revalidatedBytes is null ? null : Sha256(revalidatedBytes), null, null, null,
+                        "File changed while the write was being prepared; no replacement was made.");
+                }
+
+                File.Move(tempPath, targetPath, overwrite: existed);
+                return new CreateFileResult(
+                    "success", "written", arguments.Path, arguments.ExpectedSha256,
+                    currentHash, existed ? "replaced" : "created", newBytes.LongLength,
+                    Sha256(newBytes), null);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return new CreateFileResult(
+                    "conflict", "race_conflict", arguments.Path, arguments.ExpectedSha256,
+                    currentHash, null, null, null,
+                    $"File could not be atomically published: {Bound(exception.Message)}");
+            }
+            finally
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        finally
+        {
+            pathLock.Release();
         }
     }
 
@@ -493,6 +723,19 @@ internal static class FileTools
         error = result.Error
     });
 
+    internal static string ProviderContent(CreateFileResult result) => JsonSerializer.Serialize(new
+    {
+        outcome = result.Outcome,
+        code = result.Code,
+        path = result.Path,
+        expected_sha256 = result.ExpectedSha256,
+        current_sha256 = result.CurrentSha256,
+        operation = result.Operation,
+        bytes_written = result.BytesWritten,
+        sha256 = result.Sha256,
+        error = result.Error
+    });
+
     private static ReadFileResult ReadError(
         ReadFileArguments arguments,
         string code,
@@ -513,7 +756,87 @@ internal static class FileTools
         new("error", code, arguments.Path, arguments.ExpectedSha256, currentHash, null,
             strategy, false, null, null, error);
 
+    private static CreateFileResult CreateError(
+        CreateFileArguments arguments,
+        string code,
+        string error,
+        string? currentHash = null) =>
+        new("error", code, arguments.Path, arguments.ExpectedSha256, currentHash,
+            null, null, null, error);
+
     private static bool TryResolveFile(
+        string relativePath,
+        string workspace,
+        out string? fullPath,
+        out string? code,
+        out string? message)
+    {
+        if (!TryResolveCandidate(relativePath, workspace, out fullPath, out code, out message))
+            return false;
+        try
+        {
+            var candidate = fullPath!;
+            if (Directory.Exists(candidate))
+            {
+                code = "not_file";
+                message = "Path identifies a directory, not a file.";
+                return false;
+            }
+            if (!File.Exists(candidate))
+            {
+                code = "not_found";
+                message = "File does not exist.";
+                return false;
+            }
+            fullPath = candidate;
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            code = "invalid_path";
+            message = Bound(exception.Message);
+            fullPath = null;
+            return false;
+        }
+    }
+
+    private static bool TryResolveWritePath(
+        string relativePath,
+        string workspace,
+        out string? fullPath,
+        out string? code,
+        out string? message)
+    {
+        if (!TryResolveCandidate(relativePath, workspace, out fullPath, out code, out message))
+            return false;
+        try
+        {
+            if (Directory.Exists(fullPath))
+            {
+                code = "not_file";
+                message = "Path identifies a directory, not a file.";
+                fullPath = null;
+                return false;
+            }
+            if (HasReparsePoint(fullPath!, workspace))
+            {
+                code = "invalid_path";
+                message = "Path contains a symbolic link or reparse point.";
+                fullPath = null;
+                return false;
+            }
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            code = "invalid_path";
+            message = Bound(exception.Message);
+            fullPath = null;
+            return false;
+        }
+    }
+
+    private static bool TryResolveCandidate(
         string relativePath,
         string workspace,
         out string? fullPath,
@@ -547,18 +870,6 @@ internal static class FileTools
                 message = "Path escapes the agent workspace.";
                 return false;
             }
-            if (Directory.Exists(candidate))
-            {
-                code = "not_file";
-                message = "Path identifies a directory, not a file.";
-                return false;
-            }
-            if (!File.Exists(candidate))
-            {
-                code = "not_found";
-                message = "File does not exist.";
-                return false;
-            }
             fullPath = candidate;
             return true;
         }
@@ -568,6 +879,57 @@ internal static class FileTools
             message = Bound(exception.Message);
             return false;
         }
+    }
+
+    private static bool TryCreateAndValidateParentDirectories(
+        string fullPath,
+        string workspace,
+        out string? code,
+        out string? message)
+    {
+        code = null;
+        message = null;
+        try
+        {
+            var parent = Path.GetDirectoryName(fullPath)!;
+            if (HasReparsePoint(parent, workspace))
+            {
+                code = "invalid_path";
+                message = "Parent path contains a symbolic link or reparse point.";
+                return false;
+            }
+            Directory.CreateDirectory(parent);
+            if (HasReparsePoint(parent, workspace))
+            {
+                code = "invalid_path";
+                message = "Parent path contains a symbolic link or reparse point.";
+                return false;
+            }
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            code = "write_failed";
+            message = Bound(exception.Message);
+            return false;
+        }
+    }
+
+    private static bool HasReparsePoint(string path, string workspace)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
+        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return true;
+        var relative = Path.GetRelativePath(root, path);
+        var current = root;
+        foreach (var component in relative.Split(
+                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, component);
+            if (!File.Exists(current) && !Directory.Exists(current)) break;
+            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return true;
+        }
+        return false;
     }
 
     private static FileMetadata Metadata(string path, byte[] bytes) => new(
@@ -612,6 +974,10 @@ internal static class FileTools
         }
         return count;
     }
+
+    private static bool IsLowerSha256(string? value) =>
+        value is { Length: 64 } && value.All(character =>
+            character is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
     private static string Sha256(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
@@ -742,6 +1108,7 @@ internal static class FileTools
         int? EndLine,
         int? StartByte = null);
     internal sealed record EditFileArguments(string Path, string OldText, string NewText, string ExpectedSha256);
+    internal sealed record CreateFileArguments(string Path, string Content, string? ExpectedSha256 = null);
     internal sealed record FileMetadata(
         long SizeBytes,
         DateTimeOffset ModifiedUtc,
@@ -779,6 +1146,16 @@ internal static class FileTools
         bool Changed,
         long? OldBytes,
         long? NewBytes,
+        string? Error);
+    internal sealed record CreateFileResult(
+        string Outcome,
+        string Code,
+        string Path,
+        string? ExpectedSha256,
+        string? CurrentSha256,
+        string? Operation,
+        long? BytesWritten,
+        string? Sha256,
         string? Error);
     private sealed record LineRange(int Start, int End);
 }

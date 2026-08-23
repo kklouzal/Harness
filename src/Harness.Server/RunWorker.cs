@@ -484,6 +484,20 @@ internal sealed class RunWorker(
                     parsedCalls.Add(new ParsedToolCall(
                         toolCall, null, null, arguments, null, null, null));
                 }
+                else if (toolCall.Name == FileTools.CreateName)
+                {
+                    if (!FileTools.TryParseCreateArguments(
+                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
+                    {
+                        parsedCalls.Add(new ParsedToolCall(
+                            toolCall, null, null, null, null, null, null,
+                            ArgumentError: argumentError));
+                        continue;
+                    }
+                    parsedCalls.Add(new ParsedToolCall(
+                        toolCall, null, null, null, null, null, null,
+                        CreateFile: arguments));
+                }
                 else if (toolCall.Name == MemoryTools.SearchName)
                 {
                     if (!MemoryTools.TryParseSearchArguments(
@@ -666,6 +680,21 @@ internal sealed class RunWorker(
                             toolContent,
                             result.Outcome is "success" or "noop" ? "succeeded" : "execution_failed",
                             result.Outcome is "success" or "noop" ? null : result.Error ?? result.Code,
+                            cancellationToken);
+                        resultPersisted = true;
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
+                    }
+                    else if (parsedCall.CreateFile is not null)
+                    {
+                        var result = await FileTools.CreateAsync(
+                            parsedCall.CreateFile, workspace, cancellationToken);
+                        toolContent = FileTools.ProviderContent(result);
+                        await PersistStructuredToolCompletedAsync(
+                            connectionString, claim, parsedCall.ExecutionId,
+                            toolContent,
+                            result.Outcome is "success" ? "succeeded" : "execution_failed",
+                            result.Outcome is "success" ? null : result.Error ?? result.Code,
                             cancellationToken);
                         resultPersisted = true;
                         deltaBroadcaster?.NotifyDurableStateChanged(
@@ -1621,5 +1650,6 @@ internal sealed class RunWorker(
         string? ArgumentError = null,
         Guid ExecutionId = default,
         bool Background = false,
-        Guid? ExecStatusJobId = null);
+        Guid? ExecStatusJobId = null,
+        FileTools.CreateFileArguments? CreateFile = null);
 }

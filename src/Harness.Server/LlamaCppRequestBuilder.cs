@@ -224,6 +224,7 @@ internal static class LlamaCppRequestBuilder
         ExecStatusTool.Definition,
         FileTools.ReadDefinition,
         FileTools.EditDefinition,
+        FileTools.CreateDefinition,
         MemoryTools.SearchDefinition,
         MemoryTools.GetDefinition,
         MemoryTools.WriteDefinition

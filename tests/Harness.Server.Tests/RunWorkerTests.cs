@@ -699,7 +699,7 @@ public sealed class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "exec_status", "read_file", "edit_file", "memory_search", "memory_get", "memory_write"
+                "exec", "exec_status", "read_file", "edit_file", "create_file", "memory_search", "memory_get", "memory_write"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -1167,6 +1167,116 @@ public sealed class RunWorkerPostgreSqlTests
                 Assert.Equal("success", persistedEdit.RootElement.GetProperty("outcome").GetString());
                 Assert.True(persistedEdit.RootElement.GetProperty("changed").GetBoolean());
             }
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task NativeCreateFileUsesDurableLoopAndExactConflictPayloads()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                providerCalls++;
+                return providerCalls switch
+                {
+                    1 => Sse(HttpStatusCode.OK, ToolStream(
+                        "write_create", FileTools.CreateName, JsonSerializer.Serialize(new
+                        {
+                            path = "nested/state.txt",
+                            content = "created\n"
+                        }))),
+                    2 => Sse(HttpStatusCode.OK, ToolStream(
+                        "create_existing", FileTools.CreateName, JsonSerializer.Serialize(new
+                        {
+                            path = "nested/state.txt",
+                            content = "must not replace\n"
+                        }))),
+                    3 => Sse(HttpStatusCode.OK, ToolStream(
+                        "replace_exact", FileTools.CreateName, JsonSerializer.Serialize(new
+                        {
+                            path = "nested/state.txt",
+                            content = "replaced\n",
+                            expected_sha256 = Convert.ToHexString(
+                                System.Security.Cryptography.SHA256.HashData(
+                                    Encoding.UTF8.GetBytes("created\n"))).ToLowerInvariant()
+                        }))),
+                    _ => Sse(HttpStatusCode.OK, TextStream("Write tool complete"))
+                };
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings,
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
+
+            Assert.Equal(4, requests.Count);
+            var createdBytes = Encoding.UTF8.GetBytes("created\n");
+            var createdHash = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(createdBytes)).ToLowerInvariant();
+            var createFollowup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            using (var result = JsonDocument.Parse(createFollowup[^1].GetProperty("content").GetString()!))
+            {
+                Assert.Equal("write_create", createFollowup[^1].GetProperty("tool_call_id").GetString());
+                Assert.Equal("success", result.RootElement.GetProperty("outcome").GetString());
+                Assert.Equal("created", result.RootElement.GetProperty("operation").GetString());
+                Assert.Equal(createdBytes.Length, result.RootElement.GetProperty("bytes_written").GetInt64());
+                Assert.Equal(createdHash, result.RootElement.GetProperty("sha256").GetString());
+            }
+            var conflictFollowup = requests[2].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            Assert.Equal(new[] { "write_create", "create_existing" }, ToolResultIds(requests[2]));
+            using (var result = JsonDocument.Parse(conflictFollowup[^1].GetProperty("content").GetString()!))
+            {
+                Assert.Equal("conflict", result.RootElement.GetProperty("outcome").GetString());
+                Assert.Equal("already_exists", result.RootElement.GetProperty("code").GetString());
+                Assert.Equal(createdHash, result.RootElement.GetProperty("current_sha256").GetString());
+                Assert.Equal(JsonValueKind.Null, result.RootElement.GetProperty("operation").ValueKind);
+            }
+            var replacementFollowup = requests[3].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            Assert.Equal(new[] { "write_create", "create_existing", "replace_exact" }, ToolResultIds(requests[3]));
+            using (var result = JsonDocument.Parse(replacementFollowup[^1].GetProperty("content").GetString()!))
+            {
+                Assert.Equal("success", result.RootElement.GetProperty("outcome").GetString());
+                Assert.Equal("replaced", result.RootElement.GetProperty("operation").GetString());
+                Assert.Equal(createdHash, result.RootElement.GetProperty("current_sha256").GetString());
+            }
+            Assert.Equal("replaced\n",
+                await File.ReadAllTextAsync(Path.Combine(workspace, "nested/state.txt")));
+
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[] { FileTools.CreateName, FileTools.CreateName, FileTools.CreateName },
+                executions.Select(execution => execution.Command));
+            Assert.Equal(new[] { "succeeded", "execution_failed", "succeeded" },
+                executions.Select(execution => execution.Status));
+            Assert.Equal(new[] { 1, 2, 3 }, executions.Select(execution => execution.Sequence));
+            Assert.All(executions, execution =>
+            {
+                Assert.Equal("", execution.Stdout);
+                Assert.Equal("", execution.Stderr);
+                Assert.False(string.IsNullOrWhiteSpace(execution.ProviderResultContent));
+            });
+            Assert.Equal(0, executions[0].ExitCode);
+            Assert.Null(executions[0].Error);
+            Assert.Null(executions[1].ExitCode);
+            Assert.Contains("create-only mode does not overwrite", executions[1].Error,
+                StringComparison.Ordinal);
+            Assert.Equal(0, executions[2].ExitCode);
+            Assert.Null(executions[2].Error);
             foreach (var request in requests) request.Dispose();
         }
         finally

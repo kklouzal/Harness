@@ -41,6 +41,30 @@ public sealed class FileToolsTests : IDisposable
         Assert.False(string.IsNullOrWhiteSpace(error));
     }
 
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"path\":\"x\"}")]
+    [InlineData("{\"path\":\"x\",\"content\":1}")]
+    [InlineData("{\"path\":\"x\",\"content\":\"y\",\"expected_sha256\":\"ABCDEF\"}")]
+    [InlineData("{\"path\":\"x\",\"content\":\"y\",\"extra\":1}")]
+    public void CreateArgumentsAreStrict(string json)
+    {
+        Assert.False(FileTools.TryParseCreateArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    [Fact]
+    public void CreateArgumentsAllowEmptyContentAndOptionalExpectedHash()
+    {
+        var hash = new string('a', 64);
+        Assert.True(FileTools.TryParseCreateArguments(
+            $"{{\"path\":\"empty.txt\",\"content\":\"\",\"expected_sha256\":\"{hash}\"}}",
+            out var arguments, out var error));
+        Assert.Null(error);
+        Assert.Equal(new FileTools.CreateFileArguments("empty.txt", "", hash), arguments);
+    }
+
     [Fact]
     public async Task ReadDefaultsRangesAndReportsWholeFileMetadataExactly()
     {
@@ -356,12 +380,157 @@ public sealed class FileToolsTests : IDisposable
         Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
     }
 
+    [Fact]
+    public async Task CreateCreatesNestedParentsAndReturnsExactPayload()
+    {
+        var content = "héllo\n";
+        var result = await Create("nested/deeper/new.txt", content);
+
+        var bytes = Encoding.UTF8.GetBytes(content);
+        Assert.Equal(("success", "written", "created", (long?)bytes.Length, Sha(bytes)),
+            (result.Outcome, result.Code, result.Operation, result.BytesWritten, result.Sha256));
+        Assert.Null(result.CurrentSha256);
+        Assert.Equal(content, await File.ReadAllTextAsync(Path("nested/deeper/new.txt")));
+        Assert.Empty(Directory.EnumerateFiles(Path("nested/deeper"), ".*.tmp"));
+    }
+
+    [Fact]
+    public async Task CreateOnlyRejectsExistingFileAndExactShaReplacementSucceeds()
+    {
+        await File.WriteAllTextAsync(Path("replace.txt"), "old", new UTF8Encoding(false));
+        var old = await File.ReadAllBytesAsync(Path("replace.txt"));
+
+        var createOnly = await Create("replace.txt", "must not replace");
+        Assert.Equal(("conflict", "already_exists", Sha(old), (string?)null),
+            (createOnly.Outcome, createOnly.Code, createOnly.CurrentSha256, createOnly.Operation));
+        Assert.Equal(old, await File.ReadAllBytesAsync(Path("replace.txt")));
+
+        var replacement = await Create("replace.txt", "final", Sha(old));
+
+        Assert.Equal(("success", "written", "replaced", Sha(old), Sha(Encoding.UTF8.GetBytes("final"))),
+            (replacement.Outcome, replacement.Code, replacement.Operation,
+                replacement.CurrentSha256, replacement.Sha256));
+        Assert.Equal("final", await File.ReadAllTextAsync(Path("replace.txt")));
+    }
+
+    [Fact]
+    public async Task CreateExpectedHashRequiresExistingExactRevisionAndNeverFallsBack()
+    {
+        var expected = new string('a', 64);
+        var missing = await Create("missing.txt", "new", expected);
+        Assert.Equal(("conflict", "stale_sha", (string?)null),
+            (missing.Outcome, missing.Code, missing.CurrentSha256));
+        Assert.False(File.Exists(Path("missing.txt")));
+
+        var nestedMissing = await Create("not-created/also-missing.txt", "new", expected);
+        Assert.Equal(("conflict", "stale_sha"), (nestedMissing.Outcome, nestedMissing.Code));
+        Assert.False(Directory.Exists(Path("not-created")));
+
+        await File.WriteAllTextAsync(Path("stale.txt"), "current", new UTF8Encoding(false));
+        var before = await File.ReadAllBytesAsync(Path("stale.txt"));
+        var stale = await Create("stale.txt", "replacement", expected);
+        Assert.Equal(("conflict", "stale_sha", Sha(before)),
+            (stale.Outcome, stale.Code, stale.CurrentSha256));
+        Assert.Equal(before, await File.ReadAllBytesAsync(Path("stale.txt")));
+    }
+
+    [Fact]
+    public async Task CreateRejectsInvalidUtf8ExistingTargetAndInvalidPaths()
+    {
+        await File.WriteAllBytesAsync(Path("bad.bin"), [0xff, 0x00]);
+        var before = await File.ReadAllBytesAsync(Path("bad.bin"));
+        var invalid = await Create("bad.bin", "text", Sha(before));
+        Assert.Equal(("error", "invalid_utf8", Sha(before)),
+            (invalid.Outcome, invalid.Code, invalid.CurrentSha256));
+        Assert.Equal(before, await File.ReadAllBytesAsync(Path("bad.bin")));
+
+        Directory.CreateDirectory(Path("directory"));
+        Assert.Equal("invalid_path", (await Create(Path("bad.bin"), "x")).Code);
+        Assert.Equal("path_outside_workspace", (await Create("../bad", "x")).Code);
+        Assert.Equal("not_file", (await Create("directory", "x")).Code);
+    }
+
+    [Fact]
+    public async Task CreateRejectsSymlinkTargetsAndParents()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var outside = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), $"harness-file-tools-outside-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(outside);
+        try
+        {
+            await File.WriteAllTextAsync(System.IO.Path.Combine(outside, "target.txt"), "outside");
+            File.CreateSymbolicLink(Path("file-link"), System.IO.Path.Combine(outside, "target.txt"));
+            Directory.CreateSymbolicLink(Path("dir-link"), outside);
+
+            Assert.Equal("invalid_path", (await Create("file-link", "changed")).Code);
+            Assert.Equal("invalid_path", (await Create("dir-link/new.txt", "changed")).Code);
+            Assert.Equal("outside", await File.ReadAllTextAsync(System.IO.Path.Combine(outside, "target.txt")));
+            Assert.False(File.Exists(System.IO.Path.Combine(outside, "new.txt")));
+        }
+        finally
+        {
+            Directory.Delete(outside, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CreateRaceConflictCleansTempAndDoesNotOverwriteConcurrentChange()
+    {
+        var path = Path("write-race.txt");
+        await File.WriteAllTextAsync(path, "before", new UTF8Encoding(false));
+
+        var result = await FileTools.CreateAsync(
+            new FileTools.CreateFileArguments("write-race.txt", "replacement", Sha(
+                await File.ReadAllBytesAsync(path))),
+            _workspace,
+            beforePublish: () => File.WriteAllTextAsync(path, "external change", new UTF8Encoding(false)));
+
+        Assert.Equal(("conflict", "race_conflict"), (result.Outcome, result.Code));
+        Assert.Equal("external change", await File.ReadAllTextAsync(path));
+        Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+    }
+
+    [Fact]
+    public async Task CreateAndEditSerializeOnTheSameCanonicalPathLock()
+    {
+        var path = Path("shared-lock.txt");
+        await File.WriteAllTextAsync(path, "before target", new UTF8Encoding(false));
+        var before = await File.ReadAllBytesAsync(path);
+        var enteredWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var writeTask = FileTools.CreateAsync(
+            new FileTools.CreateFileArguments("shared-lock.txt", "written", Sha(before)),
+            _workspace,
+            beforePublish: async () =>
+            {
+                enteredWrite.SetResult();
+                await releaseWrite.Task;
+            });
+        await enteredWrite.Task;
+        var editTask = Edit("shared-lock.txt", "target", "changed", Sha(before));
+        await Task.Delay(50);
+        Assert.False(editTask.IsCompleted);
+
+        releaseWrite.SetResult();
+        var write = await writeTask;
+        var edit = await editTask;
+        Assert.Equal("success", write.Outcome);
+        Assert.Equal(("conflict", "missing_match"), (edit.Outcome, edit.Code));
+        Assert.Equal("written", await File.ReadAllTextAsync(path));
+    }
+
     private async Task<FileTools.ReadFileResult> Read(string path) => await FileTools.ReadAsync(
         new FileTools.ReadFileArguments(path, 1, null), _workspace);
 
     private async Task<FileTools.EditFileResult> Edit(
         string path, string oldText, string newText, string expectedHash) => await FileTools.EditAsync(
         new FileTools.EditFileArguments(path, oldText, newText, expectedHash), _workspace);
+
+    private async Task<FileTools.CreateFileResult> Create(
+        string path, string content, string? expectedHash = null) => await FileTools.CreateAsync(
+        new FileTools.CreateFileArguments(path, content, expectedHash), _workspace);
 
     private string Path(string relative) => System.IO.Path.Combine(_workspace, relative);
     private static string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();

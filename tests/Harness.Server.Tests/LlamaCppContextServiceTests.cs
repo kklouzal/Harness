@@ -303,6 +303,7 @@ public sealed class LlamaCppContextServiceTests
             ExecStatusTool.Name,
             FileTools.ReadName,
             FileTools.EditName,
+            FileTools.CreateName,
             MemoryTools.SearchName,
             MemoryTools.GetName,
             MemoryTools.WriteName
@@ -311,6 +312,7 @@ public sealed class LlamaCppContextServiceTests
         Assert.Equal(JsonSerializer.Serialize(ExecStatusTool.Definition), tools[1].GetRawText());
         Assert.Equal(JsonSerializer.Serialize(FileTools.ReadDefinition), tools[2].GetRawText());
         Assert.Equal(JsonSerializer.Serialize(FileTools.EditDefinition), tools[3].GetRawText());
+        Assert.Equal(JsonSerializer.Serialize(FileTools.CreateDefinition), tools[4].GetRawText());
         Assert.Equal(
             new[] { ("system", "system"), ("user", "durable"), ("user", "candidate") },
             apply.RootElement.GetProperty("messages").EnumerateArray()
