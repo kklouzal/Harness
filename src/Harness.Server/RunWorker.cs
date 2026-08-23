@@ -753,12 +753,13 @@ internal sealed class RunWorker(
 
                         if (Encoding.UTF8.GetByteCount(toolContent) > MaxProviderResponseBytes)
                             throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
-                        await PersistToolCompletedAsync(
+                        await PersistStructuredToolCompletedAsync(
                             connectionString,
                             claim,
                             parsedCall.ExecutionId,
-                            new ExecTool.ExecResult("succeeded", toolContent, "", 0, null),
                             toolContent,
+                            "succeeded",
+                            null,
                             cancellationToken);
                         deltaBroadcaster?.NotifyDurableStateChanged(
                             claim.OwnerUserId, claim.ConversationId);
@@ -772,12 +773,13 @@ internal sealed class RunWorker(
                         var failure = new ExecTool.ExecResult(
                             "execution_failed", "", "", null,
                             Bound(exception.Message, ExecTool.MaxErrorLength));
-                        await PersistToolCompletedAsync(
+                        await PersistStructuredToolCompletedAsync(
                             connectionString,
                             claim,
                             parsedCall.ExecutionId,
-                            failure,
                             ProviderToolResultContent(failure),
+                            failure.Status,
+                            failure.Error,
                             cancellationToken);
                         deltaBroadcaster?.NotifyDurableStateChanged(
                             claim.OwnerUserId, claim.ConversationId);
@@ -1324,7 +1326,7 @@ internal sealed class RunWorker(
             executionId,
             new ExecTool.ExecResult(
                 status,
-                providerResultContent,
+                "",
                 "",
                 status == "succeeded" ? 0 : null,
                 error is null ? null : Bound(error, ExecTool.MaxErrorLength)),

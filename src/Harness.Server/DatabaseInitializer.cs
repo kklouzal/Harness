@@ -1498,9 +1498,9 @@ internal sealed class DatabaseInitializer(
                     'pending', 'running', 'succeeded', 'failed', 'timed_out',
                     'malformed_arguments', 'execution_failed')),
             stdout text NOT NULL DEFAULT '' CONSTRAINT tool_executions_stdout_check
-                CHECK (char_length(stdout) <= 70000),
+                CHECK (octet_length(stdout) <= 65536),
             stderr text NOT NULL DEFAULT '' CONSTRAINT tool_executions_stderr_check
-                CHECK (char_length(stderr) <= 70000),
+                CHECK (octet_length(stderr) <= 65536),
             error text CONSTRAINT tool_executions_error_check
                 CHECK (error IS NULL OR char_length(error) <= 1000),
             exit_code integer,
@@ -1680,8 +1680,8 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT tool_executions_status_check CHECK (status IN (
                 'pending', 'running', 'succeeded', 'failed', 'timed_out',
                 'malformed_arguments', 'execution_failed')),
-            CONSTRAINT tool_executions_stdout_check CHECK (char_length(stdout) <= 70000),
-            CONSTRAINT tool_executions_stderr_check CHECK (char_length(stderr) <= 70000),
+            CONSTRAINT tool_executions_stdout_check CHECK (octet_length(stdout) <= 65536),
+            CONSTRAINT tool_executions_stderr_check CHECK (octet_length(stderr) <= 65536),
             CONSTRAINT tool_executions_error_check CHECK (
                 error IS NULL OR char_length(error) <= 1000),
             CONSTRAINT tool_executions_lifecycle_times_check CHECK (

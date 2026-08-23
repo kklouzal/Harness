@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
@@ -968,6 +969,156 @@ public sealed class DatabaseInitializerTests
                 $"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
             await dropSchema.ExecuteNonQueryAsync();
         }
+    }
+
+    [PostgreSqlFact]
+    public async Task Initialize_ToolOutputByteLimitsMatchExecContractForFreshAndMigratedSchemas()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"tool_output_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var configuration = Configuration(
+            schemaConnectionString, "tool-output-user", "Tool Output User");
+        var agentId = Guid.NewGuid();
+        var conversationId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+        const string spillMarker =
+            "\n[full output spilled to .harness/exec-output/00000000000000000000000000000000/stdout.log]";
+        var remainingBytes = ExecTool.MaxOutputBytes - Encoding.UTF8.GetByteCount(spillMarker);
+        var acceptedOutput = new string('¢', remainingBytes / 2)
+                             + new string('x', remainingBytes % 2)
+                             + spillMarker;
+        Assert.Equal(ExecTool.MaxOutputBytes, Encoding.UTF8.GetByteCount(acceptedOutput));
+
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand(
+                $"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            await using var connection = new NpgsqlConnection(schemaConnectionString);
+            await connection.OpenAsync();
+            await using (var seedLifecycle = new NpgsqlCommand("""
+                INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                VALUES (@agent, @owner, 'Tool agent', 'Tool prompt');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES (@conversation, @owner, @agent, 'Tool conversation');
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
+                VALUES (@run, @owner, @conversation, 'running', clock_timestamp());
+                """, connection))
+            {
+                seedLifecycle.Parameters.AddWithValue("agent", agentId);
+                seedLifecycle.Parameters.AddWithValue("owner", owner.Id);
+                seedLifecycle.Parameters.AddWithValue("conversation", conversationId);
+                seedLifecycle.Parameters.AddWithValue("run", runId);
+                await seedLifecycle.ExecuteNonQueryAsync();
+            }
+
+            await AssertToolOutputLimits(
+                connection, owner.Id, agentId, conversationId, runId, acceptedOutput, "fresh", 1);
+
+            await using (var removeFreshBoundary = new NpgsqlCommand(
+                "DELETE FROM tool_executions WHERE run_id = @run", connection))
+            {
+                removeFreshBoundary.Parameters.AddWithValue("run", runId);
+                await removeFreshBoundary.ExecuteNonQueryAsync();
+            }
+
+            await using (var restoreLegacyLimits = new NpgsqlCommand("""
+                ALTER TABLE tool_executions DROP CONSTRAINT tool_executions_stdout_check;
+                ALTER TABLE tool_executions ADD CONSTRAINT tool_executions_stdout_check
+                    CHECK (char_length(stdout) <= 70000);
+                ALTER TABLE tool_executions DROP CONSTRAINT tool_executions_stderr_check;
+                ALTER TABLE tool_executions ADD CONSTRAINT tool_executions_stderr_check
+                    CHECK (char_length(stderr) <= 70000);
+                """, connection))
+                await restoreLegacyLimits.ExecuteNonQueryAsync();
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await AssertToolOutputLimits(
+                connection, owner.Id, agentId, conversationId, runId, acceptedOutput, "migrated", 4);
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand(
+                $"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static async Task AssertToolOutputLimits(
+        NpgsqlConnection connection,
+        Guid ownerId,
+        Guid agentId,
+        Guid conversationId,
+        Guid runId,
+        string acceptedOutput,
+        string phase,
+        int firstSequence)
+    {
+        await using (var readChecks = new NpgsqlCommand("""
+            SELECT conname, pg_get_constraintdef(oid, true)
+            FROM pg_constraint
+            WHERE conrelid = 'tool_executions'::regclass
+              AND conname IN ('tool_executions_stdout_check', 'tool_executions_stderr_check')
+            ORDER BY conname;
+            """, connection))
+        await using (var reader = await readChecks.ExecuteReaderAsync())
+        {
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("tool_executions_stderr_check", reader.GetString(0));
+            Assert.Contains("octet_length(stderr) <= 65536", reader.GetString(1),
+                StringComparison.Ordinal);
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("tool_executions_stdout_check", reader.GetString(0));
+            Assert.Contains("octet_length(stdout) <= 65536", reader.GetString(1),
+                StringComparison.Ordinal);
+            Assert.False(await reader.ReadAsync());
+        }
+
+        async Task InsertOutput(string providerCallId, int sequence, string stdout, string stderr)
+        {
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, command, status, stdout, stderr, requested_at)
+                VALUES (
+                    @id, @owner, @agent, @conversation, @run, @sequence, @sequence,
+                    @provider_call_id, 'printf output', 'pending', @stdout, @stderr,
+                    clock_timestamp());
+                """, connection);
+            insert.Parameters.AddWithValue("id", Guid.NewGuid());
+            insert.Parameters.AddWithValue("owner", ownerId);
+            insert.Parameters.AddWithValue("agent", agentId);
+            insert.Parameters.AddWithValue("conversation", conversationId);
+            insert.Parameters.AddWithValue("run", runId);
+            insert.Parameters.AddWithValue("sequence", sequence);
+            insert.Parameters.AddWithValue("provider_call_id", providerCallId);
+            insert.Parameters.AddWithValue("stdout", stdout);
+            insert.Parameters.AddWithValue("stderr", stderr);
+            await insert.ExecuteNonQueryAsync();
+        }
+
+        await InsertOutput($"{phase}-boundary", firstSequence, acceptedOutput, acceptedOutput);
+
+        var oversizedOutput = acceptedOutput + "¢";
+        Assert.True(Encoding.UTF8.GetByteCount(oversizedOutput) > ExecTool.MaxOutputBytes);
+        var stdoutViolation = await Assert.ThrowsAsync<PostgresException>(() => InsertOutput(
+            $"{phase}-stdout-oversize", firstSequence + 1, oversizedOutput, ""));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, stdoutViolation.SqlState);
+        Assert.Equal("tool_executions_stdout_check", stdoutViolation.ConstraintName);
+
+        var stderrViolation = await Assert.ThrowsAsync<PostgresException>(() => InsertOutput(
+            $"{phase}-stderr-oversize", firstSequence + 2, "", oversizedOutput));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, stderrViolation.SqlState);
+        Assert.Equal("tool_executions_stderr_check", stderrViolation.ConstraintName);
     }
 
     private static async Task PersistToolLifecycle(

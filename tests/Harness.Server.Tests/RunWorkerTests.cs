@@ -969,6 +969,67 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task MultibyteExecSpillMarkersRemainWithinDurableByteLimits()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream(
+                        "multibyte_spill", "exec",
+                        "{\"command\":\"printf '¢%.0s' {1..32769}; printf '€%.0s' {1..21846} >&2\",\"background\":false}"))
+                    : Sse(HttpStatusCode.OK, TextStream("multibyte spill recorded"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
+
+            Assert.Equal(2, requests.Count);
+            var followup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            var providerContent = followup[^1].GetProperty("content").GetString()!;
+            using (var payload = JsonDocument.Parse(providerContent))
+            {
+                Assert.Equal(65_538, payload.RootElement.GetProperty("stdout_bytes").GetInt64());
+                Assert.Equal(65_538, payload.RootElement.GetProperty("stderr_bytes").GetInt64());
+                Assert.True(payload.RootElement.GetProperty("stdout_truncated").GetBoolean());
+                Assert.True(payload.RootElement.GetProperty("stderr_truncated").GetBoolean());
+                Assert.True(payload.RootElement.GetProperty("stdout_spilled").GetBoolean());
+                Assert.True(payload.RootElement.GetProperty("stderr_spilled").GetBoolean());
+            }
+
+            var execution = Assert.Single(await ReadToolExecutions(
+                fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("succeeded", execution.Status);
+            Assert.True(Encoding.UTF8.GetByteCount(execution.Stdout) <= ExecTool.MaxOutputBytes);
+            Assert.True(Encoding.UTF8.GetByteCount(execution.Stderr) <= ExecTool.MaxOutputBytes);
+            Assert.Contains('¢', execution.Stdout);
+            Assert.Contains('€', execution.Stderr);
+            Assert.DoesNotContain('\uFFFD', execution.Stdout);
+            Assert.DoesNotContain('\uFFFD', execution.Stderr);
+            Assert.Contains("[full output spilled to .harness/exec-output/", execution.Stdout,
+                StringComparison.Ordinal);
+            Assert.Contains("[full output spilled to .harness/exec-output/", execution.Stderr,
+                StringComparison.Ordinal);
+            Assert.Equal(providerContent, execution.ProviderResultContent);
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task NativeFileToolsUseDurableOrderedLoopAndExactFollowupResults()
     {
         var fixture = await CreateFixture();
@@ -1044,7 +1105,111 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(new[] { "succeeded", "succeeded" },
                 executions.Select(execution => execution.Status));
             Assert.Equal(new[] { 1, 2 }, executions.Select(execution => execution.Sequence));
-            Assert.All(executions, execution => Assert.Equal(0, execution.ExitCode));
+            Assert.All(executions, execution =>
+            {
+                Assert.Equal(0, execution.ExitCode);
+                Assert.Equal("", execution.Stdout);
+                Assert.Equal("", execution.Stderr);
+                Assert.False(string.IsNullOrWhiteSpace(execution.ProviderResultContent));
+            });
+            using (var persistedRead = JsonDocument.Parse(executions[0].ProviderResultContent!))
+            {
+                Assert.Equal("success", persistedRead.RootElement.GetProperty("outcome").GetString());
+                Assert.Equal("beta\r\n", persistedRead.RootElement.GetProperty("content").GetString());
+            }
+            using (var persistedEdit = JsonDocument.Parse(executions[1].ProviderResultContent!))
+            {
+                Assert.Equal("success", persistedEdit.RootElement.GetProperty("outcome").GetString());
+                Assert.True(persistedEdit.RootElement.GetProperty("changed").GetBoolean());
+            }
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task NativeReadFilePersistsLargeExactProviderJsonWithoutStdoutFallback()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            const string path = "large.txt";
+            var content = new string('x', 70_001) + "¢\n";
+            var fileBytes = Encoding.UTF8.GetBytes(content);
+            Assert.Equal(70_003, content.Length);
+            Assert.Equal(70_004, fileBytes.Length);
+            Assert.True(fileBytes.Length <= FileTools.MaxReadContentBytes);
+            await File.WriteAllBytesAsync(Path.Combine(workspace, path), fileBytes);
+
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream(
+                        "large_read", FileTools.ReadName, "{\"path\":\"large.txt\"}"))
+                    : Sse(HttpStatusCode.OK, TextStream("Large read complete"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings,
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
+
+            Assert.Equal(2, requests.Count);
+            var followup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            var toolResult = followup[^1];
+            Assert.Equal("tool", toolResult.GetProperty("role").GetString());
+            Assert.Equal("large_read", toolResult.GetProperty("tool_call_id").GetString());
+            var expectedProviderContent = FileTools.ProviderContent(new FileTools.ReadFileResult(
+                "success",
+                "ok",
+                path,
+                content,
+                1,
+                null,
+                1,
+                1,
+                false,
+                null,
+                new FileTools.FileMetadata(
+                    fileBytes.Length,
+                    File.GetLastWriteTimeUtc(Path.Combine(workspace, path)),
+                    Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fileBytes))
+                        .ToLowerInvariant(),
+                    1,
+                    true,
+                    false),
+                null));
+            var providerContent = toolResult.GetProperty("content").GetString()!;
+            Assert.True(providerContent.Length > 70_000);
+            Assert.True(Encoding.UTF8.GetByteCount(providerContent) > 65_536);
+            Assert.Equal(expectedProviderContent, providerContent);
+            using (var providerPayload = JsonDocument.Parse(providerContent))
+            {
+                Assert.Equal("success", providerPayload.RootElement.GetProperty("outcome").GetString());
+                Assert.Equal(content, providerPayload.RootElement.GetProperty("content").GetString());
+            }
+
+            var execution = Assert.Single(await ReadToolExecutions(
+                fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("succeeded", execution.Status);
+            Assert.Equal(0, execution.ExitCode);
+            Assert.Equal("", execution.Stdout);
+            Assert.Equal("", execution.Stderr);
+            Assert.Equal(expectedProviderContent, execution.ProviderResultContent);
+            var state = await ReadState(
+                fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
             foreach (var request in requests) request.Dispose();
         }
         finally
@@ -1544,9 +1709,14 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(new[] { 1, 2 }, executions.Select(execution => execution.RunSequence));
             Assert.Equal(new[] { MemoryTools.SearchName, MemoryTools.GetName },
                 executions.Select(execution => execution.Command));
-            Assert.All(executions, execution => Assert.Equal("succeeded", execution.Status));
-            Assert.Contains("\"results\":[]", executions[0].Stdout, StringComparison.Ordinal);
-            Assert.Contains("\"found\":false", executions[1].Stdout, StringComparison.Ordinal);
+            Assert.All(executions, execution =>
+            {
+                Assert.Equal("succeeded", execution.Status);
+                Assert.Equal("", execution.Stdout);
+                Assert.Equal("", execution.Stderr);
+            });
+            Assert.Equal("{\"results\":[]}", executions[0].ProviderResultContent);
+            Assert.Equal("{\"found\":false,\"memory\":null}", executions[1].ProviderResultContent);
         }
         finally
         {
@@ -1670,12 +1840,19 @@ public sealed class RunWorkerPostgreSqlTests
             var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
             Assert.Equal(MemoryTools.WriteName, execution.Command);
             Assert.Equal("succeeded", execution.Status);
-            Assert.Contains("\"queued\":true", execution.Stdout, StringComparison.Ordinal);
+            Assert.Equal("", execution.Stdout);
+            Assert.Equal("", execution.Stderr);
+            Assert.False(string.IsNullOrWhiteSpace(execution.ProviderResultContent));
+            using var providerResult = JsonDocument.Parse(execution.ProviderResultContent);
+            Assert.True(providerResult.RootElement.GetProperty("queued").GetBoolean());
+            var candidateId = providerResult.RootElement.GetProperty("candidateId").GetGuid();
+            var queuedAt = providerResult.RootElement.GetProperty("queuedAt").GetDateTimeOffset();
+            Assert.Equal(3, providerResult.RootElement.EnumerateObject().Count());
 
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
             await using var command = new NpgsqlCommand("""
-                SELECT content, status, attempts
+                SELECT id, created_at, content, status, attempts
                 FROM memory_write_candidates
                 WHERE owner_user_id = @owner AND agent_id = @agent;
                 SELECT count(*)
@@ -1686,9 +1863,11 @@ public sealed class RunWorkerPostgreSqlTests
             command.Parameters.AddWithValue("agent", fixture.AgentId);
             await using var reader = await command.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
-            Assert.Equal("stable preference", reader.GetString(0));
-            Assert.Equal("pending", reader.GetString(1));
-            Assert.Equal(0, reader.GetInt32(2));
+            Assert.Equal(candidateId, reader.GetGuid(0));
+            Assert.Equal(queuedAt, reader.GetFieldValue<DateTimeOffset>(1));
+            Assert.Equal("stable preference", reader.GetString(2));
+            Assert.Equal("pending", reader.GetString(3));
+            Assert.Equal(0, reader.GetInt32(4));
             Assert.False(await reader.ReadAsync());
             Assert.True(await reader.NextResultAsync());
             Assert.True(await reader.ReadAsync());
@@ -2232,7 +2411,7 @@ public sealed class RunWorkerPostgreSqlTests
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
             SELECT agent_id, provider_call_id, command, status, error, exit_code,
-                   sequence, run_sequence, stdout
+                   sequence, run_sequence, stdout, stderr, provider_result_content
             FROM tool_executions WHERE run_id = @run_id ORDER BY sequence
             """, connection);
         command.Parameters.AddWithValue("run_id", runId);
@@ -2245,7 +2424,8 @@ public sealed class RunWorkerPostgreSqlTests
                 reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3),
                 reader.IsDBNull(4) ? null : reader.GetString(4),
                 reader.IsDBNull(5) ? null : reader.GetInt32(5), reader.GetInt32(6),
-                reader.GetInt32(7), reader.GetString(8)));
+                reader.GetInt32(7), reader.GetString(8), reader.GetString(9),
+                reader.IsDBNull(10) ? null : reader.GetString(10)));
         }
         return rows.ToArray();
     }
@@ -2434,5 +2614,7 @@ public sealed class RunWorkerPostgreSqlTests
         int? ExitCode,
         int Sequence,
         int RunSequence,
-        string Stdout);
+        string Stdout,
+        string Stderr,
+        string? ProviderResultContent);
 }
