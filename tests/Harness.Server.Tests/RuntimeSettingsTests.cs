@@ -14,6 +14,19 @@ public sealed class RuntimeSettingsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => RuntimeSettingsStore.ValidateReservedCompletionTokens(131_073));
     }
 
+    [Fact]
+    public void ExecTimeoutValidationUsesSafeForegroundAndBackgroundBounds()
+    {
+        RuntimeSettingsStore.ValidateForegroundExecTimeoutSeconds(1);
+        RuntimeSettingsStore.ValidateForegroundExecTimeoutSeconds(86_400);
+        RuntimeSettingsStore.ValidateBackgroundExecTimeoutSeconds(1);
+        RuntimeSettingsStore.ValidateBackgroundExecTimeoutSeconds(604_800);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            RuntimeSettingsStore.ValidateForegroundExecTimeoutSeconds(86_401));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            RuntimeSettingsStore.ValidateBackgroundExecTimeoutSeconds(604_801));
+    }
+
     [PostgreSqlFact]
     public async Task SettingsRoundTripPersistsAndRejectsStaleRevision()
     {
@@ -23,11 +36,18 @@ public sealed class RuntimeSettingsTests
         var store = new RuntimeSettingsStore(configuration, new RuntimeSettingsDefaults(4096));
         var original = await store.GetAsync();
         var value = original.ReservedCompletionTokens == 2048 ? 2049 : 2048;
-        var updated = await store.UpdateAsync(value, original.Revision);
+        var updated = await store.UpdateAsync(value, 1200, 7200, original.Revision);
         Assert.NotNull(updated);
-        Assert.Equal(value, (await store.GetAsync()).ReservedCompletionTokens);
-        Assert.Null(await store.UpdateAsync(value + 1, original.Revision));
-        Assert.NotNull(await store.UpdateAsync(original.ReservedCompletionTokens, updated!.Revision));
+        var persisted = await store.GetAsync();
+        Assert.Equal(value, persisted.ReservedCompletionTokens);
+        Assert.Equal(1200, persisted.ForegroundExecTimeoutSeconds);
+        Assert.Equal(7200, persisted.BackgroundExecTimeoutSeconds);
+        Assert.Null(await store.UpdateAsync(value + 1, 1201, 7201, original.Revision));
+        Assert.NotNull(await store.UpdateAsync(
+            original.ReservedCompletionTokens,
+            original.ForegroundExecTimeoutSeconds,
+            original.BackgroundExecTimeoutSeconds,
+            updated!.Revision));
     }
 
     private static async Task EnsureSchema(string connectionString)
@@ -38,9 +58,15 @@ public sealed class RuntimeSettingsTests
             CREATE TABLE IF NOT EXISTS runtime_settings (
                 singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
                 reserved_completion_tokens integer NOT NULL CHECK (reserved_completion_tokens BETWEEN 1 AND 131072),
+                foreground_exec_timeout_seconds integer NOT NULL DEFAULT 900
+                    CHECK (foreground_exec_timeout_seconds BETWEEN 1 AND 86400),
+                background_exec_timeout_seconds integer NOT NULL DEFAULT 3600
+                    CHECK (background_exec_timeout_seconds BETWEEN 1 AND 604800),
                 revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
                 updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
             );
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer NOT NULL DEFAULT 900;
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer NOT NULL DEFAULT 3600;
             """, connection);
         await command.ExecuteNonQueryAsync();
     }

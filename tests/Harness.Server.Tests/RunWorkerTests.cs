@@ -893,6 +893,51 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ExecToolLoopUsesConfiguredForegroundTimeout()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream(
+                        "timeout_1", "exec", "{\"command\":\"sleep 30\",\"background\":false}"))
+                    : Sse(HttpStatusCode.OK, TextStream("Timeout observed"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerContextService: CreateProviderContextService(),
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(
+                    4096, foregroundExecTimeoutSeconds: 1));
+
+            Assert.Equal(2, requests.Count);
+            var execution = Assert.Single(await ReadToolExecutions(
+                fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("timed_out", execution.Status);
+            Assert.Equal(
+                "Foreground command exceeded the configured 1 second timeout.",
+                execution.Error);
+            using var result = JsonDocument.Parse(execution.ProviderResultContent!);
+            Assert.Equal("timed_out", result.RootElement.GetProperty("status").GetString());
+            Assert.Equal(execution.Error, result.RootElement.GetProperty("error").GetString());
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ExecSpillMetadataIsSentToProviderAndPersistedDurably()
     {
         var fixture = await CreateFixture();
@@ -1189,7 +1234,9 @@ public sealed class RunWorkerPostgreSqlTests
                     1,
                     true,
                     false),
-                null));
+                null,
+                ReturnedStartByte: 0,
+                ReturnedEndByte: fileBytes.Length));
             var providerContent = toolResult.GetProperty("content").GetString()!;
             Assert.True(providerContent.Length > 70_000);
             Assert.True(Encoding.UTF8.GetByteCount(providerContent) > 65_536);
@@ -1198,6 +1245,10 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 Assert.Equal("success", providerPayload.RootElement.GetProperty("outcome").GetString());
                 Assert.Equal(content, providerPayload.RootElement.GetProperty("content").GetString());
+                Assert.Equal(0,
+                    providerPayload.RootElement.GetProperty("returned_start_byte").GetInt32());
+                Assert.Equal(fileBytes.Length,
+                    providerPayload.RootElement.GetProperty("returned_end_byte").GetInt32());
             }
 
             var execution = Assert.Single(await ReadToolExecutions(
@@ -1614,30 +1665,39 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task MalformedToolArgumentsPersistAuditAndFailWithoutAssistant()
+    public async Task MalformedToolArgumentsPersistAuditAndReturnErrorToProvider()
     {
         var fixture = await CreateFixture();
         try
         {
-            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(Sse(HttpStatusCode.OK, ToolStream("bad_1", "exec", "{\"command\":\"   \"}")))));
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream("bad_1", "exec", "{\"command\":\"   \"}"))
+                    : Sse(HttpStatusCode.OK, TextStream("Malformed call handled"));
+            }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
-                    fixture.ConnectionString,
-                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
-                    Workspace(fixture),
-                    client,
-                    claim,
-                    providerContextService: CreateProviderContextService()));
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
 
             var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
             Assert.Equal("malformed_arguments", execution.Status);
             Assert.Null(execution.Command);
             Assert.Contains("nonblank", execution.Error, StringComparison.Ordinal);
+            Assert.Equal(execution.ProviderResultContent,
+                requests[1].RootElement.GetProperty("messages").EnumerateArray().Last()
+                    .GetProperty("content").GetString());
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
-            Assert.Equal("failed", state.Status);
-            Assert.Equal(1, state.AssistantCount);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Equal(2, state.AssistantCount);
+            foreach (var request in requests) request.Dispose();
         }
         finally
         {
@@ -1646,29 +1706,141 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task MalformedMemoryToolArgumentsPersistAuditAndFail()
+    public async Task MalformedMemoryToolArgumentsPersistAuditAndReturnErrorToProvider()
     {
         var fixture = await CreateFixture();
         try
         {
-            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(Sse(
-                HttpStatusCode.OK,
-                ToolStream("bad_memory", MemoryTools.SearchName, "{\"query\":\"   \",\"limit\":5}")))));
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(HttpStatusCode.OK,
+                    ToolStream("bad_memory", MemoryTools.SearchName, "{\"query\":\"   \",\"limit\":5}"))
+                : Sse(HttpStatusCode.OK, TextStream("Malformed memory call handled")))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
-                    fixture.ConnectionString,
-                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
-                    Workspace(fixture),
-                    client,
-                    claim,
-                    providerContextService: CreateProviderContextService()));
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
 
             var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
             Assert.Equal("malformed_arguments", execution.Status);
             Assert.Null(execution.Command);
             Assert.Contains("query", execution.Error, StringComparison.Ordinal);
+            Assert.Equal("succeeded",
+                (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task MalformedFirstCallIsDurablyNotifiedBeforeBlockedSequentialSiblingCompletes()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var releasePath = Path.Combine(workspace, "release-sibling");
+            var calls = new[]
+            {
+                new
+                {
+                    index = 0,
+                    id = "bad_batch",
+                    type = "function",
+                    function = new { name = "exec", arguments = "{\"command\":\"   \"}" }
+                },
+                new
+                {
+                    index = 1,
+                    id = "good_batch",
+                    type = "function",
+                    function = new
+                    {
+                        name = "exec",
+                        arguments = JsonSerializer.Serialize(new
+                        {
+                            command = $"while [ ! -f {JsonSerializer.Serialize(releasePath)} ]; do sleep 0.02; done; printf survived",
+                            background = false
+                        })
+                    }
+                }
+            };
+            var firstTurn = "data: " + JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { index = 0, delta = new { role = "assistant", tool_calls = calls }, finish_reason = (string?)null } }
+            }) + "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+              + "data: [DONE]\n\n";
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, firstTurn)
+                    : Sse(HttpStatusCode.OK, TextStream("Batch handled"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
+            using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
+            _ = await subscription.Reader.ReadAsync();
+            var execution = RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings, client, claim, broadcaster,
+                providerContextService: CreateProviderContextService());
+
+            ToolState[] visibleExecutions;
+            using (var visibilityTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+            {
+                while (true)
+                {
+                    await subscription.DurableStateChanges.ReadAsync(visibilityTimeout.Token);
+                    visibleExecutions = await ReadToolExecutions(
+                        fixture.ConnectionString, fixture.RunId);
+                    if (visibleExecutions.Length == 2
+                        && visibleExecutions[0].Status == "malformed_arguments"
+                        && visibleExecutions[1].Status == "running")
+                        break;
+                }
+            }
+            Assert.False(execution.IsCompleted);
+            Assert.Equal(new[] { "bad_batch", "good_batch" },
+                visibleExecutions.Select(item => item.ProviderCallId));
+            Assert.False(string.IsNullOrWhiteSpace(visibleExecutions[0].ProviderResultContent));
+            Assert.Null(visibleExecutions[1].ProviderResultContent);
+
+            await File.WriteAllTextAsync(releasePath, "release");
+            await execution;
+
+            Assert.Equal(new[] { "bad_batch", "good_batch" }, ToolResultIds(requests[1]));
+            var results = requests[1].RootElement.GetProperty("messages").EnumerateArray()
+                .Where(message => message.GetProperty("role").GetString() == "tool").ToArray();
+            Assert.Equal(2, results.Length);
+            Assert.Equal(new[] { "bad_batch", "good_batch" },
+                results.Select(result => result.GetProperty("tool_call_id").GetString()));
+            using (var malformed = JsonDocument.Parse(results[0].GetProperty("content").GetString()!))
+                Assert.Contains("nonblank", malformed.RootElement.GetProperty("error").GetString(),
+                    StringComparison.Ordinal);
+            using (var successful = JsonDocument.Parse(results[1].GetProperty("content").GetString()!))
+            {
+                Assert.Equal("succeeded", successful.RootElement.GetProperty("status").GetString());
+                Assert.Equal("survived", successful.RootElement.GetProperty("stdout").GetString());
+            }
+
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[] { "malformed_arguments", "succeeded" },
+                executions.Select(execution => execution.Status));
+            Assert.Equal(new[] { 1, 2 }, executions.Select(execution => execution.Sequence));
+            Assert.Equal("succeeded",
+                (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            foreach (var request in requests) request.Dispose();
         }
         finally
         {
@@ -2237,7 +2409,9 @@ public sealed class RunWorkerPostgreSqlTests
                                                && item.Contains("exit_code <> 0", StringComparison.Ordinal));
             Assert.Contains(definitions, item => item.Contains("'malformed_arguments'", StringComparison.Ordinal)
                                                && item.Contains("'execution_failed'", StringComparison.Ordinal)
-                                               && item.Contains("error IS NOT NULL", StringComparison.Ordinal));
+                                               && item.Contains("'timed_out'", StringComparison.Ordinal)
+                                               && item.Contains("error IS NOT NULL", StringComparison.Ordinal)
+                                               && item.Contains("error IS NULL", StringComparison.Ordinal));
         }
         finally
         {

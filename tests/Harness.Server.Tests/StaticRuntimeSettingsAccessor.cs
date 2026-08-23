@@ -1,7 +1,15 @@
 namespace Harness.Server.Tests;
 
-internal sealed class StaticRuntimeSettingsAccessor(int reservedCompletionTokens) : IRuntimeSettingsAccessor
+internal sealed class StaticRuntimeSettingsAccessor(
+    int reservedCompletionTokens,
+    int foregroundExecTimeoutSeconds = RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
+    int backgroundExecTimeoutSeconds = RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds)
+    : IRuntimeSettingsAccessor
 {
     public Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default) =>
-        Task.FromResult(new RuntimeSettings(reservedCompletionTokens, 0));
+        Task.FromResult(new RuntimeSettings(
+            reservedCompletionTokens,
+            foregroundExecTimeoutSeconds,
+            backgroundExecTimeoutSeconds,
+            0));
 }

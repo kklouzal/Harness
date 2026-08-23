@@ -657,6 +657,10 @@ public sealed class DatabaseInitializerTests
                                                 && item.Definition.Contains(
                                                     "completed_at >= COALESCE(started_at, requested_at)",
                                                     StringComparison.Ordinal));
+            Assert.Contains(toolChecks, item => item.Name == "tool_executions_error_terminal_status_check"
+                                                && item.Definition.Contains("'timed_out'::text", StringComparison.Ordinal)
+                                                && item.Definition.Contains("error IS NOT NULL", StringComparison.Ordinal)
+                                                && item.Definition.Contains("error IS NULL", StringComparison.Ordinal));
         }
         finally
         {

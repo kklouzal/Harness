@@ -21,7 +21,7 @@ internal static class FileTools
         function = new
         {
             name = ReadName,
-            description = "Read exact UTF-8 text from a file relative to this agent's workspace. Line numbers are 1-based; content is returned without line-number prefixes.",
+            description = "Read exact UTF-8 text from a file relative to this agent's workspace. Line numbers are 1-based; content is returned without line-number prefixes. Use start_byte instead of line ranges to continue a truncated oversized line.",
             strict = true,
             parameters = new
             {
@@ -46,6 +46,12 @@ internal static class FileTools
                         type = "integer",
                         minimum = 1,
                         description = "Last line to return, inclusive; omit to read until the output bound or end of file."
+                    },
+                    start_byte = new
+                    {
+                        type = "integer",
+                        minimum = 0,
+                        description = "Zero-based UTF-8 byte offset for bounded continuation mode. Must be a code-point boundary and cannot be combined with start_line or end_line."
                     }
                 },
                 required = new[] { "path" },
@@ -111,10 +117,30 @@ internal static class FileTools
         if (!TryParseObject(json, ReadName, out var document, out error)) return false;
         using (document)
         {
-            var allowed = new HashSet<string>(StringComparer.Ordinal) { "path", "start_line", "end_line" };
+            var allowed = new HashSet<string>(StringComparer.Ordinal)
+                { "path", "start_line", "end_line", "start_byte" };
             if (!ValidateProperties(document.RootElement, ReadName, allowed, out error)) return false;
             if (!TryRequiredString(document.RootElement, ReadName, "path", MaxPathLength, allowEmpty: false,
                     out var path, out error)) return false;
+
+            int? startByte = null;
+            if (document.RootElement.TryGetProperty("start_byte", out var startByteValue))
+            {
+                if (startByteValue.ValueKind != JsonValueKind.Number
+                    || !startByteValue.TryGetInt32(out var parsedStartByte)
+                    || parsedStartByte < 0)
+                {
+                    error = "read_file argument 'start_byte' must be a nonnegative integer.";
+                    return false;
+                }
+                if (document.RootElement.TryGetProperty("start_line", out _)
+                    || document.RootElement.TryGetProperty("end_line", out _))
+                {
+                    error = "read_file argument 'start_byte' cannot be combined with 'start_line' or 'end_line'.";
+                    return false;
+                }
+                startByte = parsedStartByte;
+            }
 
             var startLine = 1;
             if (!TryOptionalPositiveInt(document.RootElement, ReadName, "start_line", ref startLine, out error))
@@ -137,7 +163,7 @@ internal static class FileTools
                 return false;
             }
 
-            arguments = new ReadFileArguments(path!, startLine, endLine);
+            arguments = new ReadFileArguments(path!, startLine, endLine, startByte);
             return true;
         }
     }
@@ -187,20 +213,46 @@ internal static class FileTools
         try
         {
             var bytes = await File.ReadAllBytesAsync(fullPath!, cancellationToken);
-            string text;
-            try { text = StrictUtf8.GetString(bytes); }
+            try { _ = StrictUtf8.GetString(bytes); }
             catch (DecoderFallbackException)
             {
                 return ReadError(arguments, "invalid_utf8", "File is not valid UTF-8 text.");
             }
 
             var metadata = Metadata(fullPath!, bytes);
+            if (arguments.StartByte is int requestedStartByte)
+            {
+                if (requestedStartByte > bytes.Length)
+                    return ReadError(arguments, "invalid_byte_offset",
+                        $"read_file argument 'start_byte' exceeds the {bytes.Length}-byte file size.", metadata);
+                if (requestedStartByte < bytes.Length && IsUtf8Continuation(bytes[requestedStartByte]))
+                    return ReadError(arguments, "invalid_byte_offset",
+                        "read_file argument 'start_byte' must be at a UTF-8 code-point boundary.", metadata);
+
+                var byteModeContentBytes = Utf8PrefixLength(bytes, requestedStartByte, MaxReadContentBytes);
+                var byteModeEnd = requestedStartByte + byteModeContentBytes;
+                var hasMore = byteModeEnd < bytes.Length;
+                var byteModeContent = StrictUtf8.GetString(bytes, requestedStartByte, byteModeContentBytes);
+                return new ReadFileResult(
+                    "success", hasMore ? "truncated" : "ok", arguments.Path, byteModeContent,
+                    null, null,
+                    null, null, hasMore, null, metadata, null, hasMore,
+                    hasMore
+                        ? $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8; continue at byte {byteModeEnd}."
+                        : null,
+                    arguments.StartByte, requestedStartByte, byteModeEnd,
+                    hasMore ? byteModeEnd : null);
+            }
+
             var lines = FindLines(bytes);
             if (arguments.StartLine > lines.Count)
             {
                 return new ReadFileResult(
                     "success", "ok", arguments.Path, "", arguments.StartLine, arguments.EndLine,
-                    null, null, false, null, metadata, null);
+                    null, null, false, null, metadata, null,
+                    RequestedStartByte: null,
+                    ReturnedStartByte: bytes.Length,
+                    ReturnedEndByte: bytes.Length);
             }
 
             var lastRequested = arguments.EndLine is int requestedEnd
@@ -215,11 +267,17 @@ internal static class FileTools
                 var lineBytes = line.End - line.Start;
                 if (lineBytes > MaxReadContentBytes && endIndex == firstIndex)
                 {
+                    var prefixBytes = Utf8PrefixLength(bytes, line.Start, MaxReadContentBytes);
+                    var prefixContent = StrictUtf8.GetString(bytes, line.Start, prefixBytes);
                     return new ReadFileResult(
-                        "error", "line_too_large", arguments.Path, "",
-                        arguments.StartLine, arguments.EndLine, null, null, true,
-                        arguments.StartLine, metadata,
-                        $"Line {arguments.StartLine} exceeds the {MaxReadContentBytes}-byte read bound.");
+                        "success", "truncated", arguments.Path, prefixContent,
+                        arguments.StartLine, arguments.EndLine,
+                        arguments.StartLine, arguments.StartLine, true,
+                        null,
+                        metadata, null, true,
+                        $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8. "
+                        + $"Line {arguments.StartLine} itself exceeds that maximum; continue at byte {line.Start + prefixBytes}.",
+                        null, line.Start, line.Start + prefixBytes, line.Start + prefixBytes);
                 }
                 if (lineBytes > MaxReadContentBytes - contentBytes) break;
                 contentBytes += lineBytes;
@@ -232,11 +290,17 @@ internal static class FileTools
                 ? ""
                 : StrictUtf8.GetString(bytes, startByte, contentBytes);
             var nextLine = returnedEnd is int last && last < lines.Count ? last + 1 : (int?)null;
+            var contentTruncated = endIndex < lastRequested;
+            var endByte = startByte + contentBytes;
             return new ReadFileResult(
-                "success", "ok", arguments.Path, content,
+                "success", contentTruncated ? "truncated" : "ok", arguments.Path, content,
                 arguments.StartLine, arguments.EndLine,
                 returnedEnd is null ? null : arguments.StartLine, returnedEnd,
-                nextLine is not null, nextLine, metadata, null);
+                nextLine is not null, nextLine, metadata, null, contentTruncated,
+                contentTruncated
+                    ? $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8; continue at line {nextLine}."
+                    : null,
+                null, startByte, endByte, contentTruncated ? endByte : null);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -390,10 +454,18 @@ internal static class FileTools
         content = result.Content,
         requested_start_line = result.RequestedStartLine,
         requested_end_line = result.RequestedEndLine,
+        requested_start_byte = result.RequestedStartByte,
         returned_start_line = result.ReturnedStartLine,
         returned_end_line = result.ReturnedEndLine,
+        returned_start_byte = result.ReturnedStartByte,
+        returned_end_byte = result.ReturnedEndByte,
         has_more = result.HasMore,
         next_line = result.NextLine,
+        next_byte = result.NextByte,
+        content_bytes = Encoding.UTF8.GetByteCount(result.Content),
+        max_content_bytes = MaxReadContentBytes,
+        content_truncated = result.ContentTruncated,
+        warning = result.Warning,
         metadata = result.Metadata is null ? null : new
         {
             size_bytes = result.Metadata.SizeBytes,
@@ -421,9 +493,16 @@ internal static class FileTools
         error = result.Error
     });
 
-    private static ReadFileResult ReadError(ReadFileArguments arguments, string code, string error) =>
-        new("error", code, arguments.Path, "", arguments.StartLine, arguments.EndLine,
-            null, null, false, null, null, error);
+    private static ReadFileResult ReadError(
+        ReadFileArguments arguments,
+        string code,
+        string error,
+        FileMetadata? metadata = null) =>
+        new("error", code, arguments.Path, "",
+            arguments.StartByte is null ? arguments.StartLine : null,
+            arguments.StartByte is null ? arguments.EndLine : null,
+            null, null, false, null, metadata, error,
+            RequestedStartByte: arguments.StartByte);
 
     private static EditFileResult EditError(
         EditFileArguments arguments,
@@ -647,7 +726,21 @@ internal static class FileTools
     private static string Bound(string value, int length = 1_000) =>
         value.Length <= length ? value : value[..length];
 
-    internal sealed record ReadFileArguments(string Path, int StartLine, int? EndLine);
+    private static int Utf8PrefixLength(byte[] bytes, int start, int maximum)
+    {
+        var length = Math.Min(maximum, bytes.Length - start);
+        if (start + length == bytes.Length) return length;
+        while (length > 0 && (bytes[start + length] & 0xc0) == 0x80) length--;
+        return length;
+    }
+
+    private static bool IsUtf8Continuation(byte value) => (value & 0xc0) == 0x80;
+
+    internal sealed record ReadFileArguments(
+        string Path,
+        int StartLine,
+        int? EndLine,
+        int? StartByte = null);
     internal sealed record EditFileArguments(string Path, string OldText, string NewText, string ExpectedSha256);
     internal sealed record FileMetadata(
         long SizeBytes,
@@ -661,14 +754,20 @@ internal static class FileTools
         string Code,
         string Path,
         string Content,
-        int RequestedStartLine,
+        int? RequestedStartLine,
         int? RequestedEndLine,
         int? ReturnedStartLine,
         int? ReturnedEndLine,
         bool HasMore,
         int? NextLine,
         FileMetadata? Metadata,
-        string? Error);
+        string? Error,
+        bool ContentTruncated = false,
+        string? Warning = null,
+        int? RequestedStartByte = null,
+        int? ReturnedStartByte = null,
+        int? ReturnedEndByte = null,
+        int? NextByte = null);
     internal sealed record EditFileResult(
         string Outcome,
         string Code,

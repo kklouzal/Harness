@@ -145,6 +145,14 @@ app.MapPut("/api/settings", async (
     {
         return Results.BadRequest(new { error = "Reserved completion tokens must be from 1 to 131072." });
     }
+    if (!RuntimeSettingsDefaults.IsValidForegroundExecTimeoutSeconds(request.ForegroundExecTimeoutSeconds))
+    {
+        return Results.BadRequest(new { error = "Foreground exec timeout seconds must be from 1 to 86400." });
+    }
+    if (!RuntimeSettingsDefaults.IsValidBackgroundExecTimeoutSeconds(request.BackgroundExecTimeoutSeconds))
+    {
+        return Results.BadRequest(new { error = "Background exec timeout seconds must be from 1 to 604800." });
+    }
     if (request.ExpectedRevision < 0)
     {
         return Results.BadRequest(new { error = "Expected revision must be non-negative." });
@@ -181,6 +189,8 @@ app.MapPut("/api/settings", async (
 
     var updated = await store.UpdateAsync(
         request.ReservedCompletionTokens,
+        request.ForegroundExecTimeoutSeconds,
+        request.BackgroundExecTimeoutSeconds,
         request.ExpectedRevision,
         cancellationToken);
     return updated is null
@@ -193,6 +203,10 @@ app.MapMemoryWiki();
 
 app.Run();
 
-internal sealed record UpdateRuntimeSettingsRequest(int ReservedCompletionTokens, long ExpectedRevision);
+internal sealed record UpdateRuntimeSettingsRequest(
+    int ReservedCompletionTokens,
+    int ForegroundExecTimeoutSeconds,
+    int BackgroundExecTimeoutSeconds,
+    long ExpectedRevision);
 
 public partial class Program;

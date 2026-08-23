@@ -383,6 +383,9 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .settings-input-suffix span { display: grid; min-width: 2.6rem; place-items: center; border: 1px solid var(--color-border-strong); border-left: 0; border-radius: 0 var(--radius-control) var(--radius-control) 0; color: var(--color-accent-soft); background: var(--color-surface-raised); font-weight: 800; }
 .settings-conversion { margin: var(--space-3) 0; padding: 0.55rem; border-radius: var(--radius-control); color: var(--color-muted-strong); background: var(--color-surface-raised); font-size: 0.72rem; }
 .settings-conversion strong { color: var(--color-accent-soft); }
+.settings-timeouts { display: grid; gap: 0.35rem; margin: var(--space-4) 0; padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
+.settings-timeouts legend { padding: 0 0.35rem; color: var(--color-text-soft); font-size: 0.78rem; font-weight: 800; }
+.settings-timeouts label:not(:first-of-type) { margin-top: var(--space-3); }
 .settings-form > button { width: 100%; }
 .settings-success { padding: 0.55rem; border: 1px solid #397f72; border-radius: var(--radius-control); color: var(--color-success); background: #10251f; }
 

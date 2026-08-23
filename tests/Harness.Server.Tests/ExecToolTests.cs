@@ -225,6 +225,9 @@ public sealed class ExecToolTests : IDisposable
             TimeSpan.FromMilliseconds(100));
         Assert.Equal("timed_out", timedOut.Status);
         Assert.Null(timedOut.ExitCode);
+        Assert.Equal(
+            "Foreground command exceeded the configured 1 second timeout.",
+            timedOut.Error);
     }
 
     [Fact]

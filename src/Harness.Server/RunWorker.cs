@@ -20,6 +20,7 @@ internal sealed class RunWorker(
     MemoryWriteQueue memoryWriteQueue,
     ToolPairCompactionMaintenance toolPairCompactionMaintenance,
     ExecJobStore execJobStore,
+    IRuntimeSettingsAccessor runtimeSettingsAccessor,
     TimeProvider timeProvider,
     ILogger<RunWorker> logger) : BackgroundService
 {
@@ -95,7 +96,8 @@ internal sealed class RunWorker(
                         toolPairCompactionMaintenance,
                         timeProvider.GetUtcNow().UtcDateTime,
                         execJobStore,
-                        logger);
+                        logger,
+                        runtimeSettingsAccessor);
                     deltaBroadcaster.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -229,7 +231,8 @@ internal sealed class RunWorker(
         ToolPairCompactionMaintenance? toolPairCompactionMaintenance = null,
         DateTime? maintenanceAsOf = null,
         ExecJobStore? execJobStore = null,
-        ILogger<RunWorker>? logger = null)
+        ILogger<RunWorker>? logger = null,
+        IRuntimeSettingsAccessor? runtimeSettingsAccessor = null)
     {
         if (toolPairCompactionMaintenance is not null)
         {
@@ -549,10 +552,6 @@ internal sealed class RunWorker(
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
 
-            var rejectedCall = acceptedCalls.FirstOrDefault(call => call.ArgumentError is not null);
-            if (rejectedCall is not null)
-                throw new InvalidOperationException(rejectedCall.ArgumentError!);
-
             messages.Add(new Dictionary<string, object?>
             {
                 ["role"] = "assistant",
@@ -567,85 +566,112 @@ internal sealed class RunWorker(
 
             foreach (var parsedCall in acceptedCalls)
             {
+                if (parsedCall.ArgumentError is not null)
+                {
+                    messages.Add(new Dictionary<string, object?>
+                    {
+                        ["role"] = "tool",
+                        ["tool_call_id"] = parsedCall.Call.Id,
+                        ["content"] = JsonSerializer.Serialize(new
+                        {
+                            error = Bound(parsedCall.ArgumentError, ExecTool.MaxErrorLength)
+                        })
+                    });
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
+                    continue;
+                }
+
                 await PersistToolStartedAsync(
                     connectionString, claim, parsedCall.ExecutionId, cancellationToken);
                 deltaBroadcaster?.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 string toolContent;
-                if (parsedCall.Command is not null && parsedCall.Background)
+                var resultPersisted = false;
+                try
                 {
-                    if (execJobStore is null)
-                        throw new InvalidOperationException("Background exec storage is unavailable.");
-                    var jobId = await PersistBackgroundExecQueuedAsync(
-                        connectionString, claim, context.AgentId, parsedCall.ExecutionId,
-                        parsedCall.Command, execJobStore, cancellationToken);
-                    toolContent = JsonSerializer.Serialize(new
+                    if (parsedCall.Command is not null && parsedCall.Background)
                     {
-                        status = "queued", background = true, job_id = jobId
-                    });
-                    execJobStore.NotifyQueued(claim.OwnerUserId, claim.ConversationId);
-                    deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
-                }
-                else if (parsedCall.Command is not null)
-                {
-                    var result = await ExecTool.ExecuteAsync(
-                        parsedCall.Command,
-                        workspace,
-                        cancellationToken: cancellationToken,
-                        executionId: parsedCall.ExecutionId);
-                    toolContent = ProviderToolResultContent(result);
-                    await PersistToolCompletedAsync(
-                        connectionString,
-                        claim,
-                        parsedCall.ExecutionId,
-                        result,
-                        toolContent,
-                        cancellationToken);
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
-                }
-                else if (parsedCall.ExecStatusJobId is Guid jobId)
-                {
-                    if (execJobStore is null)
-                        throw new InvalidOperationException("Background exec storage is unavailable.");
-                    var payload = await execJobStore.GetProviderPayloadAsync(
-                        claim.OwnerUserId, claim.ConversationId, jobId, cancellationToken);
-                    toolContent = JsonSerializer.Serialize(payload);
-                    await PersistStructuredToolCompletedAsync(
-                        connectionString, claim, parsedCall.ExecutionId, toolContent,
-                        "succeeded", null, cancellationToken);
-                }
-                else if (parsedCall.ReadFile is not null)
-                {
-                    var result = await FileTools.ReadAsync(
-                        parsedCall.ReadFile, workspace, cancellationToken);
-                    toolContent = FileTools.ProviderContent(result);
-                    await PersistStructuredToolCompletedAsync(
-                        connectionString, claim, parsedCall.ExecutionId,
-                        toolContent,
-                        result.Outcome is "success" ? "succeeded" : "execution_failed",
-                        result.Outcome is "success" ? null : result.Error ?? result.Code,
-                        cancellationToken);
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
-                }
-                else if (parsedCall.EditFile is not null)
-                {
-                    var result = await FileTools.EditAsync(
-                        parsedCall.EditFile, workspace, cancellationToken);
-                    toolContent = FileTools.ProviderContent(result);
-                    await PersistStructuredToolCompletedAsync(
-                        connectionString, claim, parsedCall.ExecutionId,
-                        toolContent,
-                        result.Outcome is "success" or "noop" ? "succeeded" : "execution_failed",
-                        result.Outcome is "success" or "noop" ? null : result.Error ?? result.Code,
-                        cancellationToken);
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
-                }
-                else
-                {
-                    try
+                        if (execJobStore is null)
+                            throw new InvalidOperationException("Background exec storage is unavailable.");
+                        var jobId = await PersistBackgroundExecQueuedAsync(
+                            connectionString, claim, context.AgentId, parsedCall.ExecutionId,
+                            parsedCall.Command, execJobStore, cancellationToken);
+                        toolContent = JsonSerializer.Serialize(new
+                        {
+                            status = "queued", background = true, job_id = jobId
+                        });
+                        resultPersisted = true;
+                        execJobStore.NotifyQueued(claim.OwnerUserId, claim.ConversationId);
+                        deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                    }
+                    else if (parsedCall.Command is not null)
+                    {
+                        var foregroundExecTimeoutSeconds = runtimeSettingsAccessor is null
+                            ? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds
+                            : (await runtimeSettingsAccessor.GetAsync(cancellationToken))
+                                .ForegroundExecTimeoutSeconds;
+                        var result = await ExecTool.ExecuteAsync(
+                            parsedCall.Command,
+                            workspace,
+                            TimeSpan.FromSeconds(foregroundExecTimeoutSeconds),
+                            cancellationToken: cancellationToken,
+                            executionId: parsedCall.ExecutionId);
+                        toolContent = ProviderToolResultContent(result);
+                        await PersistToolCompletedAsync(
+                            connectionString,
+                            claim,
+                            parsedCall.ExecutionId,
+                            result,
+                            toolContent,
+                            cancellationToken);
+                        resultPersisted = true;
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
+                    }
+                    else if (parsedCall.ExecStatusJobId is Guid jobId)
+                    {
+                        if (execJobStore is null)
+                            throw new InvalidOperationException("Background exec storage is unavailable.");
+                        var payload = await execJobStore.GetProviderPayloadAsync(
+                            claim.OwnerUserId, claim.ConversationId, jobId, cancellationToken);
+                        toolContent = JsonSerializer.Serialize(payload);
+                        await PersistStructuredToolCompletedAsync(
+                            connectionString, claim, parsedCall.ExecutionId, toolContent,
+                            "succeeded", null, cancellationToken);
+                        resultPersisted = true;
+                    }
+                    else if (parsedCall.ReadFile is not null)
+                    {
+                        var result = await FileTools.ReadAsync(
+                            parsedCall.ReadFile, workspace, cancellationToken);
+                        toolContent = FileTools.ProviderContent(result);
+                        await PersistStructuredToolCompletedAsync(
+                            connectionString, claim, parsedCall.ExecutionId,
+                            toolContent,
+                            result.Outcome is "success" ? "succeeded" : "execution_failed",
+                            result.Outcome is "success" ? null : result.Error ?? result.Code,
+                            cancellationToken);
+                        resultPersisted = true;
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
+                    }
+                    else if (parsedCall.EditFile is not null)
+                    {
+                        var result = await FileTools.EditAsync(
+                            parsedCall.EditFile, workspace, cancellationToken);
+                        toolContent = FileTools.ProviderContent(result);
+                        await PersistStructuredToolCompletedAsync(
+                            connectionString, claim, parsedCall.ExecutionId,
+                            toolContent,
+                            result.Outcome is "success" or "noop" ? "succeeded" : "execution_failed",
+                            result.Outcome is "success" or "noop" ? null : result.Error ?? result.Code,
+                            cancellationToken);
+                        resultPersisted = true;
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
+                    }
+                    else
                     {
                         if (parsedCall.Search is not null)
                         {
@@ -751,40 +777,42 @@ internal sealed class RunWorker(
                         }
                         else throw new InvalidOperationException("Memory tool was not parsed.");
 
-                        if (Encoding.UTF8.GetByteCount(toolContent) > MaxProviderResponseBytes)
-                            throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
-                        await PersistStructuredToolCompletedAsync(
-                            connectionString,
-                            claim,
-                            parsedCall.ExecutionId,
-                            toolContent,
-                            "succeeded",
-                            null,
-                            cancellationToken);
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
+                            if (Encoding.UTF8.GetByteCount(toolContent) > MaxProviderResponseBytes)
+                                throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
+                            await PersistStructuredToolCompletedAsync(
+                                connectionString,
+                                claim,
+                                parsedCall.ExecutionId,
+                                toolContent,
+                                "succeeded",
+                                null,
+                                cancellationToken);
+                            resultPersisted = true;
+                            deltaBroadcaster?.NotifyDurableStateChanged(
+                                claim.OwnerUserId, claim.ConversationId);
+                        }
                     }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch (Exception exception)
-                    {
-                        var failure = new ExecTool.ExecResult(
-                            "execution_failed", "", "", null,
-                            Bound(exception.Message, ExecTool.MaxErrorLength));
-                        await PersistStructuredToolCompletedAsync(
-                            connectionString,
-                            claim,
-                            parsedCall.ExecutionId,
-                            ProviderToolResultContent(failure),
-                            failure.Status,
-                            failure.Error,
-                            cancellationToken);
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                        throw;
-                    }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception exception) when (!resultPersisted)
+                {
+                    var failure = new ExecTool.ExecResult(
+                        "execution_failed", "", "", null,
+                        Bound(exception.Message, ExecTool.MaxErrorLength));
+                    toolContent = ProviderToolResultContent(failure);
+                    await PersistStructuredToolCompletedAsync(
+                        connectionString,
+                        claim,
+                        parsedCall.ExecutionId,
+                        toolContent,
+                        failure.Status,
+                        failure.Error,
+                        cancellationToken);
+                    resultPersisted = true;
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
                 }
 
                 if (Encoding.UTF8.GetByteCount(toolContent) > MaxProviderResponseBytes)

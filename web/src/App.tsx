@@ -71,7 +71,12 @@ import { messageUsageLabel } from './messageUsage.ts'
 import { conciseTerminalRunStatus } from './runStatus.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
 import { agentDraftIsDirty, agentPromptPreview } from './agentView.ts'
-import { reservePercentage, tokensFromPercentage, validateReservedCompletionTokens } from './runtimeSettings.ts'
+import {
+  reservePercentage,
+  tokensFromPercentage,
+  validateExecTimeoutSeconds,
+  validateReservedCompletionTokens,
+} from './runtimeSettings.ts'
 import {
   ExecJobsInspector,
   execJobDetailRequestMatches,
@@ -139,7 +144,12 @@ type ProviderStatus = {
   exactPromptCountingStatus: string
 }
 type CurrentUser = { id: string; displayName: string }
-type RuntimeSettings = { reservedCompletionTokens: number; revision: number }
+type RuntimeSettings = {
+  reservedCompletionTokens: number
+  foregroundExecTimeoutSeconds: number
+  backgroundExecTimeoutSeconds: number
+  revision: number
+}
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
 type MemoryWikiPageSummary = { id: string; path: string; title: string; createdAt: string; updatedAt: string }
 type MemoryWikiPage = MemoryWikiPageSummary & { markdown: string }
@@ -324,6 +334,8 @@ export function App() {
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
   const [settingsTokens, setSettingsTokens] = useState('')
   const [settingsPercentage, setSettingsPercentage] = useState('')
+  const [settingsForegroundExecSeconds, setSettingsForegroundExecSeconds] = useState('')
+  const [settingsBackgroundExecSeconds, setSettingsBackgroundExecSeconds] = useState('')
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
@@ -1677,6 +1689,8 @@ export function App() {
       const loaded = await api<RuntimeSettings>('/api/settings')
       setRuntimeSettings(loaded)
       setSettingsTokens(String(loaded.reservedCompletionTokens))
+      setSettingsForegroundExecSeconds(String(loaded.foregroundExecTimeoutSeconds))
+      setSettingsBackgroundExecSeconds(String(loaded.backgroundExecTimeoutSeconds))
       const percentage = reservePercentage(loaded.reservedCompletionTokens, providerStatus?.contextMaximum ?? null)
       setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, ''))
     } catch (error) {
@@ -1691,6 +1705,8 @@ export function App() {
     if (!runtimeSettings) return
     const tokens = Number(settingsTokens)
     const validation = validateReservedCompletionTokens(tokens, providerStatus?.contextMaximum ?? null)
+      ?? validateExecTimeoutSeconds(Number(settingsForegroundExecSeconds), 'foreground')
+      ?? validateExecTimeoutSeconds(Number(settingsBackgroundExecSeconds), 'background')
     if (validation) { setSettingsError(validation); return }
     setSettingsSaving(true)
     setSettingsError(null)
@@ -1698,11 +1714,15 @@ export function App() {
     try {
       const saved = await api<RuntimeSettings>('/api/settings', jsonRequest({
         reservedCompletionTokens: tokens,
+        foregroundExecTimeoutSeconds: Number(settingsForegroundExecSeconds),
+        backgroundExecTimeoutSeconds: Number(settingsBackgroundExecSeconds),
         expectedRevision: runtimeSettings.revision,
       }, 'PUT'))
       setRuntimeSettings(saved)
       setSettingsTokens(String(saved.reservedCompletionTokens))
-      setSettingsStatus('Saved. New provider calls will use this context headroom.')
+      setSettingsForegroundExecSeconds(String(saved.foregroundExecTimeoutSeconds))
+      setSettingsBackgroundExecSeconds(String(saved.backgroundExecTimeoutSeconds))
+      setSettingsStatus('Saved. New provider calls and exec commands will use these runtime settings.')
       const status = await api<ProviderStatus>('/api/provider/status')
       setProviderStatus(status)
     } catch (error) {
@@ -2214,8 +2234,20 @@ export function App() {
                 <label htmlFor="settings-reserve-tokens">Exact token headroom</label>
                 <input id="settings-reserve-tokens" min="1" max="131072" step="1" type="number" value={settingsTokens} onChange={(event) => { setSettingsTokens(event.target.value); setSettingsStatus(null); const percentage = reservePercentage(Number(event.target.value), providerStatus?.contextMaximum ?? null); setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, '')) }} />
                 <p className="settings-conversion"><strong>{Number(settingsTokens || 0).toLocaleString()} tokens</strong>{providerStatus?.contextMaximum ? ` of ${providerStatus.contextMaximum.toLocaleString()} (${reservePercentage(Number(settingsTokens), providerStatus.contextMaximum)?.toFixed(2)}%)` : ' · live percentage unavailable'}</p>
+                <fieldset className="settings-timeouts">
+                  <legend>Native exec runtime limits</legend>
+                  <label htmlFor="settings-foreground-exec-seconds">Foreground command limit</label>
+                  <div className="settings-input-suffix"><input id="settings-foreground-exec-seconds" min="1" max="86400" step="1" type="number" value={settingsForegroundExecSeconds} onChange={(event) => { setSettingsForegroundExecSeconds(event.target.value); setSettingsStatus(null) }} /><span>sec</span></div>
+                  <small>Applies to an exec call that waits for completion. Default: 900 seconds (15 minutes).</small>
+                  <label htmlFor="settings-background-exec-seconds">Background job limit</label>
+                  <div className="settings-input-suffix"><input id="settings-background-exec-seconds" min="1" max="604800" step="1" type="number" value={settingsBackgroundExecSeconds} onChange={(event) => { setSettingsBackgroundExecSeconds(event.target.value); setSettingsStatus(null) }} /><span>sec</span></div>
+                  <small>Applies when exec queues a durable background job. Default: 3,600 seconds (1 hour).</small>
+                </fieldset>
                 {settingsStatus && <p className="settings-success" role="status">{settingsStatus}</p>}
-                <button disabled={settingsSaving || validateReservedCompletionTokens(Number(settingsTokens), providerStatus?.contextMaximum ?? null) !== null} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime setting'}</button>
+                <button disabled={settingsSaving
+                  || validateReservedCompletionTokens(Number(settingsTokens), providerStatus?.contextMaximum ?? null) !== null
+                  || validateExecTimeoutSeconds(Number(settingsForegroundExecSeconds), 'foreground') !== null
+                  || validateExecTimeoutSeconds(Number(settingsBackgroundExecSeconds), 'background') !== null} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
               </>}
                 </form>
               </section>

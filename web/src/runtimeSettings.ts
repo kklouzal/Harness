@@ -1,5 +1,8 @@
 export const MIN_RESERVED_COMPLETION_TOKENS = 1
 export const MAX_RESERVED_COMPLETION_TOKENS = 131_072
+export const MIN_EXEC_TIMEOUT_SECONDS = 1
+export const MAX_FOREGROUND_EXEC_TIMEOUT_SECONDS = 86_400
+export const MAX_BACKGROUND_EXEC_TIMEOUT_SECONDS = 604_800
 
 export function reservePercentage(tokens: number, contextMaximum: number | null): number | null {
   if (!Number.isInteger(tokens) || tokens < 0 || !contextMaximum || contextMaximum <= 0) return null
@@ -17,6 +20,19 @@ export function validateReservedCompletionTokens(tokens: number, contextMaximum:
   }
   if (contextMaximum !== null && tokens >= contextMaximum) {
     return `Context headroom must be less than the live context maximum of ${contextMaximum.toLocaleString()} tokens.`
+  }
+  return null
+}
+
+export function validateExecTimeoutSeconds(
+  seconds: number,
+  kind: 'foreground' | 'background',
+): string | null {
+  const maximum = kind === 'foreground'
+    ? MAX_FOREGROUND_EXEC_TIMEOUT_SECONDS
+    : MAX_BACKGROUND_EXEC_TIMEOUT_SECONDS
+  if (!Number.isInteger(seconds) || seconds < MIN_EXEC_TIMEOUT_SECONDS || seconds > maximum) {
+    return `Enter whole seconds for the ${kind} exec limit from ${MIN_EXEC_TIMEOUT_SECONDS.toLocaleString()} to ${maximum.toLocaleString()}.`
   }
   return null
 }

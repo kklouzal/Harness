@@ -10,7 +10,8 @@ internal static class ExecTool
     internal const int MaxCommandLength = 16_384;
     internal const int MaxOutputBytes = 65_536;
     internal const int MaxErrorLength = 1_000;
-    internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(300);
+    internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(
+        RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds);
 
     private const string SetsidPath = "/usr/bin/setsid";
     private const string BashPath = "/bin/bash";
@@ -229,7 +230,11 @@ internal static class ExecTool
             {
                 await TerminateProcessGroupAsync(processGroupId);
                 await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
-                return Result("timed_out", null, null, stdout, stderr);
+                var appliedTimeout = timeout ?? Timeout;
+                return Result(
+                    "timed_out", null,
+                    $"Foreground command exceeded the configured {FormatTimeout(appliedTimeout)} timeout.",
+                    stdout, stderr);
             }
             catch (OperationCanceledException)
             {
@@ -301,6 +306,9 @@ internal static class ExecTool
         "",
         null,
         Bound(error, MaxErrorLength));
+
+    internal static string FormatTimeout(TimeSpan timeout) =>
+        $"{Math.Ceiling(timeout.TotalSeconds):0} second" + (Math.Ceiling(timeout.TotalSeconds) == 1 ? "" : "s");
 
     private static ExecResult Result(
         string status,

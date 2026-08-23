@@ -16,6 +16,9 @@ public sealed class FileToolsTests : IDisposable
     [InlineData("{}")]
     [InlineData("{\"path\":\"x\",\"start_line\":0}")]
     [InlineData("{\"path\":\"x\",\"start_line\":3,\"end_line\":2}")]
+    [InlineData("{\"path\":\"x\",\"start_byte\":-1}")]
+    [InlineData("{\"path\":\"x\",\"start_byte\":1,\"start_line\":1}")]
+    [InlineData("{\"path\":\"x\",\"start_byte\":1,\"end_line\":2}")]
     [InlineData("{\"path\":\"x\",\"extra\":true}")]
     [InlineData("{\"path\":\"x\",\"path\":\"y\"}")]
     [InlineData("not-json")]
@@ -85,7 +88,7 @@ public sealed class FileToolsTests : IDisposable
     }
 
     [Fact]
-    public async Task ReadBoundsAtCompleteLinesAndRejectsOneOversizedLine()
+    public async Task ReadBoundsAtCompleteLinesAndReturnsMaximumUtf8PrefixForOversizedLine()
     {
         var line = new string('é', 30_000) + "\n";
         await File.WriteAllTextAsync(Path("bounded.txt"), line + line + line, new UTF8Encoding(false));
@@ -95,13 +98,100 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(line + line, bounded.Content);
         Assert.Equal(Encoding.UTF8.GetByteCount(line + line), Encoding.UTF8.GetByteCount(bounded.Content));
         Assert.Equal((true, (int?)3), (bounded.HasMore, bounded.NextLine));
+        Assert.Equal(("success", "truncated", true),
+            (bounded.Outcome, bounded.Code, bounded.ContentTruncated));
+        Assert.Contains(FileTools.MaxReadContentBytes.ToString(), bounded.Warning, StringComparison.Ordinal);
 
         await File.WriteAllTextAsync(
             Path("huge.txt"), new string('界', FileTools.MaxReadContentBytes), new UTF8Encoding(false));
         var huge = await FileTools.ReadAsync(
             new FileTools.ReadFileArguments("huge.txt", 1, null), _workspace);
-        Assert.Equal(("error", "line_too_large", "", true, (int?)1),
-            (huge.Outcome, huge.Code, huge.Content, huge.HasMore, huge.NextLine));
+        Assert.Equal(("success", "truncated", true, (int?)null, true),
+            (huge.Outcome, huge.Code, huge.HasMore, huge.NextLine, huge.ContentTruncated));
+        Assert.Equal(FileTools.MaxReadContentBytes - 2, Encoding.UTF8.GetByteCount(huge.Content));
+        Assert.Equal(new string('界', (FileTools.MaxReadContentBytes - 2) / 3), huge.Content);
+        Assert.DoesNotContain('\uFFFD', huge.Content);
+        Assert.Equal(FileTools.MaxReadContentBytes - 2, huge.NextByte);
+        Assert.Contains($"continue at byte {huge.NextByte}", huge.Warning,
+            StringComparison.Ordinal);
+
+        using var provider = JsonDocument.Parse(FileTools.ProviderContent(huge));
+        Assert.Equal(FileTools.MaxReadContentBytes - 2,
+            provider.RootElement.GetProperty("content_bytes").GetInt32());
+        Assert.Equal(FileTools.MaxReadContentBytes,
+            provider.RootElement.GetProperty("max_content_bytes").GetInt32());
+        Assert.True(provider.RootElement.GetProperty("content_truncated").GetBoolean());
+        Assert.Contains("without splitting UTF-8",
+            provider.RootElement.GetProperty("warning").GetString(), StringComparison.Ordinal);
+        Assert.Equal(huge.NextByte, provider.RootElement.GetProperty("next_byte").GetInt32());
+    }
+
+    [Fact]
+    public async Task ReadByteContinuationExactlyReconstructsOversizedAsciiLine()
+    {
+        var bytes = Encoding.UTF8.GetBytes(new string('x', FileTools.MaxReadContentBytes * 2 + 17));
+        await File.WriteAllBytesAsync(Path("ascii-huge.txt"), bytes);
+
+        var reconstructed = new List<byte>();
+        int? offset = null;
+        do
+        {
+            var result = await FileTools.ReadAsync(
+                new FileTools.ReadFileArguments("ascii-huge.txt", 1, null, offset), _workspace);
+            Assert.Equal(offset, result.RequestedStartByte);
+            Assert.Equal(offset ?? 0, result.ReturnedStartByte);
+            Assert.InRange(Encoding.UTF8.GetByteCount(result.Content), 0, FileTools.MaxReadContentBytes);
+            reconstructed.AddRange(Encoding.UTF8.GetBytes(result.Content));
+            offset = result.NextByte;
+        } while (offset is not null);
+
+        Assert.Equal(bytes, reconstructed);
+    }
+
+    [Fact]
+    public async Task ReadByteContinuationExactlyReconstructsOversizedMultibyteLine()
+    {
+        var bytes = Encoding.UTF8.GetBytes(new string('界', FileTools.MaxReadContentBytes));
+        await File.WriteAllBytesAsync(Path("multibyte-huge.txt"), bytes);
+
+        var reconstructed = new List<byte>();
+        int? offset = null;
+        do
+        {
+            var result = await FileTools.ReadAsync(
+                new FileTools.ReadFileArguments("multibyte-huge.txt", 1, null, offset), _workspace);
+            Assert.DoesNotContain('\uFFFD', result.Content);
+            Assert.InRange(Encoding.UTF8.GetByteCount(result.Content), 0, FileTools.MaxReadContentBytes);
+            reconstructed.AddRange(Encoding.UTF8.GetBytes(result.Content));
+            offset = result.NextByte;
+        } while (offset is not null);
+
+        Assert.Equal(bytes, reconstructed);
+    }
+
+    [Fact]
+    public async Task ReadByteContinuationRejectsOutOfRangeAndMidCodePointOffsets()
+    {
+        var bytes = Encoding.UTF8.GetBytes("a界z");
+        await File.WriteAllBytesAsync(Path("offsets.txt"), bytes);
+
+        var midCodePoint = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("offsets.txt", 1, null, 2), _workspace);
+        var outOfRange = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("offsets.txt", 1, null, bytes.Length + 1), _workspace);
+        var atEnd = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("offsets.txt", 1, null, bytes.Length), _workspace);
+
+        Assert.Equal(("error", "invalid_byte_offset"), (midCodePoint.Outcome, midCodePoint.Code));
+        Assert.Equal(("error", "invalid_byte_offset"), (outOfRange.Outcome, outOfRange.Code));
+        Assert.All(new[] { midCodePoint, outOfRange }, result =>
+        {
+            Assert.Equal(Sha(bytes), result.Metadata!.Sha256);
+            Assert.Equal(bytes.Length, result.Metadata.SizeBytes);
+        });
+        Assert.Equal(("success", "", false, (int?)bytes.Length, (int?)bytes.Length),
+            (atEnd.Outcome, atEnd.Content, atEnd.HasMore,
+                atEnd.ReturnedStartByte, atEnd.ReturnedEndByte));
     }
 
     [Fact]

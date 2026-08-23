@@ -10,11 +10,11 @@ internal sealed class ExecJobWorker(
     ExecJobCancellationCoordinator cancellationCoordinator,
     DatabaseInitializationReadiness readiness,
     AssistantDeltaBroadcaster deltaBroadcaster,
+    IRuntimeSettingsAccessor runtimeSettingsAccessor,
     ILogger<ExecJobWorker> logger) : BackgroundService
 {
     internal const int MaxConcurrency = 2;
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(300);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
 
@@ -92,8 +92,15 @@ internal sealed class ExecJobWorker(
         string status;
         int? exitCode = null;
         string? error = null;
+        TimeSpan appliedTimeout = default;
+        var timeoutWasApplied = false;
         try
         {
+            appliedTimeout = timeoutOverride ?? TimeSpan.FromSeconds(
+                (await runtimeSettingsAccessor.GetAsync(jobToken)).BackgroundExecTimeoutSeconds);
+            timeoutWasApplied = true;
+            using var timeout = new CancellationTokenSource(appliedTimeout);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(jobToken, timeout.Token);
             var workspace = workspaceSettings.EnsureAgentWorkspace(claim.AgentId);
             _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
             stdoutPath = Path.Combine(workspace, stdoutRelative);
@@ -116,14 +123,13 @@ internal sealed class ExecJobWorker(
             process.StartInfo.Environment["PATH"] = $"{toolsBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
             process.StartInfo.Environment["LANG"] = "C.UTF-8"; process.StartInfo.Environment["LC_ALL"] = "C.UTF-8";
             process.StartInfo.Environment["TMPDIR"] = "/tmp";
+            linked.Token.ThrowIfCancellationRequested();
             process.Start(); process.StandardInput.Close();
             await using var stdout = new FileStream(stdoutPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 8192, true);
             await using var stderr = new FileStream(stderrPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 8192, true);
             var copies = Task.WhenAll(
                 process.StandardOutput.BaseStream.CopyToAsync(stdout),
                 process.StandardError.BaseStream.CopyToAsync(stderr));
-            using var timeout = new CancellationTokenSource(timeoutOverride ?? DefaultTimeout);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(jobToken, timeout.Token);
             try
             {
                 await process.WaitForExitAsync(linked.Token);
@@ -136,8 +142,25 @@ internal sealed class ExecJobWorker(
                 await DrainAfterTerminationAsync(process, copies);
                 if (hostToken.IsCancellationRequested) { status = "interrupted"; error = "Server stopped while this background command was executing."; }
                 else if (jobToken.IsCancellationRequested) { status = "cancelled"; error = "Background command was cancelled."; }
-                else { status = "timed_out"; error = "Background command exceeded the 300 second timeout."; }
+                else
+                {
+                    status = "timed_out";
+                    error = $"Background command exceeded the configured {ExecTool.FormatTimeout(appliedTimeout)} timeout.";
+                }
             }
+        }
+        catch (OperationCanceledException) when (hostToken.IsCancellationRequested)
+        {
+            status = "interrupted"; error = "Server stopped while this background command was executing.";
+        }
+        catch (OperationCanceledException) when (jobToken.IsCancellationRequested)
+        {
+            status = "cancelled"; error = "Background command was cancelled.";
+        }
+        catch (OperationCanceledException) when (timeoutWasApplied)
+        {
+            status = "timed_out";
+            error = $"Background command exceeded the configured {ExecTool.FormatTimeout(appliedTimeout)} timeout.";
         }
         catch (Exception exception)
         {

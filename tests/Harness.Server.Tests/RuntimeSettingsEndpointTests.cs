@@ -20,20 +20,24 @@ public sealed class RuntimeSettingsEndpointTests
         await using var factory = new SettingsFactory(store, handler);
         using var client = factory.CreateClient();
 
-        Assert.Equal(new RuntimeSettings(4096, 0), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
+        Assert.Equal(new RuntimeSettings(4096, 900, 3600, 0), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
 
         using var update = await client.PutAsJsonAsync("/api/settings", new
         {
             reservedCompletionTokens = 1024,
+            foregroundExecTimeoutSeconds = 1200,
+            backgroundExecTimeoutSeconds = 7200,
             expectedRevision = 0
         });
         Assert.Equal(HttpStatusCode.OK, update.StatusCode);
-        Assert.Equal(new RuntimeSettings(1024, 1), await update.Content.ReadFromJsonAsync<RuntimeSettings>());
-        Assert.Equal(new RuntimeSettings(1024, 1), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
+        Assert.Equal(new RuntimeSettings(1024, 1200, 7200, 1), await update.Content.ReadFromJsonAsync<RuntimeSettings>());
+        Assert.Equal(new RuntimeSettings(1024, 1200, 7200, 1), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
 
         using var stale = await client.PutAsJsonAsync("/api/settings", new
         {
             reservedCompletionTokens = 2048,
+            foregroundExecTimeoutSeconds = 1200,
+            backgroundExecTimeoutSeconds = 7200,
             expectedRevision = 0
         });
         Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
@@ -44,10 +48,12 @@ public sealed class RuntimeSettingsEndpointTests
         using var impossible = await client.PutAsJsonAsync("/api/settings", new
         {
             reservedCompletionTokens = 5000,
+            foregroundExecTimeoutSeconds = 1200,
+            backgroundExecTimeoutSeconds = 7200,
             expectedRevision = 1
         });
         Assert.Equal(HttpStatusCode.BadRequest, impossible.StatusCode);
-        Assert.Equal(new RuntimeSettings(1024, 1), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
+        Assert.Equal(new RuntimeSettings(1024, 1200, 7200, 1), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
         Assert.NotEmpty(handler.Requests);
         Assert.All(handler.Requests, request =>
             Assert.StartsWith("http://durable-provider.invalid/current/", request.AbsoluteUri, StringComparison.Ordinal));
@@ -63,10 +69,39 @@ public sealed class RuntimeSettingsEndpointTests
         using var response = await client.PutAsJsonAsync("/api/settings", new
         {
             reservedCompletionTokens = 0,
+            foregroundExecTimeoutSeconds = 900,
+            backgroundExecTimeoutSeconds = 3600,
             expectedRevision = 0
         });
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(0, handler.RequestCount);
+    }
+
+    [Theory]
+    [InlineData(0, 3600, "Foreground exec timeout seconds must be from 1 to 86400.")]
+    [InlineData(86401, 3600, "Foreground exec timeout seconds must be from 1 to 86400.")]
+    [InlineData(900, 0, "Background exec timeout seconds must be from 1 to 604800.")]
+    [InlineData(900, 604801, "Background exec timeout seconds must be from 1 to 604800.")]
+    public async Task PutRejectsExecTimeoutBoundsBeforeProviderLookup(
+        int foregroundSeconds,
+        int backgroundSeconds,
+        string expectedError)
+    {
+        var handler = new MetadataHandler();
+        await using var factory = new SettingsFactory(new MemoryRuntimeSettingsStore(), handler);
+        using var client = factory.CreateClient();
+
+        using var response = await client.PutAsJsonAsync("/api/settings", new
+        {
+            reservedCompletionTokens = 4096,
+            foregroundExecTimeoutSeconds = foregroundSeconds,
+            backgroundExecTimeoutSeconds = backgroundSeconds,
+            expectedRevision = 0
+        });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(expectedError, (await response.Content.ReadFromJsonAsync<SettingsErrorResponse>())?.Error);
         Assert.Equal(0, handler.RequestCount);
     }
 
@@ -128,17 +163,23 @@ public sealed class RuntimeSettingsEndpointTests
 
     private sealed class MemoryRuntimeSettingsStore : IRuntimeSettingsStore
     {
-        private RuntimeSettings _value = new(4096, 0);
+        private RuntimeSettings _value = new(4096, 900, 3600, 0);
 
         public Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default) => Task.FromResult(_value);
 
         public Task<RuntimeSettings?> UpdateAsync(
             int reservedCompletionTokens,
+            int foregroundExecTimeoutSeconds,
+            int backgroundExecTimeoutSeconds,
             long expectedRevision,
             CancellationToken cancellationToken = default)
         {
             if (_value.Revision != expectedRevision) return Task.FromResult<RuntimeSettings?>(null);
-            _value = new RuntimeSettings(reservedCompletionTokens, expectedRevision + 1);
+            _value = new RuntimeSettings(
+                reservedCompletionTokens,
+                foregroundExecTimeoutSeconds,
+                backgroundExecTimeoutSeconds,
+                expectedRevision + 1);
             return Task.FromResult<RuntimeSettings?>(_value);
         }
     }

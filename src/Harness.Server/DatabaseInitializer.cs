@@ -19,12 +19,41 @@ internal sealed class DatabaseInitializer(
         CREATE TABLE IF NOT EXISTS runtime_settings (
             singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
             reserved_completion_tokens integer NOT NULL CHECK (reserved_completion_tokens BETWEEN 1 AND 131072),
+            foreground_exec_timeout_seconds integer NOT NULL DEFAULT 900
+                CONSTRAINT runtime_settings_foreground_exec_timeout_check
+                CHECK (foreground_exec_timeout_seconds BETWEEN 1 AND 86400),
+            background_exec_timeout_seconds integer NOT NULL DEFAULT 3600
+                CONSTRAINT runtime_settings_background_exec_timeout_check
+                CHECK (background_exec_timeout_seconds BETWEEN 1 AND 604800),
             revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
 
-        INSERT INTO runtime_settings (singleton, reserved_completion_tokens)
-        VALUES (TRUE, @default_reserved_completion_tokens)
+        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer;
+        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer;
+        UPDATE runtime_settings
+        SET foreground_exec_timeout_seconds = COALESCE(foreground_exec_timeout_seconds, 900),
+            background_exec_timeout_seconds = COALESCE(background_exec_timeout_seconds, 3600)
+        WHERE foreground_exec_timeout_seconds IS NULL OR background_exec_timeout_seconds IS NULL;
+        ALTER TABLE runtime_settings ALTER COLUMN foreground_exec_timeout_seconds SET DEFAULT 900;
+        ALTER TABLE runtime_settings ALTER COLUMN foreground_exec_timeout_seconds SET NOT NULL;
+        ALTER TABLE runtime_settings ALTER COLUMN background_exec_timeout_seconds SET DEFAULT 3600;
+        ALTER TABLE runtime_settings ALTER COLUMN background_exec_timeout_seconds SET NOT NULL;
+        DO $$ BEGIN
+            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_foreground_exec_timeout_check
+                CHECK (foreground_exec_timeout_seconds BETWEEN 1 AND 86400);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_background_exec_timeout_check
+                CHECK (background_exec_timeout_seconds BETWEEN 1 AND 604800);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+        INSERT INTO runtime_settings (
+            singleton, reserved_completion_tokens,
+            foreground_exec_timeout_seconds, background_exec_timeout_seconds)
+        VALUES (
+            TRUE, @default_reserved_completion_tokens,
+            @default_foreground_exec_timeout_seconds, @default_background_exec_timeout_seconds)
         ON CONFLICT (singleton) DO NOTHING;
 
         CREATE TABLE IF NOT EXISTS providers (
@@ -1527,8 +1556,11 @@ internal sealed class DatabaseInitializer(
                 CHECK (status <> 'succeeded' OR exit_code = 0),
             CONSTRAINT tool_executions_failed_exit_nonzero_check
                 CHECK (status <> 'failed' OR exit_code <> 0),
-            CONSTRAINT tool_executions_error_terminal_status_check
-                CHECK ((status IN ('malformed_arguments', 'execution_failed')) = (error IS NOT NULL)),
+            CONSTRAINT tool_executions_error_terminal_status_check CHECK (
+                (status IN ('malformed_arguments', 'execution_failed') AND error IS NOT NULL)
+                OR status = 'timed_out'
+                OR (status NOT IN ('malformed_arguments', 'execution_failed', 'timed_out')
+                    AND error IS NULL)),
             CONSTRAINT tool_executions_provider_payload_check CHECK (
                 (provider_turn_id IS NULL
                  AND provider_tool_name IS NULL
@@ -1750,8 +1782,11 @@ internal sealed class DatabaseInitializer(
                 CHECK (status <> 'succeeded' OR exit_code = 0),
             CONSTRAINT tool_executions_failed_exit_nonzero_check
                 CHECK (status <> 'failed' OR exit_code <> 0),
-            CONSTRAINT tool_executions_error_terminal_status_check
-                CHECK ((status IN ('malformed_arguments', 'execution_failed')) = (error IS NOT NULL)),
+            CONSTRAINT tool_executions_error_terminal_status_check CHECK (
+                (status IN ('malformed_arguments', 'execution_failed') AND error IS NOT NULL)
+                OR status = 'timed_out'
+                OR (status NOT IN ('malformed_arguments', 'execution_failed', 'timed_out')
+                    AND error IS NULL)),
             CONSTRAINT tool_executions_provider_payload_check CHECK (
                 (provider_turn_id IS NULL
                  AND provider_tool_name IS NULL
@@ -2244,6 +2279,12 @@ internal sealed class DatabaseInitializer(
         command.Parameters.AddWithValue(
             "default_reserved_completion_tokens",
             RuntimeSettingsDefaults.FromConfiguration(configuration).ReservedCompletionTokens);
+        command.Parameters.AddWithValue(
+            "default_foreground_exec_timeout_seconds",
+            RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds);
+        command.Parameters.AddWithValue(
+            "default_background_exec_timeout_seconds",
+            RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds);
         command.Parameters.AddWithValue(
             "legacy_tool_output_preview_marker", LegacyToolOutputPreviewMarker);
 
