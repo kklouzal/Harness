@@ -115,6 +115,35 @@ public sealed class MemoryToolsTests
         });
     }
 
+    [Fact]
+    public void EmbeddingResponse_ReportsExpectedAndActualDimensions()
+    {
+        using var document = JsonDocument.Parse("""
+            {"data":[{"index":0,"embedding":[0.1,0.2,0.3]}]}
+            """);
+
+        var exception = Assert.Throws<InvalidOperationException>(() =>
+            MemoryStore.ParseEmbeddingResponse(document.RootElement, 4));
+
+        Assert.Equal(
+            "Embedding provider returned an embedding with 3 dimensions; expected 4.",
+            exception.Message);
+    }
+
+    [Theory]
+    [InlineData("{\"data\":{}}")]
+    [InlineData("{\"data\":[{\"index\":1,\"embedding\":[0.1]}]}")]
+    [InlineData("{\"data\":[{\"index\":0,\"embedding\":{}}]}")]
+    public void EmbeddingResponse_RejectsInvalidShape(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+
+        var exception = Assert.Throws<InvalidOperationException>(() =>
+            MemoryStore.ParseEmbeddingResponse(document.RootElement, 1));
+
+        Assert.Equal("Embedding provider returned an invalid embedding response.", exception.Message);
+    }
+
     private static IConfiguration Configuration(string url, string model, string dimensions, string timeout) =>
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {

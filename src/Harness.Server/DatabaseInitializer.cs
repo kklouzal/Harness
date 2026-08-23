@@ -6,6 +6,9 @@ internal sealed class DatabaseInitializer(
     DatabaseInitializationReadiness readiness,
     ILogger<DatabaseInitializer> logger) : IHostedService
 {
+    internal const string LegacyToolOutputPreviewMarker =
+        "\n[legacy inline preview truncated to 65536 UTF-8 bytes]";
+
     private const string BootstrapSql = """
         CREATE TABLE IF NOT EXISTS users (
             id uuid PRIMARY KEY,
@@ -1634,6 +1637,56 @@ internal sealed class DatabaseInitializer(
             ALTER COLUMN started_at DROP NOT NULL,
             ALTER COLUMN started_at DROP DEFAULT;
 
+        CREATE OR REPLACE FUNCTION pg_temp.harness_bound_legacy_tool_preview(
+            value text, marker text, max_bytes integer)
+        RETURNS text
+        LANGUAGE plpgsql
+        IMMUTABLE
+        STRICT
+        AS $function$
+        DECLARE
+            prefix_bytes integer := max_bytes - octet_length(marker);
+            low integer := 0;
+            high integer := LEAST(char_length(value), prefix_bytes);
+            middle integer;
+        BEGIN
+            IF octet_length(value) <= max_bytes THEN
+                RETURN value;
+            END IF;
+            IF prefix_bytes < 0 THEN
+                RAISE EXCEPTION 'legacy tool output marker exceeds preview limit';
+            END IF;
+
+            WHILE low < high LOOP
+                middle := (low + high + 1) / 2;
+                IF octet_length(left(value, middle)) <= prefix_bytes THEN
+                    low := middle;
+                ELSE
+                    high := middle - 1;
+                END IF;
+            END LOOP;
+            RETURN left(value, low) || marker;
+        END
+        $function$;
+
+        -- Before replacing the legacy character-count checks, retain the complete
+        -- provider-visible result when it only existed in stdout. stdout/stderr are
+        -- bounded previews in the current schema; provider_result_content is the
+        -- durable provider transcript and must never be shortened during this repair.
+        UPDATE tool_executions
+        SET provider_result_content = stdout
+        WHERE provider_result_content IS NULL
+          AND status NOT IN ('pending', 'running')
+          AND octet_length(stdout) > 65536;
+
+        UPDATE tool_executions
+        SET stdout = pg_temp.harness_bound_legacy_tool_preview(
+                stdout, @legacy_tool_output_preview_marker, 65536),
+            stderr = pg_temp.harness_bound_legacy_tool_preview(
+                stderr, @legacy_tool_output_preview_marker, 65536)
+        WHERE octet_length(stdout) > 65536
+           OR octet_length(stderr) > 65536;
+
         CREATE TEMPORARY TABLE expected_tool_execution_checks (
             sequence integer,
             run_sequence integer,
@@ -2191,6 +2244,8 @@ internal sealed class DatabaseInitializer(
         command.Parameters.AddWithValue(
             "default_reserved_completion_tokens",
             RuntimeSettingsDefaults.FromConfiguration(configuration).ReservedCompletionTokens);
+        command.Parameters.AddWithValue(
+            "legacy_tool_output_preview_marker", LegacyToolOutputPreviewMarker);
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))

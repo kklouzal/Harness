@@ -1040,10 +1040,66 @@ public sealed class DatabaseInitializerTests
                 """, connection))
                 await restoreLegacyLimits.ExecuteNonQueryAsync();
 
+            var missingProviderResultId = Guid.NewGuid();
+            var exactProviderResultId = Guid.NewGuid();
+            var legacyStdoutWithoutProviderResult =
+                new string('¢', 32_751) + new string('€', 12);
+            var legacyStdoutWithProviderResult =
+                new string('€', 21_850) + new string('x', 10);
+            var legacyStderr = new string('界', 21_850);
+            Assert.InRange(Encoding.UTF8.GetByteCount(legacyStdoutWithoutProviderResult),
+                ExecTool.MaxOutputBytes + 1, 70_000);
+            Assert.InRange(Encoding.UTF8.GetByteCount(legacyStdoutWithProviderResult),
+                ExecTool.MaxOutputBytes + 1, 70_000);
+            Assert.InRange(Encoding.UTF8.GetByteCount(legacyStderr),
+                ExecTool.MaxOutputBytes + 1, 70_000);
+            await using (var seedLegacyRows = new NpgsqlCommand("""
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, command, status, stdout, stderr, exit_code,
+                    provider_result_content, requested_at, started_at, completed_at)
+                VALUES
+                    (@missing_id, @owner, @agent, @conversation, @run, 4, 4,
+                     'legacy-missing-provider-result', 'legacy command', 'succeeded',
+                     @missing_stdout, @legacy_stderr, 0, NULL,
+                     clock_timestamp(), clock_timestamp(), clock_timestamp()),
+                    (@exact_id, @owner, @agent, @conversation, @run, 5, 5,
+                     'legacy-exact-provider-result', 'legacy command', 'succeeded',
+                     @exact_stdout, '', 0, @exact_stdout,
+                     clock_timestamp(), clock_timestamp(), clock_timestamp());
+                """, connection))
+            {
+                seedLegacyRows.Parameters.AddWithValue("missing_id", missingProviderResultId);
+                seedLegacyRows.Parameters.AddWithValue("exact_id", exactProviderResultId);
+                seedLegacyRows.Parameters.AddWithValue("owner", owner.Id);
+                seedLegacyRows.Parameters.AddWithValue("agent", agentId);
+                seedLegacyRows.Parameters.AddWithValue("conversation", conversationId);
+                seedLegacyRows.Parameters.AddWithValue("run", runId);
+                seedLegacyRows.Parameters.AddWithValue(
+                    "missing_stdout", legacyStdoutWithoutProviderResult);
+                seedLegacyRows.Parameters.AddWithValue("legacy_stderr", legacyStderr);
+                seedLegacyRows.Parameters.AddWithValue("exact_stdout", legacyStdoutWithProviderResult);
+                await seedLegacyRows.ExecuteNonQueryAsync();
+            }
+
             await DatabaseInitializer.InitializeAsync(configuration);
+            var afterFirstMigration = await ReadLegacyToolOutputs(
+                connection, missingProviderResultId, exactProviderResultId);
             await DatabaseInitializer.InitializeAsync(configuration);
+            var afterSecondMigration = await ReadLegacyToolOutputs(
+                connection, missingProviderResultId, exactProviderResultId);
+            Assert.Equal(afterFirstMigration, afterSecondMigration);
+
+            Assert.Equal(legacyStdoutWithoutProviderResult,
+                afterFirstMigration.MissingProviderResultContent);
+            Assert.Equal(legacyStdoutWithProviderResult,
+                afterFirstMigration.ExactProviderResultContent);
+            AssertBoundedLegacyPreview(afterFirstMigration.MissingStdout);
+            AssertBoundedLegacyPreview(afterFirstMigration.MissingStderr);
+            AssertBoundedLegacyPreview(afterFirstMigration.ExactStdout);
+            Assert.Equal("", afterFirstMigration.ExactStderr);
             await AssertToolOutputLimits(
-                connection, owner.Id, agentId, conversationId, runId, acceptedOutput, "migrated", 4);
+                connection, owner.Id, agentId, conversationId, runId, acceptedOutput, "migrated", 6);
         }
         finally
         {
@@ -1052,6 +1108,44 @@ public sealed class DatabaseInitializerTests
             await dropSchema.ExecuteNonQueryAsync();
         }
     }
+
+    private static void AssertBoundedLegacyPreview(string preview)
+    {
+        Assert.InRange(Encoding.UTF8.GetByteCount(preview),
+            ExecTool.MaxOutputBytes - 3, ExecTool.MaxOutputBytes);
+        Assert.EndsWith(DatabaseInitializer.LegacyToolOutputPreviewMarker, preview,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain('\uFFFD', preview);
+    }
+
+    private static async Task<LegacyToolOutputs> ReadLegacyToolOutputs(
+        NpgsqlConnection connection,
+        Guid missingProviderResultId,
+        Guid exactProviderResultId)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT missing.stdout, missing.stderr, missing.provider_result_content,
+                   exact.stdout, exact.stderr, exact.provider_result_content
+            FROM tool_executions missing
+            CROSS JOIN tool_executions exact
+            WHERE missing.id = @missing_id AND exact.id = @exact_id;
+            """, connection);
+        command.Parameters.AddWithValue("missing_id", missingProviderResultId);
+        command.Parameters.AddWithValue("exact_id", exactProviderResultId);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return new LegacyToolOutputs(
+            reader.GetString(0), reader.GetString(1), reader.GetString(2),
+            reader.GetString(3), reader.GetString(4), reader.GetString(5));
+    }
+
+    private sealed record LegacyToolOutputs(
+        string MissingStdout,
+        string MissingStderr,
+        string MissingProviderResultContent,
+        string ExactStdout,
+        string ExactStderr,
+        string ExactProviderResultContent);
 
     private static async Task AssertToolOutputLimits(
         NpgsqlConnection connection,

@@ -801,7 +801,11 @@ internal sealed class MemoryStore
 
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
         using var document = await ReadBoundedJsonAsync(stream, timeout.Token);
-        var root = document.RootElement;
+        return ParseEmbeddingResponse(document.RootElement, provider.Dimensions);
+    }
+
+    internal static float[] ParseEmbeddingResponse(JsonElement root, int expectedDimensions)
+    {
         if (!root.TryGetProperty("data", out var data)
             || data.ValueKind != JsonValueKind.Array
             || data.GetArrayLength() != 1
@@ -810,13 +814,19 @@ internal sealed class MemoryStore
             || !index.TryGetInt32(out var indexValue)
             || indexValue != 0
             || !data[0].TryGetProperty("embedding", out var embeddingValue)
-            || embeddingValue.ValueKind != JsonValueKind.Array
-            || embeddingValue.GetArrayLength() != provider.Dimensions)
+            || embeddingValue.ValueKind != JsonValueKind.Array)
         {
             throw new InvalidOperationException("Embedding provider returned an invalid embedding response.");
         }
 
-        var embedding = new float[provider.Dimensions];
+        var actualDimensions = embeddingValue.GetArrayLength();
+        if (actualDimensions != expectedDimensions)
+        {
+            throw new InvalidOperationException(
+                $"Embedding provider returned an embedding with {actualDimensions} dimensions; expected {expectedDimensions}.");
+        }
+
+        var embedding = new float[expectedDimensions];
         var offset = 0;
         foreach (var value in embeddingValue.EnumerateArray())
         {
