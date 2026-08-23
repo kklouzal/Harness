@@ -672,9 +672,10 @@ public sealed class FeatureEndpointTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"cancel-exec-{Guid.NewGuid():N}", "Owner"));
+        var root = Path.Combine(Path.GetTempPath(), "harness-exec-cancel-tests", Guid.NewGuid().ToString("N"));
         try
         {
-            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, root);
             using var client = factory.CreateClient();
             var coordinator = factory.Services.GetRequiredService<ExecJobCancellationCoordinator>();
             var conversation = await PostgresTestSupport.CreateConversation(client);
@@ -715,6 +716,7 @@ public sealed class FeatureEndpointTests
         finally
         {
             await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
         }
     }
 

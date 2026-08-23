@@ -94,6 +94,15 @@ public sealed class ExecToolTests : IDisposable
     [InlineData("{\"command\":\"pwd\",\"background\":false,\"background\":true}")]
     [InlineData("{\"command\":\"pwd\",\"parallel\":false,\"parallel\":true}")]
     [InlineData("{\"command\":\"pwd\",\"parallel\":1}")]
+    [InlineData("{\"command\":\"pwd\",\"timeout_seconds\":0}")]
+    [InlineData("{\"command\":\"pwd\",\"timeout_seconds\":-2}")]
+    [InlineData("{\"command\":\"pwd\",\"timeout_seconds\":1.5}")]
+    [InlineData("{\"command\":\"pwd\",\"timeout_seconds\":\"1\"}")]
+    [InlineData("{\"command\":\"pwd\",\"timeout_seconds\":2147483648}")]
+    [InlineData("{\"command\":\"pwd\",\"timeout_seconds\":999999999999999999999999999999999999}")]
+    [InlineData("{\"command\":\"pwd\",\"timeout_seconds\":1,\"timeout_seconds\":2}")]
+    [InlineData("{\"command\":\"pwd\",\"timeout_seconds\":-1}")]
+    [InlineData("{\"command\":\"pwd\",\"background\":false,\"timeout_seconds\":-1}")]
     [InlineData("not-json")]
     public void ArgumentsRejectMalformedOrNonStrictObjects(string json)
     {
@@ -145,6 +154,66 @@ public sealed class ExecToolTests : IDisposable
             "{\"command\":\"printf hello\",\"background\":1}",
             out _, out _, out error));
         Assert.Contains("boolean", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ArgumentsEnforceForegroundAndBackgroundTimeoutBoundsAfterParsingAllProperties()
+    {
+        Assert.True(ExecTool.TryParseArguments(
+            "{\"timeout_seconds\":86400,\"command\":\"printf hello\",\"background\":false}",
+            out var command, out var background, out var parallel, out var timeout, out var error));
+        Assert.Equal("printf hello", command);
+        Assert.False(background);
+        Assert.False(parallel);
+        Assert.Equal(86400, timeout);
+        Assert.Null(error);
+
+        Assert.True(ExecTool.TryParseArguments(
+            "{\"timeout_seconds\":604800,\"command\":\"printf hello\",\"background\":true}",
+            out command, out background, out parallel, out timeout, out error));
+        Assert.True(background);
+        Assert.Equal(604800, timeout);
+        Assert.Null(error);
+
+        Assert.True(ExecTool.TryParseArguments(
+            "{\"timeout_seconds\":-1,\"command\":\"printf hello\",\"background\":true}",
+            out _, out background, out _, out timeout, out error));
+        Assert.True(background);
+        Assert.Equal(-1, timeout);
+        Assert.Null(error);
+
+        Assert.False(ExecTool.TryParseArguments(
+            "{\"background\":false,\"timeout_seconds\":86401,\"command\":\"pwd\"}",
+            out command, out _, out _, out _, out error));
+        Assert.Null(command);
+        Assert.Equal(
+            "Exec argument 'timeout_seconds' must be from 1 to 86400 for foreground execution.",
+            error);
+
+        Assert.False(ExecTool.TryParseArguments(
+            "{\"timeout_seconds\":604801,\"command\":\"pwd\",\"background\":true}",
+            out command, out _, out _, out _, out error));
+        Assert.Null(command);
+        Assert.Equal(
+            "Exec argument 'timeout_seconds' must be -1 or from 1 to 604800 for background execution.",
+            error);
+    }
+
+    [Fact]
+    public void DefinitionNeverAdvertisesTimeoutsAboveTheBackgroundMaximum()
+    {
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(ExecTool.Definition));
+        var timeout = document.RootElement.GetProperty("function").GetProperty("parameters")
+            .GetProperty("properties").GetProperty("timeout_seconds");
+        var alternatives = timeout.GetProperty("anyOf").EnumerateArray().ToArray();
+        Assert.Equal(-1, alternatives[0].GetProperty("const").GetInt32());
+        Assert.Equal(1, alternatives[1].GetProperty("minimum").GetInt32());
+        Assert.Equal(RuntimeSettingsDefaults.MaximumBackgroundExecTimeoutSeconds,
+            alternatives[1].GetProperty("maximum").GetInt32());
+        Assert.Contains("1..86400", timeout.GetProperty("description").GetString(),
+            StringComparison.Ordinal);
+        Assert.Contains("1..604800", timeout.GetProperty("description").GetString(),
+            StringComparison.Ordinal);
     }
 
     [Fact]

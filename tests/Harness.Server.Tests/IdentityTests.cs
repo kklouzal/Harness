@@ -976,6 +976,115 @@ public sealed class DatabaseInitializerTests
     }
 
     [PostgreSqlFact]
+    public async Task Initialize_BackfillsLegacyExecTimeoutFromDurableSettingsOnceAndEnforcesBounds()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"exec_timeout_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var configuration = Configuration(
+            schemaConnectionString, "exec-timeout-user", "Exec Timeout User");
+        var agentId = Guid.NewGuid();
+        var conversationId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+        var toolId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand(
+                $"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            await using var connection = new NpgsqlConnection(schemaConnectionString);
+            await connection.OpenAsync();
+            await using (var seedLegacyJob = new NpgsqlCommand("""
+                UPDATE runtime_settings
+                SET background_exec_timeout_seconds = 4321;
+                INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                VALUES (@agent, @owner, 'Exec agent', 'Exec prompt');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES (@conversation, @owner, @agent, 'Exec conversation');
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, completed_at)
+                VALUES (@run, @owner, @conversation, 'succeeded', clock_timestamp(), clock_timestamp());
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, command, status, stdout, stderr, exit_code,
+                    requested_at, started_at, completed_at)
+                VALUES (
+                    @tool, @owner, @agent, @conversation, @run, 1, 1,
+                    'legacy-exec-job', 'printf legacy', 'succeeded', '', '', 0,
+                    clock_timestamp(), clock_timestamp(), clock_timestamp());
+                INSERT INTO exec_jobs (
+                    id, owner_user_id, agent_id, conversation_id, originating_run_id,
+                    tool_execution_id, command, status, created_at, started_at, completed_at,
+                    exit_code)
+                VALUES (
+                    @job, @owner, @agent, @conversation, @run,
+                    @tool, 'printf legacy', 'succeeded', clock_timestamp(), clock_timestamp(),
+                    clock_timestamp(), 0);
+                ALTER TABLE exec_jobs DROP CONSTRAINT exec_jobs_timeout_seconds_check;
+                ALTER TABLE exec_jobs DROP CONSTRAINT exec_jobs_timeout_policy_check;
+                ALTER TABLE exec_jobs DROP COLUMN timeout_seconds;
+                ALTER TABLE exec_jobs DROP COLUMN timeout_policy;
+                """, connection))
+            {
+                seedLegacyJob.Parameters.AddWithValue("agent", agentId);
+                seedLegacyJob.Parameters.AddWithValue("owner", owner.Id);
+                seedLegacyJob.Parameters.AddWithValue("conversation", conversationId);
+                seedLegacyJob.Parameters.AddWithValue("run", runId);
+                seedLegacyJob.Parameters.AddWithValue("tool", toolId);
+                seedLegacyJob.Parameters.AddWithValue("job", jobId);
+                await seedLegacyJob.ExecuteNonQueryAsync();
+            }
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+
+            await using (var verifyBackfill = new NpgsqlCommand("""
+                SELECT timeout_policy, timeout_seconds, status, exit_code
+                FROM exec_jobs WHERE id = @job;
+                """, connection))
+            {
+                verifyBackfill.Parameters.AddWithValue("job", jobId);
+                await using var reader = await verifyBackfill.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("default", reader.GetString(0));
+                Assert.Equal(4321, reader.GetInt32(1));
+                Assert.Equal("succeeded", reader.GetString(2));
+                Assert.Equal(0, reader.GetInt32(3));
+            }
+
+            await using (var changeDurableSetting = new NpgsqlCommand("""
+                UPDATE runtime_settings
+                SET background_exec_timeout_seconds = 7654;
+                """, connection))
+                await changeDurableSetting.ExecuteNonQueryAsync();
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            Assert.Equal(4321, await ScalarInt(connection,
+                "SELECT timeout_seconds FROM exec_jobs WHERE id = @id", jobId));
+
+            await AssertExecJobTimeoutRejected(connection, owner.Id, agentId, conversationId,
+                runId, 0, "default");
+            await AssertExecJobTimeoutRejected(connection, owner.Id, agentId, conversationId,
+                runId, 604801, "override");
+            await AssertExecJobTimeoutRejected(connection, owner.Id, agentId, conversationId,
+                runId, 1, "unlimited");
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand(
+                $"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task Initialize_ToolOutputByteLimitsMatchExecContractForFreshAndMigratedSchemas()
     {
         var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -1261,6 +1370,57 @@ public sealed class DatabaseInitializerTests
         Assert.Equal(ExecTool.MaxCommandLength, reader.GetString(0).Length);
         Assert.Equal("succeeded", reader.GetString(1));
         Assert.Equal(0, reader.GetInt32(2));
+    }
+
+    private static async Task<int> ScalarInt(
+        NpgsqlConnection connection,
+        string sql,
+        Guid id)
+    {
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", id);
+        return Convert.ToInt32(await command.ExecuteScalarAsync());
+    }
+
+    private static async Task AssertExecJobTimeoutRejected(
+        NpgsqlConnection connection,
+        Guid ownerId,
+        Guid agentId,
+        Guid conversationId,
+        Guid runId,
+        int timeoutSeconds,
+        string timeoutPolicy)
+    {
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                provider_call_id, command, status, requested_at)
+            SELECT
+                @tool, @owner, @agent, @conversation, @run,
+                COALESCE(MAX(sequence), 0) + 1, COALESCE(MAX(run_sequence), 0) + 1,
+                @provider_call_id, 'printf rejected', 'pending', clock_timestamp()
+            FROM tool_executions
+            WHERE run_id = @run;
+            INSERT INTO exec_jobs (
+                id, owner_user_id, agent_id, conversation_id, originating_run_id,
+                tool_execution_id, command, status, timeout_policy, timeout_seconds)
+            VALUES (
+                @id, @owner, @agent, @conversation, @run,
+                @tool, 'printf rejected', 'queued', @timeout_policy, @timeout_seconds);
+            """, connection);
+        command.Parameters.AddWithValue("id", Guid.NewGuid());
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("tool", Guid.NewGuid());
+        command.Parameters.AddWithValue("provider_call_id", $"rejected-{Guid.NewGuid():N}");
+        command.Parameters.AddWithValue("timeout_policy", timeoutPolicy);
+        command.Parameters.AddWithValue("timeout_seconds", timeoutSeconds);
+        var exception = await Assert.ThrowsAsync<PostgresException>(
+            () => command.ExecuteNonQueryAsync());
+        Assert.Equal(PostgresErrorCodes.CheckViolation, exception.SqlState);
+        Assert.Equal("exec_jobs_timeout_seconds_check", exception.ConstraintName);
     }
 
     private static async Task<StructureItem[]> ReadInitializerStructure(NpgsqlConnection connection)

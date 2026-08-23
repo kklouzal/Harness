@@ -222,6 +222,7 @@ internal static class LlamaCppRequestBuilder
     [
         ExecTool.Definition,
         ExecStatusTool.Definition,
+        ExecCancelTool.Definition,
         FileTools.ReadDefinition,
         FileTools.EditDefinition,
         FileTools.CreateDefinition,

@@ -2202,6 +2202,10 @@ internal sealed class DatabaseInitializer(
             originating_run_id uuid NOT NULL,
             tool_execution_id uuid NOT NULL UNIQUE REFERENCES tool_executions (id) ON DELETE CASCADE,
             command text NOT NULL CHECK (btrim(command) <> '' AND char_length(command) <= 16384),
+            timeout_policy text NOT NULL DEFAULT 'default'
+                CHECK (timeout_policy IN ('default', 'override', 'unlimited')),
+            timeout_seconds integer NOT NULL DEFAULT 3600
+                CHECK (timeout_seconds = -1 OR timeout_seconds BETWEEN 1 AND 604800),
             status text NOT NULL CHECK (status IN (
                 'queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled',
                 'execution_failed', 'interrupted')),
@@ -2227,6 +2231,29 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT exec_jobs_zero_check CHECK (status <> 'succeeded' OR exit_code = 0),
             CONSTRAINT exec_jobs_nonzero_check CHECK (status <> 'failed' OR exit_code <> 0)
         );
+
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS timeout_policy text;
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS timeout_seconds integer;
+        UPDATE exec_jobs SET timeout_policy = 'default' WHERE timeout_policy IS NULL;
+        UPDATE exec_jobs
+        SET timeout_seconds = COALESCE(
+            (SELECT background_exec_timeout_seconds
+             FROM runtime_settings
+             WHERE singleton = TRUE),
+            @default_background_exec_timeout_seconds)
+        WHERE timeout_seconds IS NULL;
+        ALTER TABLE exec_jobs ALTER COLUMN timeout_policy SET DEFAULT 'default';
+        ALTER TABLE exec_jobs ALTER COLUMN timeout_policy SET NOT NULL;
+        ALTER TABLE exec_jobs ALTER COLUMN timeout_seconds SET DEFAULT 3600;
+        ALTER TABLE exec_jobs ALTER COLUMN timeout_seconds SET NOT NULL;
+        ALTER TABLE exec_jobs DROP CONSTRAINT IF EXISTS exec_jobs_timeout_policy_check;
+        ALTER TABLE exec_jobs ADD CONSTRAINT exec_jobs_timeout_policy_check
+            CHECK (timeout_policy IN ('default', 'override', 'unlimited'));
+        ALTER TABLE exec_jobs DROP CONSTRAINT IF EXISTS exec_jobs_timeout_seconds_check;
+        ALTER TABLE exec_jobs ADD CONSTRAINT exec_jobs_timeout_seconds_check
+            CHECK ((timeout_policy = 'unlimited' AND timeout_seconds = -1)
+                OR (timeout_policy IN ('default', 'override')
+                    AND timeout_seconds BETWEEN 1 AND 604800));
 
         CREATE INDEX IF NOT EXISTS exec_jobs_claim_idx
             ON exec_jobs (created_at, id) WHERE status = 'queued';
@@ -2284,7 +2311,7 @@ internal sealed class DatabaseInitializer(
             RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds);
         command.Parameters.AddWithValue(
             "default_background_exec_timeout_seconds",
-            RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds);
+            RuntimeSettingsDefaults.FromConfiguration(configuration).BackgroundExecTimeoutSeconds);
         command.Parameters.AddWithValue(
             "legacy_tool_output_preview_marker", LegacyToolOutputPreviewMarker);
 

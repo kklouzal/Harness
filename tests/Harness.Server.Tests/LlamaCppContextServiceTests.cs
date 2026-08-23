@@ -301,6 +301,7 @@ public sealed class LlamaCppContextServiceTests
         {
             ExecTool.Name,
             ExecStatusTool.Name,
+            ExecCancelTool.Name,
             FileTools.ReadName,
             FileTools.EditName,
             FileTools.CreateName,
@@ -310,9 +311,10 @@ public sealed class LlamaCppContextServiceTests
         }, tools.Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
         Assert.Equal(JsonSerializer.Serialize(ExecTool.Definition), tools[0].GetRawText());
         Assert.Equal(JsonSerializer.Serialize(ExecStatusTool.Definition), tools[1].GetRawText());
-        Assert.Equal(JsonSerializer.Serialize(FileTools.ReadDefinition), tools[2].GetRawText());
-        Assert.Equal(JsonSerializer.Serialize(FileTools.EditDefinition), tools[3].GetRawText());
-        Assert.Equal(JsonSerializer.Serialize(FileTools.CreateDefinition), tools[4].GetRawText());
+        Assert.Equal(JsonSerializer.Serialize(ExecCancelTool.Definition), tools[2].GetRawText());
+        Assert.Equal(JsonSerializer.Serialize(FileTools.ReadDefinition), tools[3].GetRawText());
+        Assert.Equal(JsonSerializer.Serialize(FileTools.EditDefinition), tools[4].GetRawText());
+        Assert.Equal(JsonSerializer.Serialize(FileTools.CreateDefinition), tools[5].GetRawText());
         Assert.Equal(
             new[] { ("system", "system"), ("user", "durable"), ("user", "candidate") },
             apply.RootElement.GetProperty("messages").EnumerateArray()

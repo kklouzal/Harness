@@ -446,6 +446,7 @@ internal sealed class RunWorker(
                             out var command,
                             out var background,
                             out var parallel,
+                            out var timeoutSeconds,
                             out var argumentError))
                     {
                         parsedCalls.Add(new ParsedToolCall(
@@ -454,7 +455,7 @@ internal sealed class RunWorker(
                         continue;
                     }
                     parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null, null, null, null,
-                        Background: background, Parallel: parallel));
+                        Background: background, Parallel: parallel, TimeoutSeconds: timeoutSeconds));
                 }
                 else if (toolCall.Name == ExecStatusTool.Name)
                 {
@@ -467,6 +468,18 @@ internal sealed class RunWorker(
                     }
                     parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, null, null, null,
                         ExecStatusJobId: jobId));
+                }
+                else if (toolCall.Name == ExecCancelTool.Name)
+                {
+                    if (!ExecCancelTool.TryParseArguments(toolCall.ArgumentsJson, out var jobId, out var argumentError))
+                    {
+                        parsedCalls.Add(new ParsedToolCall(
+                            toolCall, null, null, null, null, null, null,
+                            ArgumentError: argumentError));
+                        continue;
+                    }
+                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, null, null, null,
+                        ExecCancelJobId: jobId));
                 }
                 else if (toolCall.Name == FileTools.ReadName)
                 {
@@ -590,10 +603,11 @@ internal sealed class RunWorker(
 
             async Task<ExecTool.ExecResult> ExecuteForegroundExecAsync(ParsedToolCall call)
             {
-                var foregroundExecTimeoutSeconds = runtimeSettingsAccessor is null
-                    ? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds
-                    : (await runtimeSettingsAccessor.GetAsync(cancellationToken))
-                        .ForegroundExecTimeoutSeconds;
+                var foregroundExecTimeoutSeconds = call.TimeoutSeconds
+                    ?? (runtimeSettingsAccessor is null
+                        ? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds
+                        : (await runtimeSettingsAccessor.GetAsync(cancellationToken))
+                            .ForegroundExecTimeoutSeconds);
                 return await ExecTool.ExecuteAsync(
                     call.Command!,
                     workspace,
@@ -705,7 +719,8 @@ internal sealed class RunWorker(
                             throw new InvalidOperationException("Background exec storage is unavailable.");
                         var jobId = await PersistBackgroundExecQueuedAsync(
                             connectionString, claim, context.AgentId, parsedCall.ExecutionId,
-                            parsedCall.Command, execJobStore, cancellationToken);
+                            parsedCall.Command, parsedCall.TimeoutSeconds, execJobStore,
+                            runtimeSettingsAccessor, cancellationToken);
                         toolContent = JsonSerializer.Serialize(new
                         {
                             status = "queued", background = true, job_id = jobId
@@ -725,6 +740,25 @@ internal sealed class RunWorker(
                             throw new InvalidOperationException("Background exec storage is unavailable.");
                         var payload = await execJobStore.GetProviderPayloadAsync(
                             claim.OwnerUserId, claim.ConversationId, jobId, cancellationToken);
+                        toolContent = JsonSerializer.Serialize(payload);
+                        await PersistStructuredToolCompletedAsync(
+                            connectionString, claim, parsedCall.ExecutionId, toolContent,
+                            "succeeded", null, cancellationToken);
+                        resultPersisted = true;
+                    }
+                    else if (parsedCall.ExecCancelJobId is Guid cancelJobId)
+                    {
+                        if (execJobStore is null)
+                            throw new InvalidOperationException("Background exec storage is unavailable.");
+                        var cancellation = await execJobStore.CancelAsync(
+                            claim.OwnerUserId, claim.ConversationId, cancelJobId, cancellationToken);
+                        var payload = cancellation.Cancelled
+                            ? new { job_id = cancelJobId, status = cancellation.Status, error = (string?)null }
+                            : cancellation.Found
+                                ? new { job_id = cancelJobId, status = cancellation.Status,
+                                    error = (string?)"Background exec job is already terminal." }
+                                : new { job_id = cancelJobId, status = cancellation.Status,
+                                    error = (string?)"Background exec job was not found in this conversation." };
                         toolContent = JsonSerializer.Serialize(payload);
                         await PersistStructuredToolCompletedAsync(
                             connectionString, claim, parsedCall.ExecutionId, toolContent,
@@ -1418,13 +1452,25 @@ internal sealed class RunWorker(
 
     private static async Task<Guid> PersistBackgroundExecQueuedAsync(
         string connectionString, RunClaim claim, Guid agentId, Guid executionId,
-        string commandText, ExecJobStore store, CancellationToken cancellationToken)
+        string commandText, int? requestedTimeoutSeconds, ExecJobStore store,
+        IRuntimeSettingsAccessor? runtimeSettingsAccessor, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var timeoutSeconds = requestedTimeoutSeconds
+            ?? (runtimeSettingsAccessor is null
+                ? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds
+                : (await runtimeSettingsAccessor.GetAsync(cancellationToken)).BackgroundExecTimeoutSeconds);
+        var timeoutPolicy = requestedTimeoutSeconds switch
+        {
+            -1 => "unlimited",
+            not null => "override",
+            null => "default"
+        };
         var jobId = await store.EnqueueAsync(
-            claim, agentId, executionId, commandText, connection, transaction, cancellationToken);
+            claim, agentId, executionId, commandText, timeoutPolicy, timeoutSeconds,
+            connection, transaction, cancellationToken);
         var providerContent = JsonSerializer.Serialize(new
         {
             status = "queued", background = true, job_id = jobId
@@ -1733,6 +1779,8 @@ internal sealed class RunWorker(
         Guid ExecutionId = default,
         bool Background = false,
         bool Parallel = false,
+        int? TimeoutSeconds = null,
         Guid? ExecStatusJobId = null,
+        Guid? ExecCancelJobId = null,
         FileTools.CreateFileArguments? CreateFile = null);
 }

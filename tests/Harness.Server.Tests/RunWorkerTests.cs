@@ -704,7 +704,7 @@ public sealed class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "exec_status", "read_file", "edit_file", "create_file", "memory_search", "memory_get", "memory_write"
+                "exec", "exec_status", "exec_cancel", "read_file", "edit_file", "create_file", "memory_search", "memory_get", "memory_write"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -722,6 +722,11 @@ public sealed class RunWorkerPostgreSqlTests
                 .GetProperty("default").GetBoolean());
             Assert.False(execSchema.GetProperty("properties").GetProperty("parallel")
                 .GetProperty("default").GetBoolean());
+            var timeoutAlternatives = execSchema.GetProperty("properties")
+                .GetProperty("timeout_seconds").GetProperty("anyOf").EnumerateArray().ToArray();
+            Assert.Equal(-1, timeoutAlternatives[0].GetProperty("const").GetInt32());
+            Assert.Equal(1, timeoutAlternatives[1].GetProperty("minimum").GetInt32());
+            Assert.Equal(604800, timeoutAlternatives[1].GetProperty("maximum").GetInt32());
             Assert.Equal(
                 new[]
                 {
@@ -889,6 +894,131 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Contains("Workspace ready", state.Messages);
             Assert.Equal((17L, 5L, 22L), (state.PromptTokens, state.CompletionTokens, state.TotalTokens));
             Assert.Equal(7, state.CachedPromptTokens);
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ExecToolLoopUsesPerCallForegroundTimeoutOverride()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream(
+                        "timeout_override_1", "exec",
+                        "{\"command\":\"sleep 30\",\"background\":false,\"timeout_seconds\":1}"))
+                    : Sse(HttpStatusCode.OK, TextStream("Override timeout observed"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerContextService: CreateProviderContextService(),
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(
+                    4096, foregroundExecTimeoutSeconds: 30));
+
+            var execution = Assert.Single(await ReadToolExecutions(
+                fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("timed_out", execution.Status);
+            Assert.Equal(
+                "Foreground command exceeded the configured 1 second timeout.",
+                execution.Error);
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task BackgroundTimeoutPoliciesAndModelCancellationAreDurable()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var calls = new object[]
+            {
+                ExecCall(0, "background_unlimited", "sleep 30", background: true,
+                    timeoutSeconds: -1),
+                ExecCall(1, "background_override", "sleep 30", background: true,
+                    timeoutSeconds: 7)
+            };
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var wake = new ExecJobWakeSignal();
+            var store = new ExecJobStore(
+                PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
+                Workspace(fixture), wake, broadcaster, cancellations);
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                if (requests.Count == 1)
+                    return Sse(HttpStatusCode.OK, ToolCallsStream(calls));
+                if (requests.Count == 2)
+                {
+                    await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+                    await connection.OpenAsync();
+                    await using var command = new NpgsqlCommand(
+                        "SELECT id FROM exec_jobs WHERE timeout_policy='unlimited'", connection);
+                    var jobId = (Guid)(await command.ExecuteScalarAsync())!;
+                    return Sse(HttpStatusCode.OK, ToolStream(
+                        "cancel_unlimited", ExecCancelTool.Name,
+                        JsonSerializer.Serialize(new { job_id = jobId })));
+                }
+                return Sse(HttpStatusCode.OK, TextStream("Background policy observed"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim, broadcaster,
+                providerContextService: CreateProviderContextService(),
+                execJobStore: store,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(
+                    4096, backgroundExecTimeoutSeconds: 99));
+
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT timeout_policy, timeout_seconds, status
+                    FROM exec_jobs ORDER BY timeout_seconds;
+                    """, connection);
+                await using var reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("unlimited", reader.GetString(0));
+                Assert.Equal(-1, reader.GetInt32(1));
+                Assert.Equal("cancelled", reader.GetString(2));
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("override", reader.GetString(0));
+                Assert.Equal(7, reader.GetInt32(1));
+                Assert.Equal("queued", reader.GetString(2));
+                Assert.False(await reader.ReadAsync());
+            }
+
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[] { "succeeded", "succeeded", "succeeded" },
+                executions.Select(execution => execution.Status));
+            using var cancellationPayload = JsonDocument.Parse(executions[2].ProviderResultContent!);
+            Assert.Equal("cancelled", cancellationPayload.RootElement.GetProperty("status").GetString());
+            Assert.Equal(JsonValueKind.Null,
+                cancellationPayload.RootElement.GetProperty("error").ValueKind);
             foreach (var request in requests) request.Dispose();
         }
         finally
@@ -2531,10 +2661,11 @@ public sealed class RunWorkerPostgreSqlTests
             };
             await File.WriteAllTextAsync(Path.Combine(workspace, "mixed-read.txt"), "read");
             using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
             var wake = new ExecJobWakeSignal();
             var store = new ExecJobStore(
                 PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-                workspaceSettings, wake, broadcaster);
+                workspaceSettings, wake, broadcaster, cancellations);
             using var client = new HttpClient(new StubHandler(async request =>
             {
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
@@ -3039,7 +3170,8 @@ public sealed class RunWorkerPostgreSqlTests
           + "data: [DONE]\n\n";
 
     private static object ExecCall(
-        int index, string id, string command, bool background = false, bool parallel = false) => new
+        int index, string id, string command, bool background = false, bool parallel = false,
+        int? timeoutSeconds = null) => new
     {
         index,
         id,
@@ -3047,7 +3179,12 @@ public sealed class RunWorkerPostgreSqlTests
         function = new
         {
             name = ExecTool.Name,
-            arguments = JsonSerializer.Serialize(new { command, background, parallel })
+            arguments = timeoutSeconds is null
+                ? JsonSerializer.Serialize(new { command, background, parallel })
+                : JsonSerializer.Serialize(new
+                {
+                    command, background, parallel, timeout_seconds = timeoutSeconds.Value
+                })
         }
     };
 

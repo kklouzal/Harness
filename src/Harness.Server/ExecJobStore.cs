@@ -6,7 +6,8 @@ internal sealed class ExecJobStore(
     IConfiguration configuration,
     WorkspaceSettings workspaceSettings,
     ExecJobWakeSignal wakeSignal,
-    AssistantDeltaBroadcaster deltaBroadcaster)
+    AssistantDeltaBroadcaster deltaBroadcaster,
+    ExecJobCancellationCoordinator cancellationCoordinator)
 {
     internal const int TailBytes = 32_768;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -14,14 +15,16 @@ internal sealed class ExecJobStore(
 
     internal async Task<Guid> EnqueueAsync(
         RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string command,
+        string timeoutPolicy, int timeoutSeconds,
         NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken token)
     {
         var id = Guid.NewGuid();
         await using var insert = new NpgsqlCommand("""
             INSERT INTO exec_jobs (
                 id, owner_user_id, agent_id, conversation_id, originating_run_id,
-                tool_execution_id, command, status)
-            VALUES (@id, @owner, @agent, @conversation, @run, @tool, @command, 'queued');
+                tool_execution_id, command, timeout_policy, timeout_seconds, status)
+            VALUES (@id, @owner, @agent, @conversation, @run, @tool, @command,
+                    @timeout_policy, @timeout, 'queued');
             """, connection, transaction);
         insert.Parameters.AddWithValue("id", id);
         insert.Parameters.AddWithValue("owner", claim.OwnerUserId);
@@ -30,9 +33,69 @@ internal sealed class ExecJobStore(
         insert.Parameters.AddWithValue("run", claim.Id);
         insert.Parameters.AddWithValue("tool", toolExecutionId);
         insert.Parameters.AddWithValue("command", command);
+        insert.Parameters.AddWithValue("timeout_policy", timeoutPolicy);
+        insert.Parameters.AddWithValue("timeout", timeoutSeconds);
         await insert.ExecuteNonQueryAsync(token);
         return id;
     }
+
+    internal async Task<CancelResult> CancelAsync(
+        Guid ownerId, Guid conversationId, Guid jobId, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE exec_jobs SET status='cancelled',
+                completed_at=GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
+                error=CASE status WHEN 'queued' THEN 'Background command was cancelled before execution.'
+                                      ELSE 'Background command was cancelled.' END
+            WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner
+              AND status IN ('queued', 'running')
+            RETURNING id, command, status, created_at, started_at, completed_at, exit_code, error,
+                      stdout_bytes, stderr_bytes, stdout_path, stderr_path;
+            """, connection);
+        command.Parameters.AddWithValue("id", jobId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerId);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        if (await reader.ReadAsync(token))
+        {
+            var result = ReadCancelResult(reader);
+            // Signal while the UPDATE still holds its row lock. This prevents a naturally exiting
+            // worker from completing and unregistering between the durable cancellation and this
+            // in-memory signal. A non-null start time also covers the claim/register race by
+            // leaving a short-lived tombstone that Register observes immediately.
+            if (result.StartedAt is not null) cancellationCoordinator.Cancel(jobId);
+            await reader.DisposeAsync();
+            wakeSignal.Signal();
+            deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
+            return result;
+        }
+        await reader.DisposeAsync();
+
+        await using var existing = new NpgsqlCommand("""
+            SELECT status FROM exec_jobs
+            WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner;
+            """, connection);
+        existing.Parameters.AddWithValue("id", jobId);
+        existing.Parameters.AddWithValue("conversation", conversationId);
+        existing.Parameters.AddWithValue("owner", ownerId);
+        var status = await existing.ExecuteScalarAsync(token);
+        return status is null
+            ? new(jobId, Found: false, Cancelled: false, Status: "not_found")
+            : new(jobId, Found: true, Cancelled: false, Status: (string)status);
+    }
+
+    private static CancelResult ReadCancelResult(NpgsqlDataReader reader) => new(
+        reader.GetGuid(0), Found: true, Cancelled: true, reader.GetString(2),
+        reader.GetString(1), reader.GetDateTime(3),
+        reader.IsDBNull(4) ? null : reader.GetDateTime(4),
+        reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+        reader.IsDBNull(6) ? null : reader.GetInt32(6),
+        reader.IsDBNull(7) ? null : reader.GetString(7),
+        reader.GetInt64(8), reader.GetInt64(9),
+        reader.IsDBNull(10) ? null : reader.GetString(10),
+        reader.IsDBNull(11) ? null : reader.GetString(11));
 
     internal void NotifyQueued(Guid ownerId, Guid conversationId)
     {
@@ -158,4 +221,20 @@ internal sealed class ExecJobStore(
     }
 
     internal sealed record TailResult(string Text, bool Truncated);
+
+    internal sealed record CancelResult(
+        Guid JobId,
+        bool Found,
+        bool Cancelled,
+        string Status,
+        string? Command = null,
+        DateTime? CreatedAt = null,
+        DateTime? StartedAt = null,
+        DateTime? CompletedAt = null,
+        int? ExitCode = null,
+        string? Error = null,
+        long StdoutBytes = 0,
+        long StderrBytes = 0,
+        string? StdoutPath = null,
+        string? StderrPath = null);
 }

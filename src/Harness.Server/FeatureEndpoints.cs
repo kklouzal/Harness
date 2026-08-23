@@ -1362,48 +1362,28 @@ internal static class FeatureEndpoints
     }
 
     private static async Task<IResult> CancelExecJobAsync(
-        Guid conversationId, Guid jobId, IConfiguration configuration, CurrentIdentity identity,
-        ExecJobWakeSignal wakeSignal, ExecJobCancellationCoordinator cancellationCoordinator,
-        AssistantDeltaBroadcaster broadcaster, CancellationToken cancellationToken)
+        Guid conversationId, Guid jobId, CurrentIdentity identity,
+        ExecJobStore execJobStore, CancellationToken cancellationToken)
     {
-        const string sql = """
-            UPDATE exec_jobs SET status='cancelled', completed_at=GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
-                error=CASE status WHEN 'queued' THEN 'Background command was cancelled before execution.'
-                                      ELSE 'Background command was cancelled.' END
-            WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner
-              AND status IN ('queued', 'running')
-            RETURNING id, command, status, created_at, started_at, completed_at, exit_code, error,
-                      stdout_bytes, stderr_bytes, stdout_path, stderr_path;
-            """;
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("id", jobId);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        command.Parameters.AddWithValue("owner", identity.User.Id);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
-        {
-            await reader.DisposeAsync();
-            await using var existence = new NpgsqlCommand("""
-                SELECT status FROM exec_jobs
-                WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner;
-                """, connection);
-            existence.Parameters.AddWithValue("id", jobId);
-            existence.Parameters.AddWithValue("conversation", conversationId);
-            existence.Parameters.AddWithValue("owner", identity.User.Id);
-            var status = await existence.ExecuteScalarAsync(cancellationToken);
-            return status is null
-                ? Results.NotFound()
-                : Results.Conflict(new { error = "Background exec job is already terminal.", status = (string)status });
-        }
-        var response = ReadExecJob(reader, conversationId);
-        // A non-null start time means claim won before cancellation. Cancel also records a
-        // short-lived tombstone so registration immediately observes a claim/register race.
-        // Queued jobs never register, so creating a tombstone for them would leak it forever.
-        if (response.StartedAt is not null) cancellationCoordinator.Cancel(jobId);
-        wakeSignal.Signal(); broadcaster.NotifyDurableStateChanged(identity.User.Id, conversationId);
-        return Results.Ok(response);
+        var result = await execJobStore.CancelAsync(
+            identity.User.Id, conversationId, jobId, cancellationToken);
+        if (!result.Found) return Results.NotFound();
+        if (!result.Cancelled)
+            return Results.Conflict(new
+            {
+                error = "Background exec job is already terminal.",
+                status = result.Status
+            });
+        return Results.Ok(new ExecJobResponse(
+            result.JobId, result.Command!, result.Status, result.CreatedAt!.Value,
+            result.StartedAt, result.CompletedAt, result.ExitCode, result.Error,
+            result.StdoutBytes, result.StderrBytes,
+            ExecJobStore.VisibleOutputPath(
+                conversationId, jobId, result.StdoutPath, "stdout.log"),
+            ExecJobStore.VisibleOutputPath(
+                conversationId, jobId, result.StderrPath, "stderr.log"),
+            "", "", result.StdoutBytes > ExecJobStore.TailBytes,
+            result.StderrBytes > ExecJobStore.TailBytes));
     }
 
     private static ExecJobResponse ReadExecJob(NpgsqlDataReader reader, Guid conversationId)

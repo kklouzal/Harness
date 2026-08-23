@@ -10,14 +10,12 @@ internal sealed class ExecJobWorker(
     ExecJobCancellationCoordinator cancellationCoordinator,
     DatabaseInitializationReadiness readiness,
     AssistantDeltaBroadcaster deltaBroadcaster,
-    IRuntimeSettingsAccessor runtimeSettingsAccessor,
     ILogger<ExecJobWorker> logger) : BackgroundService
 {
     internal const int MaxConcurrency = 2;
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
@@ -66,11 +64,13 @@ internal sealed class ExecJobWorker(
             )
             UPDATE exec_jobs job SET status = 'running', started_at = clock_timestamp()
             FROM candidate WHERE job.id = candidate.id
-            RETURNING job.id, job.owner_user_id, job.agent_id, job.conversation_id, job.command;
+            RETURNING job.id, job.owner_user_id, job.agent_id, job.conversation_id, job.command,
+                      job.timeout_policy, job.timeout_seconds;
             """, connection, transaction);
         await using var reader = await command.ExecuteReaderAsync(token);
         JobClaim? claim = await reader.ReadAsync(token)
-            ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3), reader.GetString(4))
+            ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3),
+                reader.GetString(4), reader.GetString(5), reader.GetInt32(6))
             : null;
         await reader.DisposeAsync();
         await transaction.CommitAsync(token);
@@ -96,11 +96,14 @@ internal sealed class ExecJobWorker(
         var timeoutWasApplied = false;
         try
         {
-            appliedTimeout = timeoutOverride ?? TimeSpan.FromSeconds(
-                (await runtimeSettingsAccessor.GetAsync(jobToken)).BackgroundExecTimeoutSeconds);
-            timeoutWasApplied = true;
-            using var timeout = new CancellationTokenSource(appliedTimeout);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(jobToken, timeout.Token);
+            int? timeoutSeconds = timeoutOverride is null ? claim.TimeoutSeconds : null;
+            var unlimited = timeoutOverride is null && timeoutSeconds == -1;
+            appliedTimeout = timeoutOverride ?? (unlimited ? default : TimeSpan.FromSeconds(timeoutSeconds!.Value));
+            timeoutWasApplied = !unlimited;
+            using var timeout = timeoutWasApplied ? new CancellationTokenSource(appliedTimeout) : null;
+            using var linked = timeout is null
+                ? CancellationTokenSource.CreateLinkedTokenSource(jobToken)
+                : CancellationTokenSource.CreateLinkedTokenSource(jobToken, timeout.Token);
             var workspace = workspaceSettings.EnsureAgentWorkspace(claim.AgentId);
             _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
             stdoutPath = Path.Combine(workspace, stdoutRelative);
@@ -222,5 +225,7 @@ internal sealed class ExecJobWorker(
     }
     private static void KillGroup(int id) { if (id > 0) { _ = kill(-id, 15); Thread.Sleep(100); _ = kill(-id, 9); } }
     [DllImport("libc", SetLastError = true)] private static extern int kill(int pid, int sig);
-    internal sealed record JobClaim(Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command);
+    internal sealed record JobClaim(
+        Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command,
+        string TimeoutPolicy, int TimeoutSeconds);
 }

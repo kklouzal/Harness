@@ -25,7 +25,8 @@ internal static class ExecStatusTool
         }
     };
 
-    internal static bool TryParseArguments(string json, out Guid jobId, out string? error)
+    internal static bool TryParseArguments(
+        string json, out Guid jobId, out string? error, string operation = "status")
     {
         jobId = default;
         error = null;
@@ -35,7 +36,7 @@ internal static class ExecStatusTool
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object || root.GetRawText().Length > 200)
             {
-                error = "Exec status arguments must be a bounded JSON object.";
+                error = $"Exec {operation} arguments must be a bounded JSON object.";
                 return false;
             }
             var properties = root.EnumerateObject().ToArray();
@@ -43,14 +44,14 @@ internal static class ExecStatusTool
                 || properties[0].Value.ValueKind != JsonValueKind.String
                 || !Guid.TryParse(properties[0].Value.GetString(), out jobId))
             {
-                error = "Exec status requires only a valid UUID 'job_id'.";
+                error = $"Exec {operation} requires only a valid UUID 'job_id'.";
                 return false;
             }
             return true;
         }
         catch (JsonException)
         {
-            error = "Exec status arguments were not valid JSON.";
+            error = $"Exec {operation} arguments were not valid JSON.";
             return false;
         }
     }

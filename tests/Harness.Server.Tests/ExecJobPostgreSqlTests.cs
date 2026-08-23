@@ -18,7 +18,7 @@ public sealed class ExecJobPostgreSqlTests
             using var broadcaster = new AssistantDeltaBroadcaster();
             using var cancellations = new ExecJobCancellationCoordinator();
             var wake = new ExecJobWakeSignal();
-            var store = Store(fixture, workspace, wake, broadcaster);
+            var store = Store(fixture, workspace, wake, broadcaster, cancellations);
             var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var providerCalls = 0;
@@ -77,6 +77,38 @@ public sealed class ExecJobPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task UnlimitedBackgroundExecPersistsPolicyAndCompletesNormally()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspace = Workspace(fixture);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var wake = new ExecJobWakeSignal();
+            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
+
+            var jobId = await InsertJob(
+                fixture, "printf unlimited", timeoutPolicy: "unlimited", timeoutSeconds: -1);
+            var claim = await worker.ClaimAsync();
+            Assert.Equal(jobId, claim?.Id);
+            Assert.Equal("unlimited", claim?.TimeoutPolicy);
+            Assert.Equal(-1, claim?.TimeoutSeconds);
+            await worker.RunAsync(claim!);
+
+            var completed = await ReadJob(fixture.ConnectionString, jobId);
+            Assert.Equal("succeeded", completed.Status);
+            Assert.Equal("unlimited", await File.ReadAllTextAsync(Path.Combine(
+                workspace.EnsureAgentWorkspace(fixture.AgentId), completed.StdoutPath!)));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task BackgroundExecReportsTimeoutAndCancellationTruthfully()
     {
         var fixture = await CreateFixture();
@@ -86,11 +118,10 @@ public sealed class ExecJobPostgreSqlTests
             using var broadcaster = new AssistantDeltaBroadcaster();
             using var cancellations = new ExecJobCancellationCoordinator();
             var wake = new ExecJobWakeSignal();
-            var worker = Worker(
-                fixture, workspace, wake, cancellations, broadcaster,
-                backgroundExecTimeoutSeconds: 1);
+            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
 
-            var timeoutJob = await InsertJob(fixture, "printf before-timeout; sleep 30");
+            var timeoutJob = await InsertJob(
+                fixture, "printf before-timeout; sleep 30", timeoutPolicy: "override", timeoutSeconds: 1);
             var timeoutClaim = await worker.ClaimAsync();
             Assert.Equal(timeoutJob, timeoutClaim?.Id);
             await worker.RunAsync(timeoutClaim!);
@@ -121,7 +152,7 @@ public sealed class ExecJobPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task RuntimeSettingsFailureOrCancellationNeverStartsBackgroundCommand()
+    public async Task CancellationBeforeProcessStartNeverRunsBackgroundCommand()
     {
         var fixture = await CreateFixture();
         try
@@ -132,33 +163,13 @@ public sealed class ExecJobPostgreSqlTests
             using var cancellations = new ExecJobCancellationCoordinator();
             var wake = new ExecJobWakeSignal();
 
-            var failureMarker = Path.Combine(agentWorkspace, $"settings-failure-{Guid.NewGuid():N}");
-            var failureJob = await InsertJob(fixture, $"touch -- '{failureMarker}'");
-            var failureWorker = Worker(
-                fixture, workspace, wake, cancellations, broadcaster,
-                runtimeSettingsAccessor: new ThrowingRuntimeSettingsAccessor(
-                    new InvalidOperationException("settings unavailable")));
-            var failureClaim = await failureWorker.ClaimAsync();
-            Assert.Equal(failureJob, failureClaim?.Id);
-            await failureWorker.RunAsync(failureClaim!);
-
-            var failed = await ReadJob(fixture.ConnectionString, failureJob);
-            Assert.Equal("execution_failed", failed.Status);
-            Assert.Equal("settings unavailable", failed.Error);
-            Assert.False(File.Exists(failureMarker));
-
-            var cancellationMarker = Path.Combine(agentWorkspace, $"settings-cancel-{Guid.NewGuid():N}");
+            var cancellationMarker = Path.Combine(agentWorkspace, $"cancel-before-start-{Guid.NewGuid():N}");
             var cancellationJob = await InsertJob(fixture, $"touch -- '{cancellationMarker}'");
-            var blockingAccessor = new BlockingRuntimeSettingsAccessor();
-            var cancellationWorker = Worker(
-                fixture, workspace, wake, cancellations, broadcaster,
-                runtimeSettingsAccessor: blockingAccessor);
+            var cancellationWorker = Worker(fixture, workspace, wake, cancellations, broadcaster);
             var cancellationClaim = await cancellationWorker.ClaimAsync();
             Assert.Equal(cancellationJob, cancellationClaim?.Id);
-            var run = cancellationWorker.RunAsync(cancellationClaim!);
-            await blockingAccessor.Entered.WaitAsync(TimeSpan.FromSeconds(5));
             cancellations.Cancel(cancellationJob);
-            await run.WaitAsync(TimeSpan.FromSeconds(5));
+            await cancellationWorker.RunAsync(cancellationClaim!);
 
             var cancelled = await ReadJob(fixture.ConnectionString, cancellationJob);
             Assert.Equal("cancelled", cancelled.Status);
@@ -259,7 +270,8 @@ public sealed class ExecJobPostgreSqlTests
         return new Fixture(connectionString, user.Id, agentId, conversationId, runId);
     }
 
-    private static async Task<Guid> InsertJob(Fixture fixture, string commandText)
+    private static async Task<Guid> InsertJob(
+        Fixture fixture, string commandText, string timeoutPolicy = "default", int timeoutSeconds = 3600)
     {
         var toolId = Guid.NewGuid();
         var jobId = Guid.NewGuid();
@@ -277,8 +289,9 @@ public sealed class ExecJobPostgreSqlTests
             FROM lifecycle_time;
             INSERT INTO exec_jobs (
                 id, owner_user_id, agent_id, conversation_id, originating_run_id,
-                tool_execution_id, command, status)
-            VALUES (@job, @owner, @agent, @conversation, @run, @tool, @command, 'queued');
+                tool_execution_id, command, timeout_policy, timeout_seconds, status)
+            VALUES (@job, @owner, @agent, @conversation, @run, @tool, @command,
+                    @timeout_policy, @timeout_seconds, 'queued');
             """, connection);
         command.Parameters.AddWithValue("tool", toolId);
         command.Parameters.AddWithValue("job", jobId);
@@ -289,28 +302,27 @@ public sealed class ExecJobPostgreSqlTests
         command.Parameters.AddWithValue("sequence", sequence);
         command.Parameters.AddWithValue("call", $"job_{sequence}");
         command.Parameters.AddWithValue("command", commandText);
+        command.Parameters.AddWithValue("timeout_policy", timeoutPolicy);
+        command.Parameters.AddWithValue("timeout_seconds", timeoutSeconds);
         await command.ExecuteNonQueryAsync();
         return jobId;
     }
 
     private static ExecJobStore Store(Fixture fixture, WorkspaceSettings workspace,
-        ExecJobWakeSignal wake, AssistantDeltaBroadcaster broadcaster) => new(
+        ExecJobWakeSignal wake, AssistantDeltaBroadcaster broadcaster,
+        ExecJobCancellationCoordinator cancellations) => new(
         PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-        workspace, wake, broadcaster);
+        workspace, wake, broadcaster, cancellations);
 
     private static ExecJobWorker Worker(Fixture fixture, WorkspaceSettings workspace,
         ExecJobWakeSignal wake, ExecJobCancellationCoordinator cancellations,
-        AssistantDeltaBroadcaster broadcaster,
-        int backgroundExecTimeoutSeconds = RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
-        IRuntimeSettingsAccessor? runtimeSettingsAccessor = null)
+        AssistantDeltaBroadcaster broadcaster)
     {
         var readiness = new DatabaseInitializationReadiness();
         readiness.MarkReady();
         return new ExecJobWorker(
             PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
             workspace, wake, cancellations, readiness, broadcaster,
-            runtimeSettingsAccessor ?? new StaticRuntimeSettingsAccessor(
-                4096, backgroundExecTimeoutSeconds: backgroundExecTimeoutSeconds),
             NullLogger<ExecJobWorker>.Instance);
     }
 
@@ -408,26 +420,6 @@ public sealed class ExecJobPostgreSqlTests
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
-    }
-
-    private sealed class ThrowingRuntimeSettingsAccessor(Exception exception) : IRuntimeSettingsAccessor
-    {
-        public Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default) =>
-            Task.FromException<RuntimeSettings>(exception);
-    }
-
-    private sealed class BlockingRuntimeSettingsAccessor : IRuntimeSettingsAccessor
-    {
-        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        internal Task Entered => _entered.Task;
-
-        public async Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default)
-        {
-            _entered.TrySetResult();
-            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-            return new RuntimeSettings(4096, 900, 3600, 0);
-        }
     }
 
     private sealed record Fixture(string ConnectionString, Guid UserId, Guid AgentId, Guid ConversationId, Guid RunId);
