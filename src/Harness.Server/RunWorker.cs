@@ -45,6 +45,11 @@ internal sealed class RunWorker(
         @"(?:check|run|inspect|review|verify|test|probe|investigate|audit|examine|validate|look\s+(?:at|into))\b" +
         @"|let\s+me\s+(?:check|run|inspect|review|verify|test|probe|investigate|audit|examine|validate|look\s+(?:at|into))\b)",
         RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex ActiveExecutionPromisePattern = new(
+        @"(?ix)^\s*(?:(?:yes|ok(?:ay)?|sure)\s*(?:[,!:;—–-]\s*)?)?" +
+        @"(?:(?:i(?:['’]m|\s+am)|we(?:['’]re|\s+are))\s+)?" +
+        @"doing\s+(?:it|that|so)\s+now\s*[.!]?\s*$",
+        RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
     private static readonly Regex ExactOutputRequestPattern = new(
         @"(?ix)\b(?:respond|reply|return|output|say)\s+(?:with\s+)?exactly\b|\bverbatim\b|\bexact\s+output\b|\bonly\s+(?:respond|reply|return|output|say)\b",
         RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
@@ -1011,6 +1016,9 @@ internal sealed class RunWorker(
             .LastOrDefault(value => value is not null);
         if (lastUserContent is not null && ExactOutputRequestPattern.IsMatch(lastUserContent))
             return false;
+
+        if (ActiveExecutionPromisePattern.IsMatch(trimmed))
+            return true;
 
         var match = ActionPreamblePattern.Match(trimmed);
         if (!match.Success)

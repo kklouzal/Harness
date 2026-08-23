@@ -106,6 +106,8 @@ public sealed class RunWorkerFailureTextTests
     [InlineData("I’m checking the repository state and the failing test first.")]
     [InlineData("I'll inspect the relevant files next.")]
     [InlineData("Let me run a focused probe:")]
+    [InlineData("Yes — doing it now.")]
+    [InlineData("Okay, I’m doing that now!")]
     public void ToolFreeActionPreambleRecognizesLiveShortActionShapes(string content)
     {
         Assert.True(RunWorker.IsToolFreeActionPreamble(content, Messages("Fix the regression.")));
@@ -115,6 +117,9 @@ public sealed class RunWorkerFailureTextTests
     [InlineData("The focused tests pass and the change is complete.")]
     [InlineData("I inspected the files. The defect is in the terminal-state transition.")]
     [InlineData("I recommend inspecting the files because the defect is in the terminal-state transition.")]
+    [InlineData("Yes — I did it just now. The focused tests pass.")]
+    [InlineData("The migration is done now and all 24 rows are present.")]
+    [InlineData("I am doing it differently because the original approach loses data.")]
     public void ToolFreeActionPreambleAllowsCompleteAnswers(string content)
     {
         Assert.False(RunWorker.IsToolFreeActionPreamble(content, Messages("Fix the regression.")));
@@ -124,7 +129,7 @@ public sealed class RunWorkerFailureTextTests
     public void ToolFreeActionPreambleAllowsExplicitExactOutputRequests()
     {
         Assert.False(RunWorker.IsToolFreeActionPreamble(
-            "I'll inspect it next.", Messages("Reply exactly with: I'll inspect it next.")));
+            "Yes — doing it now.", Messages("Reply exactly with: Yes — doing it now.")));
     }
 
     [Fact]
@@ -753,8 +758,7 @@ public sealed class RunWorkerPostgreSqlTests
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
                 return requests.Count switch
                 {
-                    1 => Sse(HttpStatusCode.OK,
-                        TextStream("I’m checking the repository state and the failing test first.")),
+                    1 => Sse(HttpStatusCode.OK, TextStream("Yes — doing it now.")),
                     2 => Sse(HttpStatusCode.OK,
                         ToolStream("call_1", "exec", "{\"command\":\"true\"}")),
                     _ => Sse(HttpStatusCode.OK, TextStream("The regression is fixed and the focused test passes."))
@@ -774,12 +778,11 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal("auto", requests[2].RootElement.GetProperty("tool_choice").GetString());
             var correctionMessages = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
             Assert.Equal("assistant", correctionMessages[^2].GetProperty("role").GetString());
-            Assert.Equal("I’m checking the repository state and the failing test first.",
-                correctionMessages[^2].GetProperty("content").GetString());
+            Assert.Equal("Yes — doing it now.", correctionMessages[^2].GetProperty("content").GetString());
             Assert.Equal("user", correctionMessages[^1].GetProperty("role").GetString());
             Assert.Equal(RunWorker.TerminalPreambleCorrection,
                 correctionMessages[^1].GetProperty("content").GetString());
-            Assert.DoesNotContain("I’m checking the repository state and the failing test first.",
+            Assert.DoesNotContain("Yes — doing it now.",
                 (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Messages);
             Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
