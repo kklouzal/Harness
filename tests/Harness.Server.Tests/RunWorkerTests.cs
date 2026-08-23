@@ -715,6 +715,8 @@ public sealed class RunWorkerPostgreSqlTests
                 .EnumerateArray().Select(x => x.GetString()).ToArray());
             Assert.False(execSchema.GetProperty("properties").GetProperty("background")
                 .GetProperty("default").GetBoolean());
+            Assert.False(execSchema.GetProperty("properties").GetProperty("parallel")
+                .GetProperty("default").GetBoolean());
             Assert.Equal(
                 new[]
                 {
@@ -2198,6 +2200,405 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task OmittedAndFalseParallelExecCallsRemainSerial()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var firstStarted = Path.Combine(workspace, "serial-first-started");
+            var releaseFirst = Path.Combine(workspace, "serial-release-first");
+            var secondStarted = Path.Combine(workspace, "serial-second-started");
+            var calls = new object[]
+            {
+                new
+                {
+                    index = 0, id = "serial_omitted", type = "function",
+                    function = new
+                    {
+                        name = "exec",
+                        arguments = JsonSerializer.Serialize(new
+                        {
+                            command = "touch serial-first-started; while [ ! -f serial-release-first ]; do sleep 0.02; done; printf first"
+                        })
+                    }
+                },
+                new
+                {
+                    index = 1, id = "serial_false", type = "function",
+                    function = new
+                    {
+                        name = "exec",
+                        arguments = JsonSerializer.Serialize(new
+                        {
+                            command = "touch serial-second-started; printf second",
+                            parallel = false
+                        })
+                    }
+                }
+            };
+            var firstTurn = ToolCallsStream(calls);
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, firstTurn)
+                    : Sse(HttpStatusCode.OK, TextStream("Serial complete"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var execution = RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings, client, claim,
+                providerContextService: CreateProviderContextService(),
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(
+                    4096, foregroundExecTimeoutSeconds: 10));
+
+            await WaitForFileAsync(firstStarted);
+            await Task.Delay(100);
+            Assert.False(File.Exists(secondStarted));
+            var running = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[] { "running", "pending" }, running.Select(item => item.Status));
+
+            await File.WriteAllTextAsync(releaseFirst, "release");
+            await execution;
+
+            Assert.True(File.Exists(secondStarted));
+            Assert.Equal(new[] { "serial_omitted", "serial_false" }, ToolResultIds(requests[1]));
+            Assert.Equal(new[] { "succeeded", "succeeded" },
+                (await ReadToolExecutions(fixture.ConnectionString, fixture.RunId))
+                    .Select(item => item.Status));
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task OptInParallelExecWaveRunsConcurrentlyAndPersistsResultsInCallOrder()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var firstStarted = Path.Combine(workspace, "first-started");
+            var secondStarted = Path.Combine(workspace, "second-started");
+            var calls = new[]
+            {
+                new
+                {
+                    index = 0, id = "parallel_first", type = "function",
+                    function = new
+                    {
+                        name = "exec",
+                        arguments = JsonSerializer.Serialize(new
+                        {
+                            command = "touch first-started; while [ ! -f second-started ]; do sleep 0.02; done; printf first",
+                            parallel = true
+                        })
+                    }
+                },
+                new
+                {
+                    index = 1, id = "parallel_second", type = "function",
+                    function = new
+                    {
+                        name = "exec",
+                        arguments = JsonSerializer.Serialize(new
+                        {
+                            command = "touch second-started; while [ ! -f first-started ]; do sleep 0.02; done; printf second",
+                            parallel = true
+                        })
+                    }
+                }
+            };
+            var firstTurn = "data: " + JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { index = 0, delta = new { role = "assistant", tool_calls = calls }, finish_reason = (string?)null } }
+            }) + "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+              + "data: [DONE]\n\n";
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, firstTurn)
+                    : Sse(HttpStatusCode.OK, TextStream("Parallel complete"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings, client, claim,
+                providerContextService: CreateProviderContextService(),
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(
+                    4096, foregroundExecTimeoutSeconds: 5));
+
+            Assert.True(File.Exists(firstStarted));
+            Assert.True(File.Exists(secondStarted));
+            Assert.Equal(new[] { "parallel_first", "parallel_second" }, ToolResultIds(requests[1]));
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[] { "parallel_first", "parallel_second" },
+                executions.Select(item => item.ProviderCallId));
+            Assert.Equal(new[] { "succeeded", "succeeded" }, executions.Select(item => item.Status));
+            using var firstResult = JsonDocument.Parse(executions[0].ProviderResultContent!);
+            using var secondResult = JsonDocument.Parse(executions[1].ProviderResultContent!);
+            Assert.Equal("first", firstResult.RootElement.GetProperty("stdout").GetString());
+            Assert.Equal("second", secondResult.RootElement.GetProperty("stdout").GetString());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task LaterParallelCompletionIsDurableBeforeBlockedSiblingButProviderOrderIsStable()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var firstStarted = Path.Combine(workspace, "durable-first-started");
+            var releaseFirst = Path.Combine(workspace, "durable-release-first");
+            var laterFinished = Path.Combine(workspace, "durable-later-finished");
+            var calls = new object[]
+            {
+                new
+                {
+                    index = 0, id = "durable_slow", type = "function",
+                    function = new
+                    {
+                        name = "exec",
+                        arguments = JsonSerializer.Serialize(new
+                        {
+                            command = "touch durable-first-started; while [ ! -f durable-release-first ]; do sleep 0.02; done; printf slow",
+                            parallel = true
+                        })
+                    }
+                },
+                new
+                {
+                    index = 1, id = "durable_fast_failure", type = "function",
+                    function = new
+                    {
+                        name = "exec",
+                        arguments = JsonSerializer.Serialize(new
+                        {
+                            command = "while [ ! -f durable-first-started ]; do sleep 0.02; done; touch durable-later-finished; printf fast >&2; exit 9",
+                            parallel = true
+                        })
+                    }
+                }
+            };
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolCallsStream(calls))
+                    : Sse(HttpStatusCode.OK, TextStream("Durable complete"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
+            using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
+            _ = await subscription.Reader.ReadAsync();
+            var execution = RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings, client, claim, broadcaster,
+                providerContextService: CreateProviderContextService(),
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(
+                    4096, foregroundExecTimeoutSeconds: 10));
+
+            await WaitForFileAsync(laterFinished);
+            ToolState[] visibleExecutions;
+            using (var visibilityTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+            {
+                while (true)
+                {
+                    await subscription.DurableStateChanges.ReadAsync(visibilityTimeout.Token);
+                    visibleExecutions = await ReadToolExecutions(
+                        fixture.ConnectionString, fixture.RunId);
+                    if (visibleExecutions.Length == 2
+                        && visibleExecutions[0].Status == "running"
+                        && visibleExecutions[1].Status == "failed")
+                        break;
+                }
+            }
+            Assert.False(execution.IsCompleted);
+            Assert.Null(visibleExecutions[0].ProviderResultContent);
+            Assert.Equal(9, visibleExecutions[1].ExitCode);
+            Assert.False(string.IsNullOrWhiteSpace(visibleExecutions[1].ProviderResultContent));
+            Assert.Single(requests);
+
+            await File.WriteAllTextAsync(releaseFirst, "release");
+            await execution;
+
+            Assert.Equal(new[] { "durable_slow", "durable_fast_failure" },
+                ToolResultIds(requests[1]));
+            var completed = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[] { "succeeded", "failed" }, completed.Select(item => item.Status));
+            using var first = JsonDocument.Parse(completed[0].ProviderResultContent!);
+            using var second = JsonDocument.Parse(completed[1].ProviderResultContent!);
+            Assert.Equal("slow", first.RootElement.GetProperty("stdout").GetString());
+            Assert.Equal("fast", second.RootElement.GetProperty("stderr").GetString());
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task OptInParallelExecFailureDoesNotSuppressSiblingResult()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            var calls = new[]
+            {
+                new { index = 0, id = "parallel_failed", type = "function", function = new { name = "exec", arguments = "{\"command\":\"exit 7\",\"parallel\":true}" } },
+                new { index = 1, id = "parallel_ok", type = "function", function = new { name = "exec", arguments = "{\"command\":\"printf ok\",\"parallel\":true}" } }
+            };
+            var firstTurn = "data: " + JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { index = 0, delta = new { role = "assistant", tool_calls = calls }, finish_reason = (string?)null } }
+            }) + "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+              + "data: [DONE]\n\n";
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
+                ? Sse(HttpStatusCode.OK, firstTurn)
+                : Sse(HttpStatusCode.OK, TextStream("Failure isolated")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService());
+
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[] { "parallel_failed", "parallel_ok" },
+                executions.Select(item => item.ProviderCallId));
+            Assert.Equal(new[] { "failed", "succeeded" }, executions.Select(item => item.Status));
+            Assert.Equal(7, executions[0].ExitCode);
+            using var successful = JsonDocument.Parse(executions[1].ProviderResultContent!);
+            Assert.Equal("ok", successful.RootElement.GetProperty("stdout").GetString());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task MixedParallelExecBoundariesAreDeterministicSerialBarriers()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var releaseFirstWave = Path.Combine(workspace, "mixed-release-first-wave");
+            var releaseSerialBoundary = Path.Combine(workspace, "mixed-release-serial-boundary");
+            var releaseSecondWave = Path.Combine(workspace, "mixed-release-second-wave");
+            var calls = new object[]
+            {
+                ExecCall(0, "wave1_a", "touch mixed-wave1-a; while [ ! -f mixed-wave1-b ]; do sleep 0.02; done; while [ ! -f mixed-release-first-wave ]; do sleep 0.02; done; printf a", parallel: true),
+                ExecCall(1, "wave1_b", "touch mixed-wave1-b; while [ ! -f mixed-wave1-a ]; do sleep 0.02; done; while [ ! -f mixed-release-first-wave ]; do sleep 0.02; done; printf b", parallel: true),
+                ExecCall(2, "serial_boundary", "touch mixed-serial; while [ ! -f mixed-release-serial-boundary ]; do sleep 0.02; done; printf serial"),
+                ExecCall(3, "background_boundary", "printf background", background: true, parallel: true),
+                new { index = 4, id = "malformed_boundary", type = "function", function = new { name = "exec", arguments = "{\"command\":\"bad\",\"parallel\":1}" } },
+                new { index = 5, id = "non_exec_boundary", type = "function", function = new { name = FileTools.ReadName, arguments = "{\"path\":\"mixed-read.txt\"}" } },
+                ExecCall(6, "wave2_a", "touch mixed-wave2-a; while [ ! -f mixed-wave2-b ]; do sleep 0.02; done; while [ ! -f mixed-release-second-wave ]; do sleep 0.02; done; printf c", parallel: true),
+                ExecCall(7, "wave2_b", "touch mixed-wave2-b; while [ ! -f mixed-wave2-a ]; do sleep 0.02; done; while [ ! -f mixed-release-second-wave ]; do sleep 0.02; done; printf d", parallel: true)
+            };
+            await File.WriteAllTextAsync(Path.Combine(workspace, "mixed-read.txt"), "read");
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var wake = new ExecJobWakeSignal();
+            var store = new ExecJobStore(
+                PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
+                workspaceSettings, wake, broadcaster);
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolCallsStream(calls))
+                    : Sse(HttpStatusCode.OK, TextStream("Mixed complete"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var execution = RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings, client, claim, broadcaster,
+                providerContextService: CreateProviderContextService(),
+                execJobStore: store,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(
+                    4096, foregroundExecTimeoutSeconds: 10));
+
+            await WaitForFileAsync(Path.Combine(workspace, "mixed-wave1-a"));
+            await WaitForFileAsync(Path.Combine(workspace, "mixed-wave1-b"));
+            Assert.False(File.Exists(Path.Combine(workspace, "mixed-serial")));
+            Assert.Equal(new[]
+            {
+                "running", "running", "pending", "pending",
+                "malformed_arguments", "pending", "pending", "pending"
+            }, (await ReadToolExecutions(fixture.ConnectionString, fixture.RunId))
+                .Select(item => item.Status));
+            await File.WriteAllTextAsync(releaseFirstWave, "release");
+
+            await WaitForFileAsync(Path.Combine(workspace, "mixed-serial"));
+            Assert.False(File.Exists(Path.Combine(workspace, "mixed-wave2-a")));
+            Assert.False(File.Exists(Path.Combine(workspace, "mixed-wave2-b")));
+            var atSerialBoundary = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(new[]
+            {
+                "succeeded", "succeeded", "running", "pending",
+                "malformed_arguments", "pending", "pending", "pending"
+            }, atSerialBoundary.Select(item => item.Status));
+            await File.WriteAllTextAsync(releaseSerialBoundary, "release");
+
+            await WaitForFileAsync(Path.Combine(workspace, "mixed-wave2-a"));
+            await WaitForFileAsync(Path.Combine(workspace, "mixed-wave2-b"));
+            var atSecondWave = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal("succeeded", atSecondWave[3].Status);
+            Assert.Equal("malformed_arguments", atSecondWave[4].Status);
+            Assert.Equal("succeeded", atSecondWave[5].Status);
+            Assert.Equal(new[] { "running", "running" }, atSecondWave.Skip(6).Select(item => item.Status));
+            await File.WriteAllTextAsync(releaseSecondWave, "release");
+            await execution;
+
+            Assert.Equal(calls.Select((_, index) => new[]
+            {
+                "wave1_a", "wave1_b", "serial_boundary", "background_boundary",
+                "malformed_boundary", "non_exec_boundary", "wave2_a", "wave2_b"
+            }[index]), ToolResultIds(requests[1]));
+            Assert.Equal(new[]
+            {
+                "succeeded", "succeeded", "succeeded", "succeeded",
+                "malformed_arguments", "succeeded", "succeeded", "succeeded"
+            }, (await ReadToolExecutions(fixture.ConnectionString, fixture.RunId))
+                .Select(item => item.Status));
+            foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task CompleteProviderTurnPersistsEveryRequestedToolPendingBeforeSequentialExecution()
     {
         var fixture = await CreateFixture();
@@ -2615,6 +3016,40 @@ public sealed class RunWorkerPostgreSqlTests
                 Content = new StringContent("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}",
                     Encoding.UTF8, "application/json")
             }))));
+    }
+
+    private static string ToolCallsStream(IEnumerable<object> calls) =>
+        "data: " + JsonSerializer.Serialize(new
+        {
+            choices = new[]
+            {
+                new
+                {
+                    index = 0,
+                    delta = new { role = "assistant", tool_calls = calls },
+                    finish_reason = (string?)null
+                }
+            }
+        }) + "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+          + "data: [DONE]\n\n";
+
+    private static object ExecCall(
+        int index, string id, string command, bool background = false, bool parallel = false) => new
+    {
+        index,
+        id,
+        type = "function",
+        function = new
+        {
+            name = ExecTool.Name,
+            arguments = JsonSerializer.Serialize(new { command, background, parallel })
+        }
+    };
+
+    private static async Task WaitForFileAsync(string path)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!File.Exists(path)) await Task.Delay(20, timeout.Token);
     }
 
     private static string?[] ToolResultIds(JsonDocument request) => request.RootElement

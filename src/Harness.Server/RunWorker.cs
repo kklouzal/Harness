@@ -436,7 +436,12 @@ internal sealed class RunWorker(
                 var toolCall = turn.ToolCalls[index];
                 if (toolCall.Name == ExecTool.Name)
                 {
-                    if (!ExecTool.TryParseArguments(toolCall.ArgumentsJson, out var command, out var background, out var argumentError))
+                    if (!ExecTool.TryParseArguments(
+                            toolCall.ArgumentsJson,
+                            out var command,
+                            out var background,
+                            out var parallel,
+                            out var argumentError))
                     {
                         parsedCalls.Add(new ParsedToolCall(
                             toolCall, null, null, null, null, null, null,
@@ -444,7 +449,7 @@ internal sealed class RunWorker(
                         continue;
                     }
                     parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null, null, null, null,
-                        Background: background));
+                        Background: background, Parallel: parallel));
                 }
                 else if (toolCall.Name == ExecStatusTool.Name)
                 {
@@ -578,8 +583,59 @@ internal sealed class RunWorker(
                 }).ToArray()
             });
 
-            foreach (var parsedCall in acceptedCalls)
+            async Task<ExecTool.ExecResult> ExecuteForegroundExecAsync(ParsedToolCall call)
             {
+                var foregroundExecTimeoutSeconds = runtimeSettingsAccessor is null
+                    ? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds
+                    : (await runtimeSettingsAccessor.GetAsync(cancellationToken))
+                        .ForegroundExecTimeoutSeconds;
+                return await ExecTool.ExecuteAsync(
+                    call.Command!,
+                    workspace,
+                    TimeSpan.FromSeconds(foregroundExecTimeoutSeconds),
+                    cancellationToken: cancellationToken,
+                    executionId: call.ExecutionId);
+            }
+
+            async Task<string> ExecuteAndPersistForegroundExecAsync(ParsedToolCall call)
+            {
+                var resultPersisted = false;
+                string content;
+                try
+                {
+                    var result = await ExecuteForegroundExecAsync(call);
+                    content = ProviderToolResultContent(result);
+                    await PersistToolCompletedAsync(
+                        connectionString, claim, call.ExecutionId, result, content, cancellationToken);
+                    resultPersisted = true;
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception exception) when (!resultPersisted)
+                {
+                    var failure = new ExecTool.ExecResult(
+                        "execution_failed", "", "", null,
+                        Bound(exception.Message, ExecTool.MaxErrorLength));
+                    content = ProviderToolResultContent(failure);
+                    await PersistStructuredToolCompletedAsync(
+                        connectionString, claim, call.ExecutionId, content,
+                        failure.Status, failure.Error, cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
+                }
+
+                if (Encoding.UTF8.GetByteCount(content) > MaxProviderResponseBytes)
+                    throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
+                return content;
+            }
+
+            for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
+            {
+                var parsedCall = acceptedCalls[callIndex];
                 if (parsedCall.ArgumentError is not null)
                 {
                     messages.Add(new Dictionary<string, object?>
@@ -593,6 +649,40 @@ internal sealed class RunWorker(
                     });
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
+                    continue;
+                }
+
+                if (IsParallelForegroundExec(parsedCall))
+                {
+                    var waveEnd = callIndex + 1;
+                    while (waveEnd < acceptedCalls.Length
+                           && IsParallelForegroundExec(acceptedCalls[waveEnd]))
+                        waveEnd++;
+
+                    var wave = acceptedCalls[callIndex..waveEnd];
+                    foreach (var waveCall in wave)
+                    {
+                        await PersistToolStartedAsync(
+                            connectionString, claim, waveCall.ExecutionId, cancellationToken);
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
+                    }
+
+                    // Each invocation owns its completion persistence and notification. Awaiting
+                    // the whole wave only gates the ordered provider transcript, not durability.
+                    var contents = await Task.WhenAll(
+                        wave.Select(ExecuteAndPersistForegroundExecAsync));
+                    for (var waveIndex = 0; waveIndex < wave.Length; waveIndex++)
+                    {
+                        messages.Add(new Dictionary<string, object?>
+                        {
+                            ["role"] = "tool",
+                            ["tool_call_id"] = wave[waveIndex].Call.Id,
+                            ["content"] = contents[waveIndex]
+                        });
+                    }
+
+                    callIndex = waveEnd - 1;
                     continue;
                 }
 
@@ -621,27 +711,8 @@ internal sealed class RunWorker(
                     }
                     else if (parsedCall.Command is not null)
                     {
-                        var foregroundExecTimeoutSeconds = runtimeSettingsAccessor is null
-                            ? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds
-                            : (await runtimeSettingsAccessor.GetAsync(cancellationToken))
-                                .ForegroundExecTimeoutSeconds;
-                        var result = await ExecTool.ExecuteAsync(
-                            parsedCall.Command,
-                            workspace,
-                            TimeSpan.FromSeconds(foregroundExecTimeoutSeconds),
-                            cancellationToken: cancellationToken,
-                            executionId: parsedCall.ExecutionId);
-                        toolContent = ProviderToolResultContent(result);
-                        await PersistToolCompletedAsync(
-                            connectionString,
-                            claim,
-                            parsedCall.ExecutionId,
-                            result,
-                            toolContent,
-                            cancellationToken);
+                        toolContent = await ExecuteAndPersistForegroundExecAsync(parsedCall);
                         resultPersisted = true;
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
                     }
                     else if (parsedCall.ExecStatusJobId is Guid jobId)
                     {
@@ -1627,6 +1698,9 @@ internal sealed class RunWorker(
         !string.IsNullOrWhiteSpace(partialTurn.Content)
         || partialTurn.ReasoningContent is { Length: > 0 };
 
+    private static bool IsParallelForegroundExec(ParsedToolCall call) =>
+        call.ArgumentError is null && call.Command is not null && !call.Background && call.Parallel;
+
     private static string Bound(string value, int length) =>
         value.Length <= length ? value : value[..length];
 
@@ -1650,6 +1724,7 @@ internal sealed class RunWorker(
         string? ArgumentError = null,
         Guid ExecutionId = default,
         bool Background = false,
+        bool Parallel = false,
         Guid? ExecStatusJobId = null,
         FileTools.CreateFileArguments? CreateFile = null);
 }

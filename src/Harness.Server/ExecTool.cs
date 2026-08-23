@@ -47,6 +47,12 @@ internal static class ExecTool
                         type = "boolean",
                         @default = false,
                         description = "Queue the command as a durable conversation-scoped background job instead of waiting for it."
+                    },
+                    parallel = new
+                    {
+                        type = "boolean",
+                        @default = false,
+                        description = "Run this foreground command concurrently with sibling exec calls in the same assistant tool-call batch that also set parallel=true."
                     }
                 },
                 required = new[] { "command" },
@@ -59,10 +65,12 @@ internal static class ExecTool
         string argumentsJson,
         out string? command,
         out bool background,
+        out bool parallel,
         out string? error)
     {
         command = null;
         background = false;
+        parallel = false;
         error = null;
         try
         {
@@ -81,24 +89,28 @@ internal static class ExecTool
 
             var seenCommand = false;
             var seenBackground = false;
+            var seenParallel = false;
             foreach (var property in root.EnumerateObject())
             {
-                if (property.Name == "background")
+                if (property.Name is "background" or "parallel")
                 {
-                    if (seenBackground)
+                    var duplicate = property.Name == "background" ? seenBackground : seenParallel;
+                    if (duplicate)
                     {
                         command = null;
-                        error = "Exec arguments contain duplicate property 'background'.";
+                        error = $"Exec arguments contain duplicate property '{property.Name}'.";
                         return false;
                     }
-                    seenBackground = true;
+                    if (property.Name == "background") seenBackground = true;
+                    else seenParallel = true;
                     if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                     {
                         command = null;
-                        error = "Exec argument 'background' must be a boolean.";
+                        error = $"Exec argument '{property.Name}' must be a boolean.";
                         return false;
                     }
-                    background = property.Value.GetBoolean();
+                    if (property.Name == "background") background = property.Value.GetBoolean();
+                    else parallel = property.Value.GetBoolean();
                     continue;
                 }
 
@@ -150,8 +162,15 @@ internal static class ExecTool
         }
     }
 
+    internal static bool TryParseArguments(
+        string argumentsJson,
+        out string? command,
+        out bool background,
+        out string? error) =>
+        TryParseArguments(argumentsJson, out command, out background, out _, out error);
+
     internal static bool TryParseArguments(string argumentsJson, out string? command, out string? error) =>
-        TryParseArguments(argumentsJson, out command, out _, out error);
+        TryParseArguments(argumentsJson, out command, out _, out _, out error);
 
     internal static async Task<ExecResult> ExecuteAsync(
         string command,

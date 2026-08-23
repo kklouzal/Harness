@@ -91,6 +91,8 @@ public sealed class ExecToolTests : IDisposable
     [InlineData("{\"command\":\"pwd\",\"background\":false,\"extra\":true}")]
     [InlineData("{\"command\":\"pwd\",\"command\":\"ls\",\"background\":false}")]
     [InlineData("{\"command\":\"pwd\",\"background\":false,\"background\":true}")]
+    [InlineData("{\"command\":\"pwd\",\"parallel\":false,\"parallel\":true}")]
+    [InlineData("{\"command\":\"pwd\",\"parallel\":1}")]
     [InlineData("not-json")]
     public void ArgumentsRejectMalformedOrNonStrictObjects(string json)
     {
@@ -106,6 +108,25 @@ public sealed class ExecToolTests : IDisposable
             "{\"command\":\"printf hello\"}", out var command, out var background, out var error));
         Assert.Equal("printf hello", command);
         Assert.False(background);
+        Assert.Null(error);
+    }
+
+    [Fact]
+    public void ArgumentsAcceptStrictOptionalParallelFlag()
+    {
+        Assert.True(ExecTool.TryParseArguments(
+            "{\"command\":\"printf hello\"}",
+            out _, out var defaultBackground, out var defaultParallel, out var error));
+        Assert.False(defaultBackground);
+        Assert.False(defaultParallel);
+        Assert.Null(error);
+
+        Assert.True(ExecTool.TryParseArguments(
+            "{\"command\":\"printf hello\",\"parallel\":true}",
+            out var command, out var background, out var parallel, out error));
+        Assert.Equal("printf hello", command);
+        Assert.False(background);
+        Assert.True(parallel);
         Assert.Null(error);
     }
 
