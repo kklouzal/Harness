@@ -50,6 +50,16 @@ internal sealed class LlamaCppContextService(
             new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout), messages, cancellationToken);
 
     internal async Task<ProviderAdmission> GetAdmissionAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        string toolChoice,
+        CancellationToken cancellationToken) => await GetAdmissionAsync(
+            new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout),
+            messages,
+            toolChoice,
+            cancellationToken);
+
+    internal async Task<ProviderAdmission> GetAdmissionAsync(
         LlamaCppSettings provider,
         IReadOnlyList<object> messages,
         CancellationToken cancellationToken)

@@ -13,17 +13,29 @@ internal interface IProviderAdapter
     Task<ProviderAdmission> GetAdmissionAsync(
         ProviderConfig provider,
         IReadOnlyList<object> messages,
+        string toolChoice,
         CancellationToken cancellationToken);
 
     Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<object> messages,
         CancellationToken cancellationToken);
+
+    Task<OpenAiChatStreamParser.ProviderTurn> CompleteChatAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        int maxCompletionTokens,
+        string toolChoice,
+        Func<string, ValueTask> onContentDelta,
+        Func<string, ValueTask> onReasoningDelta,
+        CancellationToken cancellationToken,
+        Action<int> onResponseBytes);
 }
 
 internal sealed class LlamaCppProviderAdapter(
     LlamaCppContextService contextService,
-    ProviderStatusProbe statusProbe) : IProviderAdapter
+    ProviderStatusProbe statusProbe,
+    OpenAiChatTransport chatTransport) : IProviderAdapter
 {
     public string ProviderType => ProviderTypes.LlamaCpp;
 
@@ -40,14 +52,34 @@ internal sealed class LlamaCppProviderAdapter(
     public Task<ProviderAdmission> GetAdmissionAsync(
         ProviderConfig provider,
         IReadOnlyList<object> messages,
+        string toolChoice,
         CancellationToken cancellationToken) =>
-        contextService.GetAdmissionAsync(provider, messages, cancellationToken);
+        contextService.GetAdmissionAsync(provider, messages, toolChoice, cancellationToken);
 
     public Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<object> messages,
         CancellationToken cancellationToken) =>
         contextService.CountPromptTokensAsync(provider, messages, cancellationToken);
+
+    public Task<OpenAiChatStreamParser.ProviderTurn> CompleteChatAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        int maxCompletionTokens,
+        string toolChoice,
+        Func<string, ValueTask> onContentDelta,
+        Func<string, ValueTask> onReasoningDelta,
+        CancellationToken cancellationToken,
+        Action<int> onResponseBytes) =>
+        chatTransport.CompleteStreamingAsync(
+            provider,
+            messages,
+            maxCompletionTokens,
+            toolChoice,
+            onContentDelta,
+            onReasoningDelta,
+            cancellationToken,
+            onResponseBytes);
 }
 
 internal sealed class ProviderAdapterCatalog(LlamaCppProviderAdapter llamaCpp)

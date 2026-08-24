@@ -1,4 +1,3 @@
-using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -9,6 +8,7 @@ internal sealed class RunWorker(
     IConfiguration configuration,
     LlamaCppSettings settings,
     LlamaCppContextService providerContextService,
+    ProviderAdapterCatalog providerAdapters,
     WorkspaceSettings workspaceSettings,
     IHttpClientFactory httpClientFactory,
     AssistantDeltaBroadcaster deltaBroadcaster,
@@ -80,7 +80,8 @@ internal sealed class RunWorker(
                 try
                 {
                     using var cancellation = cancellationCoordinator.Register(claim.Id, stoppingToken);
-                    using var client = httpClientFactory.CreateClient("llama.cpp");
+                    var providerAdapter = providerAdapters.Resolve(claim.ProviderType);
+                    using var client = httpClientFactory.CreateClient(OpenAiChatTransport.HttpClientName);
                     if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
                     {
                         throw new InvalidOperationException("Assistant delta stream could not start for the active run.");
@@ -102,7 +103,8 @@ internal sealed class RunWorker(
                         timeProvider.GetUtcNow().UtcDateTime,
                         execJobStore,
                         logger,
-                        runtimeSettingsAccessor);
+                        runtimeSettingsAccessor,
+                        providerAdapter);
                     deltaBroadcaster.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -237,7 +239,8 @@ internal sealed class RunWorker(
         DateTime? maintenanceAsOf = null,
         ExecJobStore? execJobStore = null,
         ILogger<RunWorker>? logger = null,
-        IRuntimeSettingsAccessor? runtimeSettingsAccessor = null)
+        IRuntimeSettingsAccessor? runtimeSettingsAccessor = null,
+        IProviderAdapter? providerAdapter = null)
     {
         if (toolPairCompactionMaintenance is not null)
         {
@@ -248,9 +251,18 @@ internal sealed class RunWorker(
                 cancellationToken);
         }
         var context = await LoadContextAsync(connectionString, claim, cancellationToken);
-        var providerSettings = new LlamaCppSettings(claim.ProviderBaseUrl, claim.ProviderModel, claim.ProviderRequestTimeout);
+        var provider = new ProviderConfig(
+            claim.ProviderId,
+            claim.OwnerUserId,
+            claim.ProviderName,
+            claim.ProviderType,
+            claim.ProviderBaseUrl,
+            claim.ProviderModel,
+            claim.ProviderRequestTimeout,
+            Enabled: true,
+            DisplayOrder: 0);
+        providerAdapter ??= CreateLegacyTestProviderAdapter(client, providerContextService);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
-        var endpoint = new Uri(providerSettings.BaseUrl, "v1/chat/completions");
         var messages = context.Messages;
         var seenProviderCallIds = new HashSet<string>(StringComparer.Ordinal);
         var toolSequence = 0;
@@ -265,23 +277,18 @@ internal sealed class RunWorker(
 
         while (true)
         {
-            if (providerContextService is null)
-                throw new InvalidOperationException(
-                    "Provider context admission is required before chat generation.");
             var toolChoice = requireToolOnNextTurn ? "required" : "auto";
-            var maxCompletionTokens = (await providerContextService.GetAdmissionAsync(
-                providerSettings, messages, toolChoice, cancellationToken)).CompletionTokens;
+            var maxCompletionTokens = (await providerAdapter.GetAdmissionAsync(
+                provider, messages, toolChoice, cancellationToken)).CompletionTokens;
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            providerTimeout.CancelAfter(providerSettings.RequestTimeout);
+            providerTimeout.CancelAfter(provider.RequestTimeout);
             void ResetProviderInactivityDeadline(int _) =>
-                providerTimeout.CancelAfter(providerSettings.RequestTimeout);
+                providerTimeout.CancelAfter(provider.RequestTimeout);
             OpenAiChatStreamParser.ProviderTurn turn;
             try
             {
-                turn = await CallProviderAsync(
-                    client,
-                    endpoint,
-                    providerSettings.Model,
+                turn = await providerAdapter.CompleteChatAsync(
+                    provider,
                     messages,
                     maxCompletionTokens,
                     toolChoice,
@@ -972,67 +979,29 @@ internal sealed class RunWorker(
         }
     }
 
-    private static async Task<OpenAiChatStreamParser.ProviderTurn> CallProviderAsync(
-        HttpClient client,
-        Uri endpoint,
-        string model,
-        IReadOnlyList<object> messages,
-        int maxCompletionTokens,
-        string toolChoice,
-        Func<string, ValueTask> onContentDelta,
-        Func<string, ValueTask> onReasoningDelta,
-        CancellationToken cancellationToken,
-        Action<int> onResponseBytes)
-    {
-        var maxStreamBytes = CalculateProviderStreamByteLimit(maxCompletionTokens);
-        var requestBytes = LlamaCppRequestBuilder.SerializeChatRequest(
-            model,
-            messages,
-            stream: true,
-            maxCompletionTokens,
-            toolChoice);
-
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
-        {
-            Content = new ByteArrayContent(requestBytes)
-        };
-        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        onResponseBytes(0);
-
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(
-                $"llama.cpp returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
-        }
-
-        var mediaType = response.Content.Headers.ContentType?.MediaType;
-        if (!string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("llama.cpp returned a non-SSE streaming response.");
-        }
-        if (response.Content.Headers.ContentLength > maxStreamBytes)
-        {
-            throw new InvalidOperationException(
-                $"llama.cpp response exceeded the {maxStreamBytes}-byte stream limit.");
-        }
-
-        await using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        return await OpenAiChatStreamParser.ParseAsync(
-            responseStream,
-            (delta, _) => onContentDelta(delta),
-            (delta, _) => onReasoningDelta(delta),
-            cancellationToken,
-            onResponseBytes,
-            maxStreamBytes);
-    }
-
     internal static int CalculateProviderStreamByteLimit(int maxCompletionTokens)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxCompletionTokens);
         var calculated = OpenAiChatStreamParser.DefaultMaxStreamBytes
             + (long)maxCompletionTokens * ProviderStreamBytesPerCompletionToken;
         return (int)Math.Min(calculated, MaxProviderStreamBytes);
+    }
+
+    private static IProviderAdapter CreateLegacyTestProviderAdapter(
+        HttpClient client,
+        LlamaCppContextService? providerContextService)
+    {
+        if (providerContextService is null)
+        {
+            throw new InvalidOperationException(
+                "Provider context admission is required before chat generation.");
+        }
+
+        var factory = new FixedHttpClientFactory(client);
+        return new LlamaCppProviderAdapter(
+            providerContextService,
+            new ProviderStatusProbe(factory),
+            new OpenAiChatTransport(factory));
     }
 
     internal static bool IsToolFreeActionPreamble(
@@ -1766,6 +1735,10 @@ internal sealed class RunWorker(
         string ProviderModel, TimeSpan ProviderRequestTimeout);
     internal sealed class ProviderCallTimeoutException(Exception innerException) : OperationCanceledException(
         "The provider call timed out before its stream completed.", innerException);
+    private sealed class FixedHttpClientFactory(HttpClient client) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => client;
+    }
     private sealed record RunContext(Guid AgentId, List<object> Messages);
     private sealed record ParsedToolCall(
         OpenAiChatStreamParser.ProviderToolCall Call,
