@@ -2119,7 +2119,7 @@ export function App() {
               />
               <button className="rail-action" onClick={() => openProviderForm()} type="button">
                 <span className="rail-action-icon" aria-hidden="true">+</span>
-                <span><strong>Add provider</strong><small>Register llama.cpp</small></span>
+                <span><strong>Add provider</strong><small>Register llama.cpp or vLLM</small></span>
                 <span className="row-arrow" aria-hidden="true">›</span>
               </button>
               <div className="provider-rail-list" aria-busy={providersLoading}>
@@ -2152,7 +2152,7 @@ export function App() {
           <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-labelledby="provider-management-title">
             <WorkspaceHeader
               eyebrow="Provider registry"
-              meta="Manage ordered llama.cpp endpoints and defaults."
+              meta="Manage ordered llama.cpp and vLLM endpoints and defaults."
               title="Providers"
               titleId="provider-management-title"
             />
@@ -2162,12 +2162,12 @@ export function App() {
               {providerFormMode !== 'closed' && (
                 <form className={`${workspaceClasses.surface} ${workspaceClasses.form} provider-form`} onSubmit={saveProvider}>
                   <div className="surface-header">
-                    <div><strong>{providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}</strong><small>Only concrete llama.cpp providers are supported.</small></div>
+                    <div><strong>{providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}</strong><small>Concrete llama.cpp and vLLM providers are supported.</small></div>
                     <button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>
                   </div>
                   <div className="provider-form-grid">
                     <label>Name<input aria-invalid={Boolean(providerFormErrors.name)} maxLength={100} required value={providerForm.name} onChange={(event) => setProviderForm({ ...providerForm, name: event.target.value })} />{providerFormErrors.name && <small className="field-error">{providerFormErrors.name}</small>}</label>
-                    <label>Type<select disabled value={providerForm.type}><option value="llama.cpp">llama.cpp</option></select></label>
+                    <label>Type<select value={providerForm.type} onChange={(event) => setProviderForm({ ...providerForm, type: event.target.value as 'llama.cpp' | 'vllm' })}><option value="llama.cpp">llama.cpp</option><option value="vllm">vLLM</option></select></label>
                     <label className="provider-wide-field">Base URL<input aria-invalid={Boolean(providerFormErrors.baseUrl)} inputMode="url" required value={providerForm.baseUrl} onChange={(event) => setProviderForm({ ...providerForm, baseUrl: event.target.value })} />{providerFormErrors.baseUrl && <small className="field-error">{providerFormErrors.baseUrl}</small>}</label>
                     <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
                     <label>Timeout (seconds)<input aria-invalid={Boolean(providerFormErrors.requestTimeoutSeconds)} min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{providerFormErrors.requestTimeoutSeconds && <small className="field-error">{providerFormErrors.requestTimeoutSeconds}</small>}</label>

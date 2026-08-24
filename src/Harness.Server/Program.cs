@@ -14,7 +14,6 @@ builder.Services.AddHttpClient("llama.cpp", client => client.Timeout = Timeout.I
 builder.Services.AddHttpClient(OpenAiChatTransport.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddHttpClient("compaction.llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddHttpClient("embeddings.llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
-builder.Services.AddHttpClient("memory-curator.llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddSingleton<RuntimeSettingsStore>();
 builder.Services.AddSingleton<IRuntimeSettingsStore>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
 builder.Services.AddSingleton<IRuntimeSettingsAccessor>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
@@ -29,6 +28,7 @@ builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredServi
 builder.Services.AddSingleton<LlamaCppContextService>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<LlamaCppProviderAdapter>();
+builder.Services.AddSingleton<VllmProviderAdapter>();
 builder.Services.AddSingleton<ProviderAdapterCatalog>();
 builder.Services.AddSingleton<LlamaCppCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();

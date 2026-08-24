@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using Xunit;
 
@@ -7,6 +9,56 @@ public sealed class MemoryCuratorWorkerTests
 {
     private const string Id = "12345678-1234-4abc-8def-1234567890ab";
     private const string Timestamp = "2026-08-21T13:57:00.0000000Z";
+
+    [Theory]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.Vllm)]
+    public async Task Completion_UsesConfiguredProviderAdapterAndPreservesCuratorRequest(string providerType)
+    {
+        HttpRequestMessage? observedRequest = null;
+        string? observedBody = null;
+        var factory = new RecordingHttpClientFactory(async request =>
+        {
+            observedRequest = request;
+            observedBody = await request.Content!.ReadAsStringAsync();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"operations\\\":[]}\"}}]}")
+                {
+                    Headers = { ContentType = new MediaTypeHeaderValue("application/json") }
+                }
+            };
+        });
+        var contextService = new LlamaCppContextService(
+            factory,
+            new LlamaCppSettings(new Uri("http://fallback.invalid/"), "fallback", TimeSpan.FromSeconds(30)),
+            new StaticRuntimeSettingsAccessor(4096));
+        var statusProbe = new ProviderStatusProbe(factory);
+        var transport = new OpenAiChatTransport(factory);
+        var catalog = new ProviderAdapterCatalog(
+            new LlamaCppProviderAdapter(contextService, statusProbe, transport),
+            new VllmProviderAdapter(contextService, statusProbe, transport));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "Curator", providerType,
+            new Uri("http://curator.invalid/prefix/"), "curator-model",
+            TimeSpan.FromSeconds(30), true, 0);
+
+        var content = await MemoryCuratorWorker.CompleteAsync(
+            catalog, provider, "{\"candidates\":[]}", CancellationToken.None);
+
+        Assert.Equal("{\"operations\":[]}", content);
+        Assert.Equal("/prefix/v1/chat/completions", observedRequest!.RequestUri!.AbsolutePath);
+        using var payload = JsonDocument.Parse(observedBody!);
+        Assert.Equal("curator-model", payload.RootElement.GetProperty("model").GetString());
+        Assert.False(payload.RootElement.GetProperty("stream").GetBoolean());
+        Assert.Equal(4096, payload.RootElement.GetProperty("max_tokens").GetInt32());
+        Assert.Equal(0, payload.RootElement.GetProperty("temperature").GetDouble());
+        Assert.False(payload.RootElement.TryGetProperty("tools", out _));
+        var messages = payload.RootElement.GetProperty("messages");
+        Assert.Equal(MemoryCuratorWorker.SystemPrompt, messages[0].GetProperty("content").GetString());
+        Assert.Equal("{\"candidates\":[]}", messages[1].GetProperty("content").GetString());
+    }
 
     [Fact]
     public void CompletionEnvelope_AcceptsRealisticLlamaCppMetadataAndNoToolCalls()
@@ -207,4 +259,18 @@ public sealed class MemoryCuratorWorkerTests
         string extra = "", string title = "Title", string markdown = "body") =>
         JsonSerializer.Serialize(new { path, title, markdown })[..^1] +
         $",\"existingPageId\":{existingPageId},\"existingUpdatedAt\":{existingUpdatedAt}{extra}}}";
+
+    private sealed class RecordingHttpClientFactory(
+        Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new DelegateHandler(responder));
+    }
+
+    private sealed class DelegateHandler(
+        Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) => responder(request);
+    }
 }

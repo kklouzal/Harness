@@ -243,6 +243,20 @@ public sealed class ProviderRegistryTests
             Assert.Equal(created.Id, providers[0].Id);
             Assert.Equal(new[] { 0, 1 }, providers.Select(provider => provider.DisplayOrder));
 
+            using var vllmResponse = await client.PostAsJsonAsync("/api/providers", new
+            {
+                name = "vLLM",
+                type = "vllm",
+                baseUrl = "http://vllm.invalid/api",
+                model = "vllm-model",
+                requestTimeoutSeconds = 30,
+                enabled = true,
+                displayOrder = 2
+            });
+            Assert.Equal(HttpStatusCode.Created, vllmResponse.StatusCode);
+            var vllm = (await vllmResponse.Content.ReadFromJsonAsync<ProviderResponse>())!;
+            Assert.Equal("vllm", vllm.Type);
+
             foreach (var invalid in new object[]
             {
                 new { name = " ", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
@@ -271,7 +285,7 @@ public sealed class ProviderRegistryTests
                 displayOrder = 2
             });
             Assert.Equal(HttpStatusCode.Created, sameEndpoint.StatusCode);
-            Assert.Equal(3, (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!.Length);
+            Assert.Equal(4, (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!.Length);
         }
         finally
         {

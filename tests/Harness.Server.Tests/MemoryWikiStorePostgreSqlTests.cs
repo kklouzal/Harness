@@ -717,8 +717,18 @@ public sealed class MemoryWikiStorePostgreSqlTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Curator", ProviderTypes.LlamaCpp,
             new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0);
+        var factory = new HttpClientFactory(handler);
+        var contextService = new LlamaCppContextService(
+            factory,
+            new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout),
+            new StaticRuntimeSettingsAccessor(4096));
+        var statusProbe = new ProviderStatusProbe(factory);
+        var transport = new OpenAiChatTransport(factory);
+        var adapters = new ProviderAdapterCatalog(
+            new LlamaCppProviderAdapter(contextService, statusProbe, transport),
+            new VllmProviderAdapter(contextService, statusProbe, transport));
         return new MemoryCuratorWorker(
-            queue, store, new StaticProviderRegistryReader(provider), new HttpClientFactory(handler),
+            queue, store, new StaticProviderRegistryReader(provider), adapters,
             new DatabaseInitializationReadiness(), NullLogger<MemoryCuratorWorker>.Instance);
     }
 

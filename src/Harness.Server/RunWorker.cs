@@ -114,7 +114,7 @@ internal sealed class RunWorker(
                     // This is either owner cancellation (already terminal, so the guarded update is a no-op)
                     // or a provider timeout, which must still become failed.
                     await MarkFailedAsync(
-                        _connectionString, claim.Id, FailureText(exception), stoppingToken,
+                        _connectionString, claim.Id, FailureText(exception, claim.ProviderType), stoppingToken,
                         deltaBroadcaster);
                     deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
                 }
@@ -128,7 +128,7 @@ internal sealed class RunWorker(
                 {
                     logger.LogWarning(exception, "Run {RunId} failed", claim.Id);
                     await MarkFailedAsync(
-                        _connectionString, claim.Id, FailureText(exception), stoppingToken,
+                        _connectionString, claim.Id, FailureText(exception, claim.ProviderType), stoppingToken,
                         deltaBroadcaster);
                     deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
                 }
@@ -262,6 +262,7 @@ internal sealed class RunWorker(
             Enabled: true,
             DisplayOrder: 0);
         providerAdapter ??= CreateLegacyTestProviderAdapter(client, providerContextService);
+        var providerLabel = ProviderLabel(claim.ProviderType);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
         var messages = context.Messages;
         var seenProviderCallIds = new HashSet<string>(StringComparer.Ordinal);
@@ -329,7 +330,7 @@ internal sealed class RunWorker(
                     catch (OverflowException overflow)
                     {
                         throw new InvalidOperationException(
-                            "llama.cpp cumulative token usage overflowed.", overflow);
+                            $"{providerLabel} cumulative token usage overflowed.", overflow);
                     }
                     await PersistUsageAsync(
                         connectionString,
@@ -362,7 +363,8 @@ internal sealed class RunWorker(
                 }
                 catch (OverflowException exception)
                 {
-                    throw new InvalidOperationException("llama.cpp cumulative token usage overflowed.", exception);
+                    throw new InvalidOperationException(
+                        $"{providerLabel} cumulative token usage overflowed.", exception);
                 }
                 await PersistUsageAsync(
                     connectionString,
@@ -384,13 +386,14 @@ internal sealed class RunWorker(
             {
                 if (string.IsNullOrWhiteSpace(turn.Content))
                 {
-                    throw new InvalidOperationException("llama.cpp returned an empty terminal assistant response.");
+                    throw new InvalidOperationException(
+                        $"{providerLabel} returned an empty terminal assistant response.");
                 }
 
                 if (Encoding.UTF8.GetByteCount(turn.Content) > MaxAssistantContentBytes)
                 {
                     throw new InvalidOperationException(
-                        $"llama.cpp assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
+                        $"{providerLabel} assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
                 }
 
                 if (IsToolFreeActionPreamble(turn.Content, messages))
@@ -399,7 +402,7 @@ internal sealed class RunWorker(
                     if (terminalPreambleRetries >= MaxTerminalPreambleRetries)
                     {
                         throw new InvalidOperationException(
-                            $"llama.cpp repeatedly returned a {reason} after {MaxTerminalPreambleRetries} corrective retry.");
+                            $"{providerLabel} repeatedly returned a {reason} after {MaxTerminalPreambleRetries} corrective retry.");
                     }
 
                     terminalPreambleRetries++;
@@ -438,7 +441,7 @@ internal sealed class RunWorker(
                 if (!seenProviderCallIds.Add(toolCall.Id))
                 {
                     throw new InvalidOperationException(
-                        $"llama.cpp reused duplicate tool-call ID '{Bound(toolCall.Id, 200)}'.");
+                        $"{providerLabel} reused duplicate tool-call ID '{Bound(toolCall.Id, 200)}'.");
                 }
             }
 
@@ -571,7 +574,7 @@ internal sealed class RunWorker(
                 {
                     parsedCalls.Add(new ParsedToolCall(
                         toolCall, null, null, null, null, null, null,
-                        ArgumentError: $"llama.cpp requested unknown tool '{Bound(toolCall.Name, 100)}'."));
+                        ArgumentError: $"{providerLabel} requested unknown tool '{Bound(toolCall.Name, 100)}'."));
                 }
             }
 
@@ -1699,27 +1702,41 @@ internal sealed class RunWorker(
             throw new InvalidOperationException("Run was no longer active while saving token usage.");
     }
 
-    internal static string FailureText(Exception exception) => exception switch
+    internal static string FailureText(Exception exception, string providerType = ProviderTypes.LlamaCpp)
     {
-        JsonException => "llama.cpp returned invalid JSON.",
-        HttpRequestException => Bound($"llama.cpp request failed: {exception.Message}", MaxErrorLength),
-        OpenAiChatStreamParser.ProviderCompletionLimitException limit
-            when HasPartialOutput(limit.PartialTurn) =>
-            "llama.cpp exhausted its completion-token budget (finish_reason 'length'); partial output was saved.",
-        OpenAiChatStreamParser.ProviderCompletionLimitException =>
-            "llama.cpp exhausted its completion-token budget (finish_reason 'length'); no partial output was available.",
-        OperationCanceledException when exception is OpenAiChatStreamParser.IProviderStreamFailure failure
-            && HasPartialOutput(failure.PartialTurn) => "Provider call timed out; partial output was saved.",
-        OpenAiChatStreamParser.ProviderStreamCanceledException or ProviderCallTimeoutException =>
-            "Provider call timed out.",
-        OperationCanceledException => "Run was cancelled.",
-        InvalidOperationException => Bound(exception.Message, MaxErrorLength),
-        _ => "Run failed unexpectedly."
+        var providerLabel = ProviderLabel(providerType);
+        return exception switch
+        {
+            JsonException => $"{providerLabel} returned invalid JSON.",
+            HttpRequestException => Bound($"{providerLabel} request failed: {exception.Message}", MaxErrorLength),
+            OpenAiChatStreamParser.ProviderCompletionLimitException limit
+                when HasPartialOutput(limit.PartialTurn) =>
+                $"{CompletionLimitPrefix(limit.Message)}; partial output was saved.",
+            OpenAiChatStreamParser.ProviderCompletionLimitException limit =>
+                $"{CompletionLimitPrefix(limit.Message)}; no partial output was available.",
+            OperationCanceledException when exception is OpenAiChatStreamParser.IProviderStreamFailure failure
+                && HasPartialOutput(failure.PartialTurn) => "Provider call timed out; partial output was saved.",
+            OpenAiChatStreamParser.ProviderStreamCanceledException or ProviderCallTimeoutException =>
+                "Provider call timed out.",
+            OperationCanceledException => "Run was cancelled.",
+            InvalidOperationException => Bound(exception.Message, MaxErrorLength),
+            _ => "Run failed unexpectedly."
+        };
+    }
+
+    internal static string ProviderLabel(string providerType) => providerType switch
+    {
+        ProviderTypes.LlamaCpp => "llama.cpp",
+        ProviderTypes.Vllm => "vLLM",
+        _ => "Provider"
     };
 
     private static bool HasPartialOutput(OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
         !string.IsNullOrWhiteSpace(partialTurn.Content)
         || partialTurn.ReasoningContent is { Length: > 0 };
+
+    private static string CompletionLimitPrefix(string message) =>
+        message.EndsWith(".", StringComparison.Ordinal) ? message[..^1] : message;
 
     private static bool IsParallelForegroundExec(ParsedToolCall call) =>
         call.ArgumentError is null && call.Command is not null && !call.Background && call.Parallel;

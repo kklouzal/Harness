@@ -211,6 +211,37 @@ internal static class LlamaCppRequestBuilder
             tool_choice = ValidateToolChoice(toolChoice)
         });
 
+    internal static byte[] SerializeVllmTokenizeRequest(
+        string model,
+        IReadOnlyList<object> messages,
+        string toolChoice) =>
+        SerializeAndBound(new
+        {
+            model,
+            messages,
+            tools = ToolDefinitions,
+            tool_choice = ValidateToolChoice(toolChoice),
+            add_generation_prompt = true,
+            add_special_tokens = false
+        });
+
+    internal static byte[] SerializePlainChatRequest(
+        string model,
+        IReadOnlyList<object> messages,
+        int maxCompletionTokens,
+        double? temperature = null)
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["model"] = model,
+            ["stream"] = false,
+            ["max_tokens"] = maxCompletionTokens,
+            ["messages"] = messages
+        };
+        if (temperature is not null) payload["temperature"] = temperature.Value;
+        return SerializeAndBound(payload);
+    }
+
     private static string ValidateToolChoice(string toolChoice) => toolChoice switch
     {
         "auto" or "required" => toolChoice,

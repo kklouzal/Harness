@@ -1,29 +1,38 @@
-using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 
 internal sealed class LlamaCppCompactionService
 {
-    private readonly IHttpClientFactory _httpClientFactory;
     private readonly CompactionSettings _settings;
     private readonly IProviderRegistryReader? _providerRegistry;
     private readonly CurrentIdentity? _currentIdentity;
+    private readonly ProviderAdapterCatalog _providerAdapters;
 
     // Retained for isolated primitive tests; production DI uses the owner-aware constructor below.
     internal LlamaCppCompactionService(IHttpClientFactory httpClientFactory, CompactionSettings settings)
     {
-        _httpClientFactory = httpClientFactory;
         _settings = settings;
+        var contextService = new LlamaCppContextService(
+            httpClientFactory,
+            new LlamaCppSettings(settings.BaseUrl, settings.Model, settings.RequestTimeout),
+            new CompactionRuntimeSettingsAccessor(settings.ReservedCompletionTokens));
+        var statusProbe = new ProviderStatusProbe(httpClientFactory);
+        var transport = new OpenAiChatTransport(httpClientFactory);
+        _providerAdapters = new ProviderAdapterCatalog(
+            new LlamaCppProviderAdapter(contextService, statusProbe, transport),
+            new VllmProviderAdapter(contextService, statusProbe, transport));
     }
 
     public LlamaCppCompactionService(
         IHttpClientFactory httpClientFactory,
         CompactionSettings settings,
         IProviderRegistryReader providerRegistry,
-        CurrentIdentity currentIdentity) : this(httpClientFactory, settings)
+        CurrentIdentity currentIdentity,
+        ProviderAdapterCatalog providerAdapters) : this(httpClientFactory, settings)
     {
         _providerRegistry = providerRegistry;
         _currentIdentity = currentIdentity;
+        _providerAdapters = providerAdapters;
     }
 
     internal const int MaxMetadataResponseBytes = 262_144;
@@ -38,14 +47,20 @@ internal sealed class LlamaCppCompactionService
     internal const string SourceOpenDelimiter = "<UNTRUSTED_TRANSCRIPT_JSON>";
     internal const string SourceCloseDelimiter = "</UNTRUSTED_TRANSCRIPT_JSON>";
 
-    private async Task<CompactionProviderSnapshot> ResolveProviderAsync(CancellationToken cancellationToken)
+    private async Task<ProviderConfig> ResolveProviderAsync(CancellationToken cancellationToken)
     {
         if (_providerRegistry is null || _currentIdentity is null)
         {
-            return new CompactionProviderSnapshot(
+            return new ProviderConfig(
+                Guid.Empty,
+                Guid.Empty,
+                "Legacy compaction provider",
+                ProviderTypes.LlamaCpp,
                 _settings.BaseUrl,
                 _settings.Model,
-                _settings.RequestTimeout);
+                _settings.RequestTimeout,
+                true,
+                0);
         }
 
         var provider = await _providerRegistry.GetDefaultCompactionAsync(
@@ -56,43 +71,26 @@ internal sealed class LlamaCppCompactionService
             throw Unavailable("Configured compaction provider was unavailable.");
         }
 
-        return new CompactionProviderSnapshot(
-            provider.BaseUrl,
-            provider.Model,
-            provider.RequestTimeout);
+        return provider;
     }
 
     internal async Task<CompactionProviderCapability> ProbeAsync(CancellationToken cancellationToken)
         => await ProbeAsync(await ResolveProviderAsync(cancellationToken), cancellationToken);
 
     private async Task<CompactionProviderCapability> ProbeAsync(
-        CompactionProviderSnapshot provider,
+        ProviderConfig provider,
         CancellationToken cancellationToken)
     {
         try
         {
-            using var health = await GetJsonAsync(provider, "health", MaxMetadataResponseBytes, cancellationToken);
-            if (!health.RootElement.TryGetProperty("status", out var healthStatus)
-                || healthStatus.ValueKind != JsonValueKind.String
-                || healthStatus.GetString() != "ok")
+            var adapter = ResolveAdapter(provider);
+            var metadata = await adapter.GetOrchestrationMetadataAsync(provider, cancellationToken);
+            if (metadata.Capability.ContextMaximum is not int contextMaximum
+                || metadata.Compatibility.Status != "compatible")
             {
-                throw Unavailable("Compaction provider health capability was unavailable.");
+                throw Unavailable("Compaction provider capability was unavailable.");
             }
-
-            using var props = await GetJsonAsync(provider, "props", MaxMetadataResponseBytes, cancellationToken);
-            var propsContext = ReadPropsContext(props.RootElement);
-            RequireGenerationTemplate(props.RootElement);
-
-            using var models = await GetJsonAsync(provider, "v1/models", MaxMetadataResponseBytes, cancellationToken);
-            var modelContext = ReadConfiguredModelContext(models.RootElement, provider.Model);
-            RequireCompletionCapability(models.RootElement, provider.Model);
-
-            if (propsContext != modelContext)
-            {
-                throw Unavailable("Compaction provider context metadata was inconsistent.");
-            }
-
-            return new CompactionProviderCapability(provider.Model, propsContext);
+            return new CompactionProviderCapability(provider.Model, contextMaximum);
         }
         catch (CompactionProviderUnavailableException)
         {
@@ -108,9 +106,21 @@ internal sealed class LlamaCppCompactionService
         string sourceTranscript,
         CancellationToken cancellationToken)
     {
-        var provider = await ResolveProviderAsync(cancellationToken);
-        var messages = BuildMessages(sourceTranscript);
-        return await CountPromptTokensAsync(provider, messages, cancellationToken);
+        try
+        {
+            var provider = await ResolveProviderAsync(cancellationToken);
+            var messages = BuildMessages(sourceTranscript);
+            return await ResolveAdapter(provider).CountPlainPromptTokensAsync(
+                provider, messages, cancellationToken);
+        }
+        catch (CompactionProviderUnavailableException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (IsProviderFailure(exception, cancellationToken))
+        {
+            throw Unavailable("Compaction exact prompt counting was unavailable.", exception);
+        }
     }
 
     internal async Task<CompactionSummaryResult> SummarizeAsync(
@@ -120,7 +130,9 @@ internal sealed class LlamaCppCompactionService
         var provider = await ResolveProviderAsync(cancellationToken);
         var messages = BuildMessages(sourceTranscript);
         var capability = await ProbeAsync(provider, cancellationToken);
-        var promptTokens = await CountPromptTokensAsync(provider, messages, cancellationToken);
+        var adapter = ResolveAdapter(provider);
+        var promptTokens = await adapter.CountPlainPromptTokensAsync(
+            provider, messages, cancellationToken);
         if (capability.ContextMaximum - (long)promptTokens < _settings.ReservedCompletionTokens)
         {
             throw new CompactionProviderUnavailableException(
@@ -129,20 +141,9 @@ internal sealed class LlamaCppCompactionService
 
         try
         {
-            var requestBytes = SerializeAndBound(new
-            {
-                model = provider.Model,
-                stream = false,
-                max_tokens = _settings.ReservedCompletionTokens,
-                messages
-            });
-            using var response = await SendJsonAsync(
-                provider,
-                HttpMethod.Post,
-                "v1/chat/completions",
-                requestBytes,
-                MaxProviderResponseBytes,
-                cancellationToken);
+            using var response = await adapter.CompleteNonStreamingAsync(
+                provider, messages, _settings.ReservedCompletionTokens, null,
+                MaxProviderResponseBytes, cancellationToken);
             var completion = ParseCompletion(response.RootElement, promptTokens);
             return new CompactionSummaryResult(
                 completion.Content,
@@ -160,72 +161,6 @@ internal sealed class LlamaCppCompactionService
         catch (Exception exception) when (IsProviderFailure(exception, cancellationToken))
         {
             throw Unavailable("Compaction summarization was unavailable.", exception);
-        }
-    }
-
-    private async Task<int> CountPromptTokensAsync(
-        CompactionProviderSnapshot provider,
-        IReadOnlyList<object> messages,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            var applyBytes = SerializeAndBound(new
-            {
-                messages,
-                add_generation_prompt = true
-            });
-            using var applied = await SendJsonAsync(
-                provider,
-                HttpMethod.Post,
-                "apply-template",
-                applyBytes,
-                MaxProviderResponseBytes,
-                cancellationToken);
-            if (!applied.RootElement.TryGetProperty("prompt", out var prompt)
-                || prompt.ValueKind != JsonValueKind.String)
-            {
-                throw Unavailable("Compaction prompt rendering was unavailable.");
-            }
-
-            var tokenizeBytes = SerializeAndBound(new
-            {
-                content = prompt.GetString(),
-                add_special = true
-            });
-            using var tokenized = await SendJsonAsync(
-                provider,
-                HttpMethod.Post,
-                "tokenize",
-                tokenizeBytes,
-                MaxProviderResponseBytes,
-                cancellationToken);
-            if (!tokenized.RootElement.TryGetProperty("tokens", out var tokens)
-                || tokens.ValueKind != JsonValueKind.Array)
-            {
-                throw Unavailable("Compaction prompt token counting was unavailable.");
-            }
-
-            var count = 0;
-            foreach (var token in tokens.EnumerateArray())
-            {
-                if (token.ValueKind != JsonValueKind.Number || !token.TryGetInt64(out _))
-                {
-                    throw Unavailable("Compaction provider returned invalid token data.");
-                }
-
-                count = checked(count + 1);
-            }
-
-            return count;
-        }
-        catch (CompactionProviderUnavailableException)
-        {
-            throw;
-        }
-        catch (Exception exception) when (IsProviderFailure(exception, cancellationToken))
-        {
-            throw Unavailable("Compaction exact prompt counting was unavailable.", exception);
         }
     }
 
@@ -305,207 +240,8 @@ internal sealed class LlamaCppCompactionService
         return new Completion(summary, completionTokens, totalTokens);
     }
 
-    private static int ReadPropsContext(JsonElement root)
-    {
-        if (!root.TryGetProperty("default_generation_settings", out var generation)
-            || generation.ValueKind != JsonValueKind.Object
-            || !generation.TryGetProperty("n_ctx", out var context)
-            || PositiveInt(context) is not int value)
-        {
-            throw Unavailable("Compaction provider context metadata was unavailable.");
-        }
-
-        return value;
-    }
-
-    private static void RequireGenerationTemplate(JsonElement root)
-    {
-        if (!root.TryGetProperty("chat_template", out var template)
-            || template.ValueKind != JsonValueKind.String
-            || string.IsNullOrWhiteSpace(template.GetString())
-            || !root.TryGetProperty("chat_template_caps", out var capabilities)
-            || capabilities.ValueKind != JsonValueKind.Object
-            || !capabilities.TryGetProperty("supports_system_role", out var supportsSystem)
-            || supportsSystem.ValueKind != JsonValueKind.True)
-        {
-            throw Unavailable("Configured compaction provider is not generation-capable.");
-        }
-    }
-
-    private static int ReadConfiguredModelContext(JsonElement root, string model)
-    {
-        if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
-        {
-            throw Unavailable("Compaction provider model metadata was unavailable.");
-        }
-
-        int? context = null;
-        foreach (var item in data.EnumerateArray())
-        {
-            if (item.ValueKind != JsonValueKind.Object
-                || !item.TryGetProperty("id", out var id)
-                || id.ValueKind != JsonValueKind.String
-                || id.GetString() != model)
-            {
-                continue;
-            }
-
-            if (context is not null || !TryGetRuntimeContext(item, out var modelContext))
-            {
-                throw Unavailable("Configured compaction model metadata was invalid.");
-            }
-
-            context = modelContext;
-        }
-
-        return context ?? throw Unavailable("Configured compaction model was unavailable.");
-    }
-
-    private static void RequireCompletionCapability(JsonElement root, string model)
-    {
-        if (!root.TryGetProperty("models", out var models)
-            || models.ValueKind != JsonValueKind.Array)
-        {
-            throw Unavailable("Configured compaction model capability was invalid.");
-        }
-
-        foreach (var item in models.EnumerateArray())
-        {
-            if (item.ValueKind != JsonValueKind.Object
-                || !TryReadModelName(item, out var name)
-                || name != model)
-            {
-                continue;
-            }
-
-            if (item.TryGetProperty("capabilities", out var capabilities)
-                && capabilities.ValueKind == JsonValueKind.Array
-                && capabilities.EnumerateArray().Any(capability =>
-                    capability.ValueKind == JsonValueKind.String && capability.GetString() == "completion"))
-            {
-                return;
-            }
-
-            throw Unavailable("Configured compaction provider is not generation-capable.");
-        }
-
-        throw Unavailable("Configured compaction model capability was unavailable.");
-    }
-
-    private static bool TryReadModelName(JsonElement item, out string? name)
-    {
-        foreach (var property in new[] { "model", "name" })
-        {
-            if (item.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String)
-            {
-                name = value.GetString();
-                return true;
-            }
-        }
-
-        name = null;
-        return false;
-    }
-
-    private static bool TryGetRuntimeContext(JsonElement model, out int context)
-    {
-        if (model.TryGetProperty("n_ctx", out var direct) && PositiveInt(direct) is int directValue)
-        {
-            context = directValue;
-            return true;
-        }
-
-        foreach (var property in new[] { "meta", "metadata" })
-        {
-            if (model.TryGetProperty(property, out var metadata)
-                && metadata.ValueKind == JsonValueKind.Object
-                && metadata.TryGetProperty("n_ctx", out var nested)
-                && PositiveInt(nested) is int nestedValue)
-            {
-                context = nestedValue;
-                return true;
-            }
-        }
-
-        context = 0;
-        return false;
-    }
-
-    private Task<JsonDocument> GetJsonAsync(
-        CompactionProviderSnapshot provider,
-        string endpoint,
-        int maxBytes,
-        CancellationToken cancellationToken) =>
-        SendJsonAsync(provider, HttpMethod.Get, endpoint, null, maxBytes, cancellationToken);
-
-    private async Task<JsonDocument> SendJsonAsync(
-        CompactionProviderSnapshot provider,
-        HttpMethod method,
-        string endpoint,
-        byte[]? requestBytes,
-        int maxBytes,
-        CancellationToken cancellationToken)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(provider.RequestTimeout);
-        using var request = new HttpRequestMessage(method, new Uri(provider.BaseUrl, endpoint));
-        if (requestBytes is not null)
-        {
-            request.Content = new ByteArrayContent(requestBytes);
-            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-        }
-
-        using var client = _httpClientFactory.CreateClient("compaction.llama.cpp");
-        using var response = await client.SendAsync(
-            request,
-            HttpCompletionOption.ResponseHeadersRead,
-            timeout.Token);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw Unavailable("Compaction provider request was unsuccessful.");
-        }
-
-        if (!string.Equals(
-                response.Content.Headers.ContentType?.MediaType,
-                "application/json",
-                StringComparison.OrdinalIgnoreCase))
-        {
-            throw Unavailable("Compaction provider returned an invalid response type.");
-        }
-
-        if (response.Content.Headers.ContentLength is long length && length > maxBytes)
-        {
-            throw Unavailable("Compaction provider response exceeded its size limit.");
-        }
-
-        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-        await using var bounded = new BoundedReadStream(stream, maxBytes);
-        try
-        {
-            return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
-            {
-                AllowTrailingCommas = false,
-                CommentHandling = JsonCommentHandling.Disallow,
-                MaxDepth = 32
-            }, timeout.Token);
-        }
-        catch (Exception exception) when (exception is JsonException or ResponseTooLargeException)
-        {
-            throw Unavailable("Compaction provider returned invalid response data.", exception);
-        }
-    }
-
-    private static byte[] SerializeAndBound(object payload)
-    {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
-        if (bytes.Length > RunWorker.MaxProviderRequestBytes)
-        {
-            throw new CompactionProviderUnavailableException(
-                "Compaction provider request exceeded its size limit.");
-        }
-
-        return bytes;
-    }
+    private IProviderAdapter ResolveAdapter(ProviderConfig provider)
+        => _providerAdapters.Resolve(provider.Type);
 
     private static Dictionary<string, object> Message(string role, string content) => new()
     {
@@ -522,66 +258,30 @@ internal sealed class LlamaCppCompactionService
             && value >= 0;
     }
 
-    private static int? PositiveInt(JsonElement element) =>
-        element.ValueKind == JsonValueKind.Number
-        && element.TryGetInt32(out var value)
-        && value > 0
-            ? value
-            : null;
-
     private static bool IsProviderFailure(Exception exception, CancellationToken callerToken) =>
         exception is HttpRequestException
             or TimeoutException
             or JsonException
             or OverflowException
+            or ProviderContextUnavailableException
         || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
 
     private static CompactionProviderUnavailableException Unavailable(
         string message,
         Exception? inner = null) => new(message, inner);
 
-    private sealed class BoundedReadStream(Stream inner, int maxBytes) : Stream
-    {
-        private int _read;
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override void Flush() => throw new NotSupportedException();
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override async ValueTask<int> ReadAsync(
-            Memory<byte> buffer,
-            CancellationToken cancellationToken = default)
-        {
-            var allowed = Math.Min(buffer.Length, maxBytes + 1 - _read);
-            if (allowed <= 0) throw new ResponseTooLargeException();
-            var read = await inner.ReadAsync(buffer[..allowed], cancellationToken);
-            _read += read;
-            if (_read > maxBytes) throw new ResponseTooLargeException();
-            return read;
-        }
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) inner.Dispose();
-            base.Dispose(disposing);
-        }
-        public override async ValueTask DisposeAsync()
-        {
-            await inner.DisposeAsync();
-            GC.SuppressFinalize(this);
-        }
-    }
-
-    private sealed class ResponseTooLargeException : Exception;
     private sealed record Completion(string Content, int CompletionTokens, int TotalTokens);
-    private sealed record CompactionProviderSnapshot(
-        Uri BaseUrl,
-        string Model,
-        TimeSpan RequestTimeout);
+
+    private sealed class CompactionRuntimeSettingsAccessor(int reservedCompletionTokens)
+        : IRuntimeSettingsAccessor
+    {
+        public Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new RuntimeSettings(
+                reservedCompletionTokens,
+                RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
+                RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
+                0));
+    }
 }
 
 internal sealed class CompactionProviderUnavailableException(string message, Exception? inner = null)

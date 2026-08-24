@@ -1,7 +1,7 @@
 export type ProviderRecord = {
   id: string
   name: string
-  type: 'llama.cpp'
+  type: 'llama.cpp' | 'vllm'
   baseUrl: string
   model: string
   requestTimeoutSeconds: number
@@ -16,7 +16,7 @@ export type ProviderRecord = {
 
 export type ProviderDraft = {
   name: string
-  type: 'llama.cpp'
+  type: 'llama.cpp' | 'vllm'
   baseUrl: string
   model: string
   requestTimeoutSeconds: string
@@ -59,7 +59,7 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
     if (!item || typeof item !== 'object') throw new Error('Provider registry returned an invalid record.')
     const record = item as Record<string, unknown>
     const type = requireString(record.type, 'type')
-    if (type !== 'llama.cpp') throw new Error('Provider registry returned an unsupported type.')
+    if (type !== 'llama.cpp' && type !== 'vllm') throw new Error('Provider registry returned an unsupported type.')
     const requestTimeoutSeconds = record.requestTimeoutSeconds
     const displayOrder = record.displayOrder
     if (!Number.isInteger(requestTimeoutSeconds) || (requestTimeoutSeconds as number) < 1
@@ -124,7 +124,7 @@ export function validateProviderDraft(draft: ProviderDraft): ProviderDraftErrors
   const errors: ProviderDraftErrors = {}
   const name = draft.name.trim()
   if (name.length < 1 || name.length > 100) errors.name = 'Enter 1–100 characters.'
-  if (draft.type !== 'llama.cpp') errors.type = 'Only llama.cpp is supported.'
+  if (draft.type !== 'llama.cpp' && draft.type !== 'vllm') errors.type = 'Choose llama.cpp or vLLM.'
   const model = draft.model.trim()
   if (model.length < 1 || model.length > 500) errors.model = 'Enter 1–500 characters.'
   const timeout = Number(draft.requestTimeoutSeconds)

@@ -35,6 +35,11 @@ test('provider decoding orders records and omits owner ids', () => {
   assert.equal('ownerUserId' in decoded[0], false)
 })
 
+test('provider decoding accepts first-class vLLM records', () => {
+  const [provider] = decodeProviders([rawProvider({ type: 'vllm' })])
+  assert.equal(provider.type, 'vllm')
+})
+
 test('provider decoding rejects unsupported and malformed records', () => {
   assert.throws(() => decodeProviders({}), /invalid response/)
   assert.throws(() => decodeProviders([rawProvider({ type: 'plugin' })]), /unsupported type/)
@@ -76,6 +81,18 @@ test('provider validation mirrors registry input bounds', () => {
   assert.ok(validateProviderDraft({ ...valid, name: ' ', model: '', baseUrl: 'ftp://host', requestTimeoutSeconds: '0' }).name)
   assert.ok(validateProviderDraft({ ...valid, baseUrl: 'https://user@host/path' }).baseUrl)
   assert.ok(validateProviderDraft({ ...valid, baseUrl: 'https://host/path?secret=yes' }).baseUrl)
+})
+
+test('provider validation and requests preserve a selected vLLM type', () => {
+  const draft = {
+    ...providerDraft(),
+    name: 'Local vLLM',
+    type: 'vllm' as const,
+    baseUrl: 'http://provider.invalid/v1',
+    model: 'model',
+  }
+  assert.deepEqual(validateProviderDraft(draft), {})
+  assert.equal(providerRequest(draft, 0).type, 'vllm')
 })
 
 test('provider reordering swaps adjacent records and rejects boundaries', () => {

@@ -60,7 +60,7 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             name text NOT NULL CHECK (name = btrim(name) AND char_length(name) BETWEEN 1 AND 100),
-            type text NOT NULL CHECK (type IN ('llama.cpp')),
+            type text NOT NULL CHECK (type IN ('llama.cpp', 'vllm')),
             base_url text NOT NULL CHECK (
                 base_url = btrim(base_url) AND char_length(base_url) BETWEEN 1 AND 2000),
             model text NOT NULL CHECK (model = btrim(model) AND char_length(model) BETWEEN 1 AND 500),
@@ -72,6 +72,28 @@ internal sealed class DatabaseInitializer(
         );
 
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_dimensions integer;
+        DO $migration$
+        DECLARE constraint_name text;
+        BEGIN
+            SELECT conname INTO constraint_name
+            FROM pg_constraint
+            WHERE conrelid = 'providers'::regclass
+              AND contype = 'c'
+              AND pg_get_constraintdef(oid) LIKE '%type%llama.cpp%'
+              AND pg_get_constraintdef(oid) NOT LIKE '%vllm%'
+            LIMIT 1;
+            IF constraint_name IS NOT NULL THEN
+                EXECUTE format('ALTER TABLE providers DROP CONSTRAINT %I', constraint_name);
+            END IF;
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'providers'::regclass
+                  AND conname = 'providers_type_check') THEN
+                ALTER TABLE providers ADD CONSTRAINT providers_type_check
+                    CHECK (type IN ('llama.cpp', 'vllm'));
+            END IF;
+        END
+        $migration$;
         DO $migration$
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'providers'::regclass AND conname = 'providers_embedding_dimensions_check') THEN
@@ -596,6 +618,13 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         DO $migration$
         BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'runs'::regclass
+                  AND conname = 'runs_provider_snapshot_check'
+                  AND pg_get_constraintdef(oid) NOT LIKE '%vllm%') THEN
+                ALTER TABLE runs DROP CONSTRAINT runs_provider_snapshot_check;
+            END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_request_id_check') THEN
                 ALTER TABLE runs ADD CONSTRAINT runs_request_id_check CHECK (
                     request_id IS NULL OR (
@@ -608,7 +637,7 @@ internal sealed class DatabaseInitializer(
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_provider_snapshot_check') THEN
                 ALTER TABLE runs ADD CONSTRAINT runs_provider_snapshot_check CHECK (
                     provider_name = btrim(provider_name) AND char_length(provider_name) BETWEEN 1 AND 100 AND
-                    provider_type IN ('llama.cpp') AND
+                    provider_type IN ('llama.cpp', 'vllm') AND
                     provider_base_url = btrim(provider_base_url) AND char_length(provider_base_url) BETWEEN 1 AND 2000 AND
                     provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
                     provider_request_timeout_seconds BETWEEN 1 AND 600
@@ -2024,6 +2053,13 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         DO $migration$
         BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'conversation_compactions'::regclass
+                  AND conname = 'conversation_compactions_provider_snapshot_check'
+                  AND pg_get_constraintdef(oid) NOT LIKE '%vllm%') THEN
+                ALTER TABLE conversation_compactions DROP CONSTRAINT conversation_compactions_provider_snapshot_check;
+            END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversation_compactions'::regclass AND conname = 'conversation_compactions_provider_fkey') THEN
                 ALTER TABLE conversation_compactions ADD CONSTRAINT conversation_compactions_provider_fkey
                     FOREIGN KEY (provider_id, owner_user_id) REFERENCES providers (id, owner_user_id);
@@ -2031,7 +2067,7 @@ internal sealed class DatabaseInitializer(
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversation_compactions'::regclass AND conname = 'conversation_compactions_provider_snapshot_check') THEN
                 ALTER TABLE conversation_compactions ADD CONSTRAINT conversation_compactions_provider_snapshot_check CHECK (
                     provider_name = btrim(provider_name) AND char_length(provider_name) BETWEEN 1 AND 100 AND
-                    provider_type IN ('llama.cpp') AND
+                    provider_type IN ('llama.cpp', 'vllm') AND
                     provider_base_url = btrim(provider_base_url) AND char_length(provider_base_url) BETWEEN 1 AND 2000 AND
                     provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
                     provider_request_timeout_seconds BETWEEN 1 AND 600

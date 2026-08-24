@@ -4,7 +4,7 @@ using Npgsql;
 internal sealed class ToolPairCompactionMaintenance(
     IConfiguration configuration,
     CompactionSettings settings,
-    LlamaCppContextService contextService,
+    ProviderAdapterCatalog providerAdapters,
     LlamaCppCompactionService compactionService,
     ILogger<ToolPairCompactionMaintenance> logger)
 {
@@ -29,18 +29,19 @@ internal sealed class ToolPairCompactionMaintenance(
                                      && tool.Status is not ("pending" or "running")))
             return;
 
-        var baseline = await contextService.CountPromptTokensAsync(
+        var providerAdapter = providerAdapters.Resolve(loaded.Provider.Type);
+        var baseline = await providerAdapter.CountPromptTokensAsync(
             loaded.Provider,
             LlamaCppRequestBuilder.CreateInitialMessages("", []),
             cancellationToken);
-        var systemTokens = await contextService.CountPromptTokensAsync(
+        var systemTokens = await providerAdapter.CountPromptTokensAsync(
             loaded.Provider,
             LlamaCppRequestBuilder.CreateInitialMessages(loaded.SystemPrompt, []),
             cancellationToken);
         var messageTokens = new Dictionary<Guid, int>();
         foreach (var message in loaded.Messages)
         {
-            var count = await contextService.CountPromptTokensAsync(
+            var count = await providerAdapter.CountPromptTokensAsync(
                 loaded.Provider,
                 LlamaCppRequestBuilder.CreateInitialMessages("", [(message.Role, message.Content)]),
                 cancellationToken);
@@ -50,11 +51,11 @@ internal sealed class ToolPairCompactionMaintenance(
         var toolTokens = new Dictionary<Guid, (int Call, int Result)>();
         foreach (var tool in loaded.Tools)
         {
-            var callCount = await contextService.CountPromptTokensAsync(
+            var callCount = await providerAdapter.CountPromptTokensAsync(
                 loaded.Provider,
                 ToolCallMessages(tool),
                 cancellationToken);
-            var pairCount = await contextService.CountPromptTokensAsync(
+            var pairCount = await providerAdapter.CountPromptTokensAsync(
                 loaded.Provider,
                 ToolPairMessages(tool),
                 cancellationToken);
@@ -97,7 +98,7 @@ internal sealed class ToolPairCompactionMaintenance(
         var currentTokens = SaturatingAdd(
             systemTokens,
             units.Select(unit => unit.RenderedTokens));
-        var metadata = await contextService.GetMetadataAsync(loaded.Provider, cancellationToken);
+        var metadata = await providerAdapter.GetMetadataAsync(loaded.Provider, cancellationToken);
         if (metadata.Capability.ContextMaximum is not int contextMaximum) return;
         var cut = ConversationCompactionPlanner.Plan(
             units,

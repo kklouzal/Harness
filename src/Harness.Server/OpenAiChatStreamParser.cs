@@ -16,7 +16,8 @@ internal static class OpenAiChatStreamParser
         Func<string, CancellationToken, ValueTask>? onReasoningDelta = null,
         CancellationToken cancellationToken = default,
         Action<int>? onResponseBytes = null,
-        int maxStreamBytes = DefaultMaxStreamBytes)
+        int maxStreamBytes = DefaultMaxStreamBytes,
+        string providerLabel = "llama.cpp")
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStreamBytes);
         var content = new StringBuilder();
@@ -37,7 +38,7 @@ internal static class OpenAiChatStreamParser
                 {
                     if (!state.SawDone && lineBytes.Count != 0)
                     {
-                        await ProcessLine(DecodeLine(lineBytes), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken);
+                        await ProcessLine(DecodeLine(lineBytes, providerLabel), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken, providerLabel);
                     }
                     break;
                 }
@@ -46,7 +47,7 @@ internal static class OpenAiChatStreamParser
 
                 totalBytes += read;
                 if (totalBytes > maxStreamBytes)
-                    throw Protocol($"response exceeded the {maxStreamBytes}-byte stream limit.");
+                    throw Protocol(providerLabel, $"response exceeded the {maxStreamBytes}-byte stream limit.");
 
                 for (var index = 0; index < read; index++)
                 {
@@ -54,37 +55,37 @@ internal static class OpenAiChatStreamParser
                     if (state.SawDone)
                     {
                         if (value is not ((byte)'\r') and not ((byte)'\n'))
-                            throw Protocol("returned bytes after [DONE].");
+                            throw Protocol(providerLabel, "returned bytes after [DONE].");
                         continue;
                     }
                     if (value == (byte)'\n')
                     {
-                        var line = DecodeLine(lineBytes);
+                        var line = DecodeLine(lineBytes, providerLabel);
                         lineBytes.Clear();
-                        await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken);
+                        await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken, providerLabel);
                     }
                     else
                     {
                         lineBytes.Add(value);
                         if (lineBytes.Count > MaxLineBytes)
-                            throw Protocol($"SSE line exceeded the {MaxLineBytes}-byte limit.");
+                            throw Protocol(providerLabel, $"SSE line exceeded the {MaxLineBytes}-byte limit.");
                     }
                 }
             }
 
-            if (!state.SawDone) throw Protocol("stream ended without [DONE].");
-            if (!state.SawFinish) throw Protocol("stream ended without a finish reason.");
-            if (frame.Length != 0) throw Protocol("returned an unterminated SSE frame.");
+            if (!state.SawDone) throw Protocol(providerLabel, "stream ended without [DONE].");
+            if (!state.SawFinish) throw Protocol(providerLabel, "stream ended without a finish reason.");
+            if (frame.Length != 0) throw Protocol(providerLabel, "returned an unterminated SSE frame.");
 
             if (state.FinishReason == "length")
-                throw new ProviderCompletionLimitException(Partial(content, reasoning), state.Usage);
+                throw new ProviderCompletionLimitException(providerLabel, Partial(content, reasoning), state.Usage);
 
             var hasContent = content.Length != 0;
             var hasCalls = calls.Count != 0;
             if (hasCalls && state.FinishReason != "tool_calls")
-                throw Protocol("returned a finish reason inconsistent with tool calls.");
+                throw Protocol(providerLabel, "returned a finish reason inconsistent with tool calls.");
             if (!hasCalls && state.FinishReason != "stop")
-                throw Protocol("returned a finish reason inconsistent with terminal content.");
+                throw Protocol(providerLabel, "returned a finish reason inconsistent with terminal content.");
 
             var reasoningContent = reasoning.Length == 0 ? null : reasoning.ToString();
             if (!hasCalls) return new ProviderTurn(
@@ -95,8 +96,8 @@ internal static class OpenAiChatStreamParser
             foreach (var call in calls)
             {
                 if (string.IsNullOrWhiteSpace(call.Id) || call.Type != "function" || string.IsNullOrWhiteSpace(call.Name))
-                    throw Protocol("returned an incomplete function tool call.");
-                if (!ids.Add(call.Id)) throw Protocol($"returned duplicate tool-call ID '{Bound(call.Id)}'.");
+                    throw Protocol(providerLabel, "returned an incomplete function tool call.");
+                if (!ids.Add(call.Id)) throw Protocol(providerLabel, $"returned duplicate tool-call ID '{Bound(call.Id)}'.");
                 result.Add(new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
             }
             return new ProviderTurn(
@@ -115,11 +116,11 @@ internal static class OpenAiChatStreamParser
     private static PartialProviderTurn Partial(StringBuilder content, StringBuilder reasoning) =>
         new(content.Length == 0 ? null : content.ToString(), reasoning.Length == 0 ? null : reasoning.ToString());
 
-    private static string DecodeLine(List<byte> bytes)
+    private static string DecodeLine(List<byte> bytes, string providerLabel)
     {
         if (bytes.Count > 0 && bytes[^1] == (byte)'\r') bytes.RemoveAt(bytes.Count - 1);
         try { return StrictUtf8.GetString(bytes.ToArray()); }
-        catch (DecoderFallbackException) { throw Protocol("returned invalid UTF-8 in its SSE stream."); }
+        catch (DecoderFallbackException) { throw Protocol(providerLabel, "returned invalid UTF-8 in its SSE stream."); }
     }
 
     private static async ValueTask ProcessLine(
@@ -131,12 +132,13 @@ internal static class OpenAiChatStreamParser
         List<ToolCallBuilder> calls,
         Func<string, CancellationToken, ValueTask>? onContentDelta,
         Func<string, CancellationToken, ValueTask>? onReasoningDelta,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string providerLabel)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (state.SawDone)
         {
-            if (line.Length != 0) throw Protocol("returned data after [DONE].");
+            if (line.Length != 0) throw Protocol(providerLabel, "returned data after [DONE].");
             return;
         }
 
@@ -150,18 +152,18 @@ internal static class OpenAiChatStreamParser
                 state.SawDone = true;
                 return;
             }
-            await ParseChunk(data, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken);
+            await ParseChunk(data, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken, providerLabel);
             return;
         }
 
         if (line[0] == ':') return;
         if (!line.StartsWith("data:", StringComparison.Ordinal))
-            throw Protocol("returned an unsupported SSE field.");
+            throw Protocol(providerLabel, "returned an unsupported SSE field.");
         var value = line.Length > 5 && line[5] == ' ' ? line[6..] : line[5..];
         if (frame.Length != 0) frame.Append('\n');
         frame.Append(value);
         if (Encoding.UTF8.GetByteCount(frame.ToString()) > MaxFrameBytes)
-            throw Protocol($"SSE frame exceeded the {MaxFrameBytes}-byte limit.");
+            throw Protocol(providerLabel, $"SSE frame exceeded the {MaxFrameBytes}-byte limit.");
     }
 
     private static async ValueTask ParseChunk(
@@ -172,7 +174,8 @@ internal static class OpenAiChatStreamParser
         List<ToolCallBuilder> calls,
         Func<string, CancellationToken, ValueTask>? onContentDelta,
         Func<string, CancellationToken, ValueTask>? onReasoningDelta,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string providerLabel)
     {
         JsonDocument document;
         try
@@ -184,62 +187,66 @@ internal static class OpenAiChatStreamParser
                 MaxDepth = 32
             });
         }
-        catch (JsonException exception) { throw Protocol("returned invalid JSON in an SSE chunk.", exception); }
+        catch (JsonException exception) { throw Protocol(providerLabel, "returned invalid JSON in an SSE chunk.", exception); }
         using (document)
         {
             var root = document.RootElement;
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array
                 || choices.GetArrayLength() > 1)
-                throw Protocol("returned an invalid streaming choices shape.");
+                throw Protocol(providerLabel, "returned an invalid streaming choices shape.");
             if (choices.GetArrayLength() == 0)
             {
                 if (!state.SawFinish || state.Usage is not null || !root.TryGetProperty("usage", out var usage))
-                    throw Protocol("returned an invalid streaming choices shape or usage-only chunk.");
-                state.Usage = ParseUsage(usage);
+                    throw Protocol(providerLabel, "returned an invalid streaming choices shape or usage-only chunk.");
+                state.Usage = ParseUsage(usage, providerLabel);
                 return;
             }
-            if (state.SawFinish) throw Protocol("returned a choice chunk after its finish reason.");
+            if (state.SawFinish) throw Protocol(providerLabel, "returned a choice chunk after its finish reason.");
             if (choices[0].ValueKind != JsonValueKind.Object)
-                throw Protocol("returned an invalid streaming choices shape.");
+                throw Protocol(providerLabel, "returned an invalid streaming choices shape.");
             if (root.TryGetProperty("usage", out _))
-                throw Protocol("returned usage on a choice streaming chunk.");
+                throw Protocol(providerLabel, "returned usage on a choice streaming chunk.");
             var choice = choices[0];
             if (!choice.TryGetProperty("index", out var choiceIndex) || choiceIndex.ValueKind != JsonValueKind.Number
                 || !choiceIndex.TryGetInt32(out var index) || index != 0)
-                throw Protocol("returned an unexpected streaming choice index.");
+                throw Protocol(providerLabel, "returned an unexpected streaming choice index.");
             if (!choice.TryGetProperty("delta", out var delta) || delta.ValueKind != JsonValueKind.Object)
-                throw Protocol("returned an invalid streaming delta.");
+                throw Protocol(providerLabel, "returned an invalid streaming delta.");
 
             if (delta.TryGetProperty("role", out var role))
             {
                 if (role.ValueKind != JsonValueKind.String || role.GetString() != "assistant" || state.SawRole)
-                    throw Protocol("returned a duplicate or invalid streaming assistant role.");
+                    throw Protocol(providerLabel, "returned a duplicate or invalid streaming assistant role.");
                 state.SawRole = true;
             }
 
             if (delta.TryGetProperty("content", out var contentValue) && contentValue.ValueKind != JsonValueKind.Null)
             {
                 if (contentValue.ValueKind != JsonValueKind.String)
-                    throw Protocol("returned invalid streaming assistant content.");
+                    throw Protocol(providerLabel, "returned invalid streaming assistant content.");
                 var value = contentValue.GetString()!;
                 var valueBytes = Encoding.UTF8.GetByteCount(value);
                 if (valueBytes > RunWorker.MaxAssistantContentBytes - state.ContentBytes)
-                    throw Protocol($"assistant content exceeded the {RunWorker.MaxAssistantContentBytes}-byte UTF-8 limit.");
+                    throw Protocol(providerLabel, $"assistant content exceeded the {RunWorker.MaxAssistantContentBytes}-byte UTF-8 limit.");
                 content.Append(value);
                 state.ContentBytes += valueBytes;
                 if (value.Length != 0 && onContentDelta is not null)
                     await onContentDelta(value, cancellationToken);
             }
 
-            if (delta.TryGetProperty("reasoning_content", out var reasoningValue)
-                && reasoningValue.ValueKind != JsonValueKind.Null)
+            var hasReasoningContent = delta.TryGetProperty("reasoning_content", out var reasoningContentValue);
+            var hasReasoning = delta.TryGetProperty("reasoning", out var reasoningValue);
+            if (hasReasoningContent && hasReasoning)
+                throw Protocol(providerLabel, "returned ambiguous streaming reasoning aliases.");
+            if (hasReasoningContent) reasoningValue = reasoningContentValue;
+            if ((hasReasoningContent || hasReasoning) && reasoningValue.ValueKind != JsonValueKind.Null)
             {
                 if (reasoningValue.ValueKind != JsonValueKind.String)
-                    throw Protocol("returned invalid streaming reasoning content.");
+                    throw Protocol(providerLabel, "returned invalid streaming reasoning content.");
                 var value = reasoningValue.GetString()!;
                 var valueBytes = Encoding.UTF8.GetByteCount(value);
                 if (valueBytes > RunWorker.MaxReasoningContentBytes - state.ReasoningBytes)
-                    throw Protocol($"reasoning content exceeded the {RunWorker.MaxReasoningContentBytes}-byte UTF-8 limit.");
+                    throw Protocol(providerLabel, $"reasoning content exceeded the {RunWorker.MaxReasoningContentBytes}-byte UTF-8 limit.");
                 reasoning.Append(value);
                 state.ReasoningBytes += valueBytes;
                 if (value.Length != 0 && onReasoningDelta is not null)
@@ -249,29 +256,29 @@ internal static class OpenAiChatStreamParser
             if (delta.TryGetProperty("tool_calls", out var toolCalls))
             {
                 if (toolCalls.ValueKind != JsonValueKind.Array || toolCalls.GetArrayLength() == 0)
-                    throw Protocol("returned an invalid streaming tool_calls delta.");
-                foreach (var item in toolCalls.EnumerateArray()) ParseToolCallDelta(item, calls);
+                    throw Protocol(providerLabel, "returned an invalid streaming tool_calls delta.");
+                foreach (var item in toolCalls.EnumerateArray()) ParseToolCallDelta(item, calls, providerLabel);
             }
 
             if (!choice.TryGetProperty("finish_reason", out var finish) || finish.ValueKind == JsonValueKind.Null) return;
-            if (finish.ValueKind != JsonValueKind.String || state.SawFinish) throw Protocol("returned a duplicate or invalid finish reason.");
+            if (finish.ValueKind != JsonValueKind.String || state.SawFinish) throw Protocol(providerLabel, "returned a duplicate or invalid finish reason.");
             state.FinishReason = finish.GetString();
-            if (state.FinishReason is not ("stop" or "tool_calls" or "length")) throw Protocol("returned an unsupported finish reason.");
+            if (state.FinishReason is not ("stop" or "tool_calls" or "length")) throw Protocol(providerLabel, "returned an unsupported finish reason.");
             state.SawFinish = true;
         }
     }
 
-    private static ProviderUsage ParseUsage(JsonElement usage)
+    private static ProviderUsage ParseUsage(JsonElement usage, string providerLabel)
     {
         if (usage.ValueKind != JsonValueKind.Object
             || !TryReadTokenCount(usage, "prompt_tokens", out var prompt)
             || !TryReadTokenCount(usage, "completion_tokens", out var completion)
             || !TryReadTokenCount(usage, "total_tokens", out var total))
-            throw Protocol("returned invalid token usage.");
+            throw Protocol(providerLabel, "returned invalid token usage.");
         long expected;
         try { expected = checked(prompt + completion); }
-        catch (OverflowException exception) { throw Protocol("returned overflowing token usage.", exception); }
-        if (total != expected) throw Protocol("returned inconsistent token usage.");
+        catch (OverflowException exception) { throw Protocol(providerLabel, "returned overflowing token usage.", exception); }
+        if (total != expected) throw Protocol(providerLabel, "returned inconsistent token usage.");
         long? cachedPrompt = null;
         if (usage.TryGetProperty("prompt_tokens_details", out var details)
             && details.ValueKind is not JsonValueKind.Null)
@@ -279,7 +286,7 @@ internal static class OpenAiChatStreamParser
             if (details.ValueKind != JsonValueKind.Object
                 || !TryReadTokenCount(details, "cached_tokens", out var cached)
                 || cached > prompt)
-                throw Protocol("returned invalid cached token usage.");
+                throw Protocol(providerLabel, "returned invalid cached token usage.");
             cachedPrompt = cached;
         }
         return new ProviderUsage(prompt, completion, total, cachedPrompt);
@@ -292,52 +299,52 @@ internal static class OpenAiChatStreamParser
             && token.TryGetInt64(out value) && value >= 0;
     }
 
-    private static void ParseToolCallDelta(JsonElement item, List<ToolCallBuilder> calls)
+    private static void ParseToolCallDelta(JsonElement item, List<ToolCallBuilder> calls, string providerLabel)
     {
         if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("index", out var indexValue)
             || indexValue.ValueKind != JsonValueKind.Number || !indexValue.TryGetInt32(out var index) || index < 0)
-            throw Protocol("returned a missing or invalid tool-call index.");
-        if (index > calls.Count) throw Protocol("returned an out-of-order tool-call index.");
+            throw Protocol(providerLabel, "returned a missing or invalid tool-call index.");
+        if (index > calls.Count) throw Protocol(providerLabel, "returned an out-of-order tool-call index.");
         if (index == calls.Count) calls.Add(new ToolCallBuilder());
         var call = calls[index];
 
         if (item.TryGetProperty("id", out var id))
-            SetStable(ref call.Id, ReadBoundedString(id, "tool-call ID"), "tool-call ID");
+            SetStable(ref call.Id, ReadBoundedString(id, "tool-call ID", providerLabel), "tool-call ID", providerLabel);
         if (item.TryGetProperty("type", out var type))
-            SetStable(ref call.Type, ReadBoundedString(type, "tool-call type"), "tool-call type");
-        if (call.Type is not null && call.Type != "function") throw Protocol("returned an invalid tool-call type.");
+            SetStable(ref call.Type, ReadBoundedString(type, "tool-call type", providerLabel), "tool-call type", providerLabel);
+        if (call.Type is not null && call.Type != "function") throw Protocol(providerLabel, "returned an invalid tool-call type.");
         if (item.TryGetProperty("function", out var function))
         {
-            if (function.ValueKind != JsonValueKind.Object) throw Protocol("returned an invalid function tool-call delta.");
+            if (function.ValueKind != JsonValueKind.Object) throw Protocol(providerLabel, "returned an invalid function tool-call delta.");
             if (function.TryGetProperty("name", out var name))
-                SetStable(ref call.Name, ReadBoundedString(name, "tool name"), "tool name");
+                SetStable(ref call.Name, ReadBoundedString(name, "tool name", providerLabel), "tool name", providerLabel);
             if (function.TryGetProperty("arguments", out var arguments))
             {
-                if (arguments.ValueKind != JsonValueKind.String) throw Protocol("returned invalid tool arguments.");
+                if (arguments.ValueKind != JsonValueKind.String) throw Protocol(providerLabel, "returned invalid tool arguments.");
                 var fragment = arguments.GetString()!;
                 if (Encoding.UTF8.GetByteCount(call.Arguments.ToString()) + Encoding.UTF8.GetByteCount(fragment) > MaxToolArgumentsBytes)
-                    throw Protocol($"tool arguments exceeded the {MaxToolArgumentsBytes}-byte limit.");
+                    throw Protocol(providerLabel, $"tool arguments exceeded the {MaxToolArgumentsBytes}-byte limit.");
                 call.Arguments.Append(fragment);
             }
         }
     }
 
-    private static string ReadBoundedString(JsonElement value, string field)
+    private static string ReadBoundedString(JsonElement value, string field, string providerLabel)
     {
         if (value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(value.GetString())
             || value.GetString()!.Length > MaxToolCallFieldLength)
-            throw Protocol($"returned a missing or invalid {field}.");
+            throw Protocol(providerLabel, $"returned a missing or invalid {field}.");
         return value.GetString()!;
     }
 
-    private static void SetStable(ref string? current, string value, string field)
+    private static void SetStable(ref string? current, string value, string field, string providerLabel)
     {
-        if (current is not null && current != value) throw Protocol($"changed a streaming {field}.");
+        if (current is not null && current != value) throw Protocol(providerLabel, $"changed a streaming {field}.");
         current ??= value;
     }
 
-    private static ProviderProtocolViolationException Protocol(string detail, Exception? inner = null) =>
-        new($"llama.cpp {detail}", inner);
+    private static ProviderProtocolViolationException Protocol(string providerLabel, string detail, Exception? inner = null) =>
+        new($"{providerLabel} {detail}", inner);
     private static string Bound(string value) => value.Length <= 200 ? value : value[..200];
 
     private sealed class ParserState
@@ -388,14 +395,24 @@ internal static class OpenAiChatStreamParser
     {
         public PartialProviderTurn PartialTurn { get; } = partialTurn;
     }
-    internal sealed class ProviderCompletionLimitException(
-        PartialProviderTurn partialTurn,
-        ProviderUsage? usage) : InvalidOperationException(
-            "llama.cpp exhausted its completion-token budget (finish_reason 'length')."), IProviderStreamFailure
+    internal sealed class ProviderCompletionLimitException : InvalidOperationException, IProviderStreamFailure
     {
+        internal ProviderCompletionLimitException(PartialProviderTurn partialTurn, ProviderUsage? usage)
+            : this("llama.cpp", partialTurn, usage) { }
+
+        internal ProviderCompletionLimitException(
+            string providerLabel,
+            PartialProviderTurn partialTurn,
+            ProviderUsage? usage)
+            : base($"{providerLabel} exhausted its completion-token budget (finish_reason 'length').")
+        {
+            PartialTurn = partialTurn;
+            Usage = usage;
+        }
+
         public string FinishReason => "length";
-        public PartialProviderTurn PartialTurn { get; } = partialTurn;
-        public ProviderUsage? Usage { get; } = usage;
+        public PartialProviderTurn PartialTurn { get; }
+        public ProviderUsage? Usage { get; }
     }
     internal sealed record ProviderUsage(
         long PromptTokens,

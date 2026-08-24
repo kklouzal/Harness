@@ -431,6 +431,43 @@ public sealed class LlamaCppContextServiceTests
     }
 
     [Fact]
+    public async Task VllmMetadataAndExactCount_UseModelsAndChatTokenizeContracts()
+    {
+        string? tokenizeBody = null;
+        var handler = new RecordingHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/v1/models")
+            {
+                return Json("{\"data\":[{\"id\":\"selected\",\"max_model_len\":262144}]}");
+            }
+
+            tokenizeBody = await request.Content!.ReadAsStringAsync();
+            return Json("{\"count\":321,\"max_model_len\":262144,\"tokens\":[1,2]}");
+        });
+        var service = CreateService(handler);
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
+            new Uri("http://provider.invalid/prefix/"), "selected",
+            TimeSpan.FromSeconds(30), true, 0);
+        var messages = LlamaCppRequestBuilder.CreateInitialMessages("system", [("user", "hello")]);
+
+        var metadata = await service.GetVllmMetadataAsync(provider, CancellationToken.None);
+        var count = await service.CountVllmPromptTokensAsync(provider, messages, "required", CancellationToken.None);
+
+        Assert.Equal("available", metadata.Capability.Status);
+        Assert.Equal(262144, metadata.Capability.ContextMaximum);
+        Assert.Equal("compatible", metadata.Compatibility.Status);
+        Assert.Equal(321, count);
+        Assert.Equal(["/prefix/v1/models", "/prefix/tokenize", "/prefix/tokenize"], handler.Requests.Select(x => x.Path));
+        using var payload = JsonDocument.Parse(tokenizeBody!);
+        Assert.Equal("selected", payload.RootElement.GetProperty("model").GetString());
+        Assert.True(payload.RootElement.GetProperty("add_generation_prompt").GetBoolean());
+        Assert.False(payload.RootElement.GetProperty("add_special_tokens").GetBoolean());
+        Assert.NotEmpty(payload.RootElement.GetProperty("tools").EnumerateArray());
+        Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
+    }
+
+    [Fact]
     public async Task CapabilityAndExactCount_PropagateCallerCancellation()
     {
         var handler = new RecordingHandler(async (_, cancellationToken) =>

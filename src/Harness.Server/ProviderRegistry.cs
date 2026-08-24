@@ -3,7 +3,8 @@ using Npgsql;
 internal static class ProviderTypes
 {
     internal const string LlamaCpp = "llama.cpp";
-    internal static bool IsSupported(string? value) => value == LlamaCpp;
+    internal const string Vllm = "vllm";
+    internal static bool IsSupported(string? value) => value is LlamaCpp or Vllm;
 }
 
 internal sealed record ProviderConfig(
@@ -37,7 +38,7 @@ internal sealed record ProviderConfig(
         }
         if (!ProviderTypes.IsSupported(type))
         {
-            input = null; error = "Type must be 'llama.cpp'."; return false;
+            input = null; error = "Type must be 'llama.cpp' or 'vllm'."; return false;
         }
         if (!TryNormalizeBaseUrl(baseUrlValue, out var baseUrl))
         {

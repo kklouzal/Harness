@@ -36,6 +36,189 @@ internal sealed class LlamaCppContextService(
             ?? new ProviderCompatibility("unavailable", "llama.cpp compatibility metadata was unavailable."));
     }
 
+    internal async Task<ProviderMetadata> GetVllmMetadataAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        var settings = new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout);
+        var context = await TryGetModelContextAsync(settings, cancellationToken, "vLLM");
+        if (context is null)
+        {
+            return new(
+                new ProviderContextCapability("unavailable", null),
+                new ProviderCompatibility("unavailable", "vLLM model metadata was unavailable."));
+        }
+
+        try
+        {
+            await CountVllmPromptTokensAsync(
+                provider,
+                [new Dictionary<string, object?> { ["role"] = "system", ["content"] = string.Empty }],
+                "auto",
+                cancellationToken);
+            return new(
+                new ProviderContextCapability("available", context),
+                new ProviderCompatibility("compatible", null));
+        }
+        catch (ProviderContextUnavailableException exception)
+        {
+            return new(
+                new ProviderContextCapability("available", context),
+                new ProviderCompatibility("incompatible", exception.Message));
+        }
+    }
+
+    internal async Task<bool> HasLlamaCppCompletionCapabilityAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        var settings = new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout);
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
+            using var document = await GetJsonAsync(
+                settings, "v1/models", MaxMetadataResponseBytes, timeout.Token);
+            if (!document.RootElement.TryGetProperty("models", out var models)
+                || models.ValueKind != JsonValueKind.Array)
+                return false;
+            foreach (var item in models.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object
+                    || !MatchesConfiguredModel(item, provider.Model))
+                    continue;
+                return item.TryGetProperty("capabilities", out var capabilities)
+                    && capabilities.ValueKind == JsonValueKind.Array
+                    && capabilities.EnumerateArray().Any(capability =>
+                        capability.ValueKind == JsonValueKind.String
+                        && capability.GetString() == "completion");
+            }
+            return false;
+        }
+        catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
+        {
+            return false;
+        }
+    }
+
+    internal async Task<ProviderAdmission> GetVllmAdmissionAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        string toolChoice,
+        CancellationToken cancellationToken)
+    {
+        var metadata = await GetVllmMetadataAsync(provider, cancellationToken);
+        if (metadata.Compatibility.Status != "compatible")
+        {
+            throw new ProviderContextUnavailableException(metadata.Compatibility.Detail!);
+        }
+        if (metadata.Capability.ContextMaximum is not int contextMaximum)
+        {
+            throw new ProviderContextUnavailableException("vLLM context metadata was unavailable.");
+        }
+
+        var promptTokens = await CountVllmPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
+        var reservedHeadroomTokens = (await runtimeSettingsStore.GetAsync(cancellationToken)).ReservedCompletionTokens;
+        var availableCompletionTokens = (long)contextMaximum - promptTokens - reservedHeadroomTokens;
+        if (availableCompletionTokens < 1)
+        {
+            throw new InvalidOperationException(
+                $"Provider prompt requires {promptTokens} tokens in a {contextMaximum}-token context; " +
+                $"{reservedHeadroomTokens} context tokens are reserved as headroom.");
+        }
+
+        return new(contextMaximum, promptTokens, checked((int)availableCompletionTokens));
+    }
+
+    internal async Task<int> CountVllmPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        string toolChoice,
+        CancellationToken cancellationToken)
+    {
+        var settings = new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout);
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
+            var requestBytes = LlamaCppRequestBuilder.SerializeVllmTokenizeRequest(
+                provider.Model, messages, toolChoice);
+            using var document = await SendJsonAsync(
+                settings,
+                HttpMethod.Post,
+                "tokenize",
+                requestBytes,
+                MaxTemplateResponseBytes,
+                timeout.Token,
+                "vLLM");
+            if (!document.RootElement.TryGetProperty("count", out var count)
+                || count.ValueKind != JsonValueKind.Number
+                || !count.TryGetInt32(out var tokenCount)
+                || tokenCount < 0)
+            {
+                throw new ProviderContextUnavailableException("vLLM token counting was unavailable.");
+            }
+
+            return tokenCount;
+        }
+        catch (ProviderContextUnavailableException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is HttpRequestException
+                or TimeoutException
+                or JsonException
+                or OverflowException
+            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            throw new ProviderContextUnavailableException(
+                "vLLM exact prompt counting was unavailable.", exception);
+        }
+    }
+
+    internal async Task<int> CountPlainVllmPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken)
+    {
+        var providerSettings = new LlamaCppSettings(
+            provider.BaseUrl, provider.Model, provider.RequestTimeout);
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
+            var requestBytes = SerializePlainVllmTokenizeRequest(provider.Model, messages);
+            using var document = await SendJsonAsync(
+                providerSettings,
+                HttpMethod.Post,
+                "tokenize",
+                requestBytes,
+                MaxTemplateResponseBytes,
+                timeout.Token,
+                "vLLM");
+            if (!document.RootElement.TryGetProperty("count", out var count)
+                || count.ValueKind != JsonValueKind.Number
+                || !count.TryGetInt32(out var tokenCount)
+                || tokenCount < 0)
+            {
+                throw new ProviderContextUnavailableException("vLLM token counting was unavailable.");
+            }
+            return tokenCount;
+        }
+        catch (ProviderContextUnavailableException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is HttpRequestException or TimeoutException or JsonException or OverflowException
+            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            throw new ProviderContextUnavailableException(
+                "vLLM exact prompt counting was unavailable.", exception);
+        }
+    }
+
     internal async Task<ProviderCompatibility> GetCompatibilityAsync(CancellationToken cancellationToken)
         => (await GetMetadataAsync(cancellationToken)).Compatibility;
 
@@ -109,6 +292,14 @@ internal sealed class LlamaCppContextService(
         CancellationToken cancellationToken) => await CountPromptTokensAsync(
             new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout), messages, cancellationToken);
 
+    internal async Task<int> CountPlainPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken) => await CountPlainPromptTokensAsync(
+            new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout),
+            messages,
+            cancellationToken);
+
     private async Task<int> CountPromptTokensAsync(
         LlamaCppSettings provider,
         IReadOnlyList<object> messages,
@@ -146,6 +337,70 @@ internal sealed class LlamaCppContextService(
         }
     }
 
+    private async Task<int> CountPlainPromptTokensAsync(
+        LlamaCppSettings provider,
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            templateTimeout.CancelAfter(CapabilityTimeout);
+            var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                messages,
+                add_generation_prompt = true
+            });
+            using var applied = await SendJsonAsync(
+                provider,
+                HttpMethod.Post,
+                "apply-template",
+                requestBytes,
+                MaxTemplateResponseBytes,
+                templateTimeout.Token);
+            if (!applied.RootElement.TryGetProperty("prompt", out var prompt)
+                || prompt.ValueKind != JsonValueKind.String)
+            {
+                throw new ProviderContextUnavailableException(
+                    "llama.cpp template rendering was unavailable.");
+            }
+
+            using var tokenizeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            tokenizeTimeout.CancelAfter(CapabilityTimeout);
+            return await TokenizeAsync(provider, prompt.GetString()!, tokenizeTimeout.Token);
+        }
+        catch (ProviderContextUnavailableException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is HttpRequestException or TimeoutException or JsonException or OverflowException
+            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            throw new ProviderContextUnavailableException(
+                "llama.cpp exact prompt counting was unavailable.", exception);
+        }
+    }
+
+    private static byte[] SerializePlainVllmTokenizeRequest(
+        string model,
+        IReadOnlyList<object> messages)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            model,
+            messages,
+            add_generation_prompt = true,
+            add_special_tokens = false
+        });
+        if (bytes.Length > RunWorker.MaxProviderRequestBytes)
+        {
+            throw new ProviderContextUnavailableException(
+                "vLLM token-count request exceeded the provider request limit.");
+        }
+        return bytes;
+    }
+
     private async Task<PropsMetadata?> TryGetPropsMetadataAsync(LlamaCppSettings provider, CancellationToken cancellationToken)
     {
         try
@@ -177,13 +432,17 @@ internal sealed class LlamaCppContextService(
         }
     }
 
-    private async Task<int?> TryGetModelContextAsync(LlamaCppSettings provider, CancellationToken cancellationToken)
+    private async Task<int?> TryGetModelContextAsync(
+        LlamaCppSettings provider,
+        CancellationToken cancellationToken,
+        string providerLabel = "llama.cpp")
     {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(CapabilityTimeout);
-            using var document = await GetJsonAsync(provider, "v1/models", MaxMetadataResponseBytes, timeout.Token);
+            using var document = await GetJsonAsync(
+                provider, "v1/models", MaxMetadataResponseBytes, timeout.Token, providerLabel);
             var root = document.RootElement;
             if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
             {
@@ -213,6 +472,21 @@ internal sealed class LlamaCppContextService(
             return null;
         }
     }
+
+    private static bool MatchesConfiguredModel(JsonElement item, string model)
+    {
+        foreach (var propertyName in new[] { "model", "name" })
+        {
+            if (item.TryGetProperty(propertyName, out var value)
+                && value.ValueKind == JsonValueKind.String
+                && value.GetString() == model)
+                return true;
+        }
+        return false;
+    }
+
+    private static TimeSpan MinimumTimeout(TimeSpan first, TimeSpan second) =>
+        first <= second ? first : second;
 
     private async Task<string> ApplyTemplateAsync(
         LlamaCppSettings provider,
@@ -276,8 +550,9 @@ internal sealed class LlamaCppContextService(
         LlamaCppSettings provider,
         string endpoint,
         int maxBytes,
-        CancellationToken cancellationToken) =>
-        SendJsonAsync(provider, HttpMethod.Get, endpoint, null, maxBytes, cancellationToken);
+        CancellationToken cancellationToken,
+        string providerLabel = "llama.cpp") =>
+        SendJsonAsync(provider, HttpMethod.Get, endpoint, null, maxBytes, cancellationToken, providerLabel);
 
     private async Task<JsonDocument> SendJsonAsync(
         LlamaCppSettings provider,
@@ -285,7 +560,8 @@ internal sealed class LlamaCppContextService(
         string endpoint,
         byte[]? requestBytes,
         int maxBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string providerLabel = "llama.cpp")
     {
         using var request = new HttpRequestMessage(method, new Uri(provider.BaseUrl, endpoint));
         if (requestBytes is not null)
@@ -298,18 +574,18 @@ internal sealed class LlamaCppContextService(
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            throw new ProviderContextUnavailableException("llama.cpp context capability was unavailable.");
+            throw new ProviderContextUnavailableException($"{providerLabel} context capability was unavailable.");
         }
 
         var mediaType = response.Content.Headers.ContentType?.MediaType;
         if (!string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase))
         {
-            throw new ProviderContextUnavailableException("llama.cpp returned invalid context capability data.");
+            throw new ProviderContextUnavailableException($"{providerLabel} returned invalid context capability data.");
         }
 
         if (response.Content.Headers.ContentLength is long length && length > maxBytes)
         {
-            throw new ProviderContextUnavailableException("llama.cpp context capability response exceeded its limit.");
+            throw new ProviderContextUnavailableException($"{providerLabel} context capability response exceeded its limit.");
         }
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -326,7 +602,7 @@ internal sealed class LlamaCppContextService(
         catch (Exception exception) when (exception is JsonException or ResponseTooLargeException)
         {
             throw new ProviderContextUnavailableException(
-                "llama.cpp returned invalid context capability data.", exception);
+                $"{providerLabel} returned invalid context capability data.", exception);
         }
     }
 
@@ -347,6 +623,13 @@ internal sealed class LlamaCppContextService(
             && PositiveInt32(direct) is int directContext)
         {
             context = directContext;
+            return true;
+        }
+
+        if (model.TryGetProperty("max_model_len", out var maximum)
+            && PositiveInt32(maximum) is int maximumContext)
+        {
+            context = maximumContext;
             return true;
         }
 

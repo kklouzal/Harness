@@ -1,4 +1,3 @@
-using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -8,7 +7,7 @@ internal sealed class MemoryCuratorWorker(
     MemoryWriteQueue queue,
     MemoryWikiStore wikiStore,
     IProviderRegistryReader providerRegistry,
-    IHttpClientFactory httpClientFactory,
+    ProviderAdapterCatalog providerAdapters,
     DatabaseInitializationReadiness readiness,
     ILogger<MemoryCuratorWorker> logger) : BackgroundService
 {
@@ -138,39 +137,24 @@ internal sealed class MemoryCuratorWorker(
             existingPages = context.Select(page => page.Payload)
         });
 
-        var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            model = provider.Model,
-            stream = false,
-            max_tokens = 4096,
-            temperature = 0,
-            messages = new object[]
-            {
-                new { role = "system", content = SystemPrompt },
-                new { role = "user", content = source }
-            }
-        });
-
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(provider.RequestTimeout);
-        using var request = new HttpRequestMessage(
-            HttpMethod.Post, new Uri(provider.BaseUrl, "v1/chat/completions"))
-        {
-            Content = new ByteArrayContent(requestBytes)
-        };
-        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-        using var client = httpClientFactory.CreateClient("memory-curator.llama.cpp");
-        using var response = await client.SendAsync(
-            request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-        if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException("Memory curator provider request was unsuccessful.");
-        if (response.Content.Headers.ContentLength is > MaxResponseBytes)
-            throw new InvalidOperationException("Memory curator provider response exceeded its size limit.");
-        await using var responseStream = await response.Content.ReadAsStreamAsync(timeout.Token);
-        await using var bounded = new BoundedReadStream(responseStream, MaxResponseBytes);
-        using var responseJson = await JsonDocument.ParseAsync(bounded, cancellationToken: timeout.Token);
-        var content = ReadCompletionContent(responseJson.RootElement);
+        var content = await CompleteAsync(providerAdapters, provider, source, cancellationToken);
         return new CuratorDecision(ParseOperations(content), contextPages);
+    }
+
+    internal static async Task<string> CompleteAsync(
+        ProviderAdapterCatalog providerAdapters,
+        ProviderConfig provider,
+        string source,
+        CancellationToken cancellationToken)
+    {
+        var messages = new object[]
+        {
+            new { role = "system", content = SystemPrompt },
+            new { role = "user", content = source }
+        };
+        using var responseJson = await providerAdapters.Resolve(provider.Type).CompleteNonStreamingAsync(
+            provider, messages, 4096, 0, MaxResponseBytes, cancellationToken);
+        return ReadCompletionContent(responseJson.RootElement);
     }
 
     internal static IReadOnlyList<SelectedContextPage> SelectContextPages(
@@ -374,39 +358,4 @@ internal sealed class MemoryCuratorWorker(
         [property: JsonPropertyName("title")] string Title,
         [property: JsonPropertyName("markdown")] string Markdown);
 
-    private sealed class BoundedReadStream(Stream inner, int maxBytes) : Stream
-    {
-        private int _read;
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override void Flush() => throw new NotSupportedException();
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override async ValueTask<int> ReadAsync(
-            Memory<byte> buffer,
-            CancellationToken cancellationToken = default)
-        {
-            var allowed = Math.Min(buffer.Length, maxBytes + 1 - _read);
-            if (allowed <= 0) throw new InvalidOperationException("Memory curator provider response exceeded its size limit.");
-            var read = await inner.ReadAsync(buffer[..allowed], cancellationToken);
-            _read += read;
-            if (_read > maxBytes) throw new InvalidOperationException("Memory curator provider response exceeded its size limit.");
-            return read;
-        }
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) inner.Dispose();
-            base.Dispose(disposing);
-        }
-        public override async ValueTask DisposeAsync()
-        {
-            await inner.DisposeAsync();
-            GC.SuppressFinalize(this);
-        }
-    }
 }

@@ -200,6 +200,45 @@ public sealed class RunWorkerFailureTextTests
             RunWorker.FailureText(exception));
     }
 
+    [Fact]
+    public void VllmCompletionLimitRetainsItsProviderLabel()
+    {
+        var exception = new OpenAiChatStreamParser.ProviderCompletionLimitException(
+            "vLLM",
+            new OpenAiChatStreamParser.PartialProviderTurn("partial answer", null),
+            new OpenAiChatStreamParser.ProviderUsage(10, 4096, 4106));
+
+        Assert.Equal(
+            "vLLM exhausted its completion-token budget (finish_reason 'length'); partial output was saved.",
+            RunWorker.FailureText(exception));
+    }
+
+    [Theory]
+    [InlineData(ProviderTypes.LlamaCpp, "llama.cpp")]
+    [InlineData(ProviderTypes.Vllm, "vLLM")]
+    public void JsonAndHttpFailuresUseTrustedProviderTypeLabel(string providerType, string providerLabel)
+    {
+        Assert.Equal(
+            $"{providerLabel} returned invalid JSON.",
+            RunWorker.FailureText(new JsonException("raw parser detail"), providerType));
+        Assert.Equal(
+            $"{providerLabel} request failed: upstream unavailable",
+            RunWorker.FailureText(new HttpRequestException("upstream unavailable"), providerType));
+    }
+
+    [Fact]
+    public void UnknownProviderTypeDoesNotLeakAsFailureLabel()
+    {
+        const string untrustedProviderType = "private-provider-label";
+
+        var failure = RunWorker.FailureText(
+            new HttpRequestException("upstream unavailable"),
+            untrustedProviderType);
+
+        Assert.Equal("Provider request failed: upstream unavailable", failure);
+        Assert.DoesNotContain(untrustedProviderType, failure, StringComparison.Ordinal);
+    }
+
     private static OpenAiChatStreamParser.ProviderStreamCanceledException ProviderTimeout(
         OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
         new(partialTurn, new OperationCanceledException(), new CancellationToken(canceled: true));
@@ -823,8 +862,9 @@ public sealed class RunWorkerPostgreSqlTests
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
 
             Assert.Equal(2, providerCalls);
-            Assert.Contains("repeatedly returned a tool-free action preamble", exception.Message,
-                StringComparison.Ordinal);
+            Assert.Equal(
+                "llama.cpp repeatedly returned a tool-free action preamble after 1 corrective retry.",
+                exception.Message);
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("failed", state.Status);
             Assert.Equal(1, state.AssistantCount);
@@ -2837,6 +2877,102 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task EmptyTerminalResponseUsesVllmSnapshottedProviderTypeLabel()
+    {
+        await AssertEmptyTerminalResponseProviderLabel(ProviderTypes.Vllm, "vLLM");
+    }
+
+    [PostgreSqlFact]
+    public async Task EmptyTerminalResponsePreservesLlamaCppProviderLabel()
+    {
+        await AssertEmptyTerminalResponseProviderLabel(ProviderTypes.LlamaCpp, "llama.cpp");
+    }
+
+    [PostgreSqlFact]
+    public async Task DuplicateToolCallIdUsesVllmSnapshottedProviderTypeLabel()
+    {
+        await AssertDuplicateToolCallProviderLabel(ProviderTypes.Vllm, "vLLM");
+    }
+
+    [PostgreSqlFact]
+    public async Task DuplicateToolCallIdPreservesLlamaCppProviderLabel()
+    {
+        await AssertDuplicateToolCallProviderLabel(ProviderTypes.LlamaCpp, "llama.cpp");
+    }
+
+    private static async Task AssertEmptyTerminalResponseProviderLabel(
+        string providerType,
+        string providerLabel)
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var client = new HttpClient(new StubHandler(_ => throw new InvalidOperationException(
+                "The injected provider adapter should own completion.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
+            {
+                ProviderType = providerType
+            };
+            var adapter = new StaticRunProviderAdapter(
+                providerType,
+                new OpenAiChatStreamParser.ProviderTurn(
+                    null, null, [], "stop", new OpenAiChatStreamParser.ProviderUsage(3, 1, 4)));
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture),
+                    client,
+                    claim,
+                    providerAdapter: adapter));
+
+            Assert.Equal($"{providerLabel} returned an empty terminal assistant response.", exception.Message);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    private static async Task AssertDuplicateToolCallProviderLabel(
+        string providerType,
+        string providerLabel)
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var client = new HttpClient(new StubHandler(_ => throw new InvalidOperationException(
+                "The injected provider adapter should own completion.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
+            {
+                ProviderType = providerType
+            };
+            var duplicateCall = new OpenAiChatStreamParser.ProviderToolCall(
+                "duplicate_1", "exec", "{\"command\":\"true\"}");
+            var adapter = new StaticRunProviderAdapter(
+                providerType,
+                new OpenAiChatStreamParser.ProviderTurn(
+                    null, null, [duplicateCall, duplicateCall], "tool_calls", null));
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture),
+                    client,
+                    claim,
+                    providerAdapter: adapter));
+
+            Assert.Equal($"{providerLabel} reused duplicate tool-call ID 'duplicate_1'.", exception.Message);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task OversizeContextPersistsFailureWithoutProviderCallOrAssistantMessage()
     {
         var fixture = await CreateFixture();
@@ -3295,6 +3431,50 @@ public sealed class RunWorkerPostgreSqlTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             handler(request);
+    }
+
+    private sealed class StaticRunProviderAdapter(
+        string providerType,
+        OpenAiChatStreamParser.ProviderTurn turn) : IProviderAdapter
+    {
+        public string ProviderType { get; } = providerType;
+
+        public Task<ProviderAdmission> GetAdmissionAsync(
+            ProviderConfig provider,
+            IReadOnlyList<object> messages,
+            string toolChoice,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new ProviderAdmission(8195, 3, 4096));
+
+        public Task<OpenAiChatStreamParser.ProviderTurn> CompleteChatAsync(
+            ProviderConfig provider,
+            IReadOnlyList<object> messages,
+            int maxCompletionTokens,
+            string toolChoice,
+            Func<string, ValueTask> onContentDelta,
+            Func<string, ValueTask> onReasoningDelta,
+            CancellationToken cancellationToken,
+            Action<int> onResponseBytes) => Task.FromResult(turn);
+
+        public Task<ProviderMetadata> GetMetadataAsync(
+            ProviderConfig provider, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(
+            ProviderConfig provider, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<string> GetStatusAsync(
+            ProviderConfig provider, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<int> CountPromptTokensAsync(
+            ProviderConfig provider, IReadOnlyList<object> messages, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+        public Task<int> CountPlainPromptTokensAsync(
+            ProviderConfig provider, IReadOnlyList<object> messages, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+        public Task<JsonDocument> CompleteNonStreamingAsync(
+            ProviderConfig provider,
+            IReadOnlyList<object> messages,
+            int maxCompletionTokens,
+            double? temperature,
+            int maxResponseBytes,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
     private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory

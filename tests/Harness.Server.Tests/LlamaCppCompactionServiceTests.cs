@@ -33,13 +33,14 @@ public sealed class LlamaCppCompactionServiceTests
             factory,
             Settings(),
             new StaticProviderRegistryReader(provider),
-            new CurrentIdentity(new CurrentUser(owner, "Owner")));
+            new CurrentIdentity(new CurrentUser(owner, "Owner")),
+            CreateCatalog(factory));
 
         var capability = await service.ProbeAsync(CancellationToken.None);
 
         Assert.Equal(new CompactionProviderCapability("registry-model", 8192), capability);
         Assert.Equal(
-            ["/selected/health", "/selected/props", "/selected/v1/models"],
+            ["/selected/health", "/selected/props", "/selected/v1/models", "/selected/v1/models"],
             factory.Requests.Select(request => request.Path));
     }
 
@@ -57,9 +58,9 @@ public sealed class LlamaCppCompactionServiceTests
         var capability = await CreateService(factory).ProbeAsync(CancellationToken.None);
 
         Assert.Equal(new CompactionProviderCapability("summary-model", 8192), capability);
-        Assert.Equal(Enumerable.Repeat("compaction.llama.cpp", 3), factory.ClientNames);
+        Assert.Equal(Enumerable.Repeat("llama.cpp", 4), factory.ClientNames);
         Assert.Equal(
-            ["/compact/health", "/compact/props", "/compact/v1/models"],
+            ["/compact/health", "/compact/props", "/compact/v1/models", "/compact/v1/models"],
             factory.Requests.Select(request => request.Path));
     }
 
@@ -131,6 +132,53 @@ public sealed class LlamaCppCompactionServiceTests
 
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(factory).ProbeAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Summarize_RoutesSelectedVllmProviderThroughCatalogMetadataCountingAndCompletion()
+    {
+        var owner = Guid.NewGuid();
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), owner, "Registry vLLM compactor", ProviderTypes.Vllm,
+            new Uri("http://registry.invalid/vllm/"), "vllm-model",
+            TimeSpan.FromSeconds(3), true, 0);
+        var factory = new RecordingFactory(async request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            return path switch
+            {
+                "/vllm/health" => Json("{\"status\":\"ok\"}"),
+                "/vllm/v1/models" => Json(
+                    "{\"data\":[{\"id\":\"vllm-model\",\"max_model_len\":8192}]}"),
+                "/vllm/tokenize" => Json("{\"count\":4}"),
+                "/vllm/v1/chat/completions" => Json(
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\","
+                    + "\"message\":{\"role\":\"assistant\",\"content\":\"vLLM summary\"}}],"
+                    + "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}"),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+            };
+        });
+        var service = new LlamaCppCompactionService(
+            factory,
+            Settings(),
+            new StaticProviderRegistryReader(provider),
+            new CurrentIdentity(new CurrentUser(owner, "Owner")),
+            CreateCatalog(factory));
+
+        var result = await service.SummarizeAsync("source", CancellationToken.None);
+
+        Assert.Equal("vLLM summary", result.Content);
+        Assert.Equal("vllm-model", result.Model);
+        Assert.Equal(8192, result.ContextMaximum);
+        Assert.Equal(4, result.PromptTokens);
+        Assert.Equal(2, result.CompletionTokens);
+        Assert.Equal(
+            ["/vllm/health", "/vllm/v1/models", "/vllm/tokenize", "/vllm/tokenize", "/vllm/v1/chat/completions"],
+            factory.Requests.Select(request => request.Path));
+        using var completion = JsonDocument.Parse(factory.Requests[^1].Body!);
+        Assert.Equal("vllm-model", completion.RootElement.GetProperty("model").GetString());
+        Assert.False(completion.RootElement.GetProperty("stream").GetBoolean());
+        Assert.False(completion.RootElement.TryGetProperty("tools", out _));
     }
 
     [Fact]
@@ -277,6 +325,20 @@ public sealed class LlamaCppCompactionServiceTests
         RecordingFactory factory,
         TimeSpan? timeout = null) => new(factory, Settings(timeout));
 
+    private static ProviderAdapterCatalog CreateCatalog(RecordingFactory factory)
+    {
+        var settings = Settings();
+        var contextService = new LlamaCppContextService(
+            factory,
+            new LlamaCppSettings(settings.BaseUrl, settings.Model, settings.RequestTimeout),
+            new StaticRuntimeSettingsAccessor(settings.ReservedCompletionTokens));
+        var statusProbe = new ProviderStatusProbe(factory);
+        var transport = new OpenAiChatTransport(factory);
+        return new ProviderAdapterCatalog(
+            new LlamaCppProviderAdapter(contextService, statusProbe, transport),
+            new VllmProviderAdapter(contextService, statusProbe, transport));
+    }
+
     private static CompactionSettings Settings(TimeSpan? timeout = null) => new(
             new Uri("http://compactor.invalid/compact/"),
             "summary-model",
@@ -300,7 +362,9 @@ public sealed class LlamaCppCompactionServiceTests
         "{\"default_generation_settings\":{\"n_ctx\":" + context
         + "},\"chat_template\":" + JsonSerializer.Serialize(generation ? "template" : "")
         + ",\"chat_template_caps\":{\"supports_system_role\":"
-        + generation.ToString().ToLowerInvariant() + "}}");
+        + generation.ToString().ToLowerInvariant()
+        + ",\"supports_tools\":" + generation.ToString().ToLowerInvariant()
+        + ",\"supports_tool_calls\":" + generation.ToString().ToLowerInvariant() + "}}");
 
     private static HttpResponseMessage Models(
         string model,

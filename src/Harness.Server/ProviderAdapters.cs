@@ -1,8 +1,14 @@
+using System.Text.Json;
+
 internal interface IProviderAdapter
 {
     string ProviderType { get; }
 
     Task<ProviderMetadata> GetMetadataAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken);
+
+    Task<ProviderMetadata> GetOrchestrationMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken);
 
@@ -19,6 +25,19 @@ internal interface IProviderAdapter
     Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<object> messages,
+        CancellationToken cancellationToken);
+
+    Task<int> CountPlainPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken);
+
+    Task<JsonDocument> CompleteNonStreamingAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        int maxCompletionTokens,
+        double? temperature,
+        int maxResponseBytes,
         CancellationToken cancellationToken);
 
     Task<OpenAiChatStreamParser.ProviderTurn> CompleteChatAsync(
@@ -44,6 +63,24 @@ internal sealed class LlamaCppProviderAdapter(
         CancellationToken cancellationToken) =>
         contextService.GetMetadataAsync(provider, cancellationToken);
 
+    public async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        if (await statusProbe.GetStatusAsync(provider, cancellationToken) != "reachable")
+            return new(
+                new ProviderContextCapability("unavailable", null),
+                new ProviderCompatibility("unavailable", "llama.cpp was unavailable."));
+        var metadata = await contextService.GetMetadataAsync(provider, cancellationToken);
+        if (!await contextService.HasLlamaCppCompletionCapabilityAsync(provider, cancellationToken))
+            return metadata with
+            {
+                Compatibility = new ProviderCompatibility(
+                    "incompatible", "The configured llama.cpp model does not advertise completion capability.")
+            };
+        return metadata;
+    }
+
     public Task<string> GetStatusAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) =>
@@ -61,6 +98,22 @@ internal sealed class LlamaCppProviderAdapter(
         IReadOnlyList<object> messages,
         CancellationToken cancellationToken) =>
         contextService.CountPromptTokensAsync(provider, messages, cancellationToken);
+
+    public Task<int> CountPlainPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken) =>
+        contextService.CountPlainPromptTokensAsync(provider, messages, cancellationToken);
+
+    public Task<JsonDocument> CompleteNonStreamingAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        int maxCompletionTokens,
+        double? temperature,
+        int maxResponseBytes,
+        CancellationToken cancellationToken) =>
+        chatTransport.CompleteNonStreamingAsync(
+            provider, messages, maxCompletionTokens, temperature, maxResponseBytes, cancellationToken);
 
     public Task<OpenAiChatStreamParser.ProviderTurn> CompleteChatAsync(
         ProviderConfig provider,
@@ -82,12 +135,80 @@ internal sealed class LlamaCppProviderAdapter(
             onResponseBytes);
 }
 
-internal sealed class ProviderAdapterCatalog(LlamaCppProviderAdapter llamaCpp)
+internal sealed class VllmProviderAdapter(
+    LlamaCppContextService contextService,
+    ProviderStatusProbe statusProbe,
+    OpenAiChatTransport chatTransport) : IProviderAdapter
+{
+    public string ProviderType => ProviderTypes.Vllm;
+
+    public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+        contextService.GetVllmMetadataAsync(provider, cancellationToken);
+
+    public async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        if (await statusProbe.GetStatusAsync(provider, cancellationToken) != "reachable")
+            return new(
+                new ProviderContextCapability("unavailable", null),
+                new ProviderCompatibility("unavailable", "vLLM was unavailable."));
+        return await contextService.GetVllmMetadataAsync(provider, cancellationToken);
+    }
+
+    public Task<string> GetStatusAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+        statusProbe.GetStatusAsync(provider, cancellationToken);
+
+    public Task<ProviderAdmission> GetAdmissionAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        string toolChoice,
+        CancellationToken cancellationToken) =>
+        contextService.GetVllmAdmissionAsync(provider, messages, toolChoice, cancellationToken);
+
+    public Task<int> CountPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken) =>
+        contextService.CountVllmPromptTokensAsync(provider, messages, "auto", cancellationToken);
+
+    public Task<int> CountPlainPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        CancellationToken cancellationToken) =>
+        contextService.CountPlainVllmPromptTokensAsync(provider, messages, cancellationToken);
+
+    public Task<JsonDocument> CompleteNonStreamingAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        int maxCompletionTokens,
+        double? temperature,
+        int maxResponseBytes,
+        CancellationToken cancellationToken) =>
+        chatTransport.CompleteNonStreamingAsync(
+            provider, messages, maxCompletionTokens, temperature, maxResponseBytes, cancellationToken);
+
+    public Task<OpenAiChatStreamParser.ProviderTurn> CompleteChatAsync(
+        ProviderConfig provider,
+        IReadOnlyList<object> messages,
+        int maxCompletionTokens,
+        string toolChoice,
+        Func<string, ValueTask> onContentDelta,
+        Func<string, ValueTask> onReasoningDelta,
+        CancellationToken cancellationToken,
+        Action<int> onResponseBytes) =>
+        chatTransport.CompleteStreamingAsync(
+            provider, messages, maxCompletionTokens, toolChoice,
+            onContentDelta, onReasoningDelta, cancellationToken, onResponseBytes);
+}
+
+internal sealed class ProviderAdapterCatalog(LlamaCppProviderAdapter llamaCpp, VllmProviderAdapter vllm)
 {
     private readonly IReadOnlyDictionary<string, IProviderAdapter> _adapters =
         new Dictionary<string, IProviderAdapter>(StringComparer.Ordinal)
         {
-            [ProviderTypes.LlamaCpp] = llamaCpp
+            [ProviderTypes.LlamaCpp] = llamaCpp,
+            [ProviderTypes.Vllm] = vllm
         };
 
     internal IProviderAdapter Resolve(string providerType)

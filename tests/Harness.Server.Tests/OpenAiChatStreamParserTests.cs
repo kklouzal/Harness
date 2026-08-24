@@ -42,6 +42,59 @@ public sealed class OpenAiChatStreamParserTests
     }
 
     [Fact]
+    public async Task AcceptsVllmReasoningAliasAndPublishesExactAccumulatedDeltas()
+    {
+        var reasoningDeltas = new List<string>();
+        var answerDeltas = new List<string>();
+        var stream =
+            "data: {\"id\":\"chatcmpl-vllm\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":\"inspect € \"},\"finish_reason\":null}]}\n\n"
+            + "data: {\"id\":\"chatcmpl-vllm\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"state\",\"content\":\"Answer\"},\"finish_reason\":\"stop\"}]}\n\n"
+            + "data: {\"id\":\"chatcmpl-vllm\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n"
+            + Done;
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new OneByteStream(Encoding.UTF8.GetBytes(stream)),
+            (delta, _) => { answerDeltas.Add(delta); return ValueTask.CompletedTask; },
+            (delta, _) => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
+            providerLabel: "vLLM");
+
+        Assert.Equal("inspect € state", turn.ReasoningContent);
+        Assert.Equal("Answer", turn.Content);
+        Assert.Equal(["inspect € ", "state"], reasoningDeltas);
+        Assert.Equal(["Answer"], answerDeltas);
+        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(7, 3, 10), turn.Usage);
+    }
+
+    [Fact]
+    public async Task RejectsAmbiguousVllmReasoningAliasesWithoutDoubleCounting()
+    {
+        var reasoningDeltas = new List<string>();
+        var stream = Chunk("{\"reasoning\":\"accepted first\"}")
+            + Chunk("{\"reasoning_content\":\"legacy\",\"reasoning\":\"vllm\"}", "stop") + Done;
+
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+                onReasoningDelta: (delta, _) => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
+                providerLabel: "vLLM"));
+
+        Assert.Contains("vLLM returned ambiguous streaming reasoning aliases", exception.Message, StringComparison.Ordinal);
+        Assert.Equal("accepted first", exception.PartialTurn.ReasoningContent);
+        Assert.Equal(["accepted first"], reasoningDeltas);
+    }
+
+    [Fact]
+    public async Task RejectsInvalidVllmReasoningAliasShape()
+    {
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(Chunk("{\"reasoning\":{}}", "stop") + Done)),
+                providerLabel: "vLLM"));
+
+        Assert.Contains("vLLM returned invalid streaming reasoning content", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task RejectsInvalidAndOversizedReasoningContent()
     {
         await Reject(Chunk("{\"reasoning_content\":{}}", "stop") + Done, "reasoning content");
