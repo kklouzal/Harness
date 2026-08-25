@@ -25,7 +25,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
 
         using var request = new HttpRequestMessage(
             HttpMethod.Post,
-            new Uri(provider.BaseUrl, "v1/chat/completions"))
+            new Uri(provider.RequireHttpBaseUrl(), "v1/chat/completions"))
         {
             Content = new ByteArrayContent(requestBytes)
         };
@@ -80,7 +80,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         using var request = new HttpRequestMessage(
-            HttpMethod.Post, new Uri(provider.BaseUrl, "v1/chat/completions"))
+            HttpMethod.Post, new Uri(provider.RequireHttpBaseUrl(), "v1/chat/completions"))
         {
             Content = new ByteArrayContent(requestBytes)
         };

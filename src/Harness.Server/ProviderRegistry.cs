@@ -4,7 +4,9 @@ internal static class ProviderTypes
 {
     internal const string LlamaCpp = "llama.cpp";
     internal const string Vllm = "vllm";
-    internal static bool IsSupported(string? value) => value is LlamaCpp or Vllm;
+    internal const string Codex = "codex";
+    internal static bool IsSupported(string? value) => value is LlamaCpp or Vllm or Codex;
+    internal static bool UsesHttpTransport(string? value) => value is LlamaCpp or Vllm;
 }
 
 internal sealed record ProviderConfig(
@@ -12,7 +14,7 @@ internal sealed record ProviderConfig(
     Guid OwnerUserId,
     string Name,
     string Type,
-    Uri BaseUrl,
+    Uri? BaseUrl,
     string Model,
     TimeSpan RequestTimeout,
     bool Enabled,
@@ -38,11 +40,16 @@ internal sealed record ProviderConfig(
         }
         if (!ProviderTypes.IsSupported(type))
         {
-            input = null; error = "Type must be 'llama.cpp' or 'vllm'."; return false;
+            input = null; error = "Type must be 'llama.cpp', 'vllm', or 'codex'."; return false;
         }
-        if (!TryNormalizeBaseUrl(baseUrlValue, out var baseUrl))
+        Uri? baseUrl = null;
+        if (ProviderTypes.UsesHttpTransport(type) && !TryNormalizeBaseUrl(baseUrlValue, out baseUrl))
         {
             input = null; error = "Base URL must be an absolute HTTP(S) URL without query, fragment, or user information."; return false;
+        }
+        if (type == ProviderTypes.Codex && !string.IsNullOrWhiteSpace(baseUrlValue))
+        {
+            input = null; error = "Base URL must be empty for a local Codex app-server provider."; return false;
         }
         var cleanModel = model?.Trim();
         if (string.IsNullOrEmpty(cleanModel) || cleanModel.Length > 500)
@@ -61,7 +68,11 @@ internal sealed record ProviderConfig(
         {
             input = null; error = $"Embedding dimensions must be empty or an integer from 1 to {EmbeddingSettings.MaxDimensions}."; return false;
         }
-        input = new(cleanName, type!, baseUrl!.AbsoluteUri, cleanModel, requestTimeoutSeconds, enabled, displayOrder, embeddingDimensions);
+        if (type == ProviderTypes.Codex && embeddingDimensions is not null)
+        {
+            input = null; error = "Embedding dimensions are not supported for a Codex provider."; return false;
+        }
+        input = new(cleanName, type!, baseUrl?.AbsoluteUri, cleanModel, requestTimeoutSeconds, enabled, displayOrder, embeddingDimensions);
         error = null;
         return true;
     }
@@ -92,15 +103,22 @@ internal sealed record ProviderConfig(
         return true;
     }
 
+    internal Uri RequireHttpBaseUrl()
+    {
+        if (!ProviderTypes.UsesHttpTransport(Type) || BaseUrl is null)
+            throw new InvalidOperationException($"Provider type '{Type}' does not have an HTTP base URL.");
+        return BaseUrl;
+    }
+
     internal static ProviderConfig Read(NpgsqlDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetString(offset + 2),
-        reader.GetString(offset + 3), new Uri(reader.GetString(offset + 4)), reader.GetString(offset + 5),
+        reader.GetString(offset + 3), reader.IsDBNull(offset + 4) ? null : new Uri(reader.GetString(offset + 4)), reader.GetString(offset + 5),
         TimeSpan.FromSeconds(reader.GetInt32(offset + 6)), reader.GetBoolean(offset + 7), reader.GetInt32(offset + 8),
         reader.IsDBNull(offset + 9) ? null : reader.GetInt32(offset + 9));
 }
 
 internal sealed record ProviderConfigInput(
-    string Name, string Type, string BaseUrl, string Model,
+    string Name, string Type, string? BaseUrl, string Model,
     int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions);
 
 internal sealed record ProviderDefaults(Guid DefaultChatProviderId, Guid? DefaultCompactionProviderId, Guid? DefaultEmbeddingProviderId = null);
@@ -388,7 +406,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
               AND (r.provider_id IS NULL
                    OR r.provider_name IS NULL
                    OR r.provider_type IS NULL
-                   OR r.provider_base_url IS NULL
+                   OR (p.type IN ('llama.cpp', 'vllm') AND r.provider_base_url IS NULL)
+                   OR (p.type = 'codex' AND r.provider_base_url IS NOT NULL)
                    OR r.provider_model IS NULL
                    OR r.provider_request_timeout_seconds IS NULL);
 
@@ -407,7 +426,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
               AND (cc.provider_id IS NULL
                    OR cc.provider_name IS NULL
                    OR cc.provider_type IS NULL
-                   OR cc.provider_base_url IS NULL
+                   OR (p.type IN ('llama.cpp', 'vllm') AND cc.provider_base_url IS NULL)
+                   OR (p.type = 'codex' AND cc.provider_base_url IS NOT NULL)
                    OR cc.provider_model IS NULL
                    OR cc.provider_request_timeout_seconds IS NULL);
 
@@ -429,13 +449,13 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             ALTER TABLE runs ALTER COLUMN provider_id SET NOT NULL;
             ALTER TABLE runs ALTER COLUMN provider_name SET NOT NULL;
             ALTER TABLE runs ALTER COLUMN provider_type SET NOT NULL;
-            ALTER TABLE runs ALTER COLUMN provider_base_url SET NOT NULL;
+            ALTER TABLE runs ALTER COLUMN provider_base_url DROP NOT NULL;
             ALTER TABLE runs ALTER COLUMN provider_model SET NOT NULL;
             ALTER TABLE runs ALTER COLUMN provider_request_timeout_seconds SET NOT NULL;
             ALTER TABLE conversation_compactions ALTER COLUMN provider_id SET NOT NULL;
             ALTER TABLE conversation_compactions ALTER COLUMN provider_name SET NOT NULL;
             ALTER TABLE conversation_compactions ALTER COLUMN provider_type SET NOT NULL;
-            ALTER TABLE conversation_compactions ALTER COLUMN provider_base_url SET NOT NULL;
+            ALTER TABLE conversation_compactions ALTER COLUMN provider_base_url DROP NOT NULL;
             ALTER TABLE conversation_compactions ALTER COLUMN provider_model SET NOT NULL;
             ALTER TABLE conversation_compactions ALTER COLUMN provider_request_timeout_seconds SET NOT NULL;
             """;

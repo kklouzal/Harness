@@ -22,7 +22,7 @@ internal sealed class ProviderStatusProbe
             cancellationToken);
 
     internal async Task<string> GetStatusAsync(ProviderConfig provider, CancellationToken cancellationToken)
-        => await GetStatusAsync(provider.BaseUrl, cancellationToken);
+        => await GetStatusAsync(provider.RequireHttpBaseUrl(), cancellationToken);
 
     private async Task<string> GetStatusAsync(Uri baseUrl, CancellationToken cancellationToken)
     {

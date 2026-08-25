@@ -8,6 +8,255 @@ namespace Harness.Server.Tests;
 
 public sealed class ProviderRegistryTests
 {
+    [Fact]
+    public void ProviderConfig_NormalizesTransportByProviderType()
+    {
+        Assert.True(ProviderConfig.TryNormalize(
+            " Codex subscription ", "codex", null, " gpt-5.6-codex ", 120,
+            true, 0, null, out var codex, out var codexError), codexError);
+        Assert.Equal("Codex subscription", codex!.Name);
+        Assert.Equal("gpt-5.6-codex", codex.Model);
+        Assert.Null(codex.BaseUrl);
+
+        Assert.False(ProviderConfig.TryNormalize(
+            "Codex", "codex", "https://sentinel.invalid", "model", 120,
+            true, 0, null, out _, out _));
+        Assert.False(ProviderConfig.TryNormalize(
+            "Codex", "codex", null, "model", 120,
+            true, 0, 1, out _, out _));
+
+        Assert.True(ProviderConfig.TryNormalize(
+            "HTTP", "llama.cpp", "https://example.invalid/root", "model", 120,
+            true, 0, null, out var http, out var httpError), httpError);
+        Assert.Equal("https://example.invalid/root/", http!.BaseUrl);
+        Assert.False(ProviderConfig.TryNormalize(
+            "HTTP", "vllm", null, "model", 120,
+            true, 0, null, out _, out _));
+    }
+
+    [PostgreSqlFact]
+    public async Task InitializeAsync_ReplacesOnlyHarnessProviderTransportChecks_AndIsStructurallyIdempotent()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"provider_transport_migration_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var configuration = Configuration(
+            schemaConnectionString,
+            "provider-transport-migration",
+            "Provider transport migration",
+            ("LlamaCpp:BaseUrl", "https://provider-transport-migration.invalid/root"),
+            ("LlamaCpp:Model", "provider-transport-migration-model"),
+            ("LlamaCpp:RequestTimeoutSeconds", "30"));
+
+        await using var administrativeConnection = await OpenAsync(administrativeConnectionString);
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await using var connection = await OpenAsync(schemaConnectionString);
+            await using (var installLegacyAndOperatorChecks = new NpgsqlCommand("""
+                ALTER TABLE providers DROP CONSTRAINT providers_transport_check;
+                ALTER TABLE providers ADD CHECK (
+                    base_url = btrim(base_url) AND char_length(base_url) BETWEEN 1 AND 2000);
+                ALTER TABLE providers ADD CONSTRAINT operator_providers_base_url_policy CHECK (
+                    base_url IS NULL OR base_url !~ '[[:space:]]');
+                """, connection))
+                await installLegacyAndOperatorChecks.ExecuteNonQueryAsync();
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            var afterMigration = await ReadProviderCheckStructureAsync(connection);
+            await DatabaseInitializer.InitializeAsync(configuration);
+            var afterRestart = await ReadProviderCheckStructureAsync(connection);
+
+            Assert.Equal(afterMigration, afterRestart);
+            Assert.Single(afterRestart, check => check.Name == "providers_transport_check");
+            Assert.Single(afterRestart, check => check.Name == "operator_providers_base_url_policy");
+            Assert.DoesNotContain(afterRestart, check => check.Name.StartsWith("providers_base_url_check", StringComparison.Ordinal));
+
+            var ownerId = await ScalarGuidAsync(connection, """
+                SELECT id FROM users
+                WHERE trusted_lan_identity_key = 'provider-transport-migration'
+                """);
+
+            async Task InsertProvider(string type, string? baseUrl)
+            {
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO providers (
+                        id, owner_user_id, name, type, base_url, model,
+                        request_timeout_seconds, enabled, display_order)
+                    VALUES (gen_random_uuid(), @owner, @name, @type, @base_url, 'migration-model', 30, TRUE, 10)
+                    """, connection);
+                command.Parameters.AddWithValue("owner", ownerId);
+                command.Parameters.AddWithValue("name", $"{type} migration fixture");
+                command.Parameters.AddWithValue("type", type);
+                command.Parameters.Add("base_url", NpgsqlTypes.NpgsqlDbType.Text).Value =
+                    baseUrl is null ? DBNull.Value : baseUrl;
+                await command.ExecuteNonQueryAsync();
+            }
+
+            await InsertProvider("codex", null);
+            await InsertProvider("vllm", "https://valid-vllm.invalid/");
+            var invalidCodex = await Assert.ThrowsAsync<PostgresException>(
+                () => InsertProvider("codex", "https://sentinel.invalid/"));
+            Assert.Equal(PostgresErrorCodes.CheckViolation, invalidCodex.SqlState);
+            Assert.Equal("providers_transport_check", invalidCodex.ConstraintName);
+            var invalidHttp = await Assert.ThrowsAsync<PostgresException>(
+                () => InsertProvider("llama.cpp", null));
+            Assert.Equal(PostgresErrorCodes.CheckViolation, invalidHttp.SqlState);
+            Assert.Equal("providers_transport_check", invalidHttp.ConstraintName);
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand(
+                $"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ProviderTransportAndSnapshotConstraints_EnforceTypeSpecificBaseUrls()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "provider-transport-constraints");
+        try
+        {
+            await using var connection = await OpenAsync(connectionString);
+            var llamaProvider = Assert.Single(await ReadProvidersAsync(connection, owner.Id));
+
+            async Task<Guid> InsertProvider(string type, string? baseUrl)
+            {
+                var id = Guid.NewGuid();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO providers (
+                        id, owner_user_id, name, type, base_url, model,
+                        request_timeout_seconds, enabled, display_order)
+                    VALUES (@id, @owner, @name, @type, @base_url, 'snapshot-model', 30, TRUE, 10)
+                    """, connection);
+                command.Parameters.AddWithValue("id", id);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("name", $"{type} constraint fixture");
+                command.Parameters.AddWithValue("type", type);
+                command.Parameters.Add("base_url", NpgsqlTypes.NpgsqlDbType.Text).Value =
+                    baseUrl is null ? DBNull.Value : baseUrl;
+                await command.ExecuteNonQueryAsync();
+                return id;
+            }
+
+            async Task AssertProviderRejected(string type, string? baseUrl)
+            {
+                var exception = await Assert.ThrowsAsync<PostgresException>(() => InsertProvider(type, baseUrl));
+                Assert.Equal(PostgresErrorCodes.CheckViolation, exception.SqlState);
+                Assert.Equal("providers_transport_check", exception.ConstraintName);
+            }
+
+            await AssertProviderRejected("llama.cpp", null);
+            await AssertProviderRejected("vllm", null);
+            var vllmProvider = await InsertProvider("vllm", "https://vllm-snapshot.invalid/");
+            var codexProvider = await InsertProvider("codex", null);
+            await AssertProviderRejected("codex", "https://sentinel.invalid/");
+
+            var agent = Guid.NewGuid();
+            var conversation = Guid.NewGuid();
+            await using (var command = new NpgsqlCommand("""
+                INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                VALUES (@agent, @owner, 'Snapshot constraint agent', '');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES (@conversation, @owner, @agent, 'Snapshot constraints');
+                """, connection))
+            {
+                command.Parameters.AddWithValue("agent", agent);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            async Task InsertRunSnapshot(Guid providerId, string type, string? baseUrl)
+            {
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO runs (
+                        id, owner_user_id, conversation_id, status, provider_id, provider_name,
+                        provider_type, provider_base_url, provider_model, provider_request_timeout_seconds)
+                    VALUES (
+                        @id, @owner, @conversation, 'succeeded', @provider, 'Snapshot provider',
+                        @type, @base_url, 'snapshot-model', 30)
+                    """, connection);
+                command.Parameters.AddWithValue("id", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation);
+                command.Parameters.AddWithValue("provider", providerId);
+                command.Parameters.AddWithValue("type", type);
+                command.Parameters.Add("base_url", NpgsqlTypes.NpgsqlDbType.Text).Value =
+                    baseUrl is null ? DBNull.Value : baseUrl;
+                await command.ExecuteNonQueryAsync();
+            }
+
+            async Task InsertCompactionSnapshot(Guid providerId, string type, string? baseUrl)
+            {
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO conversation_compactions (
+                        id, owner_user_id, conversation_id, status, cutoff_kind, cutoff_source_id,
+                        cutoff_created_at, source_unit_count, source_rendered_tokens, source_digest,
+                        model, error, completed_at, provider_id, provider_name, provider_type,
+                        provider_base_url, provider_model, provider_request_timeout_seconds)
+                    VALUES (
+                        @id, @owner, @conversation, 'failed', 'ordinary_turn', gen_random_uuid(),
+                        clock_timestamp(), 1, 1, repeat('a', 64), 'snapshot-model', 'fixture',
+                        clock_timestamp(), @provider, 'Snapshot provider', @type, @base_url,
+                        'snapshot-model', 30)
+                    """, connection);
+                command.Parameters.AddWithValue("id", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation);
+                command.Parameters.AddWithValue("provider", providerId);
+                command.Parameters.AddWithValue("type", type);
+                command.Parameters.Add("base_url", NpgsqlTypes.NpgsqlDbType.Text).Value =
+                    baseUrl is null ? DBNull.Value : baseUrl;
+                await command.ExecuteNonQueryAsync();
+            }
+
+            async Task AssertSnapshotRejected(
+                string constraintName,
+                Func<Task> insert)
+            {
+                var exception = await Assert.ThrowsAsync<PostgresException>(insert);
+                Assert.Equal(PostgresErrorCodes.CheckViolation, exception.SqlState);
+                Assert.Equal(constraintName, exception.ConstraintName);
+            }
+
+            foreach (var (type, providerId) in new[]
+                     {
+                         ("llama.cpp", llamaProvider.Id),
+                         ("vllm", vllmProvider)
+                     })
+            {
+                await AssertSnapshotRejected(
+                    "runs_provider_snapshot_check",
+                    () => InsertRunSnapshot(providerId, type, null));
+                await AssertSnapshotRejected(
+                    "conversation_compactions_provider_snapshot_check",
+                    () => InsertCompactionSnapshot(providerId, type, null));
+            }
+
+            await InsertRunSnapshot(codexProvider, "codex", null);
+            await InsertCompactionSnapshot(codexProvider, "codex", null);
+            await AssertSnapshotRejected(
+                "runs_provider_snapshot_check",
+                () => InsertRunSnapshot(codexProvider, "codex", "https://sentinel.invalid/"));
+            await AssertSnapshotRejected(
+                "conversation_compactions_provider_snapshot_check",
+                () => InsertCompactionSnapshot(codexProvider, "codex", "https://sentinel.invalid/"));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task Bootstrap_ImportsCompleteConfigurationsOnly_DeduplicatesCompaction_AndPreservesEditsOnRestart()
     {
@@ -257,6 +506,28 @@ public sealed class ProviderRegistryTests
             var vllm = (await vllmResponse.Content.ReadFromJsonAsync<ProviderResponse>())!;
             Assert.Equal("vllm", vllm.Type);
 
+            using var codexResponse = await client.PostAsJsonAsync("/api/providers", new
+            {
+                name = "Codex subscription",
+                type = "codex",
+                baseUrl = (string?)null,
+                model = "gpt-5.6-codex",
+                requestTimeoutSeconds = 120,
+                enabled = true,
+                displayOrder = 3
+            });
+            Assert.Equal(HttpStatusCode.Created, codexResponse.StatusCode);
+            var codex = (await codexResponse.Content.ReadFromJsonAsync<ProviderResponse>())!;
+            Assert.Equal("codex", codex.Type);
+            Assert.Null(codex.BaseUrl);
+            Assert.Null(codex.EmbeddingDimensions);
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                var storedCodex = (await ReadProvidersAsync(connection, owner.Id))
+                    .Single(provider => provider.Id == codex.Id);
+                Assert.Null(storedCodex.BaseUrl);
+            }
+
             foreach (var invalid in new object[]
             {
                 new { name = " ", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
@@ -267,7 +538,9 @@ public sealed class ProviderRegistryTests
                 new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = " ", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
                 new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 0, enabled = true, displayOrder = 0 },
                 new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 601, enabled = true, displayOrder = 0 },
-                new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = -1 }
+                new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = -1 },
+                new { name = "x", type = "codex", baseUrl = "https://sentinel.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
+                new { name = "x", type = "codex", baseUrl = (string?)null, model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0, embeddingDimensions = 3 }
             })
             {
                 using var invalidResponse = await client.PostAsJsonAsync("/api/providers", invalid);
@@ -285,7 +558,7 @@ public sealed class ProviderRegistryTests
                 displayOrder = 2
             });
             Assert.Equal(HttpStatusCode.Created, sameEndpoint.StatusCode);
-            Assert.Equal(4, (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!.Length);
+            Assert.Equal(5, (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!.Length);
         }
         finally
         {
@@ -698,6 +971,26 @@ public sealed class ProviderRegistryTests
         return (long)(await command.ExecuteScalarAsync())!;
     }
 
+    private static async Task<Guid> ScalarGuidAsync(NpgsqlConnection connection, string sql)
+    {
+        await using var command = new NpgsqlCommand(sql, connection);
+        return (Guid)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<ProviderCheck[]> ReadProviderCheckStructureAsync(NpgsqlConnection connection)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT conname, pg_get_constraintdef(oid, true)
+            FROM pg_constraint
+            WHERE conrelid = 'providers'::regclass AND contype = 'c'
+            ORDER BY conname, pg_get_constraintdef(oid, true)
+            """, connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        var checks = new List<ProviderCheck>();
+        while (await reader.ReadAsync()) checks.Add(new ProviderCheck(reader.GetString(0), reader.GetString(1)));
+        return checks.ToArray();
+    }
+
     private static async Task<List<ProviderRow>> ReadProvidersAsync(NpgsqlConnection connection, Guid owner)
     {
         await using var command = new NpgsqlCommand("""
@@ -710,7 +1003,7 @@ public sealed class ProviderRegistryTests
         while (await reader.ReadAsync())
         {
             providers.Add(new ProviderRow(
-                reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                reader.GetGuid(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3),
                 reader.GetInt32(4), reader.GetBoolean(5), reader.GetInt32(6),
                 reader.IsDBNull(7) ? null : reader.GetInt32(7)));
         }
@@ -732,10 +1025,12 @@ public sealed class ProviderRegistryTests
             reader.IsDBNull(2) ? null : reader.GetGuid(2));
     }
 
+    private sealed record ProviderCheck(string Name, string Definition);
+
     private sealed record ProviderRow(
         Guid Id,
         string Name,
-        string BaseUrl,
+        string? BaseUrl,
         string Model,
         int RequestTimeoutSeconds,
         bool Enabled,
@@ -747,7 +1042,7 @@ public sealed class ProviderRegistryTests
         Guid OwnerUserId,
         string Name,
         string Type,
-        string BaseUrl,
+        string? BaseUrl,
         string Model,
         int RequestTimeoutSeconds,
         bool Enabled,

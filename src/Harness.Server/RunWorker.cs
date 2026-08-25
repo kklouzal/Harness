@@ -218,7 +218,8 @@ internal sealed class RunWorker(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? new RunClaim(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
-                reader.GetGuid(3), reader.GetString(4), reader.GetString(5), new Uri(reader.GetString(6)),
+                reader.GetGuid(3), reader.GetString(4), reader.GetString(5),
+                reader.IsDBNull(6) ? null : new Uri(reader.GetString(6)),
                 reader.GetString(7), TimeSpan.FromSeconds(reader.GetInt32(8)))
             : null;
     }
@@ -1748,7 +1749,7 @@ internal sealed class RunWorker(
         LlamaCppRequestBuilder.AddContextContentBytes(ref aggregateBytes, content);
 
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId,
-        Guid ProviderId, string ProviderName, string ProviderType, Uri ProviderBaseUrl,
+        Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,
         string ProviderModel, TimeSpan ProviderRequestTimeout);
     internal sealed class ProviderCallTimeoutException(Exception innerException) : OperationCanceledException(
         "The provider call timed out before its stream completed.", innerException);

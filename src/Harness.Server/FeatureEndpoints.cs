@@ -334,7 +334,7 @@ internal static class FeatureEndpoints
     private static NpgsqlCommand ProviderCommand(string sql, NpgsqlConnection connection, NpgsqlTransaction transaction, Guid id, Guid owner, ProviderConfigInput input)
     {
         var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("owner", owner);
-        command.Parameters.AddWithValue("name", input.Name); command.Parameters.AddWithValue("type", input.Type); command.Parameters.AddWithValue("base_url", input.BaseUrl);
+        command.Parameters.AddWithValue("name", input.Name); command.Parameters.AddWithValue("type", input.Type); command.Parameters.AddWithValue("base_url", (object?)input.BaseUrl ?? DBNull.Value);
         command.Parameters.AddWithValue("model", input.Model); command.Parameters.AddWithValue("timeout", input.RequestTimeoutSeconds); command.Parameters.AddWithValue("enabled", input.Enabled); command.Parameters.AddWithValue("display_order", input.DisplayOrder);
         command.Parameters.AddWithValue("embedding_dimensions", (object?)input.EmbeddingDimensions ?? DBNull.Value); return command;
     }
@@ -364,7 +364,7 @@ internal static class FeatureEndpoints
         return Math.Min(requestedOrder, updating ? count - 1 : count);
     }
 
-    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r) => new(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetInt32(6), r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9), r.GetBoolean(10), r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13));
+    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r) => new(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.GetString(5), r.GetInt32(6), r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9), r.GetBoolean(10), r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13));
 
     private static async Task<IResult> ListAgentsAsync(
         IConfiguration configuration,
@@ -1423,7 +1423,7 @@ internal static class FeatureEndpoints
     private sealed record ContextEstimateRequest(string? CandidateMessage);
     private sealed record ProviderMutationRequest(string? Name, string? Type, string? BaseUrl, string? Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions);
     private sealed record ReorderProvidersRequest(IReadOnlyList<Guid>? ProviderIds);
-    private sealed record ProviderResponse(Guid Id, Guid OwnerUserId, string Name, string Type, string BaseUrl, string Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions, bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator, bool IsDefaultEmbedding);
+    private sealed record ProviderResponse(Guid Id, Guid OwnerUserId, string Name, string Type, string? BaseUrl, string Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions, bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator, bool IsDefaultEmbedding);
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title, Guid ProviderId, string ProviderName);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);

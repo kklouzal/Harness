@@ -762,7 +762,7 @@ internal sealed class MemoryStore
         if (provider is null || !provider.Enabled || provider.EmbeddingDimensions is null)
             throw new InvalidOperationException("No enabled default embedding provider is configured for this owner.");
         return new EmbeddingProviderSnapshot(
-            provider.Id, provider.BaseUrl, provider.Model,
+            provider.Id, provider.RequireHttpBaseUrl(), provider.Model,
             provider.EmbeddingDimensions.Value, provider.RequestTimeout);
     }
 

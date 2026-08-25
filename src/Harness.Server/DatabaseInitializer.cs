@@ -60,9 +60,8 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             name text NOT NULL CHECK (name = btrim(name) AND char_length(name) BETWEEN 1 AND 100),
-            type text NOT NULL CHECK (type IN ('llama.cpp', 'vllm')),
-            base_url text NOT NULL CHECK (
-                base_url = btrim(base_url) AND char_length(base_url) BETWEEN 1 AND 2000),
+            type text NOT NULL CHECK (type IN ('llama.cpp', 'vllm', 'codex')),
+            base_url text,
             model text NOT NULL CHECK (model = btrim(model) AND char_length(model) BETWEEN 1 AND 500),
             request_timeout_seconds integer NOT NULL CHECK (request_timeout_seconds BETWEEN 1 AND 600),
             enabled boolean NOT NULL DEFAULT TRUE,
@@ -72,6 +71,7 @@ internal sealed class DatabaseInitializer(
         );
 
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_dimensions integer;
+        ALTER TABLE providers ALTER COLUMN base_url DROP NOT NULL;
         DO $migration$
         DECLARE constraint_name text;
         BEGIN
@@ -80,7 +80,7 @@ internal sealed class DatabaseInitializer(
             WHERE conrelid = 'providers'::regclass
               AND contype = 'c'
               AND pg_get_constraintdef(oid) LIKE '%type%llama.cpp%'
-              AND pg_get_constraintdef(oid) NOT LIKE '%vllm%'
+              AND pg_get_constraintdef(oid) NOT LIKE '%codex%'
             LIMIT 1;
             IF constraint_name IS NOT NULL THEN
                 EXECUTE format('ALTER TABLE providers DROP CONSTRAINT %I', constraint_name);
@@ -90,8 +90,26 @@ internal sealed class DatabaseInitializer(
                 WHERE conrelid = 'providers'::regclass
                   AND conname = 'providers_type_check') THEN
                 ALTER TABLE providers ADD CONSTRAINT providers_type_check
-                    CHECK (type IN ('llama.cpp', 'vllm'));
+                    CHECK (type IN ('llama.cpp', 'vllm', 'codex'));
             END IF;
+        END
+        $migration$;
+        DO $migration$
+        DECLARE constraint_name text;
+        BEGIN
+            FOR constraint_name IN
+                SELECT conname FROM pg_constraint
+                WHERE conrelid = 'providers'::regclass AND contype = 'c'
+                  AND (conname = 'providers_transport_check'
+                       OR pg_get_constraintdef(oid, true) =
+                          'CHECK (base_url = btrim(base_url) AND char_length(base_url) >= 1 AND char_length(base_url) <= 2000)')
+            LOOP
+                EXECUTE format('ALTER TABLE providers DROP CONSTRAINT %I', constraint_name);
+            END LOOP;
+            ALTER TABLE providers ADD CONSTRAINT providers_transport_check CHECK (
+                (type IN ('llama.cpp', 'vllm') AND base_url IS NOT NULL
+                    AND base_url = btrim(base_url) AND char_length(base_url) BETWEEN 1 AND 2000)
+                OR (type = 'codex' AND base_url IS NULL AND embedding_dimensions IS NULL));
         END
         $migration$;
         DO $migration$
@@ -614,6 +632,7 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_name text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_type text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_base_url text;
+        ALTER TABLE runs ALTER COLUMN provider_base_url DROP NOT NULL;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_model text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         DO $migration$
@@ -622,7 +641,8 @@ internal sealed class DatabaseInitializer(
                 SELECT 1 FROM pg_constraint
                 WHERE conrelid = 'runs'::regclass
                   AND conname = 'runs_provider_snapshot_check'
-                  AND pg_get_constraintdef(oid) NOT LIKE '%vllm%') THEN
+                  AND (pg_get_constraintdef(oid) NOT LIKE '%codex%'
+                       OR pg_get_constraintdef(oid) NOT LIKE '%provider_base_url IS NOT NULL%')) THEN
                 ALTER TABLE runs DROP CONSTRAINT runs_provider_snapshot_check;
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_request_id_check') THEN
@@ -637,8 +657,11 @@ internal sealed class DatabaseInitializer(
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_provider_snapshot_check') THEN
                 ALTER TABLE runs ADD CONSTRAINT runs_provider_snapshot_check CHECK (
                     provider_name = btrim(provider_name) AND char_length(provider_name) BETWEEN 1 AND 100 AND
-                    provider_type IN ('llama.cpp', 'vllm') AND
-                    provider_base_url = btrim(provider_base_url) AND char_length(provider_base_url) BETWEEN 1 AND 2000 AND
+                    provider_type IN ('llama.cpp', 'vllm', 'codex') AND
+                    ((provider_type IN ('llama.cpp', 'vllm') AND provider_base_url IS NOT NULL
+                        AND provider_base_url = btrim(provider_base_url)
+                        AND char_length(provider_base_url) BETWEEN 1 AND 2000)
+                     OR (provider_type = 'codex' AND provider_base_url IS NULL)) AND
                     provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
                     provider_request_timeout_seconds BETWEEN 1 AND 600
                 ) NOT VALID;
@@ -2049,6 +2072,7 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_name text;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_type text;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_base_url text;
+        ALTER TABLE conversation_compactions ALTER COLUMN provider_base_url DROP NOT NULL;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_model text;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         DO $migration$
@@ -2057,7 +2081,8 @@ internal sealed class DatabaseInitializer(
                 SELECT 1 FROM pg_constraint
                 WHERE conrelid = 'conversation_compactions'::regclass
                   AND conname = 'conversation_compactions_provider_snapshot_check'
-                  AND pg_get_constraintdef(oid) NOT LIKE '%vllm%') THEN
+                  AND (pg_get_constraintdef(oid) NOT LIKE '%codex%'
+                       OR pg_get_constraintdef(oid) NOT LIKE '%provider_base_url IS NOT NULL%')) THEN
                 ALTER TABLE conversation_compactions DROP CONSTRAINT conversation_compactions_provider_snapshot_check;
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversation_compactions'::regclass AND conname = 'conversation_compactions_provider_fkey') THEN
@@ -2067,8 +2092,11 @@ internal sealed class DatabaseInitializer(
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversation_compactions'::regclass AND conname = 'conversation_compactions_provider_snapshot_check') THEN
                 ALTER TABLE conversation_compactions ADD CONSTRAINT conversation_compactions_provider_snapshot_check CHECK (
                     provider_name = btrim(provider_name) AND char_length(provider_name) BETWEEN 1 AND 100 AND
-                    provider_type IN ('llama.cpp', 'vllm') AND
-                    provider_base_url = btrim(provider_base_url) AND char_length(provider_base_url) BETWEEN 1 AND 2000 AND
+                    provider_type IN ('llama.cpp', 'vllm', 'codex') AND
+                    ((provider_type IN ('llama.cpp', 'vllm') AND provider_base_url IS NOT NULL
+                        AND provider_base_url = btrim(provider_base_url)
+                        AND char_length(provider_base_url) BETWEEN 1 AND 2000)
+                     OR (provider_type = 'codex' AND provider_base_url IS NULL)) AND
                     provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
                     provider_request_timeout_seconds BETWEEN 1 AND 600
                 ) NOT VALID;

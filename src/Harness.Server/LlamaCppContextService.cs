@@ -17,7 +17,7 @@ internal sealed class LlamaCppContextService(
         GetMetadataAsync(settings, cancellationToken);
 
     internal Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
-        GetMetadataAsync(new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout), cancellationToken);
+        GetMetadataAsync(new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout), cancellationToken);
 
     private async Task<ProviderMetadata> GetMetadataAsync(LlamaCppSettings provider, CancellationToken cancellationToken)
     {
@@ -40,7 +40,7 @@ internal sealed class LlamaCppContextService(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var settings = new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout);
+        var settings = new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout);
         var context = await TryGetModelContextAsync(settings, cancellationToken, "vLLM");
         if (context is null)
         {
@@ -72,7 +72,7 @@ internal sealed class LlamaCppContextService(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var settings = new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout);
+        var settings = new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -136,7 +136,7 @@ internal sealed class LlamaCppContextService(
         string toolChoice,
         CancellationToken cancellationToken)
     {
-        var settings = new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout);
+        var settings = new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -183,7 +183,7 @@ internal sealed class LlamaCppContextService(
         CancellationToken cancellationToken)
     {
         var providerSettings = new LlamaCppSettings(
-            provider.BaseUrl, provider.Model, provider.RequestTimeout);
+            provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -230,14 +230,14 @@ internal sealed class LlamaCppContextService(
         ProviderConfig provider,
         IReadOnlyList<object> messages,
         CancellationToken cancellationToken) => await GetAdmissionAsync(
-            new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout), messages, cancellationToken);
+            new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout), messages, cancellationToken);
 
     internal async Task<ProviderAdmission> GetAdmissionAsync(
         ProviderConfig provider,
         IReadOnlyList<object> messages,
         string toolChoice,
         CancellationToken cancellationToken) => await GetAdmissionAsync(
-            new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout),
+            new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
             toolChoice,
             cancellationToken);
@@ -290,13 +290,13 @@ internal sealed class LlamaCppContextService(
         ProviderConfig provider,
         IReadOnlyList<object> messages,
         CancellationToken cancellationToken) => await CountPromptTokensAsync(
-            new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout), messages, cancellationToken);
+            new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout), messages, cancellationToken);
 
     internal async Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<object> messages,
         CancellationToken cancellationToken) => await CountPlainPromptTokensAsync(
-            new LlamaCppSettings(provider.BaseUrl, provider.Model, provider.RequestTimeout),
+            new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
             cancellationToken);
 
