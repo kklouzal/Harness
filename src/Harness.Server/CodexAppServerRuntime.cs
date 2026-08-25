@@ -26,20 +26,36 @@ internal sealed record CodexAppServerResult(
     string ReasoningText,
     IReadOnlyList<CodexAppServerEvent> Events);
 
-internal sealed class CodexAppServerRuntime(CodexAppServerClient client)
+internal interface ICodexAppServerRuntime
 {
-    internal static readonly TimeSpan DefaultExecutionTimeout = TimeSpan.FromMinutes(5);
-    internal const int MaxRetainedEventCount = 10_000;
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { MaxDepth = 64 };
-    private int _active;
-
-    internal async Task<CodexAppServerResult> ExecuteAsync(
+    Task<CodexAppServerResult> ExecuteAsync(
         CodexAppServerLaunchOptions launchOptions,
         CodexAppServerProtocol.ClientInfo clientInfo,
         CodexAppServerExecution execution,
         Func<CodexAppServerProtocol.DynamicToolCallParams, CancellationToken,
             Task<CodexAppServerProtocol.DynamicToolCallResponse>>? dynamicToolHandler = null,
         TimeSpan? timeout = null,
+        Func<string, ValueTask>? onContentDelta = null,
+        Func<string, ValueTask>? onReasoningDelta = null,
+        CancellationToken cancellationToken = default);
+}
+
+internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICodexAppServerRuntime
+{
+    internal static readonly TimeSpan DefaultExecutionTimeout = TimeSpan.FromMinutes(5);
+    internal const int MaxRetainedEventCount = 10_000;
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { MaxDepth = 64 };
+    private int _active;
+
+    public async Task<CodexAppServerResult> ExecuteAsync(
+        CodexAppServerLaunchOptions launchOptions,
+        CodexAppServerProtocol.ClientInfo clientInfo,
+        CodexAppServerExecution execution,
+        Func<CodexAppServerProtocol.DynamicToolCallParams, CancellationToken,
+            Task<CodexAppServerProtocol.DynamicToolCallResponse>>? dynamicToolHandler = null,
+        TimeSpan? timeout = null,
+        Func<string, ValueTask>? onContentDelta = null,
+        Func<string, ValueTask>? onReasoningDelta = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(execution);
@@ -91,7 +107,9 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client)
             if (!string.Equals(startedTurn.Status, "inProgress", StringComparison.Ordinal))
                 throw new CodexAppServerProtocolException("Codex app-server turn/start returned a non-running turn.");
 
-            return await CollectAsync(connection, notifications, threadId, turnId, dynamicToolHandler, linked.Token);
+            return await CollectAsync(
+                connection, notifications, threadId, turnId, dynamicToolHandler,
+                onContentDelta, onReasoningDelta, linked.Token);
         }
         catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
@@ -117,6 +135,8 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client)
         string turnId,
         Func<CodexAppServerProtocol.DynamicToolCallParams, CancellationToken,
             Task<CodexAppServerProtocol.DynamicToolCallResponse>>? dynamicToolHandler,
+        Func<string, ValueTask>? onContentDelta,
+        Func<string, ValueTask>? onReasoningDelta,
         CancellationToken cancellationToken)
     {
         var assistant = new StringBuilder();
@@ -174,11 +194,17 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client)
                                         assistantBytes = AppendBoundedContent(
                                             assistant, delta.Delta, assistantBytes,
                                             RunWorker.MaxAssistantContentBytes, "assistant");
+                                        if (onContentDelta is not null)
+                                            await onContentDelta(delta.Delta);
                                     }
                                     else
+                                    {
                                         reasoningBytes = AppendBoundedContent(
                                             reasoning, delta.Delta, reasoningBytes,
                                             RunWorker.MaxReasoningContentBytes, "reasoning");
+                                        if (onReasoningDelta is not null)
+                                            await onReasoningDelta(delta.Delta);
+                                    }
                                     RetainEvent(events, new(notification.Method, threadId, turnId, itemId, Text: delta.Delta));
                                     break;
                                 }

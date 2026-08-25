@@ -202,14 +202,30 @@ internal sealed class VllmProviderAdapter(
             onContentDelta, onReasoningDelta, cancellationToken, onResponseBytes);
 }
 
-internal sealed class ProviderAdapterCatalog(LlamaCppProviderAdapter llamaCpp, VllmProviderAdapter vllm)
+internal sealed class ProviderAdapterCatalog
 {
-    private readonly IReadOnlyDictionary<string, IProviderAdapter> _adapters =
-        new Dictionary<string, IProviderAdapter>(StringComparer.Ordinal)
+    private readonly IReadOnlyDictionary<string, IProviderAdapter> _adapters;
+    private readonly IReadOnlyDictionary<string, IProviderTurnExecutor> _turnExecutors;
+
+    public ProviderAdapterCatalog(
+        LlamaCppProviderAdapter llamaCpp,
+        VllmProviderAdapter vllm,
+        CodexProviderAdapter? codex = null)
+    {
+        _adapters = new Dictionary<string, IProviderAdapter>(StringComparer.Ordinal)
         {
             [ProviderTypes.LlamaCpp] = llamaCpp,
             [ProviderTypes.Vllm] = vllm
         };
+        var turnExecutors = new Dictionary<string, IProviderTurnExecutor>(StringComparer.Ordinal)
+        {
+            [ProviderTypes.LlamaCpp] = new OpenAiHttpProviderTurnExecutor(llamaCpp),
+            [ProviderTypes.Vllm] = new OpenAiHttpProviderTurnExecutor(vllm)
+        };
+        if (codex is not null)
+            turnExecutors[ProviderTypes.Codex] = codex;
+        _turnExecutors = turnExecutors;
+    }
 
     internal IProviderAdapter Resolve(string providerType)
     {
@@ -219,6 +235,13 @@ internal sealed class ProviderAdapterCatalog(LlamaCppProviderAdapter llamaCpp, V
         }
 
         return adapter;
+    }
+
+    internal IProviderTurnExecutor ResolveTurnExecutor(string providerType)
+    {
+        if (!_turnExecutors.TryGetValue(providerType, out var executor))
+            throw new UnsupportedProviderTypeException(providerType);
+        return executor;
     }
 }
 
