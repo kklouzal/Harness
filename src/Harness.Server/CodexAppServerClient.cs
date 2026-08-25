@@ -14,7 +14,8 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
         CodexAppServerLaunchOptions options,
         CodexAppServerProtocol.ClientInfo clientInfo,
         TimeSpan? initializeTimeout = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        CodexAppServerProtocol.InitializeCapabilities? capabilities = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ValidateClientInfo(clientInfo);
@@ -26,7 +27,7 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
         {
             var response = await connection.RequestAsync<CodexAppServerProtocol.InitializeResponse>(
                 CodexAppServerProtocol.InitializeMethod,
-                new CodexAppServerProtocol.InitializeParams(clientInfo),
+                new CodexAppServerProtocol.InitializeParams(clientInfo, capabilities),
                 initializeTimeout ?? DefaultRequestTimeout,
                 cancellationToken);
             ValidateInitializeResponse(response);
@@ -91,7 +92,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             FullMode = BoundedChannelFullMode.Wait,
             AllowSynchronousContinuations = false
         });
-    private readonly Channel<CodexAppServerRequest> _serverRequests = Channel.CreateBounded<CodexAppServerRequest>(
+    private readonly Channel<SequencedServerRequest> _serverRequests = Channel.CreateBounded<SequencedServerRequest>(
         new BoundedChannelOptions(ServerRequestQueueCapacity)
         {
             SingleReader = false,
@@ -113,6 +114,8 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private int _activeWriteCalls;
     private int _activeWriteIo;
     private Task? _cleanupTask;
+    private CodexAppServerNotificationCollector? _notificationCollector;
+    private long _inboundSequence;
     private int _disposed;
 
     internal CodexAppServerConnection(ICodexAppServerProcess process)
@@ -130,9 +133,27 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     internal bool HasExited => _process.HasExited;
     internal int DroppedObserverMessageCount => Volatile.Read(ref _droppedObserverMessageCount);
 
-    internal ValueTask<CodexAppServerRequest> ReadServerRequestAsync(
+    internal async ValueTask<CodexAppServerRequest> ReadServerRequestAsync(
+        CancellationToken cancellationToken = default) =>
+        (await ReadSequencedServerRequestAsync(cancellationToken)).Value;
+
+    internal bool HasParsedInboundAfter(long sequence) =>
+        Volatile.Read(ref _inboundSequence) > sequence;
+
+    internal ValueTask<SequencedServerRequest> ReadSequencedServerRequestAsync(
         CancellationToken cancellationToken = default) =>
         _serverRequests.Reader.ReadAsync(cancellationToken);
+
+    internal CodexAppServerNotificationCollector CollectProtocolNotifications()
+    {
+        lock (_stateLock)
+        {
+            ThrowIfTerminalLocked();
+            if (_notificationCollector is not null)
+                throw new InvalidOperationException("Codex app-server notification collection is already active.");
+            return _notificationCollector = new CodexAppServerNotificationCollector(this);
+        }
+    }
 
     internal async Task<T> RequestAsync<T>(
         string method,
@@ -487,7 +508,9 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 {
                     var request = new CodexAppServerRequest(
                         ValidateAndCloneServerRequestId(idElement), method, parameters);
-                    if (!_serverRequests.Writer.TryWrite(request))
+                    var sequenced = new SequencedServerRequest(
+                        Interlocked.Increment(ref _inboundSequence), request);
+                    if (!_serverRequests.Writer.TryWrite(sequenced))
                     {
                         FailConnection(ConnectionFailure(
                             $"Codex app-server server-request queue exceeded its {ServerRequestQueueCapacity}-message capacity."));
@@ -497,7 +520,18 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 }
                 else
                 {
-                    inbound = new NotificationMessage(new CodexAppServerNotification(method, parameters));
+                    var notification = new CodexAppServerNotification(method, parameters);
+                    var sequenced = new SequencedNotification(
+                        Interlocked.Increment(ref _inboundSequence), notification);
+                    CodexAppServerNotificationCollector? collector;
+                    lock (_stateLock) collector = _notificationCollector;
+                    if (collector is not null && !collector.TryWrite(sequenced))
+                    {
+                        FailConnection(ConnectionFailure(
+                            $"Codex app-server protocol-notification queue exceeded its {CodexAppServerNotificationCollector.Capacity}-message capacity."));
+                        return;
+                    }
+                    inbound = new NotificationMessage(notification);
                 }
                 if (!_observerQueue.Writer.TryWrite(inbound))
                     Interlocked.Increment(ref _droppedObserverMessageCount);
@@ -635,6 +669,9 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         }
         _observerQueue.Writer.TryComplete(exception);
         _serverRequests.Writer.TryComplete(exception);
+        CodexAppServerNotificationCollector? collector;
+        lock (_stateLock) collector = _notificationCollector;
+        collector?.Complete(exception);
         try { _process.Kill(); } catch (Exception killException) when (killException is InvalidOperationException or NotSupportedException) { }
     }
 
@@ -743,6 +780,16 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             ? value
             : value[..CodexAppServerClient.MaxErrorLength];
 
+    internal void StopCollectingProtocolNotifications(CodexAppServerNotificationCollector collector)
+    {
+        lock (_stateLock)
+        {
+            if (ReferenceEquals(_notificationCollector, collector))
+                _notificationCollector = null;
+        }
+        collector.Complete();
+    }
+
     private abstract record InboundMessage;
     private sealed record NotificationMessage(CodexAppServerNotification Value) : InboundMessage;
     private sealed record RequestMessage(CodexAppServerRequest Value) : InboundMessage;
@@ -800,6 +847,45 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     }
 }
 
+internal sealed class CodexAppServerNotificationCollector : IDisposable
+{
+    internal const int Capacity = 1_024;
+    private readonly CodexAppServerConnection _connection;
+    private readonly Channel<SequencedNotification> _notifications =
+        Channel.CreateBounded<SequencedNotification>(
+            new BoundedChannelOptions(Capacity)
+            {
+                SingleReader = true,
+                SingleWriter = true,
+                FullMode = BoundedChannelFullMode.Wait,
+                AllowSynchronousContinuations = false
+            });
+    private int _disposed;
+
+    internal CodexAppServerNotificationCollector(CodexAppServerConnection connection) =>
+        _connection = connection;
+
+    internal ValueTask<SequencedNotification> ReadAsync(CancellationToken cancellationToken) =>
+        _notifications.Reader.ReadAsync(cancellationToken);
+
+    internal bool TryRead(out SequencedNotification notification) =>
+        _notifications.Reader.TryRead(out notification!);
+
+    internal bool TryWrite(SequencedNotification notification) =>
+        _notifications.Writer.TryWrite(notification);
+
+    internal void Complete(Exception? exception = null) =>
+        _notifications.Writer.TryComplete(exception);
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            _connection.StopCollectingProtocolNotifications(this);
+    }
+}
+
+internal sealed record SequencedNotification(long Sequence, CodexAppServerNotification Value);
+internal sealed record SequencedServerRequest(long Sequence, CodexAppServerRequest Value);
 internal sealed record CodexAppServerNotification(string Method, JsonElement Params);
 internal sealed record CodexAppServerRequest(JsonElement Id, string Method, JsonElement Params);
 

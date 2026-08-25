@@ -536,6 +536,457 @@ public sealed class CodexAppServerClientTests
             await afterInitialize(process);
         });
 
+
+    [Fact]
+    public async Task RuntimeStartsThreadAndCompletesOneTurnWithExactMethods()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var threadStart = await process.ReadClientMessageAsync();
+            Assert.Equal("thread/start", threadStart.RootElement.GetProperty("method").GetString());
+            var threadParams = threadStart.RootElement.GetProperty("params");
+            Assert.Equal("/work", threadParams.GetProperty("cwd").GetString());
+            Assert.False(threadParams.GetProperty("ephemeral").GetBoolean());
+            await ReplyAsync(process, threadStart, new { thread = new { id = "thread-1" } });
+
+            using var turnStart = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/start", turnStart.RootElement.GetProperty("method").GetString());
+            var turnParams = turnStart.RootElement.GetProperty("params");
+            Assert.Equal("thread-1", turnParams.GetProperty("threadId").GetString());
+            Assert.Equal("text", turnParams.GetProperty("input")[0].GetProperty("type").GetString());
+            Assert.Equal("hello", turnParams.GetProperty("input")[0].GetProperty("text").GetString());
+            await ReplyAsync(process, turnStart, new { turn = new { id = "turn-1", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { method = "item/agentMessage/delta", @params = new { threadId = "thread-1", turnId = "turn-1", itemId = "item-1", delta = "answer" } });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-1", turn = new { id = "turn-1", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", Cwd: "/work"), timeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal("thread-1", result.ThreadId);
+        Assert.Equal("turn-1", result.TurnId);
+        Assert.Equal("answer", result.AssistantText);
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public async Task RuntimeResumesExistingThreadAndRejectsFailedTerminal()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var resume = await process.ReadClientMessageAsync();
+            Assert.Equal("thread/resume", resume.RootElement.GetProperty("method").GetString());
+            Assert.Equal("thread-existing", resume.RootElement.GetProperty("params").GetProperty("threadId").GetString());
+            await ReplyAsync(process, resume, new { thread = new { id = "thread-existing" } });
+            using var turnStart = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turnStart, new { turn = new { id = "turn-failed", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-existing", turn = new { id = "turn-failed", status = "failed", items = Array.Empty<object>(), error = new { message = "model failed" } } } });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", "thread-existing"), timeout: TimeSpan.FromSeconds(5)));
+
+        Assert.Equal("model failed", error.Message);
+    }
+
+    [Fact]
+    public async Task RuntimeContinuesSupportedDynamicToolRequest()
+    {
+        var schema = JsonDocument.Parse("{\"type\":\"object\"}").RootElement.Clone();
+        var toolObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            Assert.True(start.RootElement.GetProperty("params").GetProperty("dynamicTools").GetArrayLength() == 1);
+            await ReplyAsync(process, start, new { thread = new { id = "thread-tool" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-tool", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { id = "request-1", method = "item/tool/call", @params = new { threadId = "thread-tool", turnId = "turn-tool", callId = "call-1", @namespace = (string?)null, tool = "lookup", arguments = new { q = "x" } } });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.Equal("request-1", response.RootElement.GetProperty("id").GetString());
+            Assert.True(response.RootElement.GetProperty("result").GetProperty("success").GetBoolean());
+            Assert.Equal("inputText", response.RootElement.GetProperty("result").GetProperty("contentItems")[0].GetProperty("type").GetString());
+            toolObserved.SetResult();
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-tool", turn = new { id = "turn-tool", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        }, initialize => Assert.True(initialize.GetProperty("params").GetProperty("capabilities")
+            .GetProperty("experimentalApi").GetBoolean()));
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", DynamicTools: [new("function", "lookup", "lookup", schema)]),
+            (call, _) => Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
+                [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("ok")], true)),
+            TimeSpan.FromSeconds(5));
+
+        await toolObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains(result.Events, value => value.CallId == "call-1");
+    }
+
+    [Fact]
+    public async Task RuntimeFailsClosedOnUnknownActionableRequest()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-unknown" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-unknown", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { id = 9, method = "future/action", @params = new { } });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.Equal(-32601, response.RootElement.GetProperty("error").GetProperty("code").GetInt64());
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5)));
+        Assert.Contains("unknown actionable", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RuntimeCancellationInterruptsAndCleansUp()
+    {
+        var turnStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-cancel" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-cancel", status = "inProgress", items = Array.Empty<object>() } });
+            turnStarted.SetResult();
+            using var interrupt = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/interrupt", interrupt.RootElement.GetProperty("method").GetString());
+            Assert.Equal("turn-cancel", interrupt.RootElement.GetProperty("params").GetProperty("turnId").GetString());
+            await ReplyAsync(process, interrupt, new { });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        using var cancellation = new CancellationTokenSource();
+        var pending = runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5), cancellationToken: cancellation.Token);
+        await turnStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public async Task RuntimeFailsClosedOnInterruptedTerminal()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-interrupted" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-interrupted", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-interrupted", turn = new { id = "turn-interrupted", status = "interrupted", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5)));
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public async Task RuntimeTimeoutInterruptsAndCleansUp()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-timeout" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-timeout", status = "inProgress", items = Array.Empty<object>() } });
+            using var interrupt = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/interrupt", interrupt.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, interrupt, new { });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        await Assert.ThrowsAsync<TimeoutException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public async Task RuntimeTimeoutBoundsCancellationIgnoringDynamicToolAndCleansUp()
+    {
+        var toolRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var neverCompletes = new TaskCompletionSource<CodexAppServerProtocol.DynamicToolCallResponse>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-tool-timeout" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-tool-timeout", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new
+            {
+                id = "request-timeout", method = "item/tool/call",
+                @params = new
+                {
+                    threadId = "thread-tool-timeout", turnId = "turn-tool-timeout",
+                    callId = "call-timeout", tool = "hang", arguments = new { }
+                }
+            });
+            toolRequested.SetResult();
+            using var interrupt = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/interrupt", interrupt.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, interrupt, new { });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var stopwatch = Stopwatch.StartNew();
+
+        var pending = runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"),
+            (_, _) => neverCompletes.Task,
+            TimeSpan.FromMilliseconds(100));
+        await toolRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await Assert.ThrowsAsync<TimeoutException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5));
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public async Task RuntimeFailsClosedOnMalformedDynamicToolRequest()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-malformed" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-malformed", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { id = 7, method = "item/tool/call", @params = new { threadId = "thread-malformed", turnId = "turn-malformed", tool = "lookup", arguments = new { } } });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.Equal(7, response.RootElement.GetProperty("id").GetInt64());
+            Assert.Equal(-32602, response.RootElement.GetProperty("error").GetProperty("code").GetInt64());
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"), (_, _) => throw new InvalidOperationException("must not run"),
+            TimeSpan.FromSeconds(5)));
+        Assert.Contains("tool call ID", error.Message, StringComparison.Ordinal);
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public void RuntimeContentLimitsUseExactIncrementalUtf8AccountingAndRejectOverflow()
+    {
+        var content = new System.Text.StringBuilder();
+        var bytes = CodexAppServerRuntime.AppendBoundedContent(content, "é", 0, 3, "assistant");
+        bytes = CodexAppServerRuntime.AppendBoundedContent(content, "a", bytes, 3, "assistant");
+
+        Assert.Equal(3, bytes);
+        Assert.Equal("éa", content.ToString());
+        var error = Assert.Throws<CodexAppServerProtocolException>(() =>
+            CodexAppServerRuntime.AppendBoundedContent(content, "b", bytes, 3, "assistant"));
+        Assert.Contains("3-byte UTF-8 limit", error.Message, StringComparison.Ordinal);
+        Assert.Equal("éa", content.ToString());
+    }
+
+    [Fact]
+    public void RuntimeCompletedItemReplacementIsValidatedBeforeMutation()
+    {
+        var content = new System.Text.StringBuilder("kept");
+
+        var error = Assert.Throws<CodexAppServerProtocolException>(() =>
+            CodexAppServerRuntime.ReplaceBoundedContent(content, "éé", 3, "assistant"));
+
+        Assert.Contains("3-byte UTF-8 limit", error.Message, StringComparison.Ordinal);
+        Assert.Equal("kept", content.ToString());
+    }
+
+    [Fact]
+    public async Task RuntimeBoundsAssistantAndReasoningStreamsAtTheirProductionLimits()
+    {
+        const int chunkBytes = 512 * 1_024;
+        var assistantChunk = new string('a', chunkBytes);
+        var reasoningChunk = new string('r', chunkBytes);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-content-limits" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-content-limits", status = "inProgress", items = Array.Empty<object>() } });
+            for (var offset = 0; offset < RunWorker.MaxAssistantContentBytes; offset += chunkBytes)
+                await process.WriteServerMessageAsync(new { method = "item/agentMessage/delta", @params = new { threadId = "thread-content-limits", turnId = "turn-content-limits", itemId = "assistant", delta = assistantChunk } });
+            for (var offset = 0; offset < RunWorker.MaxReasoningContentBytes; offset += chunkBytes)
+                await process.WriteServerMessageAsync(new { method = "item/reasoning/textDelta", @params = new { threadId = "thread-content-limits", turnId = "turn-content-limits", itemId = "reasoning", delta = reasoningChunk } });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-content-limits", turn = new { id = "turn-content-limits", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var result = await runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
+            timeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal(RunWorker.MaxAssistantContentBytes, System.Text.Encoding.UTF8.GetByteCount(result.AssistantText));
+        Assert.Equal(RunWorker.MaxReasoningContentBytes, System.Text.Encoding.UTF8.GetByteCount(result.ReasoningText));
+    }
+
+    [Theory]
+    [InlineData("item/agentMessage/delta", "assistant")]
+    [InlineData("item/reasoning/textDelta", "reasoning")]
+    public async Task RuntimeFailsClosedWhenProducedContentExceedsLimit(string method, string label)
+    {
+        var maxBytes = label == "assistant"
+            ? RunWorker.MaxAssistantContentBytes
+            : RunWorker.MaxReasoningContentBytes;
+        const int chunkBytes = 512 * 1_024;
+        var chunk = new string('x', chunkBytes);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-overflow" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-overflow", status = "inProgress", items = Array.Empty<object>() } });
+            for (var offset = 0; offset < maxBytes; offset += chunkBytes)
+                await process.WriteServerMessageAsync(new { method, @params = new { threadId = "thread-overflow", turnId = "turn-overflow", itemId = "item-overflow", delta = chunk } });
+            await process.WriteServerMessageAsync(new { method, @params = new { threadId = "thread-overflow", turnId = "turn-overflow", itemId = "item-overflow", delta = "x" } });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
+            timeout: TimeSpan.FromSeconds(5)));
+
+        Assert.Contains($"{label} content exceeded", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RuntimeRetainedEventLimitFailsClosedWithoutHugeFixture()
+    {
+        var events = new List<CodexAppServerEvent>();
+        CodexAppServerRuntime.RetainEvent(events, new("one", "thread", "turn"), maxEventCount: 1);
+
+        var error = Assert.Throws<CodexAppServerProtocolException>(() =>
+            CodexAppServerRuntime.RetainEvent(events, new("two", "thread", "turn"), maxEventCount: 1));
+
+        Assert.Contains("1-event limit", error.Message, StringComparison.Ordinal);
+        Assert.Single(events);
+        Assert.Equal(10_000, CodexAppServerRuntime.MaxRetainedEventCount);
+    }
+
+    [Fact]
+    public async Task RuntimeRejectsActionableRequestQueuedWithTerminalWithoutExecutingHandler()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-race" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-race", turn = new { id = "turn-race", status = "completed", items = Array.Empty<object>() } } });
+            await process.WriteServerMessageAsync(new { id = "request-race", method = "item/tool/call", @params = new { threadId = "thread-race", turnId = "turn-race", callId = "call-race", tool = "unsafe", arguments = new { } } });
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-race", status = "inProgress", items = Array.Empty<object>() } });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.Equal("request-race", response.RootElement.GetProperty("id").GetString());
+            Assert.Equal(-32600, response.RootElement.GetProperty("error").GetProperty("code").GetInt64());
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var handlerCalled = false;
+        var pending = runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
+            (_, _) =>
+            {
+                handlerCalled = true;
+                throw new InvalidOperationException("must not run");
+            }, TimeSpan.FromSeconds(5));
+
+        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => pending);
+
+        Assert.Contains("at or after", error.Message, StringComparison.Ordinal);
+        Assert.False(handlerCalled);
+    }
+
+    [Fact]
+    public async Task RuntimeRejectsOverlappingExecutionAndOutOfOrderTerminal()
+    {
+        var turnStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-overlap" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-overlap", status = "inProgress", items = Array.Empty<object>() } });
+            turnStarted.SetResult();
+            await release.Task;
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-overlap", turn = new { id = "wrong-turn", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var first = runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5));
+        await turnStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("second")));
+        release.SetResult();
+        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => first);
+        Assert.Contains("scope", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RuntimeRejectsDuplicateTerminalNotification()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-duplicate" } });
+            using var turn = await process.ReadClientMessageAsync();
+            var terminal = new { method = "turn/completed", @params = new { threadId = "thread-duplicate", turn = new { id = "turn-duplicate", status = "completed", items = Array.Empty<object>() } } };
+            await process.WriteServerMessageAsync(terminal);
+            await process.WriteServerMessageAsync(terminal);
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-duplicate", status = "inProgress", items = Array.Empty<object>() } });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5)));
+        Assert.Contains("duplicate", error.Message, StringComparison.Ordinal);
+    }
+
+    private static FakeProcessFactory RuntimeFactory(
+        Func<FakeProcess, Task> server,
+        Action<JsonElement>? inspectInitialize = null) =>
+        new(async process =>
+        {
+            using var initialize = await process.ReadClientMessageAsync();
+            inspectInitialize?.Invoke(initialize.RootElement);
+            await ReplyAsync(process, initialize, new
+            {
+                userAgent = "codex-test", platformFamily = "unix", platformOs = "linux", codexHome = "/tmp/codex-home"
+            });
+            using var initialized = await process.ReadClientMessageAsync();
+            Assert.Equal("initialized", initialized.RootElement.GetProperty("method").GetString());
+            await server(process);
+        });
+
+    private static Task ReplyAsync(FakeProcess process, JsonDocument request, object result) =>
+        process.WriteServerMessageAsync(new { id = request.RootElement.GetProperty("id").GetInt64(), result });
+
     private sealed record ValueResult(string Value);
 
     private sealed class HangingProcess : ICodexAppServerProcess
