@@ -1,6 +1,6 @@
 # Kubernetes deployment
 
-These manifests deploy source commit `7a8fcc4785b0b734ebe1bc15298a43c66516bd5f` as one Harness server and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
+These manifests deploy source commit `a5fe6847ed658543e192f254d7194e8534932548` as one Harness server and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
 
 ## Assumptions
 
