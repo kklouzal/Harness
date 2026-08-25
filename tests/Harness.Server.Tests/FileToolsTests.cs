@@ -492,6 +492,48 @@ public sealed class FileToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task CompletedWritesReleaseCanonicalPathLocks()
+    {
+        for (var index = 0; index < 100; index++)
+            Assert.Equal("success", (await Create($"lock-{index}.txt", "content")).Outcome);
+
+        Assert.Equal(0, FileTools.PathLockCount);
+    }
+
+    [Fact]
+    public async Task CancelledWaiterReleasesItsReferenceWithoutRetiringActivePathLock()
+    {
+        var path = Path("cancelled-waiter.txt");
+        await File.WriteAllTextAsync(path, "before target", new UTF8Encoding(false));
+        var before = await File.ReadAllBytesAsync(path);
+        var enteredWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var writeTask = FileTools.CreateAsync(
+            new FileTools.CreateFileArguments("cancelled-waiter.txt", "written", Sha(before)),
+            _workspace,
+            beforePublish: async () =>
+            {
+                enteredWrite.SetResult();
+                await releaseWrite.Task;
+            });
+        await enteredWrite.Task;
+
+        using var cancellation = new CancellationTokenSource();
+        var editTask = FileTools.EditAsync(
+            new FileTools.EditFileArguments("cancelled-waiter.txt", "target", "changed", Sha(before)),
+            _workspace,
+            cancellation.Token);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => editTask);
+        Assert.Equal(1, FileTools.PathLockCount);
+
+        releaseWrite.SetResult();
+        Assert.Equal("success", (await writeTask).Outcome);
+        Assert.Equal(0, FileTools.PathLockCount);
+    }
+
+    [Fact]
     public async Task CreateAndEditSerializeOnTheSameCanonicalPathLock()
     {
         var path = Path("shared-lock.txt");

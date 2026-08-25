@@ -14,8 +14,10 @@ internal static class FileTools
     internal const int MaxReadContentBytes = 131_072;
 
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> PathLocks =
+    private static readonly ConcurrentDictionary<string, PathLock> PathLocks =
         new(StringComparer.Ordinal);
+
+    internal static int PathLockCount => PathLocks.Count;
 
     internal static readonly object ReadDefinition = new
     {
@@ -402,9 +404,7 @@ internal static class FileTools
         if (HasReparsePoint(fullPath!, workspace))
             return EditError(arguments, "invalid_path", "Path contains a symbolic link or reparse point.");
 
-        var editLock = PathLocks.GetOrAdd(fullPath!, _ => new SemaphoreSlim(1, 1));
-        await editLock.WaitAsync(cancellationToken);
-        try
+        await using var editLock = await AcquirePathLockAsync(fullPath!, cancellationToken);
         {
             byte[] currentBytes;
             string currentText;
@@ -525,10 +525,6 @@ internal static class FileTools
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
             }
         }
-        finally
-        {
-            editLock.Release();
-        }
     }
 
     internal static async Task<CreateFileResult> CreateAsync(
@@ -549,9 +545,7 @@ internal static class FileTools
             return CreateError(arguments, "invalid_utf8", "Content is not valid UTF-8 text.");
         }
 
-        var pathLock = PathLocks.GetOrAdd(targetPath, _ => new SemaphoreSlim(1, 1));
-        await pathLock.WaitAsync(cancellationToken);
-        try
+        await using var pathLock = await AcquirePathLockAsync(targetPath, cancellationToken);
         {
             var existed = File.Exists(targetPath);
             byte[]? currentBytes = null;
@@ -670,9 +664,64 @@ internal static class FileTools
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
             }
         }
-        finally
+    }
+
+    private static async ValueTask<PathLockLease> AcquirePathLockAsync(
+        string path,
+        CancellationToken cancellationToken)
+    {
+        while (true)
         {
-            pathLock.Release();
+            var pathLock = PathLocks.GetOrAdd(path, static _ => new PathLock());
+            lock (pathLock.Gate)
+            {
+                if (pathLock.Retired) continue;
+                pathLock.References++;
+            }
+
+            try
+            {
+                await pathLock.Semaphore.WaitAsync(cancellationToken);
+                return new PathLockLease(path, pathLock);
+            }
+            catch
+            {
+                ReleasePathLockReference(path, pathLock, releaseSemaphore: false);
+                throw;
+            }
+        }
+    }
+
+    private static void ReleasePathLockReference(string path, PathLock pathLock, bool releaseSemaphore)
+    {
+        if (releaseSemaphore) pathLock.Semaphore.Release();
+        lock (pathLock.Gate)
+        {
+            pathLock.References--;
+            if (pathLock.References != 0) return;
+            pathLock.Retired = true;
+            ((ICollection<KeyValuePair<string, PathLock>>)PathLocks)
+                .Remove(new KeyValuePair<string, PathLock>(path, pathLock));
+        }
+    }
+
+    private sealed class PathLock
+    {
+        internal object Gate { get; } = new();
+        internal SemaphoreSlim Semaphore { get; } = new(1, 1);
+        internal int References { get; set; }
+        internal bool Retired { get; set; }
+    }
+
+    private sealed class PathLockLease(string path, PathLock pathLock) : IAsyncDisposable
+    {
+        private PathLock? _pathLock = pathLock;
+
+        public ValueTask DisposeAsync()
+        {
+            var current = Interlocked.Exchange(ref _pathLock, null);
+            if (current is not null) ReleasePathLockReference(path, current, releaseSemaphore: true);
+            return ValueTask.CompletedTask;
         }
     }
 
