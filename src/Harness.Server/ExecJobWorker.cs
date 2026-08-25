@@ -18,11 +18,11 @@ internal sealed class ExecJobWorker(
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var active = new HashSet<Task>();
         try
         {
             await readiness.WaitAsync(stoppingToken);
             await InterruptRunningAsync(stoppingToken);
-            var active = new HashSet<Task>();
             while (!stoppingToken.IsCancellationRequested)
             {
                 active.RemoveWhere(task => task.IsCompleted);
@@ -37,6 +37,10 @@ internal sealed class ExecJobWorker(
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally
+        {
+            await Task.WhenAll(active);
+        }
     }
 
     internal async Task InterruptRunningAsync(CancellationToken token = default)

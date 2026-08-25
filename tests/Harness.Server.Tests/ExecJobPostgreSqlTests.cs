@@ -9,6 +9,49 @@ namespace Harness.Server.Tests;
 public sealed class ExecJobPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task StopAsyncWaitsForActiveJobTerminalPersistence()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspace = Workspace(fixture);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var wake = new ExecJobWakeSignal();
+            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
+            var jobId = await InsertJob(fixture, "while true; do sleep 1; done");
+
+            await worker.StartAsync(CancellationToken.None);
+            await WaitForStatus(fixture.ConnectionString, jobId, "running");
+
+            await using var blocker = new NpgsqlConnection(fixture.ConnectionString);
+            await blocker.OpenAsync();
+            await using var transaction = await blocker.BeginTransactionAsync();
+            await using (var command = new NpgsqlCommand(
+                "SELECT id FROM exec_jobs WHERE id=@id FOR UPDATE", blocker, transaction))
+            {
+                command.Parameters.AddWithValue("id", jobId);
+                await command.ExecuteScalarAsync();
+            }
+            var stop = worker.StopAsync(CancellationToken.None);
+            await Task.Delay(200);
+            Assert.False(stop.IsCompleted, "StopAsync returned before active-job terminal persistence completed.");
+            await transaction.RollbackAsync();
+            await stop.WaitAsync(TimeSpan.FromSeconds(10));
+
+            var completed = await ReadJob(fixture.ConnectionString, jobId);
+            Assert.Equal("interrupted", completed.Status);
+            Assert.NotNull(completed.StdoutPath);
+            Assert.NotNull(completed.StderrPath);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task BackgroundExecAtomicallyCreatesScopedJobAndStatusReportsExactStreamsAndExit()
     {
         var fixture = await CreateFixture();
@@ -306,6 +349,18 @@ public sealed class ExecJobPostgreSqlTests
         command.Parameters.AddWithValue("timeout_seconds", timeoutSeconds);
         await command.ExecuteNonQueryAsync();
         return jobId;
+    }
+
+    private static async Task WaitForStatus(string connectionString, Guid jobId, string status)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!timeout.IsCancellationRequested)
+        {
+            if (await Scalar<string>(connectionString, "SELECT status FROM exec_jobs WHERE id=@id", jobId) == status)
+                return;
+            await Task.Delay(20, timeout.Token);
+        }
+        throw new TimeoutException($"Job {jobId} did not reach status {status}.");
     }
 
     private static ExecJobStore Store(Fixture fixture, WorkspaceSettings workspace,
