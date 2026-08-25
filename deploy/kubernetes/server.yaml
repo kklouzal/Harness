@@ -40,6 +40,8 @@ spec:
             - |
               chown 1654:1654 /var/lib/harness/workspaces
               chmod 0750 /var/lib/harness/workspaces
+              chown 1654:1654 /var/lib/harness/codex
+              chmod 0700 /var/lib/harness/codex
               chmod 1777 /tmp
           resources:
             requests:
@@ -65,6 +67,8 @@ spec:
           volumeMounts:
             - name: workspaces
               mountPath: /var/lib/harness/workspaces
+            - name: codex-home
+              mountPath: /var/lib/harness/codex
             - name: temporary-files
               mountPath: /tmp
       containers:
@@ -141,6 +145,14 @@ spec:
               value: "120"
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
+            - name: CODEX_HOME
+              value: /var/lib/harness/codex
+            - name: Codex__ExecutablePath
+              value: /usr/local/bin/codex
+            - name: Codex__HomePath
+              value: /var/lib/harness/codex
+            - name: Codex__RequiredVersion
+              value: codex-cli 0.149.0
           ports:
             - name: http
               containerPort: 8080
@@ -182,6 +194,8 @@ spec:
           volumeMounts:
             - name: workspaces
               mountPath: /var/lib/harness/workspaces
+            - name: codex-home
+              mountPath: /var/lib/harness/codex
             - name: temporary-files
               mountPath: /tmp
       securityContext:
@@ -192,6 +206,9 @@ spec:
         - name: workspaces
           persistentVolumeClaim:
             claimName: harness-workspaces
+        - name: codex-home
+          persistentVolumeClaim:
+            claimName: harness-codex-home
         - name: temporary-files
           emptyDir:
             medium: Memory

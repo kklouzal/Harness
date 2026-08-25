@@ -185,6 +185,8 @@ public sealed class ContextEstimateEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
+                services.RemoveAll<ICodexStartupAdmission>();
+                services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
                 services.RemoveAll<CurrentIdentity>();
                 services.AddSingleton(new CurrentIdentity(user));
                 services.AddHttpClient("llama.cpp").ConfigurePrimaryHttpMessageHandler(() => handler);

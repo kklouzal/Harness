@@ -50,3 +50,51 @@ spec:
   storageClassName: ""
   volumeMode: Filesystem
   volumeName: harness-workspaces
+
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: harness-codex-home
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Filesystem
+  hostPath:
+    path: /srv/harness/codex
+    type: DirectoryOrCreate
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - k8s-cp-01
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: harness-codex-home
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: ""
+  volumeMode: Filesystem
+  volumeName: harness-codex-home

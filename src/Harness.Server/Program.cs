@@ -27,8 +27,12 @@ builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
 builder.Services.AddSingleton<LlamaCppContextService>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
+builder.Services.AddSingleton(sp => CodexSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<ICodexVersionProbe, CodexVersionProbe>();
+builder.Services.AddSingleton<ICodexStartupAdmission, CodexStartupAdmission>();
 builder.Services.AddSingleton<ICodexAppServerProcessFactory, CodexAppServerProcessFactory>();
 builder.Services.AddSingleton<CodexAppServerClient>();
+builder.Services.AddSingleton<CodexAccountService>();
 builder.Services.AddSingleton<LlamaCppProviderAdapter>();
 builder.Services.AddSingleton<VllmProviderAdapter>();
 builder.Services.AddSingleton<ProviderAdapterCatalog>();
@@ -47,6 +51,7 @@ builder.Services.AddSingleton<ExecJobStore>();
 builder.Services.AddHostedService<ExecJobWorker>();
 
 var app = builder.Build();
+await app.Services.GetRequiredService<ICodexStartupAdmission>().AdmitAsync();
 app.UseApiErrors();
 
 app.MapGet("/api/health/live", () => Results.Ok(new { status = "live" }));

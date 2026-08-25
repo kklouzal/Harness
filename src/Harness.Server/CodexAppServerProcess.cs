@@ -31,7 +31,6 @@ internal sealed class CodexAppServerProcessFactory : ICodexAppServerProcessFacto
     private static readonly string[] InheritedEnvironmentAllowlist =
     [
         "PATH",
-        "HOME",
         "CODEX_HOME",
         "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME",

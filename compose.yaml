@@ -33,10 +33,17 @@ services:
       Embeddings__Dimensions: ${HARNESS_EMBEDDINGS_DIMENSIONS:-768}
       Embeddings__RequestTimeoutSeconds: ${HARNESS_EMBEDDINGS_TIMEOUT_SECONDS:-120}
       Workspaces__RootPath: /var/lib/harness/workspaces
+      CODEX_HOME: /var/lib/harness/codex
+      Codex__ExecutablePath: /usr/local/bin/codex
+      Codex__HomePath: /var/lib/harness/codex
+      Codex__RequiredVersion: codex-cli 0.149.0
     volumes:
       - workspace-data:/var/lib/harness/workspaces
+      - codex-data:/var/lib/harness/codex
     tmpfs:
       - /tmp:size=1073741824,mode=1777
+    read_only: true
+    user: "1654:1654"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -61,3 +68,4 @@ services:
 volumes:
   postgres-data:
   workspace-data:
+  codex-data:

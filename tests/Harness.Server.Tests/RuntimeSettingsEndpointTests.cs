@@ -121,6 +121,8 @@ public sealed class RuntimeSettingsEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
+                services.RemoveAll<ICodexStartupAdmission>();
+                services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
                 services.RemoveAll<CurrentIdentity>();
                 services.RemoveAll<IProviderRegistryReader>();
                 services.RemoveAll<IRuntimeSettingsStore>();

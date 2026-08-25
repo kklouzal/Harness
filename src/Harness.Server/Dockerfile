@@ -5,9 +5,28 @@ RUN dotnet restore src/Harness.Server/Harness.Server.csproj
 COPY src/Harness.Server/ src/Harness.Server/
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore
 
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS codex
+ARG CODEX_VERSION=0.149.0
+ARG CODEX_ARCHIVE_SHA256=7368b2055ed02157fea2695bb9f5af3ee7b0e40c5a3bebc81dfc596704244cfd
+ARG CODEX_BINARY_SHA256=bbc3341e44c9ead340ed9570c17be936e37870f570751a941699ffd04d672827
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && curl --fail --location --proto '=https' --tlsv1.2 \
+        --output /tmp/codex.tar.gz \
+        "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-x86_64-unknown-linux-musl.tar.gz" \
+    && echo "${CODEX_ARCHIVE_SHA256}  /tmp/codex.tar.gz" | sha256sum --check --strict \
+    && tar --extract --gzip --file /tmp/codex.tar.gz --directory /tmp \
+    && CODEX_BINARY=/tmp/codex-x86_64-unknown-linux-musl \
+    && test -f "$CODEX_BINARY" \
+    && echo "${CODEX_BINARY_SHA256}  ${CODEX_BINARY}" | sha256sum --check --strict \
+    && install -m 0755 "$CODEX_BINARY" /usr/local/bin/codex \
+    && test "$(/usr/local/bin/codex --version)" = "codex-cli ${CODEX_VERSION}" \
+    && rm -rf /tmp/codex.tar.gz "$CODEX_BINARY" /var/lib/apt/lists/*
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
 COPY --from=build /app .
+COPY --from=codex /usr/local/bin/codex /usr/local/bin/codex
 USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -27,7 +46,10 @@ RUN apt-get update \
         zip \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
-RUN mkdir -p /var/lib/harness/workspaces && chown -R $APP_UID:0 /var/lib/harness
+RUN mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex \
+    && chown -R $APP_UID:$APP_UID /var/lib/harness \
+    && chmod 0700 /var/lib/harness/codex
+ENV CODEX_HOME=/var/lib/harness/codex
 USER $APP_UID
 EXPOSE 8080
 ENTRYPOINT ["dotnet", "Harness.Server.dll"]

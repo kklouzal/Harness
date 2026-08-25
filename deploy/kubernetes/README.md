@@ -9,7 +9,8 @@ These manifests deploy source commit `5113dcc366257e3036da4fa4a65a3105a626608e` 
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
 - The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `gte-Qwen2-1.5B-instruct-Q8_0.gguf`, and returns 1536-dimensional vectors.
 - Compaction uses its own `Compaction__*` settings even when their current values match `LlamaCpp__*`. `Compaction__BaseUrl` must point to a generation-capable llama.cpp endpoint (currently port `18080`), never the embeddings endpoint on port `18081`.
-- Node `k8s-cp-01` has at least 10 GiB available beneath `/srv/harness/workspaces`. The static hostPath PV pins the server there and retains data after PVC deletion.
+- Node `k8s-cp-01` has at least 10 GiB available beneath `/srv/harness/workspaces` and 1 GiB beneath `/srv/harness/codex`. The static hostPath PVs pin the server there and retain data after PVC deletion.
+- Codex CLI is pinned in the server image to `0.149.0`. `CODEX_HOME=/var/lib/harness/codex` is a dedicated persistent mount owned by UID/GID `1654` with mode `0700`; Codex writes file-backed credentials there (including `auth.json` mode `0600`). Do not place Codex tokens in Kubernetes Secrets, environment variables, ConfigMaps, database rows, images, or logs. Startup verifies the exact executable version and home path but does not require an authenticated account.
 - `172.16.8.18` remains free in the Cilium LB pool immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
 - The web image's NGINX config resolves the Compose hostname `server:8080`; the internal Service intentionally keeps that name. `publishNotReadyAddresses` lets NGINX start before the database readiness check succeeds.
 - The interactive server container mounts `/tmp` from a `1Gi` memory-backed `emptyDir`; its permissions are reset to `1777` by the init container. The server memory limit is `2Gi`, because memory-backed `emptyDir` usage counts against container memory and a full `/tmp` can still contribute to an out-of-memory termination. Its contents survive a restart of the server container within the same Pod, but Kubernetes removes them when that Pod is removed or replaced. Native exec output beyond each 65,536-byte inline stream preview is instead preserved beneath the agent's persistent workspace PVC. The static NGINX web container has no command-execution surface or interactive tooling, so it does not carry the added tools or a separate `/tmp` mount.
@@ -56,7 +57,7 @@ kubectl get svc -A -o json \
   || echo '172.16.8.18 is currently free'
 ```
 
-Create the host directory on `k8s-cp-01` as root (`install -d -m 0750 /srv/harness/workspaces`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image. Then deploy and verify:
+Create the host directories on `k8s-cp-01` as root (`install -d -m 0750 /srv/harness/workspaces` and `install -d -m 0700 /srv/harness/codex`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image. Keep the Codex directory private and back it up as credential-bearing state. Then deploy and verify:
 
 ```bash
 kubectl apply -k deploy/kubernetes

@@ -15,6 +15,10 @@ internal static class CodexAppServerProtocol
     internal const string ReasoningSummaryTextDeltaMethod = "item/reasoning/summaryTextDelta";
     internal const string ItemCompletedMethod = "item/completed";
     internal const string DynamicToolCallMethod = "item/tool/call";
+    internal const string AccountReadMethod = "account/read";
+    internal const string AccountLoginStartMethod = "account/login/start";
+    internal const string AccountLoginCompletedMethod = "account/login/completed";
+    internal const string ModelListMethod = "model/list";
 
     internal sealed record ClientInfo(
         [property: JsonPropertyName("name")] string Name,
@@ -35,6 +39,84 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("platformFamily")] string PlatformFamily,
         [property: JsonPropertyName("platformOs")] string PlatformOs,
         [property: JsonPropertyName("codexHome")] string CodexHome);
+
+    // Codex 0.149.0 app-server v2 protocol. These shapes are intentionally
+    // limited to non-secret account state, device-code data, and model metadata.
+    internal sealed record GetAccountParams(
+        [property: JsonPropertyName("refreshToken")] bool RefreshToken = false);
+
+    internal sealed record GetAccountResponse(
+        [property: JsonPropertyName("account")] Account? Account,
+        [property: JsonPropertyName("requiresOpenaiAuth")] bool RequiresOpenaiAuth);
+
+    internal sealed record Account(
+        [property: JsonPropertyName("type")] string Type,
+        [property: JsonPropertyName("email")] string? Email = null,
+        [property: JsonPropertyName("planType")] string? PlanType = null,
+        [property: JsonPropertyName("usesCodexManagedCredentials")] bool UsesCodexManagedCredentials = false);
+
+    internal sealed record ChatgptDeviceCodeLoginParams(
+        [property: JsonPropertyName("type")] string Type = "chatgptDeviceCode");
+
+    internal sealed record ChatgptDeviceCodeLoginResponse(
+        [property: JsonPropertyName("type")] string Type,
+        [property: JsonPropertyName("loginId")] string LoginId,
+        [property: JsonPropertyName("verificationUrl")] string VerificationUrl,
+        [property: JsonPropertyName("userCode")] string UserCode);
+
+    internal sealed record AccountLoginCompletedNotification(
+        [property: JsonPropertyName("loginId")] string? LoginId,
+        [property: JsonPropertyName("success")] bool Success,
+        [property: JsonPropertyName("error")] string? Error,
+        [property: JsonPropertyName("onboardingEntrypoint")] string? OnboardingEntrypoint);
+
+    internal sealed record ModelListParams(
+        [property: JsonPropertyName("cursor"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Cursor = null,
+        [property: JsonPropertyName("limit"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] uint? Limit = null,
+        [property: JsonPropertyName("includeHidden"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? IncludeHidden = null);
+
+    internal sealed record ModelListResponse(
+        [property: JsonPropertyName("data")] IReadOnlyList<Model> Data,
+        [property: JsonPropertyName("nextCursor")] string? NextCursor);
+
+    internal sealed record Model(
+        [property: JsonPropertyName("id")] string Id,
+        [property: JsonPropertyName("model")] string ModelName,
+        [property: JsonPropertyName("upgrade")] string? Upgrade,
+        [property: JsonPropertyName("upgradeInfo")] ModelUpgradeInfo? UpgradeInfo,
+        [property: JsonPropertyName("availabilityNux")] ModelAvailabilityNux? AvailabilityNux,
+        [property: JsonPropertyName("displayName")] string DisplayName,
+        [property: JsonPropertyName("description")] string Description,
+        [property: JsonPropertyName("modelSpecialty")] string? ModelSpecialty,
+        [property: JsonPropertyName("hidden")] bool Hidden,
+        [property: JsonPropertyName("supportedReasoningEfforts")] IReadOnlyList<ReasoningEffortOption> SupportedReasoningEfforts,
+        [property: JsonPropertyName("defaultReasoningEffort")] string DefaultReasoningEffort,
+        [property: JsonPropertyName("inputModalities")] IReadOnlyList<string> InputModalities,
+        [property: JsonPropertyName("supportsPersonality")] bool SupportsPersonality,
+        [property: JsonPropertyName("multiAgentVersion")] string? MultiAgentVersion,
+        [property: JsonPropertyName("additionalSpeedTiers")] IReadOnlyList<string> AdditionalSpeedTiers,
+        [property: JsonPropertyName("serviceTiers")] IReadOnlyList<ModelServiceTier> ServiceTiers,
+        [property: JsonPropertyName("defaultServiceTier")] string? DefaultServiceTier,
+        [property: JsonPropertyName("isDefault")] bool IsDefault);
+
+    internal sealed record ReasoningEffortOption(
+        [property: JsonPropertyName("reasoningEffort")] string ReasoningEffort,
+        [property: JsonPropertyName("description")] string Description);
+
+    internal sealed record ModelServiceTier(
+        [property: JsonPropertyName("id")] string Id,
+        [property: JsonPropertyName("name")] string Name,
+        [property: JsonPropertyName("description")] string Description);
+
+    internal sealed record ModelUpgradeInfo(
+        [property: JsonPropertyName("model")] string Model,
+        [property: JsonPropertyName("upgradeCopy")] string? UpgradeCopy,
+        [property: JsonPropertyName("modelLink")] string? ModelLink,
+        [property: JsonPropertyName("migrationMarkdown")] string? MigrationMarkdown,
+        [property: JsonPropertyName("retirementAt")] long? RetirementAt);
+
+    internal sealed record ModelAvailabilityNux(
+        [property: JsonPropertyName("message")] string Message);
 
     internal sealed record DynamicToolSpec(
         [property: JsonPropertyName("type")] string Type,

@@ -516,6 +516,131 @@ public sealed class CodexAppServerClientTests
         Assert.True(factory.Process.HasExited);
     }
 
+    [Fact]
+    public async Task AccountReadUsesExactNonRefreshingRequestAndReturnsNonSecretStatus()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            Assert.Equal("account/read", request.RootElement.GetProperty("method").GetString());
+            Assert.False(request.RootElement.GetProperty("params").GetProperty("refreshToken").GetBoolean());
+            await ReplyAsync(process, request, new
+            {
+                account = new { type = "chatgpt", email = "operator@example.test", planType = "plus" },
+                requiresOpenaiAuth = false
+            });
+            await process.ServerLifetime;
+        });
+        var service = CreateAccountService(factory);
+
+        var result = await service.ReadAccountAsync();
+
+        Assert.Equal("chatgpt", result.Type);
+        Assert.Equal("operator@example.test", result.Email);
+        Assert.Equal("plus", result.PlanType);
+        Assert.False(result.RequiresOpenaiAuth);
+    }
+
+    [Fact]
+    public async Task DeviceCodeLoginUsesExactRequestAndBoundsResponseShape()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            Assert.Equal("account/login/start", request.RootElement.GetProperty("method").GetString());
+            Assert.Equal("chatgptDeviceCode", request.RootElement.GetProperty("params").GetProperty("type").GetString());
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode", loginId = "login-1",
+                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+            });
+            await process.ServerLifetime;
+        });
+
+        await using var service = CreateAccountService(factory);
+        var result = await service.StartDeviceCodeLoginAsync();
+
+        Assert.Equal("login-1", result.LoginId);
+        Assert.Equal("https://auth.example.test/device", result.VerificationUrl);
+        Assert.Equal("ABCD-EFGH", result.UserCode);
+    }
+
+    [Fact]
+    public async Task ModelListUsesSchemaPaginationFieldsAndDeserializesMetadata()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            Assert.Equal("model/list", request.RootElement.GetProperty("method").GetString());
+            var parameters = request.RootElement.GetProperty("params");
+            Assert.Equal("cursor-1", parameters.GetProperty("cursor").GetString());
+            Assert.Equal(10u, parameters.GetProperty("limit").GetUInt32());
+            Assert.True(parameters.GetProperty("includeHidden").GetBoolean());
+            await ReplyAsync(process, request, new
+            {
+                data = new[]
+                {
+                    new
+                    {
+                        id = "gpt", model = "gpt", upgrade = (string?)null, upgradeInfo = (object?)null,
+                        availabilityNux = (object?)null, displayName = "GPT", description = "model",
+                        modelSpecialty = (string?)null, hidden = false,
+                        supportedReasoningEfforts = new[] { new { reasoningEffort = "high", description = "High" } },
+                        defaultReasoningEffort = "high", inputModalities = new[] { "text" },
+                        supportsPersonality = true, multiAgentVersion = "v1",
+                        additionalSpeedTiers = Array.Empty<string>(), serviceTiers = Array.Empty<object>(),
+                        defaultServiceTier = (string?)null, isDefault = true
+                    }
+                },
+                nextCursor = "cursor-2"
+            });
+            await process.ServerLifetime;
+        });
+
+        var result = await CreateAccountService(factory).ListModelsAsync("cursor-1", 10, true);
+
+        Assert.Equal("cursor-2", result.NextCursor);
+        Assert.Single(result.Data);
+        Assert.Equal("GPT", result.Data[0].DisplayName);
+        Assert.True(result.Data[0].IsDefault);
+    }
+
+    [Fact]
+    public async Task LoginCompletionConsumesExactTypedNotificationForStartedLogin()
+    {
+        var startReplied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode", loginId = "login-1",
+                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+            });
+            startReplied.SetResult();
+            await Task.Delay(25);
+            await process.WriteServerMessageAsync(new
+            {
+                method = "account/login/completed",
+                @params = new { loginId = "login-1", success = true, error = (string?)null, onboardingEntrypoint = "life_sciences" }
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+        var started = await service.StartDeviceCodeLoginAsync();
+        await startReplied.Task;
+
+        var result = await service.WaitForLoginCompletionAsync(
+            started.LoginId, TimeSpan.FromSeconds(5));
+
+        Assert.True(result.Success);
+        Assert.Equal("life_sciences", result.OnboardingEntrypoint);
+    }
+
+    private static CodexAccountService CreateAccountService(FakeProcessFactory factory) =>
+        new(new CodexAppServerClient(factory), new CodexSettings(
+            "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.149.0"));
+
     private static FakeProcessFactory InitializedFactory(Func<FakeProcess, Task> afterInitialize) =>
         new(async process =>
         {
