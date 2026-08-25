@@ -262,6 +262,18 @@ internal static class LlamaCppRequestBuilder
         MemoryTools.WriteDefinition
     ];
 
+    internal static IReadOnlyList<ProviderTurnToolDeclaration> ProviderTurnTools =>
+        ToolDefinitions.Select(definition =>
+        {
+            var function = JsonSerializer.SerializeToElement(definition).GetProperty("function");
+            return new ProviderTurnToolDeclaration(
+                function.GetProperty("name").GetString()
+                    ?? throw new InvalidOperationException("Tool declaration omitted its name."),
+                function.GetProperty("description").GetString()
+                    ?? throw new InvalidOperationException("Tool declaration omitted its description."),
+                function.GetProperty("parameters").Clone());
+        }).ToArray();
+
     internal static void AddContextContentBytes(ref int aggregateBytes, string content)
     {
         var contentBytes = System.Text.Encoding.UTF8.GetByteCount(content);

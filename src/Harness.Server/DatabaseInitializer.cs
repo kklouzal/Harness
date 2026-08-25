@@ -425,6 +425,62 @@ internal sealed class DatabaseInitializer(
             ON conversations (owner_user_id, agent_id, title, id);
 
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS provider_id uuid;
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS codex_thread_id text;
+
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'conversations'::regclass
+                  AND conname = '__harness_expected_conversations_codex_thread_id_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on conversations';
+            END IF;
+
+            ALTER TABLE conversations
+                ADD CONSTRAINT __harness_expected_conversations_codex_thread_id_check CHECK (
+                    codex_thread_id IS NULL OR
+                    (codex_thread_id = btrim(codex_thread_id)
+                     AND char_length(codex_thread_id) BETWEEN 1 AND 500)) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'conversations'::regclass
+              AND conname = 'conversations_codex_thread_id_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'conversations'::regclass
+              AND conname = '__harness_expected_conversations_codex_thread_id_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE conversations
+                    DROP CONSTRAINT __harness_expected_conversations_codex_thread_id_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE conversations
+                        VALIDATE CONSTRAINT conversations_codex_thread_id_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE conversations
+                        DROP CONSTRAINT conversations_codex_thread_id_check;
+                END IF;
+                ALTER TABLE conversations
+                    RENAME CONSTRAINT __harness_expected_conversations_codex_thread_id_check
+                    TO conversations_codex_thread_id_check;
+                ALTER TABLE conversations
+                    VALIDATE CONSTRAINT conversations_codex_thread_id_check;
+            END IF;
+        END
+        $migration$;
 
         DO $migration$
         BEGIN
@@ -635,16 +691,10 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ALTER COLUMN provider_base_url DROP NOT NULL;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_model text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS codex_thread_id text;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS codex_turn_id text;
         DO $migration$
         BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'runs'::regclass
-                  AND conname = 'runs_provider_snapshot_check'
-                  AND (pg_get_constraintdef(oid) NOT LIKE '%codex%'
-                       OR pg_get_constraintdef(oid) NOT LIKE '%provider_base_url IS NOT NULL%')) THEN
-                ALTER TABLE runs DROP CONSTRAINT runs_provider_snapshot_check;
-            END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_request_id_check') THEN
                 ALTER TABLE runs ADD CONSTRAINT runs_request_id_check CHECK (
                     request_id IS NULL OR (
@@ -654,8 +704,23 @@ internal sealed class DatabaseInitializer(
                 ALTER TABLE runs ADD CONSTRAINT runs_provider_fkey
                     FOREIGN KEY (provider_id, owner_user_id) REFERENCES providers (id, owner_user_id);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_provider_snapshot_check') THEN
-                ALTER TABLE runs ADD CONSTRAINT runs_provider_snapshot_check CHECK (
+        END
+        $migration$;
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'runs'::regclass
+                  AND conname = '__harness_expected_runs_provider_snapshot_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on runs';
+            END IF;
+
+            ALTER TABLE runs
+                ADD CONSTRAINT __harness_expected_runs_provider_snapshot_check CHECK (
                     provider_name = btrim(provider_name) AND char_length(provider_name) BETWEEN 1 AND 100 AND
                     provider_type IN ('llama.cpp', 'vllm', 'codex') AND
                     ((provider_type IN ('llama.cpp', 'vllm') AND provider_base_url IS NOT NULL
@@ -665,6 +730,94 @@ internal sealed class DatabaseInitializer(
                     provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
                     provider_request_timeout_seconds BETWEEN 1 AND 600
                 ) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'runs'::regclass
+              AND conname = 'runs_provider_snapshot_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'runs'::regclass
+              AND conname = '__harness_expected_runs_provider_snapshot_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE runs
+                    DROP CONSTRAINT __harness_expected_runs_provider_snapshot_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE runs VALIDATE CONSTRAINT runs_provider_snapshot_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE runs DROP CONSTRAINT runs_provider_snapshot_check;
+                END IF;
+                ALTER TABLE runs
+                    RENAME CONSTRAINT __harness_expected_runs_provider_snapshot_check
+                    TO runs_provider_snapshot_check;
+                ALTER TABLE runs VALIDATE CONSTRAINT runs_provider_snapshot_check;
+            END IF;
+        END
+        $migration$;
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'runs'::regclass
+                  AND conname = '__harness_expected_runs_codex_native_ids_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on runs';
+            END IF;
+
+            ALTER TABLE runs
+                ADD CONSTRAINT __harness_expected_runs_codex_native_ids_check CHECK (
+                    (provider_type = 'codex'
+                     AND (codex_thread_id IS NULL OR
+                          (codex_thread_id = btrim(codex_thread_id)
+                           AND char_length(codex_thread_id) BETWEEN 1 AND 500))
+                     AND (codex_turn_id IS NULL OR
+                          (codex_turn_id = btrim(codex_turn_id)
+                           AND char_length(codex_turn_id) BETWEEN 1 AND 500)))
+                    OR (provider_type <> 'codex'
+                        AND codex_thread_id IS NULL AND codex_turn_id IS NULL)
+                ) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'runs'::regclass
+              AND conname = 'runs_codex_native_ids_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'runs'::regclass
+              AND conname = '__harness_expected_runs_codex_native_ids_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE runs
+                    DROP CONSTRAINT __harness_expected_runs_codex_native_ids_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE runs VALIDATE CONSTRAINT runs_codex_native_ids_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE runs DROP CONSTRAINT runs_codex_native_ids_check;
+                END IF;
+                ALTER TABLE runs
+                    RENAME CONSTRAINT __harness_expected_runs_codex_native_ids_check
+                    TO runs_codex_native_ids_check;
+                ALTER TABLE runs VALIDATE CONSTRAINT runs_codex_native_ids_check;
             END IF;
         END
         $migration$;

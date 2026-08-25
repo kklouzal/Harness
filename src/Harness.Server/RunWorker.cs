@@ -80,7 +80,13 @@ internal sealed class RunWorker(
                 try
                 {
                     using var cancellation = cancellationCoordinator.Register(claim.Id, stoppingToken);
-                    var providerAdapter = providerAdapters.Resolve(claim.ProviderType);
+                    var providerTurnExecutor = string.Equals(
+                        claim.ProviderType, ProviderTypes.Codex, StringComparison.Ordinal)
+                        ? providerAdapters.ResolveTurnExecutor(claim.ProviderType)
+                        : null;
+                    var providerAdapter = providerTurnExecutor is null
+                        ? providerAdapters.Resolve(claim.ProviderType)
+                        : null;
                     using var client = httpClientFactory.CreateClient(OpenAiChatTransport.HttpClientName);
                     if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
                     {
@@ -104,7 +110,8 @@ internal sealed class RunWorker(
                         execJobStore,
                         logger,
                         runtimeSettingsAccessor,
-                        providerAdapter);
+                        providerAdapter,
+                        providerTurnExecutor);
                     deltaBroadcaster.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -241,7 +248,8 @@ internal sealed class RunWorker(
         ExecJobStore? execJobStore = null,
         ILogger<RunWorker>? logger = null,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor = null,
-        IProviderAdapter? providerAdapter = null)
+        IProviderAdapter? providerAdapter = null,
+        IProviderTurnExecutor? providerTurnExecutor = null)
     {
         if (toolPairCompactionMaintenance is not null)
         {
@@ -262,10 +270,21 @@ internal sealed class RunWorker(
             claim.ProviderRequestTimeout,
             Enabled: true,
             DisplayOrder: 0);
-        providerAdapter ??= CreateLegacyTestProviderAdapter(client, providerContextService);
-        var providerLabel = ProviderLabel(claim.ProviderType);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
         var messages = context.Messages;
+        if (string.Equals(claim.ProviderType, ProviderTypes.Codex, StringComparison.Ordinal))
+        {
+            if (providerTurnExecutor is null)
+                throw new InvalidOperationException("Codex turn execution is unavailable.");
+            await ExecuteCodexTextRunAsync(
+                connectionString, claim, provider, providerTurnExecutor, context,
+                workspace, deltaBroadcaster, cancellationToken, logger,
+                execJobStore, runtimeSettingsAccessor, memoryStore, memoryWikiStore,
+                memoryWriteQueue);
+            return;
+        }
+        providerAdapter ??= CreateLegacyTestProviderAdapter(client, providerContextService);
+        var providerLabel = ProviderLabel(claim.ProviderType);
         var seenProviderCallIds = new HashSet<string>(StringComparer.Ordinal);
         var toolSequence = 0;
         var runSequence = 1;
@@ -446,139 +465,9 @@ internal sealed class RunWorker(
                 }
             }
 
-            var parsedCalls = new List<ParsedToolCall>();
-            for (var index = 0; index < turn.ToolCalls.Count; index++)
-            {
-                var toolCall = turn.ToolCalls[index];
-                if (toolCall.Name == ExecTool.Name)
-                {
-                    if (!ExecTool.TryParseArguments(
-                            toolCall.ArgumentsJson,
-                            out var command,
-                            out var background,
-                            out var parallel,
-                            out var timeoutSeconds,
-                            out var argumentError))
-                    {
-                        parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, null, null,
-                            ArgumentError: argumentError));
-                        continue;
-                    }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, command!, null, null, null, null, null,
-                        Background: background, Parallel: parallel, TimeoutSeconds: timeoutSeconds));
-                }
-                else if (toolCall.Name == ExecStatusTool.Name)
-                {
-                    if (!ExecStatusTool.TryParseArguments(toolCall.ArgumentsJson, out var jobId, out var argumentError))
-                    {
-                        parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, null, null,
-                            ArgumentError: argumentError));
-                        continue;
-                    }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, null, null, null,
-                        ExecStatusJobId: jobId));
-                }
-                else if (toolCall.Name == ExecCancelTool.Name)
-                {
-                    if (!ExecCancelTool.TryParseArguments(toolCall.ArgumentsJson, out var jobId, out var argumentError))
-                    {
-                        parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, null, null,
-                            ArgumentError: argumentError));
-                        continue;
-                    }
-                    parsedCalls.Add(new ParsedToolCall(toolCall, null, null, null, null, null, null,
-                        ExecCancelJobId: jobId));
-                }
-                else if (toolCall.Name == FileTools.ReadName)
-                {
-                    if (!FileTools.TryParseReadArguments(
-                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
-                    {
-                        parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, null, null,
-                            ArgumentError: argumentError));
-                        continue;
-                    }
-                    parsedCalls.Add(new ParsedToolCall(
-                        toolCall, null, arguments, null, null, null, null));
-                }
-                else if (toolCall.Name == FileTools.EditName)
-                {
-                    if (!FileTools.TryParseEditArguments(
-                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
-                    {
-                        parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, null, null,
-                            ArgumentError: argumentError));
-                        continue;
-                    }
-                    parsedCalls.Add(new ParsedToolCall(
-                        toolCall, null, null, arguments, null, null, null));
-                }
-                else if (toolCall.Name == FileTools.CreateName)
-                {
-                    if (!FileTools.TryParseCreateArguments(
-                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
-                    {
-                        parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, null, null,
-                            ArgumentError: argumentError));
-                        continue;
-                    }
-                    parsedCalls.Add(new ParsedToolCall(
-                        toolCall, null, null, null, null, null, null,
-                        CreateFile: arguments));
-                }
-                else if (toolCall.Name == MemoryTools.SearchName)
-                {
-                    if (!MemoryTools.TryParseSearchArguments(
-                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
-                    {
-                        parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, null, null,
-                            ArgumentError: argumentError));
-                        continue;
-                    }
-                    parsedCalls.Add(new ParsedToolCall(
-                        toolCall, null, null, null, arguments, null, null));
-                }
-                else if (toolCall.Name == MemoryTools.GetName)
-                {
-                    if (!MemoryTools.TryParseGetArguments(
-                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
-                    {
-                        parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, null, null,
-                            ArgumentError: argumentError));
-                        continue;
-                    }
-                    parsedCalls.Add(new ParsedToolCall(
-                        toolCall, null, null, null, null, arguments, null));
-                }
-                else if (toolCall.Name == MemoryTools.WriteName)
-                {
-                    if (!MemoryTools.TryParseWriteArguments(
-                            toolCall.ArgumentsJson, out var arguments, out var argumentError))
-                    {
-                        parsedCalls.Add(new ParsedToolCall(
-                            toolCall, null, null, null, null, null, null,
-                            ArgumentError: argumentError));
-                        continue;
-                    }
-                    parsedCalls.Add(new ParsedToolCall(
-                        toolCall, null, null, null, null, null, arguments));
-                }
-                else
-                {
-                    parsedCalls.Add(new ParsedToolCall(
-                        toolCall, null, null, null, null, null, null,
-                        ArgumentError: $"{providerLabel} requested unknown tool '{Bound(toolCall.Name, 100)}'."));
-                }
-            }
-
+            var parsedCalls = turn.ToolCalls
+                .Select(toolCall => ParseProviderToolCall(toolCall, providerLabel))
+                .ToList();
             var acceptedCalls = parsedCalls.Select(parsedCall =>
                 parsedCall with { ExecutionId = Guid.NewGuid() }).ToArray();
             var reasoningSequence = !string.IsNullOrWhiteSpace(turn.ReasoningContent)
@@ -612,71 +501,26 @@ internal sealed class RunWorker(
                 }).ToArray()
             });
 
-            async Task<ExecTool.ExecResult> ExecuteForegroundExecAsync(ParsedToolCall call)
-            {
-                var foregroundExecTimeoutSeconds = call.TimeoutSeconds
-                    ?? (runtimeSettingsAccessor is null
-                        ? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds
-                        : (await runtimeSettingsAccessor.GetAsync(cancellationToken))
-                            .ForegroundExecTimeoutSeconds);
-                return await ExecTool.ExecuteAsync(
-                    call.Command!,
-                    workspace,
-                    TimeSpan.FromSeconds(foregroundExecTimeoutSeconds),
-                    cancellationToken: cancellationToken,
-                    executionId: call.ExecutionId);
-            }
-
-            async Task<string> ExecuteAndPersistForegroundExecAsync(ParsedToolCall call)
-            {
-                var resultPersisted = false;
-                string content;
-                try
-                {
-                    var result = await ExecuteForegroundExecAsync(call);
-                    content = ProviderToolResultContent(result);
-                    await PersistToolCompletedAsync(
-                        connectionString, claim, call.ExecutionId, result, content, cancellationToken);
-                    resultPersisted = true;
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception exception) when (!resultPersisted)
-                {
-                    var failure = new ExecTool.ExecResult(
-                        "execution_failed", "", "", null,
-                        Bound(exception.Message, ExecTool.MaxErrorLength));
-                    content = ProviderToolResultContent(failure);
-                    await PersistStructuredToolCompletedAsync(
-                        connectionString, claim, call.ExecutionId, content,
-                        failure.Status, failure.Error, cancellationToken);
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
-                }
-
-                if (Encoding.UTF8.GetByteCount(content) > MaxProviderResponseBytes)
-                    throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
-                return content;
-            }
+            var toolContext = new ToolExecutionContext(
+                connectionString,
+                claim,
+                context.AgentId,
+                workspace,
+                execJobStore,
+                runtimeSettingsAccessor,
+                memoryStore,
+                memoryWikiStore,
+                memoryWriteQueue,
+                deltaBroadcaster);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
                 var parsedCall = acceptedCalls[callIndex];
                 if (parsedCall.ArgumentError is not null)
                 {
-                    messages.Add(new Dictionary<string, object?>
-                    {
-                        ["role"] = "tool",
-                        ["tool_call_id"] = parsedCall.Call.Id,
-                        ["content"] = JsonSerializer.Serialize(new
-                        {
-                            error = Bound(parsedCall.ArgumentError, ExecTool.MaxErrorLength)
-                        })
-                    });
+                    messages.Add(ToolResultMessage(
+                        parsedCall.Call.ProviderCallId,
+                        MalformedToolResultContent(parsedCall.ArgumentError)));
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     continue;
@@ -690,290 +534,24 @@ internal sealed class RunWorker(
                         waveEnd++;
 
                     var wave = acceptedCalls[callIndex..waveEnd];
-                    foreach (var waveCall in wave)
-                    {
-                        await PersistToolStartedAsync(
-                            connectionString, claim, waveCall.ExecutionId, cancellationToken);
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                    }
-
-                    // Each invocation owns its completion persistence and notification. Awaiting
-                    // the whole wave only gates the ordered provider transcript, not durability.
-                    var contents = await Task.WhenAll(
-                        wave.Select(ExecuteAndPersistForegroundExecAsync));
+                    var results = await Task.WhenAll(
+                        wave.Select(call => ExecuteAcceptedToolAsync(
+                            toolContext, call, cancellationToken)));
                     for (var waveIndex = 0; waveIndex < wave.Length; waveIndex++)
                     {
-                        messages.Add(new Dictionary<string, object?>
-                        {
-                            ["role"] = "tool",
-                            ["tool_call_id"] = wave[waveIndex].Call.Id,
-                            ["content"] = contents[waveIndex]
-                        });
+                        messages.Add(ToolResultMessage(
+                            wave[waveIndex].Call.ProviderCallId,
+                            results[waveIndex].Content));
                     }
 
                     callIndex = waveEnd - 1;
                     continue;
                 }
 
-                await PersistToolStartedAsync(
-                    connectionString, claim, parsedCall.ExecutionId, cancellationToken);
-                deltaBroadcaster?.NotifyDurableStateChanged(
-                    claim.OwnerUserId, claim.ConversationId);
-                string toolContent;
-                var resultPersisted = false;
-                try
-                {
-                    if (parsedCall.Command is not null && parsedCall.Background)
-                    {
-                        if (execJobStore is null)
-                            throw new InvalidOperationException("Background exec storage is unavailable.");
-                        var jobId = await PersistBackgroundExecQueuedAsync(
-                            connectionString, claim, context.AgentId, parsedCall.ExecutionId,
-                            parsedCall.Command, parsedCall.TimeoutSeconds, execJobStore,
-                            runtimeSettingsAccessor, cancellationToken);
-                        toolContent = JsonSerializer.Serialize(new
-                        {
-                            status = "queued", background = true, job_id = jobId
-                        });
-                        resultPersisted = true;
-                        execJobStore.NotifyQueued(claim.OwnerUserId, claim.ConversationId);
-                        deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
-                    }
-                    else if (parsedCall.Command is not null)
-                    {
-                        toolContent = await ExecuteAndPersistForegroundExecAsync(parsedCall);
-                        resultPersisted = true;
-                    }
-                    else if (parsedCall.ExecStatusJobId is Guid jobId)
-                    {
-                        if (execJobStore is null)
-                            throw new InvalidOperationException("Background exec storage is unavailable.");
-                        var payload = await execJobStore.GetProviderPayloadAsync(
-                            claim.OwnerUserId, claim.ConversationId, jobId, cancellationToken);
-                        toolContent = JsonSerializer.Serialize(payload);
-                        await PersistStructuredToolCompletedAsync(
-                            connectionString, claim, parsedCall.ExecutionId, toolContent,
-                            "succeeded", null, cancellationToken);
-                        resultPersisted = true;
-                    }
-                    else if (parsedCall.ExecCancelJobId is Guid cancelJobId)
-                    {
-                        if (execJobStore is null)
-                            throw new InvalidOperationException("Background exec storage is unavailable.");
-                        var cancellation = await execJobStore.CancelAsync(
-                            claim.OwnerUserId, claim.ConversationId, cancelJobId, cancellationToken);
-                        var payload = cancellation.Cancelled
-                            ? new { job_id = cancelJobId, status = cancellation.Status, error = (string?)null }
-                            : cancellation.Found
-                                ? new { job_id = cancelJobId, status = cancellation.Status,
-                                    error = (string?)"Background exec job is already terminal." }
-                                : new { job_id = cancelJobId, status = cancellation.Status,
-                                    error = (string?)"Background exec job was not found in this conversation." };
-                        toolContent = JsonSerializer.Serialize(payload);
-                        await PersistStructuredToolCompletedAsync(
-                            connectionString, claim, parsedCall.ExecutionId, toolContent,
-                            "succeeded", null, cancellationToken);
-                        resultPersisted = true;
-                    }
-                    else if (parsedCall.ReadFile is not null)
-                    {
-                        var result = await FileTools.ReadAsync(
-                            parsedCall.ReadFile, workspace, cancellationToken);
-                        toolContent = FileTools.ProviderContent(result);
-                        await PersistStructuredToolCompletedAsync(
-                            connectionString, claim, parsedCall.ExecutionId,
-                            toolContent,
-                            result.Outcome is "success" ? "succeeded" : "execution_failed",
-                            result.Outcome is "success" ? null : result.Error ?? result.Code,
-                            cancellationToken);
-                        resultPersisted = true;
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                    }
-                    else if (parsedCall.EditFile is not null)
-                    {
-                        var result = await FileTools.EditAsync(
-                            parsedCall.EditFile, workspace, cancellationToken);
-                        toolContent = FileTools.ProviderContent(result);
-                        await PersistStructuredToolCompletedAsync(
-                            connectionString, claim, parsedCall.ExecutionId,
-                            toolContent,
-                            result.Outcome is "success" or "noop" ? "succeeded" : "execution_failed",
-                            result.Outcome is "success" or "noop" ? null : result.Error ?? result.Code,
-                            cancellationToken);
-                        resultPersisted = true;
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                    }
-                    else if (parsedCall.CreateFile is not null)
-                    {
-                        var result = await FileTools.CreateAsync(
-                            parsedCall.CreateFile, workspace, cancellationToken);
-                        toolContent = FileTools.ProviderContent(result);
-                        await PersistStructuredToolCompletedAsync(
-                            connectionString, claim, parsedCall.ExecutionId,
-                            toolContent,
-                            result.Outcome is "success" ? "succeeded" : "execution_failed",
-                            result.Outcome is "success" ? null : result.Error ?? result.Code,
-                            cancellationToken);
-                        resultPersisted = true;
-                        deltaBroadcaster?.NotifyDurableStateChanged(
-                            claim.OwnerUserId, claim.ConversationId);
-                    }
-                    else
-                    {
-                        if (parsedCall.Search is not null)
-                        {
-                            if (memoryStore is null || memoryWikiStore is null)
-                                throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                            var wikiResults = await memoryWikiStore.SearchAsync(
-                                claim.OwnerUserId, context.AgentId,
-                                parsedCall.Search.Query, parsedCall.Search.Limit,
-                                cancellationToken);
-                            var remaining = Math.Max(0, parsedCall.Search.Limit - wikiResults.Count);
-                            var messageResults = remaining == 0
-                                ? []
-                                : await memoryStore.SearchAsync(
-                                claim.OwnerUserId,
-                                context.AgentId,
-                                parsedCall.Search.Query,
-                                remaining,
-                                cancellationToken);
-                            toolContent = JsonSerializer.Serialize(new
-                            {
-                                results = wikiResults.Select(result => (object)new
-                                {
-                                    id = MemoryTools.StableId("wiki", result.Id),
-                                    source = "wiki",
-                                    path = result.Path,
-                                    title = result.Title,
-                                    updatedAt = result.UpdatedAt,
-                                    snippet = result.Snippet
-                                })
-                                    .Concat(messageResults.Select(result => (object)new
-                                    {
-                                        id = MemoryTools.StableId("message", result.Id),
-                                        source = "message",
-                                        conversationId = result.ConversationId,
-                                        role = result.Role,
-                                        score = Math.Round(result.Score, 6),
-                                        createdAt = result.CreatedAt,
-                                        snippet = result.Content.Length <= 500
-                                            ? result.Content
-                                            : result.Content[..500]
-                                    }))
-                            });
-                        }
-                        else if (parsedCall.Get is not null)
-                        {
-                            if (memoryStore is null)
-                                throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                            var page = parsedCall.Get.Source == "wiki" && memoryWikiStore is not null
-                                ? await memoryWikiStore.GetByIdAsync(
-                                    claim.OwnerUserId, context.AgentId, parsedCall.Get.Id, cancellationToken)
-                                : null;
-                            var result = parsedCall.Get.Source == "message" && memoryStore is not null
-                                ? await memoryStore.GetAsync(
-                                claim.OwnerUserId,
-                                context.AgentId,
-                                parsedCall.Get.Id,
-                                cancellationToken)
-                                : null;
-                            toolContent = JsonSerializer.Serialize(page is not null
-                                ? new
-                                {
-                                    found = true,
-                                    memory = (object?)new
-                                    {
-                                        id = MemoryTools.StableId("wiki", page.Id),
-                                        source = "wiki",
-                                        path = page.Path,
-                                        title = page.Title,
-                                        content = page.Markdown,
-                                        createdAt = page.CreatedAt,
-                                        updatedAt = page.UpdatedAt
-                                    }
-                                }
-                                : result is null
-                                ? new { found = false, memory = (object?)null }
-                                : new
-                                {
-                                    found = true,
-                                    memory = (object?)new
-                                    {
-                                        id = MemoryTools.StableId("message", result.Id),
-                                        source = "message",
-                                        conversationId = result.ConversationId,
-                                        sourceMessageId = result.SourceMessageId,
-                                        role = result.Role,
-                                        content = result.Content,
-                                        createdAt = result.CreatedAt
-                                    }
-                                });
-                        }
-                        else if (parsedCall.Write is not null)
-                        {
-                            if (memoryWriteQueue is null)
-                                throw new InvalidOperationException("Memory writes are unavailable for this run.");
-                            var queued = await memoryWriteQueue.EnqueueAsync(
-                                claim.OwnerUserId, context.AgentId, parsedCall.Write.Content, cancellationToken);
-                            toolContent = JsonSerializer.Serialize(new
-                            {
-                                queued = true,
-                                candidateId = queued.Id,
-                                queuedAt = queued.CreatedAt
-                            });
-                        }
-                        else throw new InvalidOperationException("Memory tool was not parsed.");
-
-                            if (Encoding.UTF8.GetByteCount(toolContent) > MaxProviderResponseBytes)
-                                throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
-                            await PersistStructuredToolCompletedAsync(
-                                connectionString,
-                                claim,
-                                parsedCall.ExecutionId,
-                                toolContent,
-                                "succeeded",
-                                null,
-                                cancellationToken);
-                            resultPersisted = true;
-                            deltaBroadcaster?.NotifyDurableStateChanged(
-                                claim.OwnerUserId, claim.ConversationId);
-                        }
-                    }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception exception) when (!resultPersisted)
-                {
-                    var failure = new ExecTool.ExecResult(
-                        "execution_failed", "", "", null,
-                        Bound(exception.Message, ExecTool.MaxErrorLength));
-                    toolContent = ProviderToolResultContent(failure);
-                    await PersistStructuredToolCompletedAsync(
-                        connectionString,
-                        claim,
-                        parsedCall.ExecutionId,
-                        toolContent,
-                        failure.Status,
-                        failure.Error,
-                        cancellationToken);
-                    resultPersisted = true;
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
-                }
-
-                if (Encoding.UTF8.GetByteCount(toolContent) > MaxProviderResponseBytes)
-                    throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
-
-                messages.Add(new Dictionary<string, object?>
-                {
-                    ["role"] = "tool",
-                    ["tool_call_id"] = parsedCall.Call.Id,
-                    ["content"] = toolContent
-                });
+                var result = await ExecuteAcceptedToolAsync(
+                    toolContext, parsedCall, cancellationToken);
+                messages.Add(ToolResultMessage(
+                    parsedCall.Call.ProviderCallId, result.Content));
             }
 
             // The provider-turn transcript and every requested tool execution are durable
@@ -981,6 +559,785 @@ internal sealed class RunWorker(
             deltaBroadcaster?.ResetProviderTurn(
                 claim.OwnerUserId, claim.ConversationId, claim.Id);
         }
+    }
+
+    private static async Task ExecuteCodexTextRunAsync(
+        string connectionString,
+        RunClaim claim,
+        ProviderConfig provider,
+        IProviderTurnExecutor providerTurnExecutor,
+        RunContext context,
+        string workspace,
+        AssistantDeltaBroadcaster? deltaBroadcaster,
+        CancellationToken cancellationToken,
+        ILogger<RunWorker>? logger,
+        ExecJobStore? execJobStore,
+        IRuntimeSettingsAccessor? runtimeSettingsAccessor,
+        MemoryStore? memoryStore,
+        MemoryWikiStore? memoryWikiStore,
+        MemoryWriteQueue? memoryWriteQueue)
+    {
+        var messages = ToProviderTurnMessages(context.Messages);
+        var providerThreadId = context.CodexThreadId;
+        var terminalPreambleRetries = 0;
+        var toolSequence = 0;
+        var runSequence = 1;
+        var toolContext = new ToolExecutionContext(
+            connectionString,
+            claim,
+            context.AgentId,
+            workspace,
+            execJobStore,
+            runtimeSettingsAccessor,
+            memoryStore,
+            memoryWikiStore,
+            memoryWriteQueue,
+            deltaBroadcaster);
+        while (true)
+        {
+            // This UUID groups durable Harness tool rows for one provider turn. It is
+            // intentionally distinct from Codex's native text turn ID, which the app-server
+            // does not return until after all dynamic callbacks have completed.
+            var internalProviderTurnId = Guid.NewGuid();
+            using var callbackGate = new SemaphoreSlim(1, 1);
+            var result = await providerTurnExecutor.ExecuteTurnAsync(
+                provider,
+                new ProviderTurnRequest(
+                    messages,
+                    provider.Model,
+                    providerThreadId,
+                    Tools: LlamaCppRequestBuilder.ProviderTurnTools,
+                    ToolCallback: async (call, callbackCancellationToken) =>
+                    {
+                        await callbackGate.WaitAsync(callbackCancellationToken);
+                        try
+                        {
+                            var parsedCall = ParseProviderToolCall(call, "Codex") with
+                            {
+                                ExecutionId = Guid.NewGuid()
+                            };
+                            await PersistAcceptedProviderTurnAsync(
+                                connectionString, claim, context.AgentId,
+                                null, null, null, null,
+                                toolSequence + 1, runSequence, [parsedCall],
+                                callbackCancellationToken,
+                                internalProviderTurnId);
+                            toolSequence++;
+                            runSequence++;
+                            deltaBroadcaster?.NotifyDurableStateChanged(
+                                claim.OwnerUserId, claim.ConversationId);
+
+                            if (parsedCall.ArgumentError is not null)
+                            {
+                                return new ProviderTurnToolResult(
+                                    MalformedToolResultContent(parsedCall.ArgumentError),
+                                    Success: false);
+                            }
+
+                            var toolResult = await ExecuteAcceptedToolAsync(
+                                toolContext, parsedCall, callbackCancellationToken);
+                            return new ProviderTurnToolResult(
+                                toolResult.Content, toolResult.Success);
+                        }
+                        finally
+                        {
+                            callbackGate.Release();
+                        }
+                    },
+                    ContentDeltaCallback: delta =>
+                    {
+                        deltaBroadcaster?.Publish(
+                            claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
+                        return ValueTask.CompletedTask;
+                    },
+                    ReasoningDeltaCallback: delta =>
+                    {
+                        deltaBroadcaster?.PublishReasoning(
+                            claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
+                        return ValueTask.CompletedTask;
+                    },
+                    WorkingDirectory: workspace),
+                cancellationToken);
+
+            providerThreadId = RequireNativeProviderId(result.ProviderThreadId, "thread");
+            var providerTurnId = RequireNativeProviderId(result.ProviderTurnId, "turn");
+            if (result.ToolCalls.Count != 0)
+                throw new InvalidOperationException(
+                    "Codex returned deferred tool calls instead of executing configured dynamic tools.");
+            if (string.IsNullOrWhiteSpace(result.AssistantContent))
+                throw new InvalidOperationException("Codex returned an empty terminal assistant response.");
+            if (Encoding.UTF8.GetByteCount(result.AssistantContent) > MaxAssistantContentBytes)
+                throw new InvalidOperationException(
+                    $"Codex assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
+            if (result.ReasoningContent is { Length: > 0 } reasoning
+                && Encoding.UTF8.GetByteCount(reasoning) > MaxReasoningContentBytes)
+                throw new InvalidOperationException(
+                    $"Codex reasoning content exceeded the {MaxReasoningContentBytes}-byte UTF-8 limit.");
+
+            if (IsToolFreeActionPreamble(
+                    result.AssistantContent,
+                    context.Messages))
+            {
+                if (terminalPreambleRetries >= MaxTerminalPreambleRetries)
+                    throw new InvalidOperationException(
+                        $"Codex repeatedly returned a tool-free action preamble after {MaxTerminalPreambleRetries} corrective retry.");
+                terminalPreambleRetries++;
+                logger?.LogWarning(
+                    "Run {RunId} retrying Codex terminal turn ({Retry}/{MaxRetries}) after a tool-free action preamble",
+                    claim.Id, terminalPreambleRetries, MaxTerminalPreambleRetries);
+                messages.Add(new ProviderTurnMessage("assistant", result.AssistantContent));
+                messages.Add(new ProviderTurnMessage("user", TerminalPreambleCorrection));
+                context.Messages.Add(new Dictionary<string, object?>
+                {
+                    ["role"] = "assistant", ["content"] = result.AssistantContent
+                });
+                context.Messages.Add(new Dictionary<string, object?>
+                {
+                    ["role"] = "user", ["content"] = TerminalPreambleCorrection
+                });
+                deltaBroadcaster?.ResetProviderTurn(
+                    claim.OwnerUserId, claim.ConversationId, claim.Id);
+                continue;
+            }
+
+            await PersistCodexSuccessAsync(
+                connectionString, claim, providerThreadId, providerTurnId,
+                runSequence, result.ReasoningContent, result.AssistantContent,
+                cancellationToken);
+            return;
+        }
+    }
+
+    private static ParsedToolCall ParseProviderToolCall(
+        OpenAiChatStreamParser.ProviderToolCall call,
+        string providerLabel) =>
+        ParseProviderToolCall(
+            new ToolCall(call.Id, call.Name, call.ArgumentsJson), providerLabel);
+
+    private static ParsedToolCall ParseProviderToolCall(
+        ProviderTurnToolCall call,
+        string providerLabel) =>
+        ParseProviderToolCall(
+            new ToolCall(call.ProviderCallId, call.Name, call.Arguments.GetRawText()),
+            providerLabel);
+
+    private static ParsedToolCall ParseProviderToolCall(
+        ToolCall call,
+        string providerLabel)
+    {
+        if (call.Name == ExecTool.Name)
+        {
+            return ExecTool.TryParseArguments(
+                call.ArgumentsJson,
+                out var command,
+                out var background,
+                out var parallel,
+                out var timeoutSeconds,
+                out var error)
+                ? new ParsedToolCall(
+                    call, command!, null, null, null, null, null,
+                    Background: background, Parallel: parallel,
+                    TimeoutSeconds: timeoutSeconds)
+                : Malformed(error);
+        }
+        if (call.Name == ExecStatusTool.Name)
+        {
+            return ExecStatusTool.TryParseArguments(
+                call.ArgumentsJson, out var jobId, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    ExecStatusJobId: jobId)
+                : Malformed(error);
+        }
+        if (call.Name == ExecCancelTool.Name)
+        {
+            return ExecCancelTool.TryParseArguments(
+                call.ArgumentsJson, out var jobId, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    ExecCancelJobId: jobId)
+                : Malformed(error);
+        }
+        if (call.Name == FileTools.ReadName)
+        {
+            return FileTools.TryParseReadArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, arguments, null, null, null, null)
+                : Malformed(error);
+        }
+        if (call.Name == FileTools.EditName)
+        {
+            return FileTools.TryParseEditArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, arguments, null, null, null)
+                : Malformed(error);
+        }
+        if (call.Name == FileTools.CreateName)
+        {
+            return FileTools.TryParseCreateArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    CreateFile: arguments)
+                : Malformed(error);
+        }
+        if (call.Name == MemoryTools.SearchName)
+        {
+            return MemoryTools.TryParseSearchArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, arguments, null, null)
+                : Malformed(error);
+        }
+        if (call.Name == MemoryTools.GetName)
+        {
+            return MemoryTools.TryParseGetArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, arguments, null)
+                : Malformed(error);
+        }
+        if (call.Name == MemoryTools.WriteName)
+        {
+            return MemoryTools.TryParseWriteArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, arguments)
+                : Malformed(error);
+        }
+        return Malformed(
+            $"{providerLabel} requested unknown tool '{Bound(call.Name, 100)}'.");
+
+        ParsedToolCall Malformed(string? error) =>
+            new(call, null, null, null, null, null, null,
+                ArgumentError: error ?? "Tool arguments were invalid.");
+    }
+
+    private static async Task<ExecutedToolResult> ExecuteAcceptedToolAsync(
+        ToolExecutionContext context,
+        ParsedToolCall call,
+        CancellationToken cancellationToken)
+    {
+        await PersistToolStartedAsync(
+            context.ConnectionString, context.Claim, call.ExecutionId, cancellationToken);
+        context.DeltaBroadcaster?.NotifyDurableStateChanged(
+            context.Claim.OwnerUserId, context.Claim.ConversationId);
+
+        try
+        {
+            string content;
+            string status;
+            string? error;
+
+            if (call.Command is not null && call.Background)
+            {
+                if (context.ExecJobStore is null)
+                    throw new InvalidOperationException("Background exec storage is unavailable.");
+                var jobId = await PersistBackgroundExecQueuedAsync(
+                    context.ConnectionString,
+                    context.Claim,
+                    context.AgentId,
+                    call.ExecutionId,
+                    call.Command,
+                    call.TimeoutSeconds,
+                    context.ExecJobStore,
+                    context.RuntimeSettingsAccessor,
+                    cancellationToken);
+                content = JsonSerializer.Serialize(new
+                {
+                    status = "queued", background = true, job_id = jobId
+                });
+                context.ExecJobStore.NotifyQueued(
+                    context.Claim.OwnerUserId, context.Claim.ConversationId);
+                context.DeltaBroadcaster?.NotifyDurableStateChanged(
+                    context.Claim.OwnerUserId, context.Claim.ConversationId);
+                return new(content, Success: true);
+            }
+
+            if (call.Command is not null)
+            {
+                var timeoutSeconds = call.TimeoutSeconds
+                    ?? (context.RuntimeSettingsAccessor is null
+                        ? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds
+                        : (await context.RuntimeSettingsAccessor.GetAsync(cancellationToken))
+                            .ForegroundExecTimeoutSeconds);
+                var result = await ExecTool.ExecuteAsync(
+                    call.Command,
+                    context.Workspace,
+                    TimeSpan.FromSeconds(timeoutSeconds),
+                    cancellationToken: cancellationToken,
+                    executionId: call.ExecutionId);
+                content = ProviderToolResultContent(result);
+                EnsureProviderToolResultBound(content);
+                await PersistToolCompletedAsync(
+                    context.ConnectionString,
+                    context.Claim,
+                    call.ExecutionId,
+                    result,
+                    content,
+                    cancellationToken);
+                NotifyChanged();
+                return new(content, result.Status == "succeeded");
+            }
+
+            if (call.ExecStatusJobId is Guid statusJobId)
+            {
+                if (context.ExecJobStore is null)
+                    throw new InvalidOperationException("Background exec storage is unavailable.");
+                var payload = await context.ExecJobStore.GetProviderPayloadAsync(
+                    context.Claim.OwnerUserId,
+                    context.Claim.ConversationId,
+                    statusJobId,
+                    cancellationToken);
+                content = JsonSerializer.Serialize(payload);
+                status = "succeeded";
+                error = null;
+            }
+            else if (call.ExecCancelJobId is Guid cancelJobId)
+            {
+                if (context.ExecJobStore is null)
+                    throw new InvalidOperationException("Background exec storage is unavailable.");
+                var cancellation = await context.ExecJobStore.CancelAsync(
+                    context.Claim.OwnerUserId,
+                    context.Claim.ConversationId,
+                    cancelJobId,
+                    cancellationToken);
+                var payload = cancellation.Cancelled
+                    ? new { job_id = cancelJobId, status = cancellation.Status, error = (string?)null }
+                    : cancellation.Found
+                        ? new { job_id = cancelJobId, status = cancellation.Status,
+                            error = (string?)"Background exec job is already terminal." }
+                        : new { job_id = cancelJobId, status = cancellation.Status,
+                            error = (string?)"Background exec job was not found in this conversation." };
+                content = JsonSerializer.Serialize(payload);
+                status = "succeeded";
+                error = null;
+            }
+            else if (call.ReadFile is not null)
+            {
+                var result = await FileTools.ReadAsync(
+                    call.ReadFile, context.Workspace, cancellationToken);
+                content = FileTools.ProviderContent(result);
+                status = result.Outcome is "success" ? "succeeded" : "execution_failed";
+                error = result.Outcome is "success" ? null : result.Error ?? result.Code;
+            }
+            else if (call.EditFile is not null)
+            {
+                var result = await FileTools.EditAsync(
+                    call.EditFile, context.Workspace, cancellationToken);
+                content = FileTools.ProviderContent(result);
+                status = result.Outcome is "success" or "noop"
+                    ? "succeeded"
+                    : "execution_failed";
+                error = status == "succeeded" ? null : result.Error ?? result.Code;
+            }
+            else if (call.CreateFile is not null)
+            {
+                var result = await FileTools.CreateAsync(
+                    call.CreateFile, context.Workspace, cancellationToken);
+                content = FileTools.ProviderContent(result);
+                status = result.Outcome is "success" ? "succeeded" : "execution_failed";
+                error = result.Outcome is "success" ? null : result.Error ?? result.Code;
+            }
+            else if (call.Search is not null)
+            {
+                if (context.MemoryStore is null || context.MemoryWikiStore is null)
+                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
+                var wikiResults = await context.MemoryWikiStore.SearchAsync(
+                    context.Claim.OwnerUserId,
+                    context.AgentId,
+                    call.Search.Query,
+                    call.Search.Limit,
+                    cancellationToken);
+                var remaining = Math.Max(0, call.Search.Limit - wikiResults.Count);
+                var messageResults = remaining == 0
+                    ? []
+                    : await context.MemoryStore.SearchAsync(
+                        context.Claim.OwnerUserId,
+                        context.AgentId,
+                        call.Search.Query,
+                        remaining,
+                        cancellationToken);
+                content = JsonSerializer.Serialize(new
+                {
+                    results = wikiResults.Select(result => (object)new
+                    {
+                        id = MemoryTools.StableId("wiki", result.Id),
+                        source = "wiki",
+                        path = result.Path,
+                        title = result.Title,
+                        updatedAt = result.UpdatedAt,
+                        snippet = result.Snippet
+                    }).Concat(messageResults.Select(result => (object)new
+                    {
+                        id = MemoryTools.StableId("message", result.Id),
+                        source = "message",
+                        conversationId = result.ConversationId,
+                        role = result.Role,
+                        score = Math.Round(result.Score, 6),
+                        createdAt = result.CreatedAt,
+                        snippet = result.Content.Length <= 500
+                            ? result.Content
+                            : result.Content[..500]
+                    }))
+                });
+                status = "succeeded";
+                error = null;
+            }
+            else if (call.Get is not null)
+            {
+                if (context.MemoryStore is null)
+                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
+                var page = call.Get.Source == "wiki" && context.MemoryWikiStore is not null
+                    ? await context.MemoryWikiStore.GetByIdAsync(
+                        context.Claim.OwnerUserId,
+                        context.AgentId,
+                        call.Get.Id,
+                        cancellationToken)
+                    : null;
+                var result = call.Get.Source == "message"
+                    ? await context.MemoryStore.GetAsync(
+                        context.Claim.OwnerUserId,
+                        context.AgentId,
+                        call.Get.Id,
+                        cancellationToken)
+                    : null;
+                content = JsonSerializer.Serialize(page is not null
+                    ? new
+                    {
+                        found = true,
+                        memory = (object?)new
+                        {
+                            id = MemoryTools.StableId("wiki", page.Id),
+                            source = "wiki",
+                            path = page.Path,
+                            title = page.Title,
+                            content = page.Markdown,
+                            createdAt = page.CreatedAt,
+                            updatedAt = page.UpdatedAt
+                        }
+                    }
+                    : result is null
+                        ? new { found = false, memory = (object?)null }
+                        : new
+                        {
+                            found = true,
+                            memory = (object?)new
+                            {
+                                id = MemoryTools.StableId("message", result.Id),
+                                source = "message",
+                                conversationId = result.ConversationId,
+                                sourceMessageId = result.SourceMessageId,
+                                role = result.Role,
+                                content = result.Content,
+                                createdAt = result.CreatedAt
+                            }
+                        });
+                status = "succeeded";
+                error = null;
+            }
+            else if (call.Write is not null)
+            {
+                if (context.MemoryWriteQueue is null)
+                    throw new InvalidOperationException("Memory writes are unavailable for this run.");
+                var queued = await context.MemoryWriteQueue.EnqueueAsync(
+                    context.Claim.OwnerUserId,
+                    context.AgentId,
+                    call.Write.Content,
+                    cancellationToken);
+                content = JsonSerializer.Serialize(new
+                {
+                    queued = true,
+                    candidateId = queued.Id,
+                    queuedAt = queued.CreatedAt
+                });
+                status = "succeeded";
+                error = null;
+            }
+            else
+            {
+                throw new InvalidOperationException("Tool request was not parsed.");
+            }
+
+            EnsureProviderToolResultBound(content);
+            await PersistStructuredToolCompletedAsync(
+                context.ConnectionString,
+                context.Claim,
+                call.ExecutionId,
+                content,
+                status,
+                error,
+                cancellationToken);
+            NotifyChanged();
+            return new(content, status == "succeeded");
+        }
+        catch (OperationCanceledException)
+        {
+            await TryPersistCancelledToolAsync(context, call.ExecutionId);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            var failure = new ExecTool.ExecResult(
+                "execution_failed", "", "", null,
+                Bound(exception.Message, ExecTool.MaxErrorLength));
+            var content = ProviderToolResultContent(failure);
+            await PersistStructuredToolCompletedAsync(
+                context.ConnectionString,
+                context.Claim,
+                call.ExecutionId,
+                content,
+                failure.Status,
+                failure.Error,
+                cancellationToken);
+            NotifyChanged();
+            return new(content, Success: false);
+        }
+
+        void NotifyChanged() =>
+            context.DeltaBroadcaster?.NotifyDurableStateChanged(
+                context.Claim.OwnerUserId, context.Claim.ConversationId);
+    }
+
+    private static async Task TryPersistCancelledToolAsync(
+        ToolExecutionContext context,
+        Guid executionId)
+    {
+        const string error = "Tool execution was cancelled.";
+        try
+        {
+            using var persistenceTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await PersistStructuredToolCompletedAsync(
+                context.ConnectionString,
+                context.Claim,
+                executionId,
+                MalformedToolResultContent(error),
+                "execution_failed",
+                error,
+                persistenceTimeout.Token);
+            context.DeltaBroadcaster?.NotifyDurableStateChanged(
+                context.Claim.OwnerUserId, context.Claim.ConversationId);
+        }
+        catch
+        {
+            // Owner cancellation may already have made the run/tool terminal. Preserve the
+            // original cancellation; startup/run recovery remains the fallback for a live row.
+        }
+    }
+
+    private static Dictionary<string, object?> ToolResultMessage(
+        string providerCallId,
+        string content) =>
+        new()
+        {
+            ["role"] = "tool",
+            ["tool_call_id"] = providerCallId,
+            ["content"] = content
+        };
+
+    private static string MalformedToolResultContent(string error) =>
+        JsonSerializer.Serialize(new
+        {
+            error = Bound(error, ExecTool.MaxErrorLength)
+        });
+
+    private static void EnsureProviderToolResultBound(string content)
+    {
+        if (Encoding.UTF8.GetByteCount(content) > MaxProviderResponseBytes)
+            throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
+    }
+
+    internal static List<ProviderTurnMessage> ToProviderTurnMessages(
+        IReadOnlyList<object> messages)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        var result = new List<ProviderTurnMessage>(messages.Count);
+        foreach (var message in messages)
+        {
+            var element = JsonSerializer.SerializeToElement(message);
+            if (element.ValueKind != JsonValueKind.Object
+                || !element.TryGetProperty("role", out var roleElement)
+                || roleElement.ValueKind != JsonValueKind.String
+                || string.IsNullOrWhiteSpace(roleElement.GetString()))
+                throw new InvalidOperationException("Durable provider message omitted a valid role.");
+            var role = roleElement.GetString()!;
+            string? content = null;
+            if (element.TryGetProperty("content", out var contentElement)
+                && contentElement.ValueKind != JsonValueKind.Null)
+            {
+                if (contentElement.ValueKind != JsonValueKind.String)
+                    throw new InvalidOperationException("Durable provider message content was not text.");
+                content = contentElement.GetString();
+            }
+            string? providerToolCallId = null;
+            if (element.TryGetProperty("tool_call_id", out var callIdElement))
+            {
+                if (callIdElement.ValueKind != JsonValueKind.String
+                    || string.IsNullOrWhiteSpace(callIdElement.GetString()))
+                    throw new InvalidOperationException("Durable tool result omitted a valid provider call ID.");
+                providerToolCallId = callIdElement.GetString();
+            }
+            IReadOnlyList<ProviderTurnToolCall>? toolCalls = null;
+            if (element.TryGetProperty("tool_calls", out var callsElement))
+            {
+                if (callsElement.ValueKind != JsonValueKind.Array)
+                    throw new InvalidOperationException("Durable provider tool calls were not an array.");
+                toolCalls = callsElement.EnumerateArray().Select(call =>
+                {
+                    var id = call.GetProperty("id").GetString();
+                    var function = call.GetProperty("function");
+                    var name = function.GetProperty("name").GetString();
+                    var argumentsJson = function.GetProperty("arguments").GetString();
+                    if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name)
+                        || string.IsNullOrWhiteSpace(argumentsJson))
+                        throw new InvalidOperationException("Durable provider tool call was incomplete.");
+                    using var arguments = JsonDocument.Parse(argumentsJson);
+                    return new ProviderTurnToolCall(id, name, arguments.RootElement.Clone());
+                }).ToArray();
+            }
+            result.Add(new ProviderTurnMessage(role, content, providerToolCallId, toolCalls));
+        }
+        return result;
+    }
+
+    private static string RequireNativeProviderId(string? value, string label)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Length > 500)
+            throw new InvalidOperationException($"Codex returned an invalid native {label} ID.");
+        return value;
+    }
+
+    private static async Task PersistCodexSuccessAsync(
+        string connectionString,
+        RunClaim claim,
+        string codexThreadId,
+        string codexTurnId,
+        int firstOutputRunSequence,
+        string? reasoningContent,
+        string assistantContent,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var command = new NpgsqlCommand("""
+            SELECT c.codex_thread_id
+            FROM runs r
+            INNER JOIN conversations c
+              ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
+            WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
+              AND r.conversation_id = @conversation_id AND r.status = 'running'
+              AND r.provider_type = 'codex'
+            FOR UPDATE OF r, c;
+            """, connection, transaction))
+        {
+            AddActiveRunParameters(command, claim);
+            var existing = await command.ExecuteScalarAsync(cancellationToken);
+            if (existing is null && !await ActiveCodexRunExistsAsync(
+                    connection, transaction, claim, cancellationToken))
+                throw new InvalidOperationException(
+                    "Codex run was no longer active while saving its native IDs.");
+            if (existing is string existingThreadId
+                && !string.Equals(existingThreadId, codexThreadId, StringComparison.Ordinal))
+                throw new InvalidOperationException(
+                    "Codex native thread ID did not match the conversation's durable thread.");
+        }
+
+        await using (var command = new NpgsqlCommand("""
+            UPDATE conversations c
+            SET codex_thread_id = @thread_id
+            FROM runs r
+            WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
+              AND r.conversation_id = @conversation_id AND r.status = 'running'
+              AND r.provider_type = 'codex'
+              AND c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
+              AND (c.codex_thread_id IS NULL OR c.codex_thread_id = @thread_id);
+
+            UPDATE runs
+            SET codex_thread_id = @thread_id, codex_turn_id = @turn_id
+            WHERE id = @run_id AND owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id AND status = 'running'
+              AND provider_type = 'codex';
+            """, connection, transaction))
+        {
+            AddActiveRunParameters(command, claim);
+            command.Parameters.AddWithValue("thread_id", codexThreadId);
+            command.Parameters.AddWithValue("turn_id", codexTurnId);
+            if (await command.ExecuteNonQueryAsync(cancellationToken) != 2)
+                throw new InvalidOperationException(
+                    "Codex native IDs could not be saved for the active run.");
+        }
+
+        var runSequence = firstOutputRunSequence;
+        if (!string.IsNullOrWhiteSpace(reasoningContent))
+        {
+            await InsertCodexOutputAsync(
+                connection, transaction, claim, runSequence++, reasoningContent,
+                reasoning: true, cancellationToken);
+        }
+        await InsertCodexOutputAsync(
+            connection, transaction, claim, runSequence, assistantContent,
+            reasoning: false, cancellationToken);
+
+        await using (var command = new NpgsqlCommand("""
+            UPDATE runs SET status = 'succeeded',
+                completed_at = GREATEST(clock_timestamp(), started_at), error = NULL
+            WHERE id = @run_id AND owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id AND status = 'running';
+            """, connection, transaction))
+        {
+            AddActiveRunParameters(command, claim);
+            if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("Codex run was no longer active while completing it.");
+        }
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    private static async Task<bool> ActiveCodexRunExistsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        RunClaim claim,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1 FROM runs
+                WHERE id = @run_id AND owner_user_id = @owner_user_id
+                  AND conversation_id = @conversation_id AND status = 'running'
+                  AND provider_type = 'codex');
+            """, connection, transaction);
+        AddActiveRunParameters(command, claim);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    private static async Task InsertCodexOutputAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        RunClaim claim,
+        int runSequence,
+        string content,
+        bool reasoning,
+        CancellationToken cancellationToken)
+    {
+        var sql = reasoning
+            ? """
+              INSERT INTO reasoning_messages (
+                  id, owner_user_id, conversation_id, run_id, run_sequence, content)
+              SELECT @id, owner_user_id, conversation_id, id, @run_sequence, @content
+              FROM runs WHERE id = @run_id AND owner_user_id = @owner_user_id
+                AND conversation_id = @conversation_id AND status = 'running';
+              """
+            : """
+              INSERT INTO messages (
+                  id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+              SELECT @id, owner_user_id, conversation_id, id, @run_sequence, 'assistant', @content
+              FROM runs WHERE id = @run_id AND owner_user_id = @owner_user_id
+                AND conversation_id = @conversation_id AND status = 'running';
+              """;
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("id", Guid.NewGuid());
+        command.Parameters.AddWithValue("run_sequence", runSequence);
+        command.Parameters.AddWithValue("content", content);
+        AddActiveRunParameters(command, claim);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Codex run was no longer active while saving output.");
     }
 
     internal static int CalculateProviderStreamByteLimit(int maxCompletionTokens)
@@ -1126,7 +1483,7 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT a.id, a.system_prompt
+            SELECT a.id, a.system_prompt, c.codex_thread_id
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -1177,6 +1534,7 @@ internal sealed class RunWorker(
 
         var agentId = reader.GetGuid(0);
         var systemPrompt = reader.GetString(1);
+        var codexThreadId = reader.IsDBNull(2) ? null : reader.GetString(2);
         var durableMessages = new List<LlamaCppRequestBuilder.DurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -1213,7 +1571,8 @@ internal sealed class RunWorker(
 
         return new RunContext(
             agentId,
-            LlamaCppRequestBuilder.CreateInitialMessages(systemPrompt, durableMessages, durableTools));
+            LlamaCppRequestBuilder.CreateInitialMessages(systemPrompt, durableMessages, durableTools),
+            codexThreadId);
     }
 
     private static async Task PersistToolStartedAsync(
@@ -1258,12 +1617,13 @@ internal sealed class RunWorker(
         int firstToolSequence,
         int firstToolRunSequence,
         IReadOnlyList<ParsedToolCall> calls,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? internalProviderTurnId = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var providerTurnId = Guid.NewGuid();
+        var providerTurnId = internalProviderTurnId ?? Guid.NewGuid();
         Guid? assistantMessageId = null;
 
         await using (var lockRun = new NpgsqlCommand("""
@@ -1342,7 +1702,8 @@ internal sealed class RunWorker(
                 """, connection, transaction);
             AddToolIdentityParameters(
                 insert, parsedCall.ExecutionId, claim, agentId,
-                firstToolSequence + index, firstToolRunSequence + index, parsedCall.Call.Id);
+                firstToolSequence + index, firstToolRunSequence + index,
+                parsedCall.Call.ProviderCallId);
             insert.Parameters.AddWithValue("provider_turn_id", providerTurnId);
             insert.Parameters.AddWithValue("provider_tool_name", parsedCall.Call.Name);
             insert.Parameters.AddWithValue("provider_arguments_json", parsedCall.Call.ArgumentsJson);
@@ -1719,6 +2080,7 @@ internal sealed class RunWorker(
                 && HasPartialOutput(failure.PartialTurn) => "Provider call timed out; partial output was saved.",
             OpenAiChatStreamParser.ProviderStreamCanceledException or ProviderCallTimeoutException =>
                 "Provider call timed out.",
+            TimeoutException => "Provider call timed out.",
             OperationCanceledException => "Run was cancelled.",
             InvalidOperationException => Bound(exception.Message, MaxErrorLength),
             _ => "Run failed unexpectedly."
@@ -1729,6 +2091,7 @@ internal sealed class RunWorker(
     {
         ProviderTypes.LlamaCpp => "llama.cpp",
         ProviderTypes.Vllm => "vLLM",
+        ProviderTypes.Codex => "Codex",
         _ => "Provider"
     };
 
@@ -1757,9 +2120,10 @@ internal sealed class RunWorker(
     {
         public HttpClient CreateClient(string name) => client;
     }
-    private sealed record RunContext(Guid AgentId, List<object> Messages);
+    private sealed record RunContext(Guid AgentId, List<object> Messages, string? CodexThreadId);
+    private sealed record ToolCall(string ProviderCallId, string Name, string ArgumentsJson);
     private sealed record ParsedToolCall(
-        OpenAiChatStreamParser.ProviderToolCall Call,
+        ToolCall Call,
         string? Command,
         FileTools.ReadFileArguments? ReadFile,
         FileTools.EditFileArguments? EditFile,
@@ -1774,4 +2138,16 @@ internal sealed class RunWorker(
         Guid? ExecStatusJobId = null,
         Guid? ExecCancelJobId = null,
         FileTools.CreateFileArguments? CreateFile = null);
+    private sealed record ExecutedToolResult(string Content, bool Success);
+    private sealed record ToolExecutionContext(
+        string ConnectionString,
+        RunClaim Claim,
+        Guid AgentId,
+        string Workspace,
+        ExecJobStore? ExecJobStore,
+        IRuntimeSettingsAccessor? RuntimeSettingsAccessor,
+        MemoryStore? MemoryStore,
+        MemoryWikiStore? MemoryWikiStore,
+        MemoryWriteQueue? MemoryWriteQueue,
+        AssistantDeltaBroadcaster? DeltaBroadcaster);
 }

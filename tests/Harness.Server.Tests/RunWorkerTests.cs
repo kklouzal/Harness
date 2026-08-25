@@ -149,6 +149,14 @@ public sealed class RunWorkerFailureTextTests
     }
 
     [Fact]
+    public void NativeCodexTimeoutRetainsProviderTimeoutSemantics()
+    {
+        Assert.Equal(
+            "Provider call timed out.",
+            RunWorker.FailureText(new TimeoutException("native detail"), ProviderTypes.Codex));
+    }
+
+    [Fact]
     public void ExplicitCancellationIsNotRelabeledAsProviderTimeout()
     {
         Assert.Equal("Run was cancelled.", RunWorker.FailureText(new OperationCanceledException()));
@@ -216,6 +224,7 @@ public sealed class RunWorkerFailureTextTests
     [Theory]
     [InlineData(ProviderTypes.LlamaCpp, "llama.cpp")]
     [InlineData(ProviderTypes.Vllm, "vLLM")]
+    [InlineData(ProviderTypes.Codex, "Codex")]
     public void JsonAndHttpFailuresUseTrustedProviderTypeLabel(string providerType, string providerLabel)
     {
         Assert.Equal(
@@ -293,6 +302,311 @@ public sealed class RunWorkerWakeSignalTests
 
 public sealed class RunWorkerPostgreSqlTests
 {
+    [PostgreSqlFact]
+    public async Task CodexTextRunsPersistNativeIdsNullUsageAndResumeConversationThread()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var requests = new List<ProviderTurnRequest>();
+            var turns = 0;
+            var executor = new DelegateTurnExecutor((_, request, _) =>
+            {
+                requests.Add(request);
+                turns++;
+                return Task.FromResult(new ProviderTurnResult(
+                    request.ProviderThreadId ?? "thread-native-1",
+                    $"turn-native-{turns}",
+                    $"Codex answer {turns}",
+                    turns == 1 ? "Codex reasoning" : null,
+                    [],
+                    new ProviderTurnUsage(null, null, null),
+                    "completed"));
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException("Codex run used the legacy HTTP transport.")));
+
+            var firstClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
+                Workspace(fixture), client, firstClaim, providerTurnExecutor: executor);
+
+            var secondRunId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                    VALUES (@run_id, @owner, @conversation, 'queued');
+                    INSERT INTO messages (
+                        id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                    VALUES (gen_random_uuid(), @owner, @conversation, @run_id, 0, 'user', 'Follow up');
+                    """, connection);
+                command.Parameters.AddWithValue("run_id", secondRunId);
+                command.Parameters.AddWithValue("owner", fixture.UserId);
+                command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var secondClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
+                Workspace(fixture), client, secondClaim, providerTurnExecutor: executor);
+
+            Assert.Equal(2, requests.Count);
+            Assert.Null(requests[0].ProviderThreadId);
+            Assert.Equal("thread-native-1", requests[1].ProviderThreadId);
+            Assert.Equal("system", requests[0].Messages[0].Role);
+            Assert.Equal("user", requests[0].Messages[^1].Role);
+            Assert.Equal("Follow up", requests[1].Messages[^1].Content);
+
+            await using var verify = new NpgsqlConnection(fixture.ConnectionString);
+            await verify.OpenAsync();
+            await using var query = new NpgsqlCommand("""
+                SELECT codex_thread_id FROM conversations WHERE id = @conversation;
+                SELECT status, codex_thread_id, codex_turn_id,
+                       prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
+                FROM runs WHERE id IN (@first_run, @second_run) ORDER BY id = @second_run;
+                SELECT content FROM reasoning_messages WHERE run_id = @first_run;
+                """, verify);
+            query.Parameters.AddWithValue("conversation", fixture.ConversationId);
+            query.Parameters.AddWithValue("first_run", fixture.RunId);
+            query.Parameters.AddWithValue("second_run", secondRunId);
+            await using var reader = await query.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("thread-native-1", reader.GetString(0));
+            Assert.True(await reader.NextResultAsync());
+            var observedTurns = new HashSet<string>(StringComparer.Ordinal);
+            while (await reader.ReadAsync())
+            {
+                Assert.Equal("succeeded", reader.GetString(0));
+                Assert.Equal("thread-native-1", reader.GetString(1));
+                observedTurns.Add(reader.GetString(2));
+                Assert.True(reader.IsDBNull(3));
+                Assert.True(reader.IsDBNull(4));
+                Assert.True(reader.IsDBNull(5));
+                Assert.True(reader.IsDBNull(6));
+            }
+            Assert.Equal(["turn-native-1", "turn-native-2"], observedTurns.Order());
+            Assert.True(await reader.NextResultAsync());
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("Codex reasoning", reader.GetString(0));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CodexNativeToolsReuseLegacyExecutionAndPersistUiVisibleSuccessAndFailureRows()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            await File.WriteAllTextAsync(Path.Combine(workspace, "native.txt"), "native file\n");
+            var callbackResults = new List<(string Id, ProviderTurnToolResult Result)>();
+            var executor = new DelegateTurnExecutor(async (_, request, cancellationToken) =>
+            {
+                Assert.Equal(
+                    new[]
+                    {
+                        "exec", "exec_status", "exec_cancel", "read_file", "edit_file",
+                        "create_file", "memory_search", "memory_get", "memory_write"
+                    },
+                    request.Tools!.Select(tool => tool.Name));
+                Assert.NotNull(request.ToolCallback);
+
+                async Task Invoke(string id, string name, object arguments)
+                {
+                    var result = await request.ToolCallback!(
+                        new ProviderTurnToolCall(
+                            id, name, JsonSerializer.SerializeToElement(arguments)),
+                        cancellationToken);
+                    callbackResults.Add((id, result));
+                }
+
+                await Invoke("native-exec", ExecTool.Name, new { command = "printf native-ok" });
+                await Invoke("native-read", FileTools.ReadName, new { path = "native.txt" });
+                await Invoke("native-invalid", ExecTool.Name, new { background = false });
+                await Invoke("native-unknown", "not_a_harness_tool", new { });
+                await Invoke("native-failed", ExecTool.Name, new { command = "exit 7" });
+
+                return new ProviderTurnResult(
+                    "thread-native-tools",
+                    "turn-native-tools",
+                    "Native tools completed.",
+                    null,
+                    [],
+                    new ProviderTurnUsage(null, null, null),
+                    "completed");
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException("Codex run used the legacy HTTP transport.")));
+
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(
+                    new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
+                workspaceSettings,
+                client,
+                claim,
+                providerTurnExecutor: executor);
+
+            Assert.Equal(5, callbackResults.Count);
+            Assert.True(callbackResults[0].Result.Success);
+            Assert.Contains("native-ok", callbackResults[0].Result.Content, StringComparison.Ordinal);
+            Assert.True(callbackResults[1].Result.Success);
+            Assert.Contains("native file", callbackResults[1].Result.Content, StringComparison.Ordinal);
+            Assert.False(callbackResults[2].Result.Success);
+            Assert.Contains("command", callbackResults[2].Result.Content, StringComparison.OrdinalIgnoreCase);
+            Assert.False(callbackResults[3].Result.Success);
+            Assert.Contains("unknown tool", callbackResults[3].Result.Content, StringComparison.OrdinalIgnoreCase);
+            Assert.False(callbackResults[4].Result.Success);
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT provider_call_id, provider_turn_id, provider_tool_name,
+                       provider_arguments_json, provider_result_content, command,
+                       status, stdout, stderr, error, exit_code, run_sequence,
+                       started_at IS NOT NULL, completed_at IS NOT NULL
+                FROM tool_executions
+                WHERE run_id = @run_id
+                ORDER BY sequence;
+                SELECT status, codex_thread_id, codex_turn_id
+                FROM runs WHERE id = @run_id;
+                SELECT run_sequence, content
+                FROM messages WHERE run_id = @run_id AND role = 'assistant';
+                """, connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            var rows = new List<(string Id, Guid Group, string Name, string Arguments,
+                string Result, string? Command, string Status, string Stdout,
+                string Stderr, string? Error, int? ExitCode, int RunSequence,
+                bool Started, bool Completed)>();
+            while (await reader.ReadAsync())
+            {
+                rows.Add((
+                    reader.GetString(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+                    reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5),
+                    reader.GetString(6), reader.GetString(7), reader.GetString(8),
+                    reader.IsDBNull(9) ? null : reader.GetString(9),
+                    reader.IsDBNull(10) ? null : reader.GetInt32(10), reader.GetInt32(11),
+                    reader.GetBoolean(12), reader.GetBoolean(13)));
+            }
+
+            Assert.Equal(5, rows.Count);
+            Assert.Single(rows.Select(row => row.Group).Distinct());
+            Assert.Equal(
+                new[] { "native-exec", "native-read", "native-invalid", "native-unknown", "native-failed" },
+                rows.Select(row => row.Id));
+            Assert.Equal(Enumerable.Range(1, 5), rows.Select(row => row.RunSequence));
+            Assert.Equal("succeeded", rows[0].Status);
+            Assert.Equal("printf native-ok", rows[0].Command);
+            Assert.Equal("native-ok", rows[0].Stdout);
+            Assert.Equal(0, rows[0].ExitCode);
+            Assert.Equal("succeeded", rows[1].Status);
+            Assert.Equal(FileTools.ReadName, rows[1].Command);
+            Assert.Equal("malformed_arguments", rows[2].Status);
+            Assert.Null(rows[2].Command);
+            Assert.NotNull(rows[2].Error);
+            Assert.Equal("malformed_arguments", rows[3].Status);
+            Assert.Null(rows[3].Command);
+            Assert.NotNull(rows[3].Error);
+            Assert.Equal("failed", rows[4].Status);
+            Assert.Equal(7, rows[4].ExitCode);
+            Assert.All(rows, row => Assert.True(row.Completed));
+            Assert.All(rows.Where(row => row.Status != "malformed_arguments"),
+                row => Assert.True(row.Started));
+            Assert.All(rows, row => Assert.False(string.IsNullOrWhiteSpace(row.Arguments)));
+            Assert.All(rows, row => Assert.False(string.IsNullOrWhiteSpace(row.Result)));
+
+            Assert.True(await reader.NextResultAsync());
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("succeeded", reader.GetString(0));
+            Assert.Equal("thread-native-tools", reader.GetString(1));
+            Assert.Equal("turn-native-tools", reader.GetString(2));
+            Assert.True(await reader.NextResultAsync());
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(6, reader.GetInt32(0));
+            Assert.Equal("Native tools completed.", reader.GetString(1));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CodexNativeToolCallbackCancellationPersistsDurableFailureBeforePropagating()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var executor = new DelegateTurnExecutor(async (_, request, _) =>
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+                await request.ToolCallback!(
+                    new ProviderTurnToolCall(
+                        "native-cancelled",
+                        ExecTool.Name,
+                        JsonSerializer.SerializeToElement(new { command = "sleep 30" })),
+                    timeout.Token);
+                throw new InvalidOperationException("Cancelled callback unexpectedly returned.");
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException("Codex run used the legacy HTTP transport.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                RunWorker.ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(
+                        new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
+                    Workspace(fixture),
+                    client,
+                    claim,
+                    providerTurnExecutor: executor));
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT provider_call_id, provider_turn_id IS NOT NULL, provider_tool_name,
+                       status, error, provider_result_content, started_at IS NOT NULL,
+                       completed_at IS NOT NULL
+                FROM tool_executions WHERE run_id = @run_id;
+                """, connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("native-cancelled", reader.GetString(0));
+            Assert.True(reader.GetBoolean(1));
+            Assert.Equal(ExecTool.Name, reader.GetString(2));
+            Assert.Equal("execution_failed", reader.GetString(3));
+            Assert.Equal("Tool execution was cancelled.", reader.GetString(4));
+            Assert.Contains("cancelled", reader.GetString(5), StringComparison.OrdinalIgnoreCase);
+            Assert.True(reader.GetBoolean(6));
+            Assert.True(reader.GetBoolean(7));
+
+            await reader.DisposeAsync();
+            await RunWorker.MarkFailedAsync(
+                fixture.ConnectionString, fixture.RunId, "Provider call timed out.");
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
     [Fact]
     public void AggregateContextLimit_AcceptsExactBytes_AndRejectsOneMoreMultibyteByte()
     {
@@ -3202,6 +3516,87 @@ public sealed class RunWorkerPostgreSqlTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task CodexNativeIdConstraintsReconcileWrongDefinitionsAndValidateUpgrades()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"codex_native_upgrade_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        try
+        {
+            await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
+                await create.ExecuteNonQueryAsync();
+
+            var configuration = PostgresTestSupport.Configuration(
+                schemaConnectionString,
+                $"codex-native-upgrade-{Guid.NewGuid():N}",
+                "Codex native upgrade");
+            await DatabaseInitializer.InitializeAsync(configuration);
+
+            await using (var connection = new NpgsqlConnection(schemaConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var corrupt = new NpgsqlCommand("""
+                    ALTER TABLE conversations
+                        DROP CONSTRAINT conversations_codex_thread_id_check;
+                    ALTER TABLE conversations
+                        ADD CONSTRAINT conversations_codex_thread_id_check
+                        CHECK (codex_thread_id IS NULL) NOT VALID;
+                    ALTER TABLE runs DROP CONSTRAINT runs_provider_snapshot_check;
+                    ALTER TABLE runs ADD CONSTRAINT runs_provider_snapshot_check
+                        CHECK (provider_type IS NULL OR provider_type = 'codex') NOT VALID;
+                    ALTER TABLE runs DROP CONSTRAINT runs_codex_native_ids_check;
+                    ALTER TABLE runs ADD CONSTRAINT runs_codex_native_ids_check
+                        CHECK (codex_thread_id IS NULL AND codex_turn_id IS NULL) NOT VALID;
+                    """, connection);
+                await corrupt.ExecuteNonQueryAsync();
+            }
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await DatabaseInitializer.InitializeAsync(configuration);
+
+            await using var verify = new NpgsqlConnection(schemaConnectionString);
+            await verify.OpenAsync();
+            await using var query = new NpgsqlCommand("""
+                SELECT conname, convalidated, pg_get_constraintdef(oid)
+                FROM pg_constraint
+                WHERE (conrelid = 'conversations'::regclass
+                       AND conname = 'conversations_codex_thread_id_check')
+                   OR (conrelid = 'runs'::regclass
+                       AND conname IN ('runs_provider_snapshot_check',
+                                       'runs_codex_native_ids_check'))
+                ORDER BY conname;
+                """, verify);
+            await using var reader = await query.ExecuteReaderAsync();
+            var constraints = new Dictionary<string, (bool Validated, string Definition)>();
+            while (await reader.ReadAsync())
+                constraints.Add(reader.GetString(0), (reader.GetBoolean(1), reader.GetString(2)));
+
+            Assert.Equal(3, constraints.Count);
+            Assert.All(constraints.Values, constraint => Assert.True(constraint.Validated));
+            Assert.Contains("btrim(codex_thread_id)",
+                constraints["conversations_codex_thread_id_check"].Definition,
+                StringComparison.Ordinal);
+            Assert.Contains("provider_base_url IS NOT NULL",
+                constraints["runs_provider_snapshot_check"].Definition,
+                StringComparison.Ordinal);
+            Assert.Contains("codex_turn_id",
+                constraints["runs_codex_native_ids_check"].Definition,
+                StringComparison.Ordinal);
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand(
+                $"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
     private static async Task<Fixture> CreateFixture()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -3239,6 +3634,31 @@ public sealed class RunWorkerPostgreSqlTests
         command.Parameters.AddWithValue("run_id", runId);
         await command.ExecuteNonQueryAsync();
         return new Fixture(connectionString, user.Id, agentId, conversationId, runId);
+    }
+
+    private static async Task ConfigureCodexProvider(Fixture fixture)
+    {
+        var providerId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO providers (
+                id, owner_user_id, name, type, base_url, model,
+                request_timeout_seconds, enabled, display_order)
+            VALUES (@provider, @owner, 'Codex test', 'codex', NULL,
+                    'gpt-codex-test', 30, TRUE, 50);
+            UPDATE conversations SET provider_id = @provider
+            WHERE id = @conversation AND owner_user_id = @owner;
+            UPDATE runs SET provider_id = @provider, provider_name = 'Codex test',
+                provider_type = 'codex', provider_base_url = NULL,
+                provider_model = 'gpt-codex-test', provider_request_timeout_seconds = 30
+            WHERE id = @run AND owner_user_id = @owner;
+            """, connection);
+        command.Parameters.AddWithValue("provider", providerId);
+        command.Parameters.AddWithValue("owner", fixture.UserId);
+        command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+        command.Parameters.AddWithValue("run", fixture.RunId);
+        await command.ExecuteNonQueryAsync();
     }
 
     private static WorkspaceSettings Workspace(Fixture fixture)
@@ -3475,6 +3895,18 @@ public sealed class RunWorkerPostgreSqlTests
             double? temperature,
             int maxResponseBytes,
             CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed class DelegateTurnExecutor(
+        Func<ProviderConfig, ProviderTurnRequest, CancellationToken, Task<ProviderTurnResult>> execute)
+        : IProviderTurnExecutor
+    {
+        public string ProviderType => ProviderTypes.Codex;
+
+        public Task<ProviderTurnResult> ExecuteTurnAsync(
+            ProviderConfig provider,
+            ProviderTurnRequest request,
+            CancellationToken cancellationToken) => execute(provider, request, cancellationToken);
     }
 
     private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory

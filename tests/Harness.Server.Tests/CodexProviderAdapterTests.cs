@@ -6,6 +6,64 @@ namespace Harness.Server.Tests;
 public sealed class CodexProviderAdapterTests
 {
     [Fact]
+    public void DurableContextMappingPreservesOrderedRolesToolCallsAndResults()
+    {
+        var messages = new object[]
+        {
+            new Dictionary<string, object?> { ["role"] = "system", ["content"] = "policy" },
+            new Dictionary<string, object?> { ["role"] = "user", ["content"] = "question" },
+            new Dictionary<string, object?>
+            {
+                ["role"] = "assistant",
+                ["content"] = "working",
+                ["tool_calls"] = new[]
+                {
+                    new
+                    {
+                        id = "call-1", type = "function",
+                        function = new { name = "exec", arguments = "{\"command\":\"true\"}" }
+                    }
+                }
+            },
+            new Dictionary<string, object?>
+            {
+                ["role"] = "tool", ["tool_call_id"] = "call-1", ["content"] = "ok"
+            },
+            new Dictionary<string, object?> { ["role"] = "assistant", ["content"] = "done" }
+        };
+
+        var mapped = RunWorker.ToProviderTurnMessages(messages);
+
+        Assert.Equal(["system", "user", "assistant", "tool", "assistant"],
+            mapped.Select(message => message.Role));
+        Assert.Equal(["policy", "question", "working", "ok", "done"],
+            mapped.Select(message => message.Content));
+        var call = Assert.Single(mapped[2].ToolCalls!);
+        Assert.Equal("call-1", call.ProviderCallId);
+        Assert.Equal("exec", call.Name);
+        Assert.Equal("true", call.Arguments.GetProperty("command").GetString());
+        Assert.Equal("call-1", mapped[3].ProviderToolCallId);
+    }
+
+    [Fact]
+    public void NativeToolDeclarationsAreTheExactExistingHarnessToolSet()
+    {
+        var tools = LlamaCppRequestBuilder.ProviderTurnTools;
+
+        Assert.Equal(
+            [ExecTool.Name, ExecStatusTool.Name, ExecCancelTool.Name,
+             FileTools.ReadName, FileTools.EditName, FileTools.CreateName,
+             MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.WriteName],
+            tools.Select(tool => tool.Name));
+        Assert.All(tools, tool =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(tool.Description));
+            Assert.Equal("object", tool.InputSchema.GetProperty("type").GetString());
+            Assert.False(tool.InputSchema.GetProperty("additionalProperties").GetBoolean());
+        });
+    }
+
+    [Fact]
     public void CatalogResolvesCodexNativeTurnExecutorWithoutChangingLegacyHttpResolution()
     {
         var httpFactory = new UnexpectedHttpClientFactory();
@@ -99,6 +157,37 @@ public sealed class CodexProviderAdapterTests
         Assert.Null(result.Usage.CompletionTokens);
         Assert.Null(result.Usage.CachedPromptTokens);
         Assert.Empty(result.ToolCalls);
+    }
+
+    [Fact]
+    public async Task NativeToolFailureIsReturnedToCodexWithoutFailingTheProviderTurn()
+    {
+        using var arguments = JsonDocument.Parse("{}");
+        using var schema = JsonDocument.Parse("{\"type\":\"object\"}");
+        var runtime = new RecordingRuntime(arguments.RootElement.Clone());
+        var adapter = new CodexProviderAdapter(
+            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "Codex subscription", ProviderTypes.Codex,
+            null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
+
+        var result = await adapter.ExecuteTurnAsync(
+            provider,
+            new ProviderTurnRequest(
+                [new ProviderTurnMessage("user", "try it")],
+                "gpt-codex",
+                "thread-existing",
+                [new ProviderTurnToolDeclaration(
+                    "lookup", "Find a value", schema.RootElement.Clone())],
+                (_, _) => Task.FromResult(
+                    new ProviderTurnToolResult("{\"error\":\"not found\"}", false))),
+            CancellationToken.None);
+
+        Assert.NotNull(runtime.ToolResponse);
+        Assert.False(runtime.ToolResponse.Success);
+        Assert.Equal("{\"error\":\"not found\"}",
+            Assert.Single(runtime.ToolResponse.ContentItems).Text);
+        Assert.Equal("completed", result.FinishReason);
     }
 
     private sealed class RecordingRuntime(JsonElement? arguments = null) : ICodexAppServerRuntime
