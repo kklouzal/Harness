@@ -124,6 +124,9 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client)
         var events = new List<CodexAppServerEvent>();
         var assistantBytes = 0;
         var reasoningBytes = 0;
+        string? activeAssistantItemId = null;
+        var activeAssistantStartLength = 0;
+        var activeAssistantStartBytes = 0;
         var terminal = false;
         long terminalSequence = 0;
 
@@ -159,9 +162,19 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client)
                                     ValidateScope(delta.ThreadId, delta.TurnId, threadId, turnId);
                                     var itemId = RequireId(delta.ItemId, "item");
                                     if (notification.Method == CodexAppServerProtocol.AgentMessageDeltaMethod)
+                                    {
+                                        if (activeAssistantItemId is null)
+                                        {
+                                            activeAssistantItemId = itemId;
+                                            activeAssistantStartLength = assistant.Length;
+                                            activeAssistantStartBytes = assistantBytes;
+                                        }
+                                        activeAssistantItemId = RequireMatchingItemId(
+                                            activeAssistantItemId, itemId, "assistant");
                                         assistantBytes = AppendBoundedContent(
                                             assistant, delta.Delta, assistantBytes,
                                             RunWorker.MaxAssistantContentBytes, "assistant");
+                                    }
                                     else
                                         reasoningBytes = AppendBoundedContent(
                                             reasoning, delta.Delta, reasoningBytes,
@@ -176,11 +189,26 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client)
                                     if (!item.Item.TryGetProperty("id", out var idElement) || idElement.ValueKind != JsonValueKind.String)
                                         throw new CodexAppServerProtocolException("Codex app-server item/completed omitted a valid item ID.");
                                     var itemId = RequireId(idElement.GetString(), "item");
-                                    if (item.Item.TryGetProperty("type", out var type) && type.GetString() == "agentMessage"
-                                        && item.Item.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String)
+                                    if (item.Item.TryGetProperty("type", out var type) && type.GetString() == "agentMessage")
                                     {
-                                        assistantBytes = ReplaceBoundedContent(
-                                            assistant, text.GetString(), RunWorker.MaxAssistantContentBytes, "assistant");
+                                        if (!item.Item.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String)
+                                            throw new CodexAppServerProtocolException("Codex app-server completed agent message omitted valid text.");
+                                        var completedText = text.GetString();
+                                        if (activeAssistantItemId is null)
+                                        {
+                                            assistantBytes = AppendBoundedContent(
+                                                assistant, completedText, assistantBytes,
+                                                RunWorker.MaxAssistantContentBytes, "assistant");
+                                        }
+                                        else
+                                        {
+                                            RequireMatchingItemId(activeAssistantItemId, itemId, "completed assistant");
+                                            assistantBytes = ReplaceBoundedSuffix(
+                                                assistant, activeAssistantStartLength, activeAssistantStartBytes,
+                                                completedText,
+                                                RunWorker.MaxAssistantContentBytes, "assistant");
+                                            activeAssistantItemId = null;
+                                        }
                                     }
                                     RetainEvent(events, new(notification.Method, threadId, turnId, itemId));
                                     break;
@@ -301,6 +329,21 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client)
         return replacementBytes;
     }
 
+    internal static int ReplaceBoundedSuffix(
+        StringBuilder content, int suffixStartLength, int prefixBytes,
+        string? replacement, int maxBytes, string label)
+    {
+        if (replacement is null)
+            throw new CodexAppServerProtocolException($"Codex app-server {label} replacement was null.");
+        var replacementBytes = Encoding.UTF8.GetByteCount(replacement);
+        if (replacementBytes > maxBytes - prefixBytes)
+            throw new CodexAppServerProtocolException(
+                $"Codex app-server {label} content exceeded the {maxBytes}-byte UTF-8 limit.");
+        content.Length = suffixStartLength;
+        content.Append(replacement);
+        return prefixBytes + replacementBytes;
+    }
+
     internal static void RetainEvent(
         List<CodexAppServerEvent> events,
         CodexAppServerEvent value,
@@ -355,6 +398,12 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client)
         if (!string.Equals(value, expected, StringComparison.Ordinal))
             throw new CodexAppServerProtocolException($"Codex app-server {label} ID did not match the request.");
         return value;
+    }
+
+    private static string RequireMatchingItemId(string? actual, string expected, string label)
+    {
+        if (actual is null) return expected;
+        return RequireMatchingId(expected, actual, label);
     }
 
     private static string RequireId(string? value, string label)

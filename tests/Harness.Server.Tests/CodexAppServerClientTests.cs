@@ -754,6 +754,52 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
+    public async Task RuntimeRetainsEveryCompletedAgentMessageItem()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-multiple-messages" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-multiple-messages", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { method = "item/completed", @params = new { threadId = "thread-multiple-messages", turnId = "turn-multiple-messages", item = new { id = "message-1", type = "agentMessage", text = "first" } } });
+            await process.WriteServerMessageAsync(new { method = "item/agentMessage/delta", @params = new { threadId = "thread-multiple-messages", turnId = "turn-multiple-messages", itemId = "message-2", delta = "sec" } });
+            await process.WriteServerMessageAsync(new { method = "item/completed", @params = new { threadId = "thread-multiple-messages", turnId = "turn-multiple-messages", item = new { id = "message-2", type = "agentMessage", text = "second" } } });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-multiple-messages", turn = new { id = "turn-multiple-messages", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var result = await runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
+            timeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal("firstsecond", result.AssistantText);
+    }
+
+    [Fact]
+    public async Task RuntimeRejectsCompletedAgentMessageForDifferentStreamedItem()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-message-mismatch" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-message-mismatch", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { method = "item/agentMessage/delta", @params = new { threadId = "thread-message-mismatch", turnId = "turn-message-mismatch", itemId = "message-1", delta = "partial" } });
+            await process.WriteServerMessageAsync(new { method = "item/completed", @params = new { threadId = "thread-message-mismatch", turnId = "turn-message-mismatch", item = new { id = "message-2", type = "agentMessage", text = "completed" } } });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
+            timeout: TimeSpan.FromSeconds(5)));
+
+        Assert.Equal("Codex app-server completed assistant ID did not match the request.", error.Message);
+    }
+
+    [Fact]
     public async Task RuntimeFailsClosedOnUnknownActionableRequest()
     {
         var factory = RuntimeFactory(async process =>
