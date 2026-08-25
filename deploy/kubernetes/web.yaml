@@ -30,7 +30,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: web
-          image: harness-web:4c63e37
+          image: harness-web:5113dcc
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
