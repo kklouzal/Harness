@@ -1,0 +1,825 @@
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+
+internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory processFactory)
+{
+    internal static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
+    internal const int MaxMessageBytes = 1_048_576;
+    internal const int MaxStderrBytes = 8_192;
+    internal const int MaxErrorLength = 1_000;
+
+    internal async Task<CodexAppServerConnection> ConnectAsync(
+        CodexAppServerLaunchOptions options,
+        CodexAppServerProtocol.ClientInfo clientInfo,
+        TimeSpan? initializeTimeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ValidateClientInfo(clientInfo);
+        if (initializeTimeout is { } timeout && timeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(initializeTimeout));
+
+        var connection = new CodexAppServerConnection(processFactory.Start(options));
+        try
+        {
+            var response = await connection.RequestAsync<CodexAppServerProtocol.InitializeResponse>(
+                CodexAppServerProtocol.InitializeMethod,
+                new CodexAppServerProtocol.InitializeParams(clientInfo),
+                initializeTimeout ?? DefaultRequestTimeout,
+                cancellationToken);
+            ValidateInitializeResponse(response);
+            await connection.NotifyAsync(
+                CodexAppServerProtocol.InitializedMethod,
+                parameters: null,
+                initializeTimeout ?? DefaultRequestTimeout,
+                cancellationToken);
+            connection.InitializeResponse = response;
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
+
+    private static void ValidateClientInfo(CodexAppServerProtocol.ClientInfo clientInfo)
+    {
+        ArgumentNullException.ThrowIfNull(clientInfo);
+        if (string.IsNullOrWhiteSpace(clientInfo.Name) || string.IsNullOrWhiteSpace(clientInfo.Version))
+            throw new ArgumentException("Codex app-server client name and version are required.", nameof(clientInfo));
+    }
+
+    private static void ValidateInitializeResponse(CodexAppServerProtocol.InitializeResponse response)
+    {
+        if (response is null
+            || string.IsNullOrWhiteSpace(response.UserAgent)
+            || string.IsNullOrWhiteSpace(response.PlatformFamily)
+            || string.IsNullOrWhiteSpace(response.PlatformOs)
+            || string.IsNullOrWhiteSpace(response.CodexHome)
+            || !Path.IsPathFullyQualified(response.CodexHome))
+            throw new CodexAppServerProtocolException("Codex app-server returned an invalid initialize response.");
+    }
+}
+
+internal sealed class CodexAppServerConnection : IAsyncDisposable
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        MaxDepth = 64
+    };
+    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(2);
+    private const int ObserverQueueCapacity = 64;
+    internal const int ServerRequestQueueCapacity = 64;
+
+    private readonly ICodexAppServerProcess _process;
+    private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly object _stateLock = new();
+    private readonly TaskCompletionSource _writeCallsDrained =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _writeIoDrained =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Channel<InboundMessage> _observerQueue = Channel.CreateBounded<InboundMessage>(
+        new BoundedChannelOptions(ObserverQueueCapacity)
+        {
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.Wait,
+            AllowSynchronousContinuations = false
+        });
+    private readonly Channel<CodexAppServerRequest> _serverRequests = Channel.CreateBounded<CodexAppServerRequest>(
+        new BoundedChannelOptions(ServerRequestQueueCapacity)
+        {
+            SingleReader = false,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.Wait,
+            AllowSynchronousContinuations = false
+        });
+    private readonly Task _stdoutTask;
+    private readonly Task _stderrTask;
+    private readonly Task _exitTask;
+    private readonly Task _observerTask;
+    private readonly object _stderrLock = new();
+    private readonly byte[] _stderr = new byte[CodexAppServerClient.MaxStderrBytes];
+    private int _stderrLength;
+    private bool _stderrTruncated;
+    private long _nextRequestId;
+    private int _droppedObserverMessageCount;
+    private Exception? _terminalFailure;
+    private int _activeWriteCalls;
+    private int _activeWriteIo;
+    private Task? _cleanupTask;
+    private int _disposed;
+
+    internal CodexAppServerConnection(ICodexAppServerProcess process)
+    {
+        _process = process;
+        _observerTask = DispatchObserversAsync();
+        _stdoutTask = ReadStdoutAsync();
+        _stderrTask = ReadStderrAsync();
+        _exitTask = WatchExitAsync();
+    }
+
+    internal event Action<CodexAppServerNotification>? NotificationReceived;
+    internal event Action<CodexAppServerRequest>? RequestReceived;
+    internal CodexAppServerProtocol.InitializeResponse? InitializeResponse { get; set; }
+    internal bool HasExited => _process.HasExited;
+    internal int DroppedObserverMessageCount => Volatile.Read(ref _droppedObserverMessageCount);
+
+    internal ValueTask<CodexAppServerRequest> ReadServerRequestAsync(
+        CancellationToken cancellationToken = default) =>
+        _serverRequests.Reader.ReadAsync(cancellationToken);
+
+    internal async Task<T> RequestAsync<T>(
+        string method,
+        object? parameters = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(method);
+        var requestTimeout = timeout ?? CodexAppServerClient.DefaultRequestTimeout;
+        if (requestTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
+
+        using var timeoutSource = new CancellationTokenSource(requestTimeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, timeoutSource.Token);
+        var completion = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ObserveFault(completion.Task);
+        long id;
+        lock (_stateLock)
+        {
+            ThrowIfTerminalLocked();
+            id = Interlocked.Increment(ref _nextRequestId);
+            if (!_pending.TryAdd(id, completion))
+                throw new InvalidOperationException("Codex app-server request ID collision.");
+        }
+
+        try
+        {
+            await WriteMessageAsync(new { id, method, @params = parameters }, linked.Token);
+            JsonElement result;
+            try
+            {
+                result = await completion.Task.WaitAsync(linked.Token);
+            }
+            catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested
+                                                     && !cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"Codex app-server request '{Bound(method)}' exceeded its configured timeout.");
+            }
+
+            try
+            {
+                return result.Deserialize<T>(JsonOptions)
+                    ?? throw new JsonException("Response result was null.");
+            }
+            catch (JsonException exception)
+            {
+                throw new CodexAppServerProtocolException(
+                    $"Codex app-server returned an invalid result for '{Bound(method)}'.", exception);
+            }
+        }
+        catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested
+                                                 && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Codex app-server request '{Bound(method)}' exceeded its configured timeout.");
+        }
+        finally
+        {
+            _pending.TryRemove(id, out _);
+        }
+    }
+
+    internal Task NotifyAsync(
+        string method,
+        object? parameters = null,
+        CancellationToken cancellationToken = default) =>
+        NotifyAsync(method, parameters, CodexAppServerClient.DefaultRequestTimeout, cancellationToken);
+
+    internal async Task NotifyAsync(
+        string method,
+        object? parameters,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(method);
+        if (timeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
+        using var timeoutSource = new CancellationTokenSource(timeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, timeoutSource.Token);
+        try
+        {
+            await WriteMessageAsync(new { method, @params = parameters }, linked.Token);
+        }
+        catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested
+                                                 && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Codex app-server notification '{Bound(method)}' exceeded its configured timeout.");
+        }
+    }
+
+    internal Task RespondAsync(
+        CodexAppServerRequest request,
+        object? result,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return RespondAsync(request.Id, result, timeout, cancellationToken);
+    }
+
+    internal async Task RespondAsync(
+        JsonElement id,
+        object? result,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        var responseId = ValidateAndCloneServerRequestId(id);
+        await WriteWithTimeoutAsync(
+            new ServerResultResponse(responseId, result),
+            "server-request result response",
+            timeout,
+            cancellationToken);
+    }
+
+    internal Task RespondErrorAsync(
+        CodexAppServerRequest request,
+        long code,
+        string message,
+        object? data = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return RespondErrorAsync(request.Id, code, message, data, timeout, cancellationToken);
+    }
+
+    internal async Task RespondErrorAsync(
+        JsonElement id,
+        long code,
+        string message,
+        object? data = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(message);
+        var responseId = ValidateAndCloneServerRequestId(id);
+        await WriteWithTimeoutAsync(
+            new ServerErrorResponse(responseId, new ServerError(code, Bound(message), data)),
+            "server-request error response",
+            timeout,
+            cancellationToken);
+    }
+
+    private async Task WriteWithTimeoutAsync(
+        object message,
+        string operation,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken)
+    {
+        var writeTimeout = timeout ?? CodexAppServerClient.DefaultRequestTimeout;
+        if (writeTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
+        using var timeoutSource = new CancellationTokenSource(writeTimeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, timeoutSource.Token);
+        try
+        {
+            await WriteMessageAsync(message, linked.Token);
+        }
+        catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested
+                                                 && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Codex app-server {operation} exceeded its configured timeout.");
+        }
+    }
+
+    private async Task WriteMessageAsync(object message, CancellationToken cancellationToken)
+    {
+        BeginWriteCall();
+        try
+        {
+            await WriteMessageCoreAsync(message, cancellationToken);
+        }
+        finally
+        {
+            EndWriteCall();
+        }
+    }
+
+    private async Task WriteMessageCoreAsync(object message, CancellationToken cancellationToken)
+    {
+        byte[] frame;
+        try
+        {
+            var payload = JsonSerializer.SerializeToUtf8Bytes(message, JsonOptions);
+            if (payload.Length > CodexAppServerClient.MaxMessageBytes)
+                throw new CodexAppServerProtocolException(
+                    $"Codex app-server request exceeded the {CodexAppServerClient.MaxMessageBytes}-byte limit.");
+            frame = new byte[payload.Length + 1];
+            payload.CopyTo(frame, 0);
+            frame[^1] = (byte)'\n';
+        }
+        catch (Exception exception) when (exception is JsonException or NotSupportedException)
+        {
+            throw new CodexAppServerProtocolException("Codex app-server request could not be serialized.", exception);
+        }
+
+        var writeStarted = false;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, _lifetime.Token);
+        try
+        {
+            await _writeLock.WaitAsync(linked.Token);
+
+            Task writeTask;
+            lock (_stateLock)
+            {
+                if (_terminalFailure is not null)
+                {
+                    _writeLock.Release();
+                    throw _terminalFailure;
+                }
+                _activeWriteIo++;
+                writeStarted = true;
+                writeTask = WriteFrameAndReleaseAsync(frame, linked.Token);
+            }
+            ObserveWriteIo(writeTask);
+            await writeTask.WaitAsync(linked.Token);
+        }
+        catch (OperationCanceledException) when (writeStarted)
+        {
+            if (_lifetime.IsCancellationRequested)
+            {
+                var terminal = GetTerminalFailure();
+                if (terminal is ObjectDisposedException) throw terminal;
+                if (!cancellationToken.IsCancellationRequested) throw terminal;
+            }
+            var failure = ConnectionFailure("Codex app-server stdin write was interrupted; connection terminated.");
+            FailConnection(failure);
+            throw;
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+            throw GetTerminalFailure();
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+            var failure = ConnectionFailure("Codex app-server stdin closed.", exception);
+            FailConnection(failure);
+            throw failure;
+        }
+    }
+
+    private async Task WriteFrameAndReleaseAsync(byte[] frame, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _process.StandardInput.WriteAsync(frame, cancellationToken);
+            await _process.StandardInput.FlushAsync(cancellationToken);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private void ObserveWriteIo(Task writeTask)
+    {
+        _ = writeTask.ContinueWith(
+            completed =>
+            {
+                // WriteMessageCoreAsync normally observes this task. This continuation also
+                // observes a late fault after a caller has abandoned cancellation-ignoring I/O.
+                _ = completed.Exception;
+                lock (_stateLock)
+                {
+                    _activeWriteIo--;
+                    if (_terminalFailure is not null && _activeWriteIo == 0)
+                        _writeIoDrained.TrySetResult();
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static void ObserveFault(Task task)
+    {
+        _ = task.ContinueWith(
+            completed => _ = completed.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted,
+            TaskScheduler.Default);
+    }
+
+    private async Task ReadStdoutAsync()
+    {
+        try
+        {
+            var reader = new BoundedNewlineReader(_process.StandardOutput);
+            while (!_lifetime.IsCancellationRequested)
+            {
+                var line = await reader.ReadLineAsync(_lifetime.Token);
+                if (line is null)
+                {
+                    FailConnection(ConnectionFailure("Codex app-server stdout closed."));
+                    return;
+                }
+                Dispatch(line);
+            }
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            FailConnection(exception is CodexAppServerProtocolException
+                ? exception
+                : ConnectionFailure("Codex app-server stdout failed.", exception));
+        }
+        finally
+        {
+            _observerQueue.Writer.TryComplete();
+            _serverRequests.Writer.TryComplete();
+        }
+    }
+
+    private void Dispatch(byte[] line)
+    {
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(line, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = false,
+                CommentHandling = JsonCommentHandling.Disallow,
+                MaxDepth = 64
+            });
+        }
+        catch (JsonException exception)
+        {
+            throw new CodexAppServerProtocolException("Codex app-server returned malformed JSON.", exception);
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw new CodexAppServerProtocolException("Codex app-server returned a non-object message.");
+
+            var hasMethod = root.TryGetProperty("method", out var methodElement);
+            var hasId = root.TryGetProperty("id", out var idElement);
+            if (hasMethod)
+            {
+                if (methodElement.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(methodElement.GetString()))
+                    throw new CodexAppServerProtocolException("Codex app-server returned an invalid method.");
+                var method = Bound(methodElement.GetString()!);
+                var parameters = root.TryGetProperty("params", out var paramsElement)
+                    ? paramsElement.Clone()
+                    : default;
+                InboundMessage inbound;
+                if (hasId)
+                {
+                    var request = new CodexAppServerRequest(
+                        ValidateAndCloneServerRequestId(idElement), method, parameters);
+                    if (!_serverRequests.Writer.TryWrite(request))
+                    {
+                        FailConnection(ConnectionFailure(
+                            $"Codex app-server server-request queue exceeded its {ServerRequestQueueCapacity}-message capacity."));
+                        return;
+                    }
+                    inbound = new RequestMessage(request);
+                }
+                else
+                {
+                    inbound = new NotificationMessage(new CodexAppServerNotification(method, parameters));
+                }
+                if (!_observerQueue.Writer.TryWrite(inbound))
+                    Interlocked.Increment(ref _droppedObserverMessageCount);
+                return;
+            }
+
+            if (!hasId || idElement.ValueKind != JsonValueKind.Number || !idElement.TryGetInt64(out var id))
+                throw new CodexAppServerProtocolException("Codex app-server returned an uncorrelated response.");
+            if (!_pending.TryGetValue(id, out var completion))
+            {
+                // IDs already issued by this client can legitimately arrive after caller
+                // cancellation or timeout. Ignore them without retaining an unbounded tombstone set.
+                if (id > 0 && id <= Volatile.Read(ref _nextRequestId)) return;
+                throw new CodexAppServerProtocolException("Codex app-server returned an unknown response ID.");
+            }
+
+            if (root.TryGetProperty("error", out var error))
+            {
+                completion.TrySetException(ParseError(error));
+                return;
+            }
+            if (!root.TryGetProperty("result", out var result))
+                throw new CodexAppServerProtocolException("Codex app-server response omitted result and error.");
+            completion.TrySetResult(result.Clone());
+        }
+    }
+
+    private async Task DispatchObserversAsync()
+    {
+        try
+        {
+            await foreach (var inbound in _observerQueue.Reader.ReadAllAsync(_lifetime.Token))
+            {
+                switch (inbound)
+                {
+                    case NotificationMessage notification:
+                        InvokeSafely(NotificationReceived, notification.Value);
+                        break;
+                    case RequestMessage request:
+                        InvokeSafely(RequestReceived, request.Value);
+                        break;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+    }
+
+    private static CodexAppServerRemoteException ParseError(JsonElement error)
+    {
+        if (error.ValueKind != JsonValueKind.Object
+            || !error.TryGetProperty("code", out var codeElement)
+            || !codeElement.TryGetInt64(out var code)
+            || !error.TryGetProperty("message", out var messageElement)
+            || messageElement.ValueKind != JsonValueKind.String)
+            return new CodexAppServerRemoteException(0, "Codex app-server returned an invalid error response.");
+        return new CodexAppServerRemoteException(code, messageElement.GetString() ?? "");
+    }
+
+    private async Task ReadStderrAsync()
+    {
+        var buffer = new byte[4096];
+        try
+        {
+            while (true)
+            {
+                var read = await _process.StandardError.ReadAsync(buffer, _lifetime.Token);
+                if (read == 0) return;
+                lock (_stderrLock)
+                {
+                    var copy = Math.Min(read, _stderr.Length - _stderrLength);
+                    if (copy > 0)
+                    {
+                        buffer.AsSpan(0, copy).CopyTo(_stderr.AsSpan(_stderrLength));
+                        _stderrLength += copy;
+                    }
+                    if (copy < read) _stderrTruncated = true;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
+    }
+
+    private async Task WatchExitAsync()
+    {
+        try
+        {
+            await _process.WaitForExitAsync(_lifetime.Token);
+            if (!_lifetime.IsCancellationRequested)
+                FailConnection(ConnectionFailure(
+                    $"Codex app-server exited{(_process.ExitCode is int code ? $" with code {code}" : "")}."));
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            if (!_lifetime.IsCancellationRequested)
+                FailConnection(ConnectionFailure("Codex app-server exit watcher failed.", exception));
+        }
+    }
+
+    private CodexAppServerProtocolException ConnectionFailure(string message, Exception? inner = null)
+    {
+        string stderr;
+        bool truncated;
+        lock (_stderrLock)
+        {
+            stderr = Encoding.UTF8.GetString(_stderr, 0, _stderrLength).Trim();
+            truncated = _stderrTruncated;
+        }
+        if (stderr.Length == 0)
+            return new CodexAppServerProtocolException(Bound(message), inner);
+
+        const string stderrPrefix = " Stderr: ";
+        const string truncationMarker = " [truncated]";
+        var prefix = Bound(message);
+        var available = Math.Max(0, CodexAppServerClient.MaxErrorLength - prefix.Length - stderrPrefix.Length);
+        var includeMarker = truncated || stderr.Length > available;
+        if (includeMarker) available = Math.Max(0, available - truncationMarker.Length);
+        var boundedStderr = stderr.Length <= available ? stderr : stderr[..available];
+        var surfaced = prefix + stderrPrefix + boundedStderr + (includeMarker ? truncationMarker : "");
+        return new CodexAppServerProtocolException(Bound(surfaced), inner);
+    }
+
+    private void FailConnection(Exception exception)
+    {
+        lock (_stateLock)
+        {
+            if (_terminalFailure is not null) return;
+            _terminalFailure = exception;
+            foreach (var completion in _pending.Values)
+                completion.TrySetException(exception);
+            if (_activeWriteCalls == 0) _writeCallsDrained.TrySetResult();
+            if (_activeWriteIo == 0) _writeIoDrained.TrySetResult();
+            _lifetime.Cancel();
+        }
+        _observerQueue.Writer.TryComplete(exception);
+        _serverRequests.Writer.TryComplete(exception);
+        try { _process.Kill(); } catch (Exception killException) when (killException is InvalidOperationException or NotSupportedException) { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        FailConnection(new ObjectDisposedException(nameof(CodexAppServerConnection)));
+        try { _process.Kill(); } catch (Exception exception) when (exception is InvalidOperationException or NotSupportedException) { }
+        var background = Task.WhenAll(_stdoutTask, _stderrTask, _exitTask, _observerTask);
+        await ObserveBoundedAsync(Task.WhenAll(background, _writeCallsDrained.Task));
+
+        Task cleanup;
+        lock (_stateLock)
+            cleanup = _cleanupTask ??= CleanupAsync(background);
+        await ObserveBoundedAsync(cleanup);
+    }
+
+    private async Task CleanupAsync(Task background)
+    {
+        await _writeCallsDrained.Task;
+        await _writeIoDrained.Task;
+        try { _process.StandardInput.Close(); }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
+        try
+        {
+            await _process.DisposeAsync();
+        }
+        catch (Exception) { /* Disposal failures are observed; the connection is already terminal. */ }
+        await ObserveAsync(background);
+        _writeLock.Dispose();
+        _lifetime.Dispose();
+    }
+
+    private void BeginWriteCall()
+    {
+        lock (_stateLock)
+        {
+            ThrowIfTerminalLocked();
+            _activeWriteCalls++;
+        }
+    }
+
+    private void EndWriteCall()
+    {
+        lock (_stateLock)
+        {
+            _activeWriteCalls--;
+            if (_terminalFailure is not null && _activeWriteCalls == 0)
+                _writeCallsDrained.TrySetResult();
+        }
+    }
+
+    private Exception GetTerminalFailure()
+    {
+        lock (_stateLock)
+            return _terminalFailure
+                ?? new CodexAppServerProtocolException("Codex app-server connection terminated.");
+    }
+
+    private void ThrowIfTerminalLocked()
+    {
+        if (_disposed != 0)
+            throw new ObjectDisposedException(nameof(CodexAppServerConnection));
+        if (_terminalFailure is not null)
+            throw _terminalFailure;
+    }
+
+    private static JsonElement ValidateAndCloneServerRequestId(JsonElement id)
+    {
+        if (id.ValueKind == JsonValueKind.String)
+        {
+            var value = id.GetString();
+            if (string.IsNullOrEmpty(value) || Encoding.UTF8.GetByteCount(value) > CodexAppServerClient.MaxErrorLength)
+                throw new ArgumentException("Codex app-server request ID string was invalid.", nameof(id));
+            return id.Clone();
+        }
+        if (id.ValueKind == JsonValueKind.Number && id.TryGetInt64(out _)) return id.Clone();
+        throw new ArgumentException("Codex app-server request ID must be a string or 64-bit integer.", nameof(id));
+    }
+
+    private static void InvokeSafely<T>(Action<T>? handlers, T value)
+    {
+        if (handlers is null) return;
+        foreach (Action<T> handler in handlers.GetInvocationList())
+        {
+            try { handler(value); }
+            catch { /* Protocol I/O must not be torn down by observer code. */ }
+        }
+    }
+
+    private static async Task ObserveBoundedAsync(Task task)
+    {
+        try { await task.WaitAsync(ShutdownTimeout); }
+        catch (TimeoutException) { }
+        catch (Exception) { /* Terminal background failures are observed during disposal. */ }
+    }
+
+    private static async Task ObserveAsync(Task task)
+    {
+        try { await task; }
+        catch (Exception) { /* Terminal background failures are observed during deferred cleanup. */ }
+    }
+
+    private static string Bound(string value) =>
+        value.Length <= CodexAppServerClient.MaxErrorLength
+            ? value
+            : value[..CodexAppServerClient.MaxErrorLength];
+
+    private abstract record InboundMessage;
+    private sealed record NotificationMessage(CodexAppServerNotification Value) : InboundMessage;
+    private sealed record RequestMessage(CodexAppServerRequest Value) : InboundMessage;
+    private sealed record ServerResultResponse(JsonElement Id, object? Result);
+    private sealed record ServerError(long Code, string Message, object? Data);
+    private sealed record ServerErrorResponse(JsonElement Id, ServerError Error);
+
+    private sealed class BoundedNewlineReader(Stream stream)
+    {
+        private readonly byte[] _readBuffer = new byte[16 * 1024];
+        private byte[] _lineBuffer = new byte[16 * 1024];
+        private int _readOffset;
+        private int _readLength;
+        private int _lineLength;
+
+        internal async Task<byte[]?> ReadLineAsync(CancellationToken cancellationToken)
+        {
+            _lineLength = 0;
+            while (true)
+            {
+                if (_readOffset == _readLength)
+                {
+                    _readLength = await stream.ReadAsync(_readBuffer, cancellationToken);
+                    _readOffset = 0;
+                    if (_readLength == 0)
+                        return _lineLength == 0 ? null : _lineBuffer.AsSpan(0, _lineLength).ToArray();
+                }
+
+                var available = _readBuffer.AsSpan(_readOffset, _readLength - _readOffset);
+                var newline = available.IndexOf((byte)'\n');
+                var copyLength = newline >= 0 ? newline : available.Length;
+                Append(available[..copyLength]);
+                _readOffset += copyLength;
+                if (newline >= 0)
+                {
+                    _readOffset++;
+                    return _lineBuffer.AsSpan(0, _lineLength).ToArray();
+                }
+            }
+        }
+
+        private void Append(ReadOnlySpan<byte> value)
+        {
+            if (_lineLength > CodexAppServerClient.MaxMessageBytes - value.Length)
+                throw new CodexAppServerProtocolException(
+                    $"Codex app-server message exceeded the {CodexAppServerClient.MaxMessageBytes}-byte limit.");
+            var required = _lineLength + value.Length;
+            if (required > _lineBuffer.Length)
+                Array.Resize(ref _lineBuffer, Math.Min(
+                    CodexAppServerClient.MaxMessageBytes,
+                    Math.Max(required, _lineBuffer.Length * 2)));
+            value.CopyTo(_lineBuffer.AsSpan(_lineLength));
+            _lineLength = required;
+        }
+    }
+}
+
+internal sealed record CodexAppServerNotification(string Method, JsonElement Params);
+internal sealed record CodexAppServerRequest(JsonElement Id, string Method, JsonElement Params);
+
+internal class CodexAppServerProtocolException(string message, Exception? innerException = null)
+    : Exception(message, innerException);
+
+internal sealed class CodexAppServerRemoteException : CodexAppServerProtocolException
+{
+    internal CodexAppServerRemoteException(long code, string message)
+        : base(BoundMessage(code, message))
+    {
+        Code = code;
+    }
+
+    internal long Code { get; }
+
+    private static string BoundMessage(long code, string message)
+    {
+        var prefix = $"Codex app-server returned error {code}: ";
+        var available = Math.Max(0, CodexAppServerClient.MaxErrorLength - prefix.Length);
+        return prefix + (message.Length <= available ? message : message[..available]);
+    }
+}

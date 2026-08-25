@@ -27,6 +27,8 @@ builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
 builder.Services.AddSingleton<LlamaCppContextService>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
+builder.Services.AddSingleton<ICodexAppServerProcessFactory, CodexAppServerProcessFactory>();
+builder.Services.AddSingleton<CodexAppServerClient>();
 builder.Services.AddSingleton<LlamaCppProviderAdapter>();
 builder.Services.AddSingleton<VllmProviderAdapter>();
 builder.Services.AddSingleton<ProviderAdapterCatalog>();

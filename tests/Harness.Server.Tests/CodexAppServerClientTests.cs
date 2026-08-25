@@ -1,0 +1,788 @@
+using System.Diagnostics;
+using System.IO.Pipelines;
+using System.Text.Json;
+using System.Threading.Channels;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class CodexAppServerClientTests
+{
+    private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
+        new("harness", "test", "Harness tests");
+
+    [Fact]
+    public async Task ConnectPerformsProtocolCompatibleInitializeHandshake()
+    {
+        var initialized = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new FakeProcessFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            Assert.Equal(1, request.RootElement.GetProperty("id").GetInt64());
+            Assert.Equal("initialize", request.RootElement.GetProperty("method").GetString());
+            var parameters = request.RootElement.GetProperty("params");
+            Assert.Equal("harness", parameters.GetProperty("clientInfo").GetProperty("name").GetString());
+            Assert.Equal("test", parameters.GetProperty("clientInfo").GetProperty("version").GetString());
+            Assert.False(parameters.TryGetProperty("capabilities", out _));
+
+            await process.WriteServerMessageAsync(new
+            {
+                id = 1,
+                result = new
+                {
+                    userAgent = "codex-cli/0.149.0",
+                    platformFamily = "unix",
+                    platformOs = "linux",
+                    codexHome = "/tmp/codex-home"
+                }
+            });
+            using var notification = await process.ReadClientMessageAsync();
+            Assert.Equal("initialized", notification.RootElement.GetProperty("method").GetString());
+            Assert.Equal(JsonValueKind.Null, notification.RootElement.GetProperty("params").ValueKind);
+            initialized.SetResult();
+        });
+
+        var client = new CodexAppServerClient(factory);
+        await using var connection = await client.ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+        await initialized.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("codex-cli/0.149.0", connection.InitializeResponse!.UserAgent);
+        Assert.Equal("/tmp/codex-home", connection.InitializeResponse.CodexHome);
+        Assert.Equal("codex", factory.Options!.FileName);
+        Assert.Equal(["app-server", "--stdio"], factory.Options.Arguments);
+    }
+
+    [Fact]
+    public async Task CorrelatesConcurrentResponsesAndSurfacesNotificationsAndServerRequests()
+    {
+        var allowResponses = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            using var first = await process.ReadClientMessageAsync();
+            using var second = await process.ReadClientMessageAsync();
+            await allowResponses.Task;
+            await process.WriteServerMessageAsync(new { method = "thread/started", @params = new { threadId = "t1" } });
+            await process.WriteServerMessageAsync(new { id = "server-1", method = "item/tool/call", @params = new { name = "read" } });
+            await process.WriteServerMessageAsync(new { id = second.RootElement.GetProperty("id").GetInt64(), result = new { value = "second" } });
+            await process.WriteServerMessageAsync(new { id = first.RootElement.GetProperty("id").GetInt64(), result = new { value = "first" } });
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+        var notification = new TaskCompletionSource<CodexAppServerNotification>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var request = new TaskCompletionSource<CodexAppServerRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        connection.NotificationReceived += value => notification.TrySetResult(value);
+        connection.RequestReceived += value => request.TrySetResult(value);
+
+        var firstTask = connection.RequestAsync<ValueResult>("first", timeout: TimeSpan.FromSeconds(5));
+        var secondTask = connection.RequestAsync<ValueResult>("second", timeout: TimeSpan.FromSeconds(5));
+        allowResponses.SetResult();
+
+        Assert.Equal("first", (await firstTask).Value);
+        Assert.Equal("second", (await secondTask).Value);
+        Assert.Equal("thread/started", (await notification.Task.WaitAsync(TimeSpan.FromSeconds(5))).Method);
+        var surfacedRequest = await request.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("item/tool/call", surfacedRequest.Method);
+        Assert.Equal("server-1", surfacedRequest.Id.GetString());
+    }
+
+    [Fact]
+    public async Task EarlyServerRequestIsQueuedAndCanReceiveCorrelatedResult()
+    {
+        var responseReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new FakeProcessFactory(async process =>
+        {
+            using var initialize = await process.ReadClientMessageAsync();
+            await process.WriteServerMessageAsync(new
+            {
+                id = initialize.RootElement.GetProperty("id").GetInt64(),
+                result = new
+                {
+                    userAgent = "codex-test",
+                    platformFamily = "unix",
+                    platformOs = "linux",
+                    codexHome = "/tmp/codex-home"
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                id = "tool-early",
+                method = "item/tool/call",
+                @params = new { name = "read" }
+            });
+            using var initialized = await process.ReadClientMessageAsync();
+            using var response = await process.ReadClientMessageAsync();
+            Assert.Equal("tool-early", response.RootElement.GetProperty("id").GetString());
+            Assert.True(response.RootElement.GetProperty("result").GetProperty("approved").GetBoolean());
+            responseReceived.SetResult();
+        });
+
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+        var request = await connection.ReadServerRequestAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("item/tool/call", request.Method);
+        await connection.RespondAsync(request, new { approved = true });
+        await responseReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task ServerRequestCanReceiveCorrelatedError()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            await process.WriteServerMessageAsync(new
+            {
+                id = 41,
+                method = "item/tool/call",
+                @params = new { name = "write" }
+            });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.Equal(41, response.RootElement.GetProperty("id").GetInt64());
+            var error = response.RootElement.GetProperty("error");
+            Assert.Equal(-32001, error.GetProperty("code").GetInt64());
+            Assert.Equal("denied", error.GetProperty("message").GetString());
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        var request = await connection.ReadServerRequestAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await connection.RespondErrorAsync(request, -32001, "denied");
+    }
+
+    [Fact]
+    public async Task BlockingObserverDoesNotBlockResponseCorrelationAndQueueIsBounded()
+    {
+        var observerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseObserver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            for (var index = 0; index < 100; index++)
+                await process.WriteServerMessageAsync(new { method = "progress", @params = new { index } });
+            await process.WriteServerMessageAsync(new
+            {
+                id = request.RootElement.GetProperty("id").GetInt64(),
+                result = new { value = "correlated" }
+            });
+            await releaseObserver.Task;
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+        connection.NotificationReceived += _ =>
+        {
+            observerEntered.TrySetResult();
+            releaseObserver.Task.GetAwaiter().GetResult();
+        };
+
+        var response = await connection.RequestAsync<ValueResult>("work", timeout: TimeSpan.FromSeconds(5));
+        Assert.Equal("correlated", response.Value);
+        await observerEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(connection.DroppedObserverMessageCount > 0);
+        releaseObserver.SetResult();
+    }
+
+    [Fact]
+    public async Task ServerRequestQueueOverflowTerminatesConnectionInsteadOfDroppingActionableRequest()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var pending = await process.ReadClientMessageAsync();
+            for (var index = 0; index <= CodexAppServerConnection.ServerRequestQueueCapacity; index++)
+            {
+                await process.WriteServerMessageAsync(new
+                {
+                    id = $"tool-{index}",
+                    method = "item/tool/call",
+                    @params = new { index }
+                });
+            }
+            await process.ServerLifetime;
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        var exception = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            connection.RequestAsync<JsonElement>("wait-for-tools", timeout: TimeSpan.FromSeconds(5)));
+
+        Assert.Contains("server-request queue exceeded", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(0, connection.DroppedObserverMessageCount);
+        await factory.Process!.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(factory.Process.KillCalled);
+        Assert.True(connection.HasExited);
+    }
+
+    [Fact]
+    public async Task MalformedJsonFailsPendingRequestWithoutSurfacingArbitraryPayload()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await process.WriteRawServerLineAsync("{not-json secret-payload");
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        var exception = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            connection.RequestAsync<JsonElement>("broken", timeout: TimeSpan.FromSeconds(5)));
+
+        Assert.Equal("Codex app-server returned malformed JSON.", exception.Message);
+        Assert.DoesNotContain("secret-payload", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StdoutEofFailsPendingRequest()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await process.CloseStdoutAsync();
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        var exception = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            connection.RequestAsync<JsonElement>("eof", timeout: TimeSpan.FromSeconds(5)));
+        Assert.Contains("stdout closed", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ChildExitFailsPendingRequestAndBoundsStderr()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await process.WriteStderrAsync(new string('x', CodexAppServerClient.MaxStderrBytes + 500));
+            await process.ExitAsync(17);
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        var exception = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            connection.RequestAsync<JsonElement>("exit", timeout: TimeSpan.FromSeconds(5)));
+        Assert.True(
+            exception.Message.Contains("exited with code 17", StringComparison.Ordinal)
+            || exception.Message.Contains("stdout closed", StringComparison.Ordinal));
+        Assert.True(exception.Message.Length <= CodexAppServerClient.MaxErrorLength);
+        if (exception.Message.Contains("Stderr:", StringComparison.Ordinal))
+            Assert.EndsWith("[truncated]", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CallerCancellationRemovesOnlyItsPendingRequest()
+    {
+        var requestReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            requestReceived.SetResult();
+            await process.ServerLifetime;
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+        using var cancellation = new CancellationTokenSource();
+        var pending = connection.RequestAsync<JsonElement>(
+            "cancel", timeout: TimeSpan.FromSeconds(5), cancellationToken: cancellation.Token);
+        await requestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.False(connection.HasExited);
+    }
+
+    [Fact]
+    public async Task LateResponseAfterCancellationIsIgnoredAndConnectionRemainsUsable()
+    {
+        var firstRequestReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseLateResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            using var first = await process.ReadClientMessageAsync();
+            firstRequestReceived.SetResult();
+            await releaseLateResponse.Task;
+            await process.WriteServerMessageAsync(new
+            {
+                id = first.RootElement.GetProperty("id").GetInt64(),
+                result = new { value = "late" }
+            });
+            using var second = await process.ReadClientMessageAsync();
+            await process.WriteServerMessageAsync(new
+            {
+                id = second.RootElement.GetProperty("id").GetInt64(),
+                result = new { value = "usable" }
+            });
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+        using var cancellation = new CancellationTokenSource();
+        var canceled = connection.RequestAsync<ValueResult>(
+            "cancel", timeout: TimeSpan.FromSeconds(5), cancellationToken: cancellation.Token);
+        await firstRequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+        releaseLateResponse.SetResult();
+
+        var usable = await connection.RequestAsync<ValueResult>("after-cancel", timeout: TimeSpan.FromSeconds(5));
+        Assert.Equal("usable", usable.Value);
+        Assert.False(connection.HasExited);
+    }
+
+    [Fact]
+    public async Task TimeoutBoundsBlockingWriteAndTerminatesPotentiallyCorruptedConnection()
+    {
+        var factory = InitializedFactory(process => process.ServerLifetime);
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        var exception = await Assert.ThrowsAsync<TimeoutException>(() =>
+            connection.RequestAsync<JsonElement>(
+                "blocked-write",
+                new { payload = new string('x', 512_000) },
+                TimeSpan.FromMilliseconds(50)));
+
+        Assert.Contains("blocked-write", exception.Message, StringComparison.Ordinal);
+        Assert.True(factory.Process!.KillCalled);
+        Assert.True(connection.HasExited);
+    }
+
+    [Fact]
+    public async Task CancellationIgnoringWriteTimesOutTerminallyAndCleansUpOnlyAfterLateCompletion()
+    {
+        var process = new CancellationIgnoringWriteProcess();
+        var connection = new CodexAppServerConnection(process);
+        var request = connection.RequestAsync<JsonElement>(
+            "blocked-write", timeout: TimeSpan.FromMilliseconds(50));
+        await process.WriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var exception = await Assert.ThrowsAsync<TimeoutException>(() => request);
+        Assert.Contains("blocked-write", exception.Message, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            connection.RequestAsync<JsonElement>("after-terminal", timeout: TimeSpan.FromSeconds(5)));
+
+        var stopwatch = Stopwatch.StartNew();
+        await connection.DisposeAsync();
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5));
+        Assert.False(process.Disposed);
+
+        process.ReleaseWrite();
+        await process.DisposedTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(process.FlushCompleted);
+        Assert.Null(process.LifecycleFailure);
+    }
+
+    [Fact]
+    public async Task VeryLateResponseBeyondFormerTombstoneLimitDoesNotPoisonConnection()
+    {
+        const int canceledRequestCount = 1_030;
+        var received = Channel.CreateUnbounded<long>();
+        var releaseLateResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            long firstId = 0;
+            for (var index = 0; index < canceledRequestCount; index++)
+            {
+                using var request = await process.ReadClientMessageAsync();
+                var id = request.RootElement.GetProperty("id").GetInt64();
+                if (index == 0) firstId = id;
+                received.Writer.TryWrite(id);
+            }
+            await releaseLateResponse.Task;
+            await process.WriteServerMessageAsync(new { id = firstId, result = new { value = "very-late" } });
+            using var usable = await process.ReadClientMessageAsync();
+            await process.WriteServerMessageAsync(new
+            {
+                id = usable.RootElement.GetProperty("id").GetInt64(),
+                result = new { value = "usable" }
+            });
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        for (var index = 0; index < canceledRequestCount; index++)
+        {
+            using var cancellation = new CancellationTokenSource();
+            var pending = connection.RequestAsync<ValueResult>(
+                "cancel", timeout: TimeSpan.FromSeconds(5), cancellationToken: cancellation.Token);
+            await received.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        }
+        releaseLateResponse.SetResult();
+
+        var usableResult = await connection.RequestAsync<ValueResult>("usable", timeout: TimeSpan.FromSeconds(5));
+        Assert.Equal("usable", usableResult.Value);
+        Assert.False(connection.HasExited);
+    }
+
+    [Fact]
+    public async Task RequestTimeoutIsBoundedAndDoesNotTerminateConnection()
+    {
+        var requestReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            requestReceived.SetResult();
+            await process.ServerLifetime;
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        var pending = connection.RequestAsync<JsonElement>("timeout", timeout: TimeSpan.FromMilliseconds(50));
+        await requestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var exception = await Assert.ThrowsAsync<TimeoutException>(() => pending);
+
+        Assert.Equal("Codex app-server request 'timeout' exceeded its configured timeout.", exception.Message);
+        Assert.False(connection.HasExited);
+    }
+
+    [Fact]
+    public void StartInfoUsesMinimalAllowlistAndExplicitOverrides()
+    {
+        var inherited = new Dictionary<string, string?>
+        {
+            ["PATH"] = "/trusted/bin",
+            ["HOME"] = "/trusted/home",
+            ["CODEX_HOME"] = "/trusted/codex",
+            ["HARNESS_SECRET"] = "not-inherited"
+        };
+        var options = new CodexAppServerLaunchOptions(
+            "/opt/codex",
+            ["app-server", "--stdio"],
+            "/work",
+            new Dictionary<string, string?>
+            {
+                ["HOME"] = "/dedicated/home",
+                ["CODEX_HOME"] = null,
+                ["CODEX_CONFIG"] = "/dedicated/config"
+            });
+
+        var startInfo = CodexAppServerProcessFactory.BuildStartInfo(
+            options, name => inherited.GetValueOrDefault(name));
+
+        Assert.Equal("/opt/codex", startInfo.FileName);
+        Assert.Equal("/work", startInfo.WorkingDirectory);
+        Assert.Equal(["app-server", "--stdio"], startInfo.ArgumentList);
+        Assert.Equal("/trusted/bin", startInfo.Environment["PATH"]);
+        Assert.Equal("/dedicated/home", startInfo.Environment["HOME"]);
+        Assert.Equal("/dedicated/config", startInfo.Environment["CODEX_CONFIG"]);
+        Assert.False(startInfo.Environment.ContainsKey("CODEX_HOME"));
+        Assert.False(startInfo.Environment.ContainsKey("HARNESS_SECRET"));
+    }
+
+    [Fact]
+    public async Task RemoteErrorMessageIsBounded()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await process.WriteServerMessageAsync(new
+            {
+                id = request.RootElement.GetProperty("id").GetInt64(),
+                error = new { code = -1, message = new string('s', 5_000) }
+            });
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        var exception = await Assert.ThrowsAsync<CodexAppServerRemoteException>(() =>
+            connection.RequestAsync<JsonElement>("remote-error", timeout: TimeSpan.FromSeconds(5)));
+        Assert.True(exception.Message.Length <= CodexAppServerClient.MaxErrorLength);
+    }
+
+    [Fact]
+    public async Task DisposeIsBoundedWhenExitReadsAndProcessDisposalDoNotComplete()
+    {
+        var process = new HangingProcess();
+        var connection = new CodexAppServerConnection(process);
+        var stopwatch = Stopwatch.StartNew();
+
+        await connection.DisposeAsync();
+
+        Assert.True(process.KillCalled);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task DisposeTerminatesChildAndIsIdempotent()
+    {
+        var factory = InitializedFactory(process => process.ServerLifetime);
+        var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        await connection.DisposeAsync();
+        await connection.DisposeAsync();
+
+        Assert.True(factory.Process!.KillCalled);
+        Assert.True(factory.Process.Disposed);
+        Assert.True(factory.Process.HasExited);
+    }
+
+    private static FakeProcessFactory InitializedFactory(Func<FakeProcess, Task> afterInitialize) =>
+        new(async process =>
+        {
+            using var initialize = await process.ReadClientMessageAsync();
+            await process.WriteServerMessageAsync(new
+            {
+                id = initialize.RootElement.GetProperty("id").GetInt64(),
+                result = new
+                {
+                    userAgent = "codex-test",
+                    platformFamily = "unix",
+                    platformOs = "linux",
+                    codexHome = "/tmp/codex-home"
+                }
+            });
+            using var initialized = await process.ReadClientMessageAsync();
+            Assert.Equal("initialized", initialized.RootElement.GetProperty("method").GetString());
+            await afterInitialize(process);
+        });
+
+    private sealed record ValueResult(string Value);
+
+    private sealed class HangingProcess : ICodexAppServerProcess
+    {
+        private readonly Stream _neverReading = new NeverCompletingReadStream();
+        private readonly TaskCompletionSource _neverExits = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Stream StandardInput { get; } = Stream.Null;
+        public Stream StandardOutput => _neverReading;
+        public Stream StandardError => _neverReading;
+        public bool HasExited => false;
+        public int? ExitCode => null;
+        internal bool KillCalled { get; private set; }
+        public Task WaitForExitAsync(CancellationToken cancellationToken) => _neverExits.Task;
+        public void Kill() => KillCalled = true;
+        public ValueTask DisposeAsync() => new(_neverExits.Task);
+    }
+
+    private sealed class CancellationIgnoringWriteProcess : ICodexAppServerProcess
+    {
+        private readonly CancellationIgnoringWriteStream _input;
+        private readonly CancellationAwareReadStream _output = new();
+        private readonly TaskCompletionSource<int> _exit =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _disposed =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal CancellationIgnoringWriteProcess()
+        {
+            _input = new CancellationIgnoringWriteStream(this);
+        }
+
+        public Stream StandardInput => _input;
+        public Stream StandardOutput => _output;
+        public Stream StandardError => _output;
+        public bool HasExited => _exit.Task.IsCompleted;
+        public int? ExitCode => _exit.Task.IsCompletedSuccessfully ? _exit.Task.Result : null;
+        internal TaskCompletionSource WriteStarted => _input.WriteStarted;
+        internal Task DisposedTask => _disposed.Task;
+        internal bool Disposed { get; private set; }
+        internal bool FlushCompleted => _input.FlushCompleted;
+        internal Exception? LifecycleFailure => _input.LifecycleFailure;
+
+        internal void ReleaseWrite() => _input.Release();
+
+        public Task WaitForExitAsync(CancellationToken cancellationToken) =>
+            _exit.Task.WaitAsync(cancellationToken);
+
+        public void Kill() => _exit.TrySetResult(-1);
+
+        public ValueTask DisposeAsync()
+        {
+            Disposed = true;
+            _disposed.TrySetResult();
+            return ValueTask.CompletedTask;
+        }
+
+        private sealed class CancellationIgnoringWriteStream(CancellationIgnoringWriteProcess owner) : Stream
+        {
+            private readonly TaskCompletionSource _release =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            internal TaskCompletionSource WriteStarted { get; } =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
+            internal bool FlushCompleted { get; private set; }
+            internal Exception? LifecycleFailure { get; private set; }
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() => FlushCompleted = true;
+            public override Task FlushAsync(CancellationToken cancellationToken)
+            {
+                try
+                {
+                    if (owner.Disposed)
+                        throw new ObjectDisposedException(nameof(CancellationIgnoringWriteProcess));
+                    FlushCompleted = true;
+                    return Task.CompletedTask;
+                }
+                catch (Exception exception)
+                {
+                    LifecycleFailure = exception;
+                    return Task.FromException(exception);
+                }
+            }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override async ValueTask WriteAsync(
+                ReadOnlyMemory<byte> buffer,
+                CancellationToken cancellationToken = default)
+            {
+                WriteStarted.TrySetResult();
+                await _release.Task;
+            }
+            internal void Release() => _release.TrySetResult();
+        }
+    }
+
+    private sealed class CancellationAwareReadStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ContinueWith(
+                _ => 0, cancellationToken, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            new(ReadAsync(Array.Empty<byte>(), 0, 0, cancellationToken));
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class NeverCompletingReadStream : Stream
+    {
+        private readonly TaskCompletionSource<int> _neverReads = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            _neverReads.Task;
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            new(_neverReads.Task);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class FakeProcessFactory(Func<FakeProcess, Task> server) : ICodexAppServerProcessFactory
+    {
+        internal CodexAppServerLaunchOptions? Options { get; private set; }
+        internal FakeProcess? Process { get; private set; }
+
+        public ICodexAppServerProcess Start(CodexAppServerLaunchOptions options)
+        {
+            Options = options;
+            Process = new FakeProcess(server);
+            return Process;
+        }
+    }
+
+    private sealed class FakeProcess : ICodexAppServerProcess
+    {
+        private readonly Pipe _clientInput = new();
+        private readonly Pipe _serverOutput = new();
+        private readonly Pipe _serverError = new();
+        private readonly TaskCompletionSource<int> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly CancellationTokenSource _serverLifetime = new();
+        private readonly StreamReader _clientReader;
+        private readonly Task _serverTask;
+
+        internal FakeProcess(Func<FakeProcess, Task> server)
+        {
+            StandardInput = _clientInput.Writer.AsStream();
+            StandardOutput = _serverOutput.Reader.AsStream();
+            StandardError = _serverError.Reader.AsStream();
+            _clientReader = new StreamReader(_clientInput.Reader.AsStream());
+            _serverTask = RunServerAsync(server);
+        }
+
+        public Stream StandardInput { get; }
+        public Stream StandardOutput { get; }
+        public Stream StandardError { get; }
+        public bool HasExited => _exit.Task.IsCompleted;
+        public int? ExitCode => _exit.Task.IsCompletedSuccessfully ? _exit.Task.Result : null;
+        internal bool KillCalled { get; private set; }
+        internal bool Disposed { get; private set; }
+        internal Task ServerLifetime => Task.Delay(Timeout.InfiniteTimeSpan, _serverLifetime.Token);
+
+        internal async Task<JsonDocument> ReadClientMessageAsync()
+        {
+            var line = await _clientReader.ReadLineAsync(_serverLifetime.Token)
+                ?? throw new EndOfStreamException("Client stdin closed.");
+            return JsonDocument.Parse(line);
+        }
+
+        internal async Task WriteServerMessageAsync(object message) =>
+            await WriteRawServerLineAsync(JsonSerializer.Serialize(message));
+
+        internal async Task WriteRawServerLineAsync(string line)
+        {
+            await _serverOutput.Writer.WriteAsync(System.Text.Encoding.UTF8.GetBytes(line + "\n"));
+            await _serverOutput.Writer.FlushAsync();
+        }
+
+        internal async Task WriteStderrAsync(string value)
+        {
+            await _serverError.Writer.WriteAsync(System.Text.Encoding.UTF8.GetBytes(value));
+            await _serverError.Writer.FlushAsync();
+        }
+
+        internal async Task CloseStdoutAsync() => await _serverOutput.Writer.CompleteAsync();
+
+        internal async Task ExitAsync(int exitCode)
+        {
+            await _serverOutput.Writer.CompleteAsync();
+            await _serverError.Writer.CompleteAsync();
+            _exit.TrySetResult(exitCode);
+        }
+
+        public async Task WaitForExitAsync(CancellationToken cancellationToken) =>
+            await _exit.Task.WaitAsync(cancellationToken);
+
+        public void Kill()
+        {
+            KillCalled = true;
+            _serverLifetime.Cancel();
+            _exit.TrySetResult(-1);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Disposed) return;
+            Disposed = true;
+            _serverLifetime.Cancel();
+            _exit.TrySetResult(-1);
+            await _clientInput.Writer.CompleteAsync();
+            await _serverOutput.Writer.CompleteAsync();
+            await _serverError.Writer.CompleteAsync();
+            try { await _serverTask; }
+            catch (OperationCanceledException) when (_serverLifetime.IsCancellationRequested) { }
+            _clientReader.Dispose();
+            _serverLifetime.Dispose();
+        }
+
+        private async Task RunServerAsync(Func<FakeProcess, Task> server)
+        {
+            try { await server(this); }
+            catch (OperationCanceledException) when (_serverLifetime.IsCancellationRequested) { }
+            catch (Exception exception)
+            {
+                _exit.TrySetException(exception);
+                throw;
+            }
+        }
+    }
+}
