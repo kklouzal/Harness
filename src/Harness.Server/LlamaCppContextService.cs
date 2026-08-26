@@ -19,6 +19,43 @@ internal sealed class LlamaCppContextService(
     internal Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
         GetMetadataAsync(new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout), cancellationToken);
 
+    internal async Task<IReadOnlyList<HttpProviderModel>> ListModelsAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        var settings = new LlamaCppSettings(
+            provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(provider.RequestTimeout);
+        using var document = await GetJsonAsync(
+            settings,
+            "v1/models",
+            MaxMetadataResponseBytes,
+            timeout.Token,
+            provider.Type == ProviderTypes.Vllm ? "vLLM" : "llama.cpp");
+        var root = document.RootElement;
+        if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+            throw new ProviderContextUnavailableException("Provider returned invalid model catalog data.");
+
+        var result = new List<HttpProviderModel>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in data.EnumerateArray())
+        {
+            if (result.Count >= 1_000
+                || item.ValueKind != JsonValueKind.Object
+                || !item.TryGetProperty("id", out var idElement)
+                || idElement.ValueKind != JsonValueKind.String
+                || string.IsNullOrWhiteSpace(idElement.GetString())
+                || idElement.GetString()!.Length > 1_024
+                || !ids.Add(idElement.GetString()!))
+                throw new ProviderContextUnavailableException("Provider returned invalid or oversized model catalog data.");
+
+            result.Add(new(idElement.GetString()!,
+                TryGetRuntimeContext(item, out var context) ? context : null));
+        }
+        return result;
+    }
+
     private async Task<ProviderMetadata> GetMetadataAsync(LlamaCppSettings provider, CancellationToken cancellationToken)
     {
         var propsTask = TryGetPropsMetadataAsync(provider, cancellationToken);
@@ -697,6 +734,7 @@ internal sealed class LlamaCppContextService(
 internal sealed record ProviderCompatibility(string Status, string? Detail);
 internal sealed record ProviderMetadata(ProviderContextCapability Capability, ProviderCompatibility Compatibility);
 internal sealed record ProviderAdmission(int ContextMaximum, int PromptTokens, int CompletionTokens);
+internal sealed record HttpProviderModel(string Id, int? ContextMaximum);
 
 internal sealed record ProviderContextCapability(
     string Status,

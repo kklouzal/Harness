@@ -12,7 +12,9 @@ Harness is one ASP.NET Core modular-monolith backend and one React/TypeScript/Vi
 
 The configured trusted-LAN identity resolves to one stable internal user. That user owns private agents, conversations, messages, runs, tool-execution audit rows, and ordered durable provider records. There is no interactive authentication-provider system, external identity linking, sharing, or RBAC.
 
-The provider registry is owner-scoped and admits concrete `llama.cpp` and `vllm` records. Each record stores its normalized name, type, base URL, model, configured timeout, enabled state, and display order. An owner has one required default chat provider and may have explicit compaction and memory-curator defaults. Compaction falls back to chat; memory curation falls back from its explicit default to compaction, then chat. Defaults cannot target disabled records, a provider cannot be disabled while it is a default, and deletion is blocked while defaults, conversations, run snapshots, or compaction snapshots reference it. Reordering requires the owner's exact complete provider set, so omission, duplication, and cross-owner IDs fail rather than silently corrupting order.
+The provider registry is owner-scoped and admits concrete `llama.cpp`, `vllm`, and local Codex app-server records. Each record stores its normalized name, type, base URL where applicable, model, configured timeout, enabled state, and display order. An owner has one required default chat provider and may have explicit compaction and memory-curator defaults. Compaction falls back to chat; memory curation falls back from its explicit default to compaction, then chat. Defaults cannot target disabled records, a provider cannot be disabled while it is a default, and deletion is blocked while defaults, conversations, run snapshots, or compaction snapshots reference it. Reordering requires the owner's exact complete provider set, so omission, duplication, and cross-owner IDs fail rather than silently corrupting order.
+
+An ownership-scoped provider-model endpoint discovers rather than hard-codes catalogs. HTTP providers use their bounded OpenAI-compatible `/v1/models` response and expose runtime context only from supported runtime fields, never training context. Codex uses the existing app-server `model/list` pagination contract and exposes bounded non-secret model naming, reasoning-effort, input-modality, personality, and default-selection metadata; context remains explicitly unavailable. Upstream timeout, malformed, oversized, and pagination failures return an empty normalized unavailable catalog without credentials or raw provider bodies.
 
 Legacy `LlamaCpp:*` and optional `Compaction:*` configuration seed the registry exactly once per owner. The first complete bootstrap imports chat; a complete and materially distinct compaction endpoint/model/timeout imports a second record, while absent or equivalent compaction configuration reuses chat. A durable import marker prevents later startup configuration from overwriting database-owned records or defaults. The PostgreSQL singleton runtime-settings record remains separately authoritative for reserved context headroom; revision-checked updates prevent lost writes and provider calls read the durable value without restart.
 
@@ -66,7 +68,7 @@ The current deployment baseline is the three-service Docker Compose stack: backe
 
 Current source intentionally has no:
 
-- provider plugin loading or provider types beyond durable concrete llama.cpp and vLLM registry records; arbitrary tool, authentication, or other plugin systems;
+- provider plugin loading or provider types beyond durable concrete llama.cpp, vLLM, and local Codex registry records; arbitrary tool, authentication, or other plugin systems;
 - external messaging adapters or external conversation origins;
 - sharing, complex tenancy, or RBAC;
 - provider retry or non-streaming fallback;

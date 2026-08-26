@@ -44,6 +44,7 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/providers/default-memory-curator", ClearDefaultMemoryCuratorProviderAsync);
         app.MapPut("/api/providers/default-embedding/{providerId:guid}", SetDefaultEmbeddingProviderAsync);
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
+        app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
     }
 
@@ -295,6 +296,95 @@ internal static class FeatureEndpoints
         var statusTask = adapter.GetStatusAsync(provider, cancellationToken); var metadataTask = adapter.GetMetadataAsync(provider, cancellationToken);
         await Task.WhenAll(statusTask, metadataTask); return Results.Ok(new { providerId, status = await statusTask, metadata = await metadataTask });
     }
+
+    private static async Task<IResult> GetProviderModelsAsync(
+        Guid providerId,
+        IProviderRegistryReader store,
+        LlamaCppContextService contextService,
+        ICodexAccountService codexAccountService,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
+        if (provider is null) return Results.NotFound();
+
+        try
+        {
+            IReadOnlyList<ProviderModelResponse> models;
+            if (ProviderTypes.UsesHttpTransport(provider.Type))
+            {
+                models = (await contextService.ListModelsAsync(provider, cancellationToken))
+                    .Select(model => ProviderModelResponse.ForHttp(model.Id, model.ContextMaximum))
+                    .ToArray();
+            }
+            else if (provider.Type == ProviderTypes.Codex)
+            {
+                models = await ListCodexModelsAsync(
+                    provider.RequestTimeout, codexAccountService, cancellationToken);
+            }
+            else
+            {
+                return ProviderModelsUnavailable(provider, "Provider type is unsupported.");
+            }
+
+            return Results.Ok(new ProviderModelsResponse(
+                provider.Id, provider.Type, "available", null, models));
+        }
+        catch (Exception exception) when (IsProviderModelDiscoveryFailure(exception, cancellationToken))
+        {
+            return ProviderModelsUnavailable(provider, "Provider model catalog is unavailable.");
+        }
+    }
+
+    private static async Task<IReadOnlyList<ProviderModelResponse>> ListCodexModelsAsync(
+        TimeSpan requestTimeout,
+        ICodexAccountService accountService,
+        CancellationToken cancellationToken)
+    {
+        const int maxModels = 1_000;
+        const int maxPages = 32;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(requestTimeout);
+        var models = new List<ProviderModelResponse>();
+        var modelIds = new HashSet<string>(StringComparer.Ordinal);
+        var cursors = new HashSet<string>(StringComparer.Ordinal);
+        string? cursor = null;
+        for (var page = 0; page < maxPages; page++)
+        {
+            var response = await accountService.ListModelsAsync(
+                cursor, (uint)(maxModels - models.Count), false, timeout.Token);
+            if (response.Data is null)
+                throw new CodexAppServerProtocolException("Codex app-server returned invalid model metadata.");
+            foreach (var model in response.Data)
+            {
+                if (models.Count >= maxModels || model is null || !modelIds.Add(model.Id))
+                    throw new CodexAppServerProtocolException("Codex app-server model catalog exceeded its limit or contained duplicate models.");
+                models.Add(ProviderModelResponse.ForCodex(model));
+            }
+            if (response.NextCursor is null) return models;
+            if (string.IsNullOrWhiteSpace(response.NextCursor)
+                || models.Count >= maxModels
+                || !cursors.Add(response.NextCursor))
+                throw new CodexAppServerProtocolException("Codex app-server returned invalid model pagination.");
+            cursor = response.NextCursor;
+        }
+        throw new CodexAppServerProtocolException("Codex app-server model catalog exceeded its page limit.");
+    }
+
+    private static bool IsProviderModelDiscoveryFailure(
+        Exception exception,
+        CancellationToken callerToken) =>
+        exception is ProviderContextUnavailableException
+            or CodexAppServerProtocolException
+            or TimeoutException
+            or HttpRequestException
+            or IOException
+            or InvalidOperationException
+        || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
+
+    private static IResult ProviderModelsUnavailable(ProviderConfig provider, string error) =>
+        Results.Ok(new ProviderModelsResponse(
+            provider.Id, provider.Type, "unavailable", error, []));
 
     private static async Task<IResult> SwitchConversationProviderAsync(Guid conversationId, Guid providerId, IConfiguration configuration, CurrentIdentity currentIdentity, AssistantDeltaBroadcaster deltaBroadcaster, CancellationToken cancellationToken)
     {
@@ -1435,6 +1525,38 @@ internal static class FeatureEndpoints
     private sealed record ProviderMutationRequest(string? Name, string? Type, string? BaseUrl, string? Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions);
     private sealed record ReorderProvidersRequest(IReadOnlyList<Guid>? ProviderIds);
     private sealed record ProviderResponse(Guid Id, Guid OwnerUserId, string Name, string Type, string? BaseUrl, string Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions, bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator, bool IsDefaultEmbedding);
+    private sealed record ProviderModelsResponse(
+        Guid ProviderId,
+        string ProviderType,
+        string Availability,
+        string? Error,
+        IReadOnlyList<ProviderModelResponse> Models);
+    private sealed record ProviderModelResponse(
+        string Id,
+        string? Name,
+        string? DisplayName,
+        int? ContextMaximum,
+        IReadOnlyList<string>? SupportedReasoningEfforts,
+        string? DefaultReasoningEffort,
+        IReadOnlyList<string>? InputModalities,
+        bool? SupportsPersonality,
+        bool? IsDefault)
+    {
+        internal static ProviderModelResponse ForHttp(string id, int? contextMaximum) =>
+            new(id, null, null, contextMaximum, null, null, null, null, null);
+
+        internal static ProviderModelResponse ForCodex(CodexAppServerProtocol.Model model) =>
+            new(
+                model.Id,
+                model.ModelName,
+                model.DisplayName,
+                null,
+                model.SupportedReasoningEfforts.Select(option => option.ReasoningEffort).ToArray(),
+                model.DefaultReasoningEffort,
+                model.InputModalities.ToArray(),
+                model.SupportsPersonality,
+                model.IsDefault);
+    }
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title, Guid ProviderId, string ProviderName);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);

@@ -879,6 +879,43 @@ public sealed class CodexAppServerClientTests
         Assert.True(result.Data[0].IsDefault);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ModelListRejectsMalformedAndOversizedMetadata(bool oversized)
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                data = new[]
+                {
+                    new
+                    {
+                        id = oversized ? new string('x', 1_025) : "",
+                        model = "gpt", upgrade = (string?)null, upgradeInfo = (object?)null,
+                        availabilityNux = (object?)null, displayName = "GPT", description = "model",
+                        modelSpecialty = (string?)null, hidden = false,
+                        supportedReasoningEfforts = new[] { new { reasoningEffort = "high", description = "High" } },
+                        defaultReasoningEffort = "high", inputModalities = new[] { "text" },
+                        supportsPersonality = true, multiAgentVersion = (string?)null,
+                        additionalSpeedTiers = Array.Empty<string>(), serviceTiers = Array.Empty<object>(),
+                        defaultServiceTier = (string?)null, isDefault = true
+                    }
+                },
+                nextCursor = (string?)null
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+
+        var exception = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            service.ListModelsAsync(limit: 1, includeHidden: false));
+
+        Assert.Equal("Codex app-server returned invalid or oversized model metadata.", exception.Message);
+    }
+
     [Fact]
     public async Task LoginCompletionConsumesExactTypedNotificationForStartedLogin()
     {

@@ -32,6 +32,11 @@ internal sealed record CodexLoginCompletion(
 internal interface ICodexAccountService
 {
     Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default);
+    Task<CodexAppServerProtocol.ModelListResponse> ListModelsAsync(
+        string? cursor = null,
+        uint? limit = null,
+        bool? includeHidden = null,
+        CancellationToken cancellationToken = default);
     Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(CancellationToken cancellationToken = default);
     Task<CodexLoginCompletion> PollLoginCompletionAsync(
         string loginId,
@@ -195,7 +200,7 @@ internal sealed class CodexAccountService(
         }
     }
 
-    internal async Task<CodexAppServerProtocol.ModelListResponse> ListModelsAsync(
+    public async Task<CodexAppServerProtocol.ModelListResponse> ListModelsAsync(
         string? cursor = null,
         uint? limit = null,
         bool? includeHidden = null,
@@ -209,10 +214,11 @@ internal sealed class CodexAccountService(
             CodexAppServerProtocol.ModelListMethod,
             new CodexAppServerProtocol.ModelListParams(cursor, limit, includeHidden),
             cancellationToken: cancellationToken);
-        if (response.Data.Count > MaxModelCount
+        if (response.Data is null
+            || response.Data.Count > MaxModelCount
             || response.NextCursor?.Length > MaxCursorLength
-            || response.Data.Any(ModelExceedsBounds))
-            throw new CodexAppServerProtocolException("Codex app-server returned oversized model metadata.");
+            || response.Data.Any(ModelIsInvalidOrExceedsBounds))
+            throw new CodexAppServerProtocolException("Codex app-server returned invalid or oversized model metadata.");
         return response;
     }
 
@@ -373,19 +379,48 @@ internal sealed class CodexAccountService(
             throw new CodexAppServerProtocolException("Codex app-server returned an invalid non-secret account response.");
     }
 
-    private static bool ModelExceedsBounds(CodexAppServerProtocol.Model model) =>
-        model.Id.Length > MaxModelFieldLength
+    private static bool ModelIsInvalidOrExceedsBounds(CodexAppServerProtocol.Model model) =>
+        model is null
+        || string.IsNullOrWhiteSpace(model.Id)
+        || string.IsNullOrWhiteSpace(model.ModelName)
+        || string.IsNullOrWhiteSpace(model.DisplayName)
+        || model.Id.Length > MaxModelFieldLength
         || model.ModelName.Length > MaxModelFieldLength
         || model.DisplayName.Length > MaxModelFieldLength
+        || model.Description is null
         || model.Description.Length > MaxModelDescriptionLength
         || model.Upgrade?.Length > MaxModelFieldLength
         || model.ModelSpecialty?.Length > MaxModelFieldLength
         || model.MultiAgentVersion?.Length > MaxModelFieldLength
         || model.DefaultServiceTier?.Length > MaxModelFieldLength
+        || string.IsNullOrWhiteSpace(model.DefaultReasoningEffort)
+        || model.DefaultReasoningEffort.Length > MaxModelFieldLength
+        || model.SupportedReasoningEfforts is null
+        || model.InputModalities is null
+        || model.AdditionalSpeedTiers is null
+        || model.ServiceTiers is null
         || model.SupportedReasoningEfforts.Count > MaxModelCollectionCount
         || model.InputModalities.Count > MaxModelCollectionCount
         || model.AdditionalSpeedTiers.Count > MaxModelCollectionCount
-        || model.ServiceTiers.Count > MaxModelCollectionCount;
+        || model.ServiceTiers.Count > MaxModelCollectionCount
+        || model.SupportedReasoningEfforts.Any(option =>
+            option is null
+            || string.IsNullOrWhiteSpace(option.ReasoningEffort)
+            || option.ReasoningEffort.Length > MaxModelFieldLength
+            || option.Description is null
+            || option.Description.Length > MaxModelDescriptionLength)
+        || model.InputModalities.Any(value =>
+            string.IsNullOrWhiteSpace(value) || value.Length > MaxModelFieldLength)
+        || model.AdditionalSpeedTiers.Any(value =>
+            string.IsNullOrWhiteSpace(value) || value.Length > MaxModelFieldLength)
+        || model.ServiceTiers.Any(tier =>
+            tier is null
+            || string.IsNullOrWhiteSpace(tier.Id)
+            || string.IsNullOrWhiteSpace(tier.Name)
+            || tier.Description is null
+            || tier.Id.Length > MaxModelFieldLength
+            || tier.Name.Length > MaxModelFieldLength
+            || tier.Description.Length > MaxModelDescriptionLength);
 
     private static CodexAppServerProtocol.AccountLoginCompletedNotification DeserializeCompletion(JsonElement value)
     {

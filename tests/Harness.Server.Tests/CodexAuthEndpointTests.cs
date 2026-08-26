@@ -230,6 +230,13 @@ public sealed class CodexAuthEndpointTests
         public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
             ReadAccount(cancellationToken);
 
+        public Task<CodexAppServerProtocol.ModelListResponse> ListModelsAsync(
+            string? cursor = null,
+            uint? limit = null,
+            bool? includeHidden = null,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
         public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(CancellationToken cancellationToken = default) =>
             StartLogin(cancellationToken);
 
