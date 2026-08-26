@@ -443,7 +443,7 @@ internal sealed class LlamaCppContextService(
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(CapabilityTimeout);
+            timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
             using var document = await GetJsonAsync(provider, "props", MaxMetadataResponseBytes, timeout.Token);
             var root = document.RootElement;
             int? context = null;
@@ -477,7 +477,7 @@ internal sealed class LlamaCppContextService(
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(CapabilityTimeout);
+            timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
             using var document = await GetJsonAsync(
                 provider, "v1/models", MaxMetadataResponseBytes, timeout.Token, providerLabel);
             var root = document.RootElement;

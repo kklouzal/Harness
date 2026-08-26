@@ -269,6 +269,33 @@ public sealed class LlamaCppContextServiceTests
     }
 
     [Fact]
+    public async Task Metadata_RespectsShorterConfiguredProviderTimeout()
+    {
+        var handler = new RecordingHandler(async (request, cancellationToken) =>
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
+            return request.RequestUri!.AbsolutePath switch
+            {
+                "/prefix/props" => Json("""
+                    {"default_generation_settings":{"n_ctx":8192},"chat_template_caps":{
+                      "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
+                    """),
+                "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":8192}]}"),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+            };
+        });
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "Short timeout provider", ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/prefix/"), "selected",
+            TimeSpan.FromMilliseconds(100), true, 0);
+
+        var metadata = await CreateService(handler).GetMetadataAsync(provider, CancellationToken.None);
+
+        Assert.Equal("unavailable", metadata.Capability.Status);
+        Assert.Equal("unavailable", metadata.Compatibility.Status);
+    }
+
+    [Fact]
     public async Task ExactCount_AppliesTemplateThenTokenizesRenderedContentWithSpecialToken()
     {
         string? applyBody = null;
