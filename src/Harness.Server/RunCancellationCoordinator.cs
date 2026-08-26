@@ -16,6 +16,7 @@ internal sealed class RunCancellationCoordinator : IDisposable
             }
 
             var linked = CancellationTokenSource.CreateLinkedTokenSource(hostToken, entry.Source.Token);
+            entry.RegistrationCount++;
             return new Registration(this, runId, entry, linked);
         }
     }
@@ -39,7 +40,10 @@ internal sealed class RunCancellationCoordinator : IDisposable
     {
         lock (_gate)
         {
-            if (_entries.TryGetValue(runId, out var current) && ReferenceEquals(current, entry))
+            if (!_entries.TryGetValue(runId, out var current) || !ReferenceEquals(current, entry)) return;
+
+            entry.RegistrationCount--;
+            if (entry.RegistrationCount == 0)
             {
                 _entries.Remove(runId);
                 entry.Source.Dispose();
@@ -69,6 +73,7 @@ internal sealed class RunCancellationCoordinator : IDisposable
     internal sealed class Entry
     {
         internal CancellationTokenSource Source { get; } = new();
+        internal int RegistrationCount { get; set; }
     }
 
     internal sealed class Registration : IDisposable

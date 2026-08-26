@@ -29,6 +29,24 @@ public sealed class RunCancellationCoordinatorTests
     }
 
     [Fact]
+    public void DisposingOneOfMultipleRegistrationsKeepsCancellationActiveForTheOthers()
+    {
+        using var coordinator = new RunCancellationCoordinator();
+        var runId = Guid.NewGuid();
+        var first = coordinator.Register(runId, CancellationToken.None);
+        var second = coordinator.Register(runId, CancellationToken.None);
+
+        first.Dispose();
+        coordinator.Cancel(runId);
+
+        Assert.True(second.Token.IsCancellationRequested);
+        Assert.Equal(1, coordinator.EntryCount);
+
+        second.Dispose();
+        Assert.Equal(0, coordinator.EntryCount);
+    }
+
+    [Fact]
     public void NormalCompletionAndShutdownAreIdempotentAndDoNotThrow()
     {
         var coordinator = new RunCancellationCoordinator();
