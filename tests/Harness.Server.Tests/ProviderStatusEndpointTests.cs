@@ -76,6 +76,32 @@ public sealed class ProviderStatusEndpointTests
     }
 
     [Fact]
+    public async Task StatusProbe_RespectsShorterConfiguredProviderTimeout()
+    {
+        var handler = new StubHandler(async (_, cancellationToken) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        var probe = new ProviderStatusProbe(new StubHttpClientFactory(handler));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            "Short timeout provider",
+            ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/prefix/"),
+            "test-model",
+            TimeSpan.FromMilliseconds(100),
+            true,
+            0);
+        var started = DateTime.UtcNow;
+
+        Assert.Equal("unavailable", await probe.GetStatusAsync(provider, CancellationToken.None));
+
+        Assert.InRange(DateTime.UtcNow - started, TimeSpan.Zero, TimeSpan.FromSeconds(1));
+    }
+
+    [Fact]
     public async Task StatusProbe_PropagatesCallerCancellation()
     {
         var handler = new StubHandler(async (_, cancellationToken) =>
