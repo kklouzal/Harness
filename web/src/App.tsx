@@ -103,6 +103,17 @@ import {
   type ProviderStatusRequestIdentity,
 } from './providerRegistry.ts'
 import {
+  codexAccountDetails,
+  codexLoginIsExpired,
+  codexRequestIsCurrent,
+  decodeCodexAccount,
+  decodeCodexDeviceLogin,
+  decodeCodexLoginPoll,
+  formatCodexExpiry,
+  type CodexAccount,
+  type CodexDeviceLogin,
+} from './codexAuth.ts'
+import {
   renderWorkspaceView,
   workspaceClasses,
   workspaceViewIds,
@@ -296,6 +307,24 @@ const jsonRequest = (body: unknown, method = 'POST'): RequestInit => ({
   body: JSON.stringify(body),
 })
 
+function codexLoginFailureMessage(error: unknown, action: 'start' | 'poll'): string {
+  if (error instanceof ApiError) {
+    if (action === 'start' && error.status === 429) {
+      return 'Codex sign-in is busy. Please try again shortly.'
+    }
+    if (action === 'poll' && error.status === 404) {
+      return 'This Codex sign-in session is no longer available. Start again.'
+    }
+    if (action === 'poll' && error.status === 410) {
+      return 'This Codex sign-in code expired. Start again.'
+    }
+    if (error.status === 503) return 'Codex authentication is temporarily unavailable. Please retry.'
+  }
+  return action === 'start'
+    ? 'Codex sign-in could not be started. Please retry.'
+    : 'Codex sign-in status could not be checked. Start again.'
+}
+
 function mergeOrdered<T extends { id: string; createdAt: string }>(current: T[], updates: T[]): T[] {
   const merged = new Map(current.map((item) => [item.id, item]))
   for (const item of updates) merged.set(item.id, item)
@@ -340,6 +369,21 @@ export function App() {
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
+  const [codexAccount, setCodexAccount] = useState<CodexAccount | null>(null)
+  const [codexAccountLoading, setCodexAccountLoading] = useState(false)
+  const [codexAccountError, setCodexAccountError] = useState<string | null>(null)
+  const [codexAccountRevision, setCodexAccountRevision] = useState(0)
+  const [codexLogin, setCodexLogin] = useState<CodexDeviceLogin | null>(null)
+  const [codexLoginStarting, setCodexLoginStarting] = useState(false)
+  const [codexLoginError, setCodexLoginError] = useState<string | null>(null)
+  const codexAccountGenerationRef = useRef(0)
+  const codexLoginGenerationRef = useRef(0)
+  const codexStartGenerationRef = useRef(0)
+  const codexStartAbortRef = useRef<AbortController | null>(null)
+  const codexPollAbortRef = useRef<AbortController | null>(null)
+  const codexPollTimerRef = useRef<number | null>(null)
+  const activeViewRef = useRef(activeView)
+  activeViewRef.current = activeView
   const [providers, setProviders] = useState<ProviderRecord[]>([])
   const [providersLoading, setProvidersLoading] = useState(false)
   const [providerMutation, setProviderMutation] = useState<string | null>(null)
@@ -900,6 +944,101 @@ export function App() {
       if (registryStatusAbortRef.current === controller) registryStatusAbortRef.current = null
     }
   }, [activeView, selectedStatusProviderId, registryStatusRefreshRevision])
+
+  useEffect(() => {
+    const generation = ++codexAccountGenerationRef.current
+    if (activeView !== 'settings') {
+      codexStartAbortRef.current?.abort()
+      codexStartAbortRef.current = null
+      codexPollAbortRef.current?.abort()
+      codexPollAbortRef.current = null
+      if (codexPollTimerRef.current !== null) window.clearTimeout(codexPollTimerRef.current)
+      codexPollTimerRef.current = null
+      setCodexAccountLoading(false)
+      setCodexLoginStarting(false)
+      return
+    }
+    const controller = new AbortController()
+    setCodexAccountLoading(true)
+    setCodexAccountError(null)
+    void api<unknown>('/api/codex/account', { signal: controller.signal })
+      .then((response) => {
+        if (!controller.signal.aborted && codexRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
+          setCodexAccount(decodeCodexAccount(response))
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted && codexRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
+          setCodexAccount(null)
+          setCodexAccountError('Codex account status is temporarily unavailable. Please retry.')
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && codexRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
+          setCodexAccountLoading(false)
+        }
+      })
+    return () => controller.abort()
+  }, [activeView, codexAccountRevision])
+
+  useEffect(() => {
+    const generation = ++codexLoginGenerationRef.current
+    if (activeView !== 'settings' || !codexLogin) return
+    const controller = new AbortController()
+    codexPollAbortRef.current = controller
+    let timer: number | null = null
+    let polling = false
+    const stopWithError = (message: string) => {
+      if (!codexRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
+      setCodexLogin(null)
+      setCodexLoginError(message)
+    }
+    const poll = async () => {
+      if (controller.signal.aborted || polling || !codexRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
+      if (codexLoginIsExpired(codexLogin.expiresAt, Date.now())) {
+        stopWithError('This Codex sign-in code expired. Start again.')
+        return
+      }
+      polling = true
+      try {
+        const response = await api<unknown>(
+          `/api/codex/device-login/${encodeURIComponent(codexLogin.loginId)}?waitSeconds=${codexLogin.maxWaitSeconds}`,
+          { signal: controller.signal },
+        )
+        if (controller.signal.aborted || !codexRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
+        const completion = decodeCodexLoginPoll(response)
+        if (completion.status === 'succeeded') {
+          setCodexLogin(null)
+          setCodexLoginError(null)
+          setCodexAccountRevision((current) => current + 1)
+          return
+        }
+        if (completion.status === 'failed') {
+          stopWithError(completion.error ?? 'Codex sign-in was not completed. Start again.')
+          return
+        }
+        if (codexLoginIsExpired(completion.expiresAt, Date.now())) {
+          stopWithError('This Codex sign-in code expired. Start again.')
+          return
+        }
+        timer = window.setTimeout(poll, codexLogin.pollIntervalSeconds * 1000)
+        codexPollTimerRef.current = timer
+      } catch (error) {
+        if (!controller.signal.aborted && codexRequestIsCurrent(generation, codexLoginGenerationRef.current)) {
+          stopWithError(codexLoginFailureMessage(error, 'poll'))
+        }
+      } finally {
+        polling = false
+      }
+    }
+    void poll()
+    return () => {
+      controller.abort()
+      if (timer !== null) window.clearTimeout(timer)
+      if (codexPollTimerRef.current === timer) codexPollTimerRef.current = null
+      if (codexPollAbortRef.current === controller) codexPollAbortRef.current = null
+    }
+  }, [activeView, codexLogin])
 
   useEffect(() => {
     const loadGeneration = ++conversationListGenerationRef.current
@@ -1700,6 +1839,47 @@ export function App() {
     }
   }
 
+  async function startCodexLogin() {
+    if (codexLoginStarting || codexLogin || activeViewRef.current !== 'settings') return
+    const generation = ++codexStartGenerationRef.current
+    const controller = new AbortController()
+    codexStartAbortRef.current?.abort()
+    codexStartAbortRef.current = controller
+    setCodexLoginStarting(true)
+    setCodexLoginError(null)
+    try {
+      const login = decodeCodexDeviceLogin(await api<unknown>('/api/codex/device-login', {
+        method: 'POST',
+        signal: controller.signal,
+      }))
+      if (controller.signal.aborted || generation !== codexStartGenerationRef.current || activeViewRef.current !== 'settings') return
+      setCodexLogin(login)
+    } catch (error) {
+      if (!controller.signal.aborted && generation === codexStartGenerationRef.current && activeViewRef.current === 'settings') {
+        setCodexLoginError(codexLoginFailureMessage(error, 'start'))
+      }
+    } finally {
+      if (generation === codexStartGenerationRef.current) {
+        if (codexStartAbortRef.current === controller) codexStartAbortRef.current = null
+        if (activeViewRef.current === 'settings') setCodexLoginStarting(false)
+      }
+    }
+  }
+
+  function restartCodexLogin() {
+    codexStartAbortRef.current?.abort()
+    codexStartAbortRef.current = null
+    codexPollAbortRef.current?.abort()
+    codexPollAbortRef.current = null
+    if (codexPollTimerRef.current !== null) window.clearTimeout(codexPollTimerRef.current)
+    codexPollTimerRef.current = null
+    codexStartGenerationRef.current += 1
+    codexLoginGenerationRef.current += 1
+    setCodexLogin(null)
+    setCodexLoginError(null)
+    setCodexLoginStarting(false)
+  }
+
   async function saveRuntimeSettings(event: FormEvent) {
     event.preventDefault()
     if (!runtimeSettings) return
@@ -2157,6 +2337,40 @@ export function App() {
               titleId="provider-management-title"
             />
             <div className="workspace-body provider-settings-body">
+              <section className={`${workspaceClasses.surface} codex-account-card`} aria-labelledby="codex-account-title">
+                <div className="surface-header">
+                  <div><strong id="codex-account-title">Codex account</strong><small>Connect this Harness workspace to your Codex subscription.</small></div>
+                  <button className="secondary-button" disabled={codexAccountLoading || codexLoginStarting} onClick={() => setCodexAccountRevision((current) => current + 1)} type="button">Refresh</button>
+                </div>
+                <div aria-live="polite">
+                  {codexAccountLoading && <p className="muted" role="status">Checking Codex account…</p>}
+                  {!codexAccountLoading && codexAccountError && <div className="codex-account-error" role="alert"><p>{codexAccountError}</p><button onClick={() => setCodexAccountRevision((current) => current + 1)} type="button">Retry</button></div>}
+                  {!codexAccountLoading && !codexAccountError && codexAccount?.authenticated && <>
+                    <p className="codex-account-connected"><strong>Connected</strong><span>Codex authentication is active for this workspace.</span></p>
+                    {codexAccountDetails(codexAccount).length > 0 && <dl className="provider-detail-grid codex-account-details">
+                      {codexAccountDetails(codexAccount).map((detail) => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.value}</dd></div>)}
+                    </dl>}
+                  </>}
+                  {!codexAccountLoading && !codexAccountError && codexAccount && !codexAccount.authenticated && <>
+                    {!codexLogin && <>
+                      <p className="muted">No Codex account is connected. Connect here without shell or pod access.</p>
+                      {codexLoginError && <p className="codex-login-error" role="alert">{codexLoginError}</p>}
+                      <button className="codex-connect-button" disabled={codexLoginStarting} onClick={() => void startCodexLogin()} type="button">{codexLoginStarting ? 'Starting Codex sign-in…' : 'Connect Codex'}</button>
+                    </>}
+                    {codexLogin && <div className="codex-login-flow">
+                      <p className="codex-login-status" role="status"><strong>Waiting for sign-in</strong><span>Complete the device sign-in before {formatCodexExpiry(codexLogin.expiresAt)}.</span></p>
+                      <p className="codex-user-code" aria-label={`Codex sign-in code: ${codexLogin.userCode}`}>{codexLogin.userCode}</p>
+                      <a className="codex-verification-link" href={codexLogin.verificationUrl} rel="noopener noreferrer" target="_blank">Open Codex verification page</a>
+                      <ol>
+                        <li>Open the verification page in a new tab.</li>
+                        <li>Enter the code shown above.</li>
+                        <li>Finish sign-in and keep this page open.</li>
+                      </ol>
+                      <button className="secondary-button" onClick={restartCodexLogin} type="button">Start over</button>
+                    </div>}
+                  </>}
+                </div>
+              </section>
               {providerError && <p className="error" role="alert">{providerError}</p>}
               {providerNotice && <p className="settings-success" role="status">{providerNotice}</p>}
               {providerFormMode !== 'closed' && (
