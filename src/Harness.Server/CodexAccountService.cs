@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 internal sealed record CodexAccountStatus(
@@ -11,29 +12,72 @@ internal sealed record CodexAccountStatus(
 internal sealed record CodexDeviceCodeLogin(
     string LoginId,
     string VerificationUrl,
-    string UserCode);
+    string UserCode,
+    DateTimeOffset ExpiresAt);
+
+internal enum CodexLoginCompletionState
+{
+    Pending,
+    Succeeded,
+    Failed,
+    Unavailable,
+    Expired
+}
+
+internal sealed record CodexLoginCompletion(
+    CodexLoginCompletionState State,
+    DateTimeOffset ExpiresAt);
+
+internal interface ICodexAccountService
+{
+    Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default);
+    Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(CancellationToken cancellationToken = default);
+    Task<CodexLoginCompletion> PollLoginCompletionAsync(
+        string loginId,
+        TimeSpan wait,
+        CancellationToken cancellationToken = default);
+}
+
+internal sealed class CodexLoginCapacityException : Exception
+{
+    internal CodexLoginCapacityException()
+        : base("Too many Codex device-code login sessions are active.") { }
+}
+
+internal sealed class CodexLoginNotFoundException : Exception;
 
 internal sealed class CodexAccountService(
     CodexAppServerClient client,
-    CodexSettings settings) : IAsyncDisposable
+    CodexSettings settings,
+    TimeProvider timeProvider) : ICodexAccountService, IAsyncDisposable
 {
     private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
         new("harness", "1", "Harness");
     private static readonly TimeSpan LoginSessionLifetime = TimeSpan.FromMinutes(15);
     private const int MaxActiveLoginSessions = 4;
+    private const int MaxRetainedLoginSessions = 32;
+    private const int MaxExpiredLoginIds = 64;
+    private const int PublicLoginIdBytes = 32;
     private const int MaxLoginIdLength = 256;
     private const int MaxAccountFieldLength = 1_024;
     private const int MaxVerificationUrlLength = 4_096;
     private const int MaxUserCodeLength = 256;
+    private const int MaxCompletionFieldLength = 4_096;
     private const int MaxCursorLength = 4_096;
     private const int MaxModelCount = 1_000;
     private const int MaxModelFieldLength = 1_024;
     private const int MaxModelDescriptionLength = 16_384;
     private const int MaxModelCollectionCount = 256;
     private readonly ConcurrentDictionary<string, LoginSession> _loginSessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _expiredLoginIds = new(StringComparer.Ordinal);
+    private readonly ConcurrentQueue<string> _expiredLoginIdOrder = new();
+    private readonly SemaphoreSlim _activeLoginSlots = new(MaxActiveLoginSessions, MaxActiveLoginSessions);
+    private readonly SemaphoreSlim _retainedLoginSlots = new(MaxRetainedLoginSessions, MaxRetainedLoginSessions);
+    private int _disposed;
 
-    internal async Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default)
+    public async Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         await using var connection = await ConnectAsync(cancellationToken);
         var response = await connection.RequestAsync<CodexAppServerProtocol.GetAccountResponse>(
             CodexAppServerProtocol.AccountReadMethod,
@@ -44,79 +88,86 @@ internal sealed class CodexAccountService(
             response.Account?.UsesCodexManagedCredentials, response.RequiresOpenaiAuth);
     }
 
-    internal async Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(
+    public async Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(
         CancellationToken cancellationToken = default)
     {
-        if (_loginSessions.Count >= MaxActiveLoginSessions)
-            throw new CodexAppServerProtocolException("Too many Codex device-code login sessions are active.");
+        ThrowIfDisposed();
+        if (!_activeLoginSlots.Wait(0)) throw new CodexLoginCapacityException();
+        if (!_retainedLoginSlots.Wait(0))
+        {
+            _activeLoginSlots.Release();
+            throw new CodexLoginCapacityException();
+        }
 
-        var connection = await ConnectAsync(cancellationToken);
-        var notifications = connection.CollectProtocolNotifications();
+        CodexAppServerConnection? connection = null;
+        CodexAppServerNotificationCollector? notifications = null;
         try
         {
+            connection = await ConnectAsync(cancellationToken);
+            notifications = connection.CollectProtocolNotifications();
             var response = await connection.RequestAsync<CodexAppServerProtocol.ChatgptDeviceCodeLoginResponse>(
                 CodexAppServerProtocol.AccountLoginStartMethod,
                 new CodexAppServerProtocol.ChatgptDeviceCodeLoginParams(),
                 cancellationToken: cancellationToken);
-            if (!string.Equals(response.Type, "chatgptDeviceCode", StringComparison.Ordinal)
-                || string.IsNullOrWhiteSpace(response.LoginId)
-                || response.LoginId.Length > MaxLoginIdLength
-                || string.IsNullOrWhiteSpace(response.VerificationUrl)
-                || response.VerificationUrl.Length > MaxVerificationUrlLength
-                || string.IsNullOrWhiteSpace(response.UserCode)
-                || response.UserCode.Length > MaxUserCodeLength
-                || !Uri.TryCreate(response.VerificationUrl, UriKind.Absolute, out var verificationUri)
-                || verificationUri.Scheme != Uri.UriSchemeHttps)
-                throw new CodexAppServerProtocolException("Codex app-server returned an invalid device-code login response.");
+            ValidateDeviceCodeLogin(response);
 
-            var session = new LoginSession(connection, notifications);
-            if (!_loginSessions.TryAdd(response.LoginId, session))
-                throw new CodexAppServerProtocolException("Codex app-server returned a duplicate device-code login ID.");
-            _ = ExpireLoginSessionAsync(response.LoginId, session);
-            return new(response.LoginId, response.VerificationUrl, response.UserCode);
+            var expiresAt = timeProvider.GetUtcNow() + LoginSessionLifetime;
+            var lifetime = new CancellationTokenSource(LoginSessionLifetime, timeProvider);
+            var session = new LoginSession(
+                response.LoginId,
+                expiresAt,
+                connection,
+                notifications,
+                lifetime);
+            string publicLoginId;
+            do
+            {
+                publicLoginId = CreatePublicLoginId();
+            } while (!_loginSessions.TryAdd(publicLoginId, session));
+
+            session.ObserverTask = ObserveLoginSessionAsync(publicLoginId, session);
+            connection = null;
+            notifications = null;
+            return new(publicLoginId, response.VerificationUrl, response.UserCode, expiresAt);
         }
         catch
         {
-            notifications.Dispose();
-            await connection.DisposeAsync();
+            notifications?.Dispose();
+            if (connection is not null) await connection.DisposeAsync();
+            _retainedLoginSlots.Release();
+            _activeLoginSlots.Release();
             throw;
         }
     }
 
-    internal async Task<CodexAppServerProtocol.AccountLoginCompletedNotification> WaitForLoginCompletionAsync(
+    public async Task<CodexLoginCompletion> PollLoginCompletionAsync(
         string loginId,
-        TimeSpan timeout,
+        TimeSpan wait,
         CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         ArgumentException.ThrowIfNullOrWhiteSpace(loginId);
-        if (loginId.Length > MaxLoginIdLength) throw new ArgumentOutOfRangeException(nameof(loginId));
-        if (timeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
-        if (!_loginSessions.TryRemove(loginId, out var session))
-            throw new CodexAppServerProtocolException("Codex device-code login session was not found or is no longer active.");
+        if (loginId.Length > MaxLoginIdLength) throw new CodexLoginNotFoundException();
+        if (wait < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(wait));
+        if (!_loginSessions.TryGetValue(loginId, out var session))
+        {
+            if (_expiredLoginIds.ContainsKey(loginId))
+                return new(CodexLoginCompletionState.Expired, timeProvider.GetUtcNow());
+            throw new CodexLoginNotFoundException();
+        }
 
-        using var timeoutSource = new CancellationTokenSource(timeout);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
+        if (session.Completion.Task.IsCompletedSuccessfully)
+            return await session.Completion.Task;
+        if (wait == TimeSpan.Zero)
+            return new(CodexLoginCompletionState.Pending, session.ExpiresAt);
+
         try
         {
-            while (true)
-            {
-                var notification = (await session.Notifications.ReadAsync(linked.Token)).Value;
-                if (!string.Equals(notification.Method, CodexAppServerProtocol.AccountLoginCompletedMethod,
-                        StringComparison.Ordinal))
-                    continue;
-                var completed = DeserializeCompletion(notification.Params);
-                if (string.Equals(completed.LoginId, loginId, StringComparison.Ordinal)) return completed;
-            }
+            return await session.Completion.Task.WaitAsync(wait, timeProvider, cancellationToken);
         }
-        catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested
-                                                 && !cancellationToken.IsCancellationRequested)
+        catch (TimeoutException)
         {
-            throw new TimeoutException("Codex device-code login completion exceeded its configured timeout.");
-        }
-        finally
-        {
-            session.Notifications.Dispose();
-            await session.Connection.DisposeAsync();
+            return new(CodexLoginCompletionState.Pending, session.ExpiresAt);
         }
     }
 
@@ -126,6 +177,7 @@ internal sealed class CodexAccountService(
         bool? includeHidden = null,
         CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         if (cursor?.Length > MaxCursorLength) throw new ArgumentOutOfRangeException(nameof(cursor));
         if (limit is 0 or > 1_000) throw new ArgumentOutOfRangeException(nameof(limit));
         await using var connection = await ConnectAsync(cancellationToken);
@@ -142,24 +194,99 @@ internal sealed class CodexAccountService(
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var (loginId, session) in _loginSessions)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        var sessions = _loginSessions.ToArray();
+        foreach (var (_, session) in sessions) session.Lifetime.Cancel();
+        foreach (var (_, session) in sessions)
         {
-            if (!_loginSessions.TryRemove(loginId, out _)) continue;
-            session.Notifications.Dispose();
-            await session.Connection.DisposeAsync();
+            if (session.ObserverTask is not null)
+            {
+                try { await session.ObserverTask; }
+                catch (OperationCanceledException) { }
+            }
         }
     }
 
-    private async Task ExpireLoginSessionAsync(string loginId, LoginSession session)
+    private async Task ObserveLoginSessionAsync(string publicLoginId, LoginSession session)
     {
-        await Task.Delay(LoginSessionLifetime);
-        if (!_loginSessions.TryRemove(new KeyValuePair<string, LoginSession>(loginId, session))) return;
-        session.Notifications.Dispose();
-        await session.Connection.DisposeAsync();
+        try
+        {
+            while (true)
+            {
+                var notification = (await session.Notifications.ReadAsync(session.Lifetime.Token)).Value;
+                if (!string.Equals(notification.Method, CodexAppServerProtocol.AccountLoginCompletedMethod,
+                        StringComparison.Ordinal))
+                    continue;
+                var completed = DeserializeCompletion(notification.Params);
+                if (!string.Equals(completed.LoginId, session.ProtocolLoginId, StringComparison.Ordinal)) continue;
+                session.Completion.TrySetResult(new(
+                    completed.Success ? CodexLoginCompletionState.Succeeded : CodexLoginCompletionState.Failed,
+                    session.ExpiresAt));
+                break;
+            }
+        }
+        catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+        {
+            session.Completion.TrySetResult(new(CodexLoginCompletionState.Expired, session.ExpiresAt));
+        }
+        catch (Exception)
+        {
+            session.Completion.TrySetResult(new(CodexLoginCompletionState.Unavailable, session.ExpiresAt));
+        }
+        finally
+        {
+            session.Notifications.Dispose();
+            await session.Connection.DisposeAsync();
+            _activeLoginSlots.Release();
+        }
+
+        var remaining = session.ExpiresAt - timeProvider.GetUtcNow();
+        if (remaining > TimeSpan.Zero)
+        {
+            try { await Task.Delay(remaining, timeProvider, session.Lifetime.Token); }
+            catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested) { }
+        }
+        session.Lifetime.Cancel();
+        if (_loginSessions.TryRemove(new KeyValuePair<string, LoginSession>(publicLoginId, session)))
+        {
+            RememberExpiredLoginId(publicLoginId);
+            _retainedLoginSlots.Release();
+        }
+        session.Lifetime.Dispose();
+    }
+
+    private void RememberExpiredLoginId(string loginId)
+    {
+        _expiredLoginIds[loginId] = 0;
+        _expiredLoginIdOrder.Enqueue(loginId);
+        while (_expiredLoginIds.Count > MaxExpiredLoginIds
+               && _expiredLoginIdOrder.TryDequeue(out var oldest))
+            _expiredLoginIds.TryRemove(oldest, out _);
     }
 
     private Task<CodexAppServerConnection> ConnectAsync(CancellationToken cancellationToken) =>
         client.ConnectAsync(settings.LaunchOptions(), ClientInfo, cancellationToken: cancellationToken);
+
+    private static string CreatePublicLoginId() =>
+        Convert.ToBase64String(RandomNumberGenerator.GetBytes(PublicLoginIdBytes))
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
+
+    private static void ValidateDeviceCodeLogin(
+        CodexAppServerProtocol.ChatgptDeviceCodeLoginResponse response)
+    {
+        if (!string.Equals(response.Type, "chatgptDeviceCode", StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(response.LoginId)
+            || response.LoginId.Length > MaxLoginIdLength
+            || string.IsNullOrWhiteSpace(response.VerificationUrl)
+            || response.VerificationUrl.Length > MaxVerificationUrlLength
+            || string.IsNullOrWhiteSpace(response.UserCode)
+            || response.UserCode.Length > MaxUserCodeLength
+            || !Uri.TryCreate(response.VerificationUrl, UriKind.Absolute, out var verificationUri)
+            || verificationUri.Scheme != Uri.UriSchemeHttps)
+            throw new CodexAppServerProtocolException("Codex app-server returned an invalid device-code login response.");
+    }
 
     private static void ValidateAccount(CodexAppServerProtocol.Account? account)
     {
@@ -199,8 +326,11 @@ internal sealed class CodexAccountService(
             var result = value.Deserialize<CodexAppServerProtocol.AccountLoginCompletedNotification>(
                              new JsonSerializerOptions(JsonSerializerDefaults.Web))
                          ?? throw new JsonException("Notification was null.");
-            if (result.LoginId?.Length > MaxLoginIdLength)
-                throw new JsonException("Login ID exceeded its configured limit.");
+            if (string.IsNullOrWhiteSpace(result.LoginId)
+                || result.LoginId.Length > MaxLoginIdLength
+                || result.Error?.Length > MaxCompletionFieldLength
+                || result.OnboardingEntrypoint?.Length > MaxCompletionFieldLength)
+                throw new JsonException("Completion notification exceeded its configured limits.");
             return result;
         }
         catch (JsonException exception)
@@ -210,7 +340,23 @@ internal sealed class CodexAccountService(
         }
     }
 
-    private sealed record LoginSession(
-        CodexAppServerConnection Connection,
-        CodexAppServerNotificationCollector Notifications);
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(
+        Volatile.Read(ref _disposed) != 0, this);
+
+    private sealed class LoginSession(
+        string protocolLoginId,
+        DateTimeOffset expiresAt,
+        CodexAppServerConnection connection,
+        CodexAppServerNotificationCollector notifications,
+        CancellationTokenSource lifetime)
+    {
+        internal string ProtocolLoginId { get; } = protocolLoginId;
+        internal DateTimeOffset ExpiresAt { get; } = expiresAt;
+        internal CodexAppServerConnection Connection { get; } = connection;
+        internal CodexAppServerNotificationCollector Notifications { get; } = notifications;
+        internal CancellationTokenSource Lifetime { get; } = lifetime;
+        internal TaskCompletionSource<CodexLoginCompletion> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task? ObserverTask { get; set; }
+    }
 }

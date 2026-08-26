@@ -560,9 +560,168 @@ public sealed class CodexAppServerClientTests
         await using var service = CreateAccountService(factory);
         var result = await service.StartDeviceCodeLoginAsync();
 
-        Assert.Equal("login-1", result.LoginId);
+        Assert.NotEqual("login-1", result.LoginId);
+        Assert.Equal(43, result.LoginId.Length);
+        Assert.All(result.LoginId, character => Assert.True(
+            char.IsAsciiLetterOrDigit(character) || character is '-' or '_'));
         Assert.Equal("https://auth.example.test/device", result.VerificationUrl);
         Assert.Equal("ABCD-EFGH", result.UserCode);
+        Assert.InRange(result.ExpiresAt - DateTimeOffset.UtcNow,
+            TimeSpan.FromMinutes(14), TimeSpan.FromMinutes(16));
+    }
+
+    [Fact]
+    public async Task AccountReadRejectsOversizedMetadata()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                account = new { type = "chatgpt", email = new string('x', 1_025), planType = "plus" },
+                requiresOpenaiAuth = false
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.ReadAccountAsync());
+
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Theory]
+    [InlineData("http://auth.example.test/device", "ABCD-EFGH")]
+    [InlineData("https://auth.example.test/device", "oversized")]
+    public async Task DeviceCodeLoginRejectsMalformedOrOversizedResponse(
+        string verificationUrl,
+        string userCode)
+    {
+        if (userCode == "oversized") userCode = new string('x', 257);
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode", loginId = "login-1",
+                verificationUrl, userCode
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            service.StartDeviceCodeLoginAsync());
+
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public async Task LoginPollTimeoutIsPendingAndDoesNotConsumeSession()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode", loginId = "login-1",
+                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+        var started = await service.StartDeviceCodeLoginAsync();
+
+        var waited = await service.PollLoginCompletionAsync(
+            started.LoginId, TimeSpan.FromMilliseconds(25));
+        var immediate = await service.PollLoginCompletionAsync(
+            started.LoginId, TimeSpan.Zero);
+
+        Assert.Equal(CodexLoginCompletionState.Pending, waited.State);
+        Assert.Equal(CodexLoginCompletionState.Pending, immediate.State);
+        Assert.False(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public async Task LoginPollCancellationDoesNotConsumeOrTerminateSession()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode", loginId = "login-1",
+                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+        var started = await service.StartDeviceCodeLoginAsync();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(25));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            service.PollLoginCompletionAsync(
+                started.LoginId, TimeSpan.FromSeconds(5), cancellation.Token));
+        var immediate = await service.PollLoginCompletionAsync(started.LoginId, TimeSpan.Zero);
+
+        Assert.Equal(CodexLoginCompletionState.Pending, immediate.State);
+        Assert.False(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public async Task LoginCompletionRejectsOversizedNotificationWithoutLeakingProtocolError()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode", loginId = "login-1",
+                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "account/login/completed",
+                @params = new
+                {
+                    loginId = "login-1", success = false,
+                    error = new string('x', 4_097), onboardingEntrypoint = (string?)null
+                }
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+        var started = await service.StartDeviceCodeLoginAsync();
+
+        var result = await service.PollLoginCompletionAsync(
+            started.LoginId, TimeSpan.FromSeconds(5));
+
+        Assert.Equal(CodexLoginCompletionState.Unavailable, result.State);
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public async Task DeviceCodeLoginCapsConcurrentProcessesAtFour()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode", loginId = "protocol-login",
+                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+
+        var sessions = new List<CodexDeviceCodeLogin>();
+        for (var index = 0; index < 4; index++)
+            sessions.Add(await service.StartDeviceCodeLoginAsync());
+
+        await Assert.ThrowsAsync<CodexLoginCapacityException>(() =>
+            service.StartDeviceCodeLoginAsync());
+        Assert.Equal(4, sessions.Select(session => session.LoginId).Distinct().Count());
     }
 
     [Fact]
@@ -630,16 +789,16 @@ public sealed class CodexAppServerClientTests
         var started = await service.StartDeviceCodeLoginAsync();
         await startReplied.Task;
 
-        var result = await service.WaitForLoginCompletionAsync(
+        var result = await service.PollLoginCompletionAsync(
             started.LoginId, TimeSpan.FromSeconds(5));
 
-        Assert.True(result.Success);
-        Assert.Equal("life_sciences", result.OnboardingEntrypoint);
+        Assert.Equal(CodexLoginCompletionState.Succeeded, result.State);
     }
 
     private static CodexAccountService CreateAccountService(FakeProcessFactory factory) =>
         new(new CodexAppServerClient(factory), new CodexSettings(
-            "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.149.0"));
+            "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.149.0"),
+            TimeProvider.System);
 
     private static FakeProcessFactory InitializedFactory(Func<FakeProcess, Task> afterInitialize) =>
         new(async process =>

@@ -35,6 +35,7 @@ builder.Services.AddSingleton<CodexAppServerClient>();
 builder.Services.AddSingleton<CodexAppServerRuntime>();
 builder.Services.AddSingleton<ICodexAppServerRuntime>(sp => sp.GetRequiredService<CodexAppServerRuntime>());
 builder.Services.AddSingleton<CodexAccountService>();
+builder.Services.AddSingleton<ICodexAccountService>(sp => sp.GetRequiredService<CodexAccountService>());
 builder.Services.AddSingleton<LlamaCppProviderAdapter>();
 builder.Services.AddSingleton<VllmProviderAdapter>();
 builder.Services.AddSingleton<CodexProviderAdapter>();
@@ -212,6 +213,7 @@ app.MapPut("/api/settings", async (
 
 app.MapHarnessFeatures();
 app.MapMemoryWiki();
+app.MapCodexAuth();
 
 app.Run();
 
