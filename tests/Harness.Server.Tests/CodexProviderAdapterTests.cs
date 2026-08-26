@@ -46,6 +46,66 @@ public sealed class CodexProviderAdapterTests
     }
 
     [Fact]
+    public void NewNativeThreadReceivesFullDurableTranscript()
+    {
+        var durableTranscript = new[]
+        {
+            new ProviderTurnMessage("system", "policy"),
+            new ProviderTurnMessage("user", "old question"),
+            new ProviderTurnMessage("assistant", "old answer"),
+            new ProviderTurnMessage("user", "new question")
+        };
+
+        var selected = RunWorker.SelectCodexTurnMessages(
+            durableTranscript,
+            [new ProviderTurnMessage("user", "new question")],
+            providerThreadId: null);
+
+        Assert.Equal(durableTranscript, selected);
+    }
+
+    [Fact]
+    public void ResumedNativeThreadReceivesOnlyCurrentRunInput()
+    {
+        var durableTranscript = new[]
+        {
+            new ProviderTurnMessage("system", "policy"),
+            new ProviderTurnMessage("user", "old question"),
+            new ProviderTurnMessage("assistant", "old answer"),
+            new ProviderTurnMessage("user", "new question")
+        };
+        var currentRun = new[] { new ProviderTurnMessage("user", "new question") };
+
+        var selected = RunWorker.SelectCodexTurnMessages(
+            durableTranscript, currentRun, "thread-existing");
+
+        var message = Assert.Single(selected);
+        Assert.Equal("user", message.Role);
+        Assert.Equal("new question", message.Content);
+    }
+
+    [Fact]
+    public void ResumedNativeThreadWithoutCurrentRunInputFailsClosed()
+    {
+        var exception = Assert.Throws<InvalidOperationException>(() =>
+            RunWorker.SelectCodexTurnMessages(
+                [new ProviderTurnMessage("user", "old question")],
+                [],
+                "thread-existing"));
+
+        Assert.Equal("Codex turn has no new input for its native thread.", exception.Message);
+    }
+
+    [Fact]
+    public void TerminalPreambleRetryContainsOnlyNewCorrection()
+    {
+        var message = Assert.Single(RunWorker.CodexCorrectiveRetryMessages());
+
+        Assert.Equal("user", message.Role);
+        Assert.Contains("made no tool call", message.Content, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void NativeToolDeclarationsAreTheExactExistingHarnessToolSet()
     {
         var tools = LlamaCppRequestBuilder.ProviderTurnTools;

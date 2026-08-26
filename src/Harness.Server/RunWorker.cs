@@ -577,8 +577,11 @@ internal sealed class RunWorker(
         MemoryWikiStore? memoryWikiStore,
         MemoryWriteQueue? memoryWriteQueue)
     {
-        var messages = ToProviderTurnMessages(context.Messages);
         var providerThreadId = context.CodexThreadId;
+        var messages = SelectCodexTurnMessages(
+            ToProviderTurnMessages(context.Messages),
+            context.CurrentRunMessages,
+            providerThreadId);
         var terminalPreambleRetries = 0;
         var toolSequence = 0;
         var runSequence = 1;
@@ -685,8 +688,7 @@ internal sealed class RunWorker(
                 logger?.LogWarning(
                     "Run {RunId} retrying Codex terminal turn ({Retry}/{MaxRetries}) after a tool-free action preamble",
                     claim.Id, terminalPreambleRetries, MaxTerminalPreambleRetries);
-                messages.Add(new ProviderTurnMessage("assistant", result.AssistantContent));
-                messages.Add(new ProviderTurnMessage("user", TerminalPreambleCorrection));
+                messages = CodexCorrectiveRetryMessages();
                 context.Messages.Add(new Dictionary<string, object?>
                 {
                     ["role"] = "assistant", ["content"] = result.AssistantContent
@@ -1572,6 +1574,10 @@ internal sealed class RunWorker(
         return new RunContext(
             agentId,
             LlamaCppRequestBuilder.CreateInitialMessages(systemPrompt, durableMessages, durableTools),
+            durableMessages
+                .Where(message => message.RunId == claim.Id)
+                .Select(message => new ProviderTurnMessage(message.Role, message.Content))
+                .ToList(),
             codexThreadId);
     }
 
@@ -2120,7 +2126,25 @@ internal sealed class RunWorker(
     {
         public HttpClient CreateClient(string name) => client;
     }
-    private sealed record RunContext(Guid AgentId, List<object> Messages, string? CodexThreadId);
+    internal static List<ProviderTurnMessage> SelectCodexTurnMessages(
+        IReadOnlyList<ProviderTurnMessage> durableTranscript,
+        IReadOnlyList<ProviderTurnMessage> currentRunMessages,
+        string? providerThreadId)
+    {
+        var selected = providerThreadId is null ? durableTranscript : currentRunMessages;
+        if (selected.Count == 0)
+            throw new InvalidOperationException("Codex turn has no new input for its native thread.");
+        return selected.ToList();
+    }
+
+    internal static List<ProviderTurnMessage> CodexCorrectiveRetryMessages() =>
+        [new ProviderTurnMessage("user", TerminalPreambleCorrection)];
+
+    private sealed record RunContext(
+        Guid AgentId,
+        List<object> Messages,
+        List<ProviderTurnMessage> CurrentRunMessages,
+        string? CodexThreadId);
     private sealed record ToolCall(string ProviderCallId, string Name, string ArgumentsJson);
     private sealed record ParsedToolCall(
         ToolCall Call,
