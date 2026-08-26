@@ -3,7 +3,7 @@ export type CodexAccount = {
   accountType: string | null
   email: string | null
   planType: string | null
-  usesCodexManagedCredentials: boolean
+  usesCodexManagedCredentials: boolean | null
   requiresOpenaiAuth: boolean
 }
 
@@ -53,7 +53,8 @@ function isoTimestamp(value: unknown, label: string): string {
 
 export function decodeCodexAccount(value: unknown): CodexAccount {
   if (!isRecord(value) || typeof value.authenticated !== 'boolean'
-    || typeof value.usesCodexManagedCredentials !== 'boolean'
+    || (value.usesCodexManagedCredentials !== null
+      && typeof value.usesCodexManagedCredentials !== 'boolean')
     || typeof value.requiresOpenaiAuth !== 'boolean') {
     throw new Error('Codex account response was invalid.')
   }

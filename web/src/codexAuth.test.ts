@@ -30,6 +30,24 @@ test('Codex account decoding retains only the non-secret account presentation fi
   ])
 })
 
+test('Codex account decoding accepts the unauthenticated nullable credential state', () => {
+  const account = decodeCodexAccount({
+    authenticated: false,
+    accountType: null,
+    email: null,
+    planType: null,
+    usesCodexManagedCredentials: null,
+    requiresOpenaiAuth: true,
+  })
+
+  assert.equal(account.usesCodexManagedCredentials, null)
+  assert.deepEqual(codexAccountDetails(account), [])
+  assert.throws(() => decodeCodexAccount({
+    ...account,
+    usesCodexManagedCredentials: undefined,
+  }))
+})
+
 test('Codex device login accepts a bounded HTTPS browser contract only', () => {
   const login = decodeCodexDeviceLogin({
     loginId: 'opaque-login-id',
