@@ -107,16 +107,20 @@ public sealed class CodexAuthEndpointTests
     {
         var service = new StubAccountService
         {
-            PollLogin = (_, _, _) => throw new CodexLoginNotFoundException()
+            PollLogin = (loginId, _, _) => string.IsNullOrWhiteSpace(loginId)
+                ? throw new ArgumentException("Login IDs must not be whitespace.", nameof(loginId))
+                : throw new CodexLoginNotFoundException()
         };
         await using var factory = new CodexAuthFactory(service);
         using var client = factory.CreateClient();
 
         using var unknown = await client.GetAsync("/api/codex/device-login/not-a-session");
+        using var whitespace = await client.GetAsync("/api/codex/device-login/%C2%A0");
         using var oversized = await client.GetAsync(
             "/api/codex/device-login/" + new string('a', 300));
 
         Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, whitespace.StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, oversized.StatusCode);
         Assert.DoesNotContain("not-a-session", await unknown.Content.ReadAsStringAsync(), StringComparison.Ordinal);
     }

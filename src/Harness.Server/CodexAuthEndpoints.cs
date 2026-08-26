@@ -77,6 +77,9 @@ internal static class CodexAuthEndpoints
         CancellationToken cancellationToken)
     {
         PreventCaching(httpContext);
+        if (string.IsNullOrWhiteSpace(loginId))
+            return LoginNotFound();
+
         var boundedWaitSeconds = waitSeconds ?? 0;
         if (boundedWaitSeconds is < 0 or > MaxPollWaitSeconds)
         {
@@ -96,7 +99,7 @@ internal static class CodexAuthEndpoints
         }
         catch (CodexLoginNotFoundException)
         {
-            return Results.NotFound(new { error = "The Codex device-code login session was not found." });
+            return LoginNotFound();
         }
         catch (Exception exception) when (IsUnavailable(exception))
         {
@@ -128,6 +131,9 @@ internal static class CodexAuthEndpoints
             _ => throw new InvalidOperationException("Unknown Codex login completion state.")
         };
     }
+
+    private static IResult LoginNotFound() =>
+        Results.NotFound(new { error = "The Codex device-code login session was not found." });
 
     private static IResult Unavailable() => Results.Json(
         new { error = "Codex authentication is temporarily unavailable." },
