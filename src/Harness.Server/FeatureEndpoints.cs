@@ -242,15 +242,18 @@ internal static class FeatureEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
-        await using (var state = new NpgsqlCommand("SELECT enabled, embedding_dimensions FROM providers WHERE id=@id AND owner_user_id=@owner", connection, transaction))
+        await using (var state = new NpgsqlCommand("SELECT type, enabled, embedding_dimensions FROM providers WHERE id=@id AND owner_user_id=@owner", connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
             state.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await state.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-            if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
-            if (purpose == "embedding" && reader.IsDBNull(1))
+            var providerType = reader.GetString(0);
+            if (!reader.GetBoolean(1)) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
+            if (purpose == "embedding" && reader.IsDBNull(2))
                 return Results.Conflict(new { error = "An embedding default must declare embedding dimensions." });
+            if (purpose is "compaction" or "memory-curator" && providerType == ProviderTypes.Codex)
+                return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
         }
         await using var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("id", providerId); command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
         await command.ExecuteNonQueryAsync(cancellationToken);

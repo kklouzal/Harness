@@ -636,6 +636,42 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task ProviderDefaults_AcceptCodexForChat_ButRejectUnsupportedBackgroundPurposesWithoutMutation()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "codex-default-capability-owner");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var original = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var codex = await CreateProviderAsync(
+                client, "Codex", null, "gpt-5.6-codex", true, 1, type: "codex");
+
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsync($"/api/providers/default-chat/{codex.Id}", null));
+
+            foreach (var purpose in new[] { "compaction", "memory-curator" })
+            {
+                using var response = await client.PutAsync($"/api/providers/default-{purpose}/{codex.Id}", null);
+                Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+                Assert.Equal(
+                    "{\"error\":\"Provider type cannot execute the selected default purpose.\"}",
+                    await response.Content.ReadAsStringAsync());
+            }
+
+            var defaults = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            Assert.True(defaults.Single(provider => provider.Id == codex.Id).IsDefaultChat);
+            Assert.True(defaults.Single(provider => provider.Id == original.Id).IsDefaultCompaction);
+            Assert.DoesNotContain(defaults, provider => provider.IsDefaultMemoryCurator);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task MemoryCuratorDefault_RegistryFallsBackFromExplicitToCompactionToChat()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
