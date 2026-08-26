@@ -7,9 +7,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "f980c79"
+    app.kubernetes.io/version: "79a8caf"
   annotations:
-    harness.openclaw.dev/source-commit: f980c79cd23d2af088c5fad081b3717ab7703da0
+    harness.openclaw.dev/source-commit: 79a8caf0cd74d55a11173e820fcc0529ec86b690
 spec:
   replicas: 1
   strategy:
@@ -24,15 +24,15 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: server
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "f980c79"
+        app.kubernetes.io/version: "79a8caf"
       annotations:
-        harness.openclaw.dev/source-commit: f980c79cd23d2af088c5fad081b3717ab7703da0
+        harness.openclaw.dev/source-commit: 79a8caf0cd74d55a11173e820fcc0529ec86b690
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:f980c79
+          image: harness-server:79a8caf
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -73,7 +73,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: server
-          image: harness-server:f980c79
+          image: harness-server:79a8caf
           imagePullPolicy: IfNotPresent
           env:
             - name: ASPNETCORE_URLS
@@ -223,9 +223,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "f980c79"
+    app.kubernetes.io/version: "79a8caf"
   annotations:
-    harness.openclaw.dev/source-commit: f980c79cd23d2af088c5fad081b3717ab7703da0
+    harness.openclaw.dev/source-commit: 79a8caf0cd74d55a11173e820fcc0529ec86b690
 spec:
   type: ClusterIP
   selector:
