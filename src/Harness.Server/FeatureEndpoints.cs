@@ -319,7 +319,7 @@ internal static class FeatureEndpoints
             if (enabled is null) return Results.NotFound();
             if (!(bool)enabled) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
         }
-        await using (var command = new NpgsqlCommand("UPDATE conversations SET provider_id=@provider WHERE id=@conversation AND owner_user_id=@owner", connection, transaction))
+        await using (var command = new NpgsqlCommand("UPDATE conversations SET codex_thread_id=CASE WHEN provider_id IS DISTINCT FROM @provider THEN NULL ELSE codex_thread_id END, provider_id=@provider WHERE id=@conversation AND owner_user_id=@owner", connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
             command.Parameters.AddWithValue("provider", providerId);

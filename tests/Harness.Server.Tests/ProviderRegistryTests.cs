@@ -705,11 +705,37 @@ public sealed class ProviderRegistryTests
             Assert.Equal(original.Id, conversation.ProviderId);
             Assert.Equal(original.Name, conversation.ProviderName);
 
+            const string staleCodexThreadId = "thread-stale-before-provider-switch";
+            await using (var connection = await OpenAsync(connectionString))
+            await using (var command = new NpgsqlCommand(
+                "UPDATE conversations SET codex_thread_id=@thread WHERE id=@conversation", connection))
+            {
+                command.Parameters.AddWithValue("thread", staleCodexThreadId);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/conversations/{Guid.NewGuid()}/provider/{selected.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{Guid.NewGuid()}", null));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{foreign.Id}", null));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{disabled.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{selected.Id}", null));
+
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                Assert.Null(await ScalarStringAsync(connection,
+                    "SELECT codex_thread_id FROM conversations WHERE id=@id", conversation.Id));
+                await using var command = new NpgsqlCommand(
+                    "UPDATE conversations SET codex_thread_id=@thread WHERE id=@conversation", connection);
+                command.Parameters.AddWithValue("thread", staleCodexThreadId);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{selected.Id}", null));
+            await using (var connection = await OpenAsync(connectionString))
+                Assert.Equal(staleCodexThreadId, await ScalarStringAsync(connection,
+                    "SELECT codex_thread_id FROM conversations WHERE id=@id", conversation.Id));
 
             var listed = Assert.Single((await client.GetFromJsonAsync<ProviderConversationResponse[]>($"/api/agents/{agent.Id}/conversations"))!);
             Assert.Equal(selected.Id, listed.ProviderId);
@@ -975,6 +1001,14 @@ public sealed class ProviderRegistryTests
     {
         await using var command = new NpgsqlCommand(sql, connection);
         return (Guid)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<string?> ScalarStringAsync(NpgsqlConnection connection, string sql, Guid id)
+    {
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", id);
+        var value = await command.ExecuteScalarAsync();
+        return value is DBNull ? null : (string?)value;
     }
 
     private static async Task<ProviderCheck[]> ReadProviderCheckStructureAsync(NpgsqlConnection connection)
