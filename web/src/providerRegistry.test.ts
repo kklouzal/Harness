@@ -40,6 +40,18 @@ test('provider decoding accepts first-class vLLM records', () => {
   assert.equal(provider.type, 'vllm')
 })
 
+test('provider decoding accepts nullable local Codex records', () => {
+  const [provider] = decodeProviders([rawProvider({
+    type: 'codex',
+    baseUrl: null,
+    model: 'gpt-5.6-codex',
+    embeddingDimensions: null,
+  })])
+  assert.equal(provider.type, 'codex')
+  assert.equal(provider.baseUrl, null)
+  assert.equal(provider.embeddingDimensions, null)
+})
+
 test('provider decoding rejects unsupported and malformed records', () => {
   assert.throws(() => decodeProviders({}), /invalid response/)
   assert.throws(() => decodeProviders([rawProvider({ type: 'plugin' })]), /unsupported type/)
@@ -47,6 +59,9 @@ test('provider decoding rejects unsupported and malformed records', () => {
   assert.throws(() => decodeProviders([rawProvider({ isDefaultMemoryCurator: undefined })]), /state is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ id: '' })]), /id is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ requestTimeoutSeconds: 601 })]), /timeout is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: 'https://invalid.example/' })]), /base URL is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: null, embeddingDimensions: 3 })]), /embedding dimensions are invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ type: 'vllm', baseUrl: null })]), /base URL is invalid/)
 })
 
 test('provider decoding retains the memory-curator default flag', () => {
@@ -93,6 +108,43 @@ test('provider validation and requests preserve a selected vLLM type', () => {
   }
   assert.deepEqual(validateProviderDraft(draft), {})
   assert.equal(providerRequest(draft, 0).type, 'vllm')
+})
+
+test('Codex drafts use the backend local-app-server request shape', () => {
+  const draft = {
+    ...providerDraft(),
+    name: 'Codex subscription',
+    type: 'codex' as const,
+    model: 'gpt-5.6-codex',
+  }
+  assert.deepEqual(validateProviderDraft(draft), {})
+  assert.deepEqual(providerRequest(draft, 1), {
+    name: 'Codex subscription',
+    type: 'codex',
+    baseUrl: null,
+    model: 'gpt-5.6-codex',
+    requestTimeoutSeconds: 120,
+    enabled: true,
+    displayOrder: 1,
+  })
+
+  assert.match(validateProviderDraft({ ...draft, baseUrl: 'https://invalid.example/' }).baseUrl ?? '', /local app-server/)
+  assert.match(validateProviderDraft({ ...draft, embeddingDimensions: '768' }).embeddingDimensions ?? '', /does not support/)
+})
+
+test('HTTP provider drafts retain URL validation and embedding request fields', () => {
+  const draft = {
+    ...providerDraft(),
+    name: 'HTTP embeddings',
+    type: 'llama.cpp' as const,
+    baseUrl: 'https://provider.invalid/v1',
+    model: 'embedding-model',
+    embeddingDimensions: '768',
+  }
+  assert.deepEqual(validateProviderDraft(draft), {})
+  assert.equal(providerRequest(draft, 0).baseUrl, 'https://provider.invalid/v1')
+  assert.equal(providerRequest(draft, 0).embeddingDimensions, 768)
+  assert.ok(validateProviderDraft({ ...draft, baseUrl: '' }).baseUrl)
 })
 
 test('provider reordering swaps adjacent records and rejects boundaries', () => {

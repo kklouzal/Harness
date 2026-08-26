@@ -509,6 +509,7 @@ export function App() {
   const selectedExecJob = visibleExecJobs.find((job) => job.id === selectedExecJobId) ?? null
   const selectedExecJobRevision = execJobDetailRevision(selectedExecJob)
   const enabledProviders = providers.filter((provider) => provider.enabled)
+  const selectedRegistryProvider = providers.find((provider) => provider.id === selectedStatusProviderId) ?? null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
   const visiblePartialAssistant = reconcilePartialAssistant(partialAssistant, messages, runs)
@@ -889,7 +890,7 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    if (activeView !== 'settings' || !selectedStatusProviderId) {
+    if (activeView !== 'settings' || !selectedStatusProviderId || selectedRegistryProvider?.type === 'codex') {
       registryStatusAbortRef.current?.abort()
       registryStatusAbortRef.current = null
       registryStatusRequestRef.current = null
@@ -943,7 +944,7 @@ export function App() {
       }
       if (registryStatusAbortRef.current === controller) registryStatusAbortRef.current = null
     }
-  }, [activeView, selectedStatusProviderId, registryStatusRefreshRevision])
+  }, [activeView, selectedStatusProviderId, selectedRegistryProvider?.type, registryStatusRefreshRevision])
 
   useEffect(() => {
     const generation = ++codexAccountGenerationRef.current
@@ -2299,7 +2300,7 @@ export function App() {
               />
               <button className="rail-action" onClick={() => openProviderForm()} type="button">
                 <span className="rail-action-icon" aria-hidden="true">+</span>
-                <span><strong>Add provider</strong><small>Register llama.cpp or vLLM</small></span>
+                <span><strong>Add provider</strong><small>Register llama.cpp, vLLM, or Codex</small></span>
                 <span className="row-arrow" aria-hidden="true">›</span>
               </button>
               <div className="provider-rail-list" aria-busy={providersLoading}>
@@ -2332,7 +2333,7 @@ export function App() {
           <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-labelledby="provider-management-title">
             <WorkspaceHeader
               eyebrow="Provider registry"
-              meta="Manage ordered llama.cpp and vLLM endpoints and defaults."
+              meta="Manage ordered HTTP and native Codex providers and defaults."
               title="Providers"
               titleId="provider-management-title"
             />
@@ -2376,16 +2377,25 @@ export function App() {
               {providerFormMode !== 'closed' && (
                 <form className={`${workspaceClasses.surface} ${workspaceClasses.form} provider-form`} onSubmit={saveProvider}>
                   <div className="surface-header">
-                    <div><strong>{providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}</strong><small>Concrete llama.cpp and vLLM providers are supported.</small></div>
+                    <div><strong>{providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}</strong><small>Configure an HTTP endpoint or the local Codex app-server.</small></div>
                     <button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>
                   </div>
                   <div className="provider-form-grid">
                     <label>Name<input aria-invalid={Boolean(providerFormErrors.name)} maxLength={100} required value={providerForm.name} onChange={(event) => setProviderForm({ ...providerForm, name: event.target.value })} />{providerFormErrors.name && <small className="field-error">{providerFormErrors.name}</small>}</label>
-                    <label>Type<select value={providerForm.type} onChange={(event) => setProviderForm({ ...providerForm, type: event.target.value as 'llama.cpp' | 'vllm' })}><option value="llama.cpp">llama.cpp</option><option value="vllm">vLLM</option></select></label>
-                    <label className="provider-wide-field">Base URL<input aria-invalid={Boolean(providerFormErrors.baseUrl)} inputMode="url" required value={providerForm.baseUrl} onChange={(event) => setProviderForm({ ...providerForm, baseUrl: event.target.value })} />{providerFormErrors.baseUrl && <small className="field-error">{providerFormErrors.baseUrl}</small>}</label>
-                    <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
+                    <label>Type<select value={providerForm.type} onChange={(event) => {
+                      const type = event.target.value as ProviderDraft['type']
+                      setProviderForm({
+                        ...providerForm,
+                        type,
+                        baseUrl: type === 'codex' ? '' : providerForm.baseUrl,
+                        embeddingDimensions: type === 'codex' ? '' : providerForm.embeddingDimensions,
+                      })
+                    }}><option value="llama.cpp">llama.cpp</option><option value="vllm">vLLM</option><option value="codex">Codex</option></select></label>
+                    {providerForm.type !== 'codex' && <label className="provider-wide-field">Base URL<input aria-invalid={Boolean(providerFormErrors.baseUrl)} inputMode="url" required value={providerForm.baseUrl} onChange={(event) => setProviderForm({ ...providerForm, baseUrl: event.target.value })} />{providerFormErrors.baseUrl && <small className="field-error">{providerFormErrors.baseUrl}</small>}</label>}
+                    {providerForm.type === 'codex' && <div className="provider-wide-field"><strong>Local Codex app-server</strong><small>No base URL is used. Codex providers are available for chat only.</small></div>}
+                    <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerForm.type === 'codex' && <small>No browser model-list endpoint is exposed; enter the Codex model ID manually.</small>}{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
                     <label>Timeout (seconds)<input aria-invalid={Boolean(providerFormErrors.requestTimeoutSeconds)} min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{providerFormErrors.requestTimeoutSeconds && <small className="field-error">{providerFormErrors.requestTimeoutSeconds}</small>}</label>
-                    <label>Embedding dimensions<input aria-invalid={Boolean(providerFormErrors.embeddingDimensions)} min="1" max="4096" placeholder="Not an embedding provider" type="number" value={providerForm.embeddingDimensions} onChange={(event) => setProviderForm({ ...providerForm, embeddingDimensions: event.target.value })} />{providerFormErrors.embeddingDimensions && <small className="field-error">{providerFormErrors.embeddingDimensions}</small>}</label>
+                    {providerForm.type !== 'codex' && <label>Embedding dimensions<input aria-invalid={Boolean(providerFormErrors.embeddingDimensions)} min="1" max="4096" placeholder="Not an embedding provider" type="number" value={providerForm.embeddingDimensions} onChange={(event) => setProviderForm({ ...providerForm, embeddingDimensions: event.target.value })} />{providerFormErrors.embeddingDimensions && <small className="field-error">{providerFormErrors.embeddingDimensions}</small>}</label>}
                   </div>
                   <label className="provider-checkbox"><input checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
                   <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
@@ -2394,14 +2404,14 @@ export function App() {
               {providers.map((provider) => (
                 <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
                   <div className="surface-header">
-                    <div><strong>{provider.name}</strong><small>{provider.baseUrl}</small></div>
+                    <div><strong>{provider.name}</strong><small>{provider.baseUrl ?? 'Local Codex app-server'}</small></div>
                     <span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>
                   </div>
                   <dl className="provider-detail-grid">
                     <div><dt>Type</dt><dd>{provider.type}</dd></div><div><dt>Model</dt><dd>{provider.model}</dd></div>
                     <div><dt>Timeout</dt><dd>{provider.requestTimeoutSeconds} seconds</dd></div><div><dt>Order</dt><dd>{provider.displayOrder + 1}</dd></div>
-                    <div><dt>Embedding dimensions</dt><dd>{provider.embeddingDimensions ?? 'Not configured'}</dd></div>
-                    <div className="provider-detail-wide"><dt>Normalized base URL</dt><dd>{provider.baseUrl}</dd></div>
+                    <div><dt>Embedding dimensions</dt><dd>{provider.type === 'codex' ? 'Not supported' : provider.embeddingDimensions ?? 'Not configured'}</dd></div>
+                    <div className="provider-detail-wide"><dt>Transport</dt><dd>{provider.baseUrl ?? 'Local Codex app-server'}</dd></div>
                   </dl>
                   <div className="provider-badges provider-detail-badges">
                     {provider.isDefaultChat && <span>Default chat</span>}
@@ -2412,28 +2422,29 @@ export function App() {
                   {selectedStatusProviderId === provider.id && (
                     <div className="provider-live-status" aria-live="polite">
                       <strong>Live status</strong>
-                      {registryStatusLoading && <span>Checking…</span>}
-                      {!registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status} · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status} · compatibility {registryProviderStatus.metadata.compatibility.status}</span>}
+                      {provider.type === 'codex' && <span>Codex chat readiness follows the local app-server and account status shown above.</span>}
+                      {provider.type !== 'codex' && registryStatusLoading && <span>Checking…</span>}
+                      {provider.type !== 'codex' && !registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status} · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status} · compatibility {registryProviderStatus.metadata.compatibility.status}</span>}
                     </div>
                   )}
                   <div className="provider-detail-actions">
-                    <button disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>
+                    {provider.type !== 'codex' && <button disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
                     <button disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
                     <button disabled={providerMutation !== null} onClick={() => void toggleProvider(provider)} type="button">{provider.enabled ? 'Disable' : 'Enable'}</button>
                     <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${provider.id}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>
-                    <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${provider.id}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>
-                    <button disabled={!provider.enabled || provider.isDefaultMemoryCurator || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>
-                    <button disabled={!provider.enabled || provider.embeddingDimensions === null || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${provider.id}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>
+                    {provider.type !== 'codex' && <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${provider.id}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>}
+                    {provider.type !== 'codex' && <button disabled={!provider.enabled || provider.isDefaultMemoryCurator || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>}
+                    {provider.type !== 'codex' && <button disabled={!provider.enabled || provider.embeddingDimensions === null || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${provider.id}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
                     <button className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
                   </div>
                 </article>
               ))}
               <section className={`${workspaceClasses.surface} compaction-defaults`}>
-                <div><strong>Compaction provider</strong><p>When no explicit compaction provider is selected, compaction falls back to the chat default.</p></div>
+                <div><strong>Compaction provider</strong><p>When no explicit provider is selected, compaction falls back to the chat default. Codex is chat-only, so choose an HTTP provider when Codex is the chat default.</p></div>
                 <button disabled={!providers.some((provider) => provider.isDefaultCompaction) || providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Explicit compaction default cleared.')} type="button">Clear explicit default</button>
               </section>
               <section className={`${workspaceClasses.surface} compaction-defaults`}>
-                <div><strong>Memory curator provider</strong><p>When no explicit memory curator provider is selected, memory curation falls back to the compaction default, then the chat default.</p></div>
+                <div><strong>Memory curator provider</strong><p>Memory curation falls back to compaction, then chat. Codex is chat-only, so choose an HTTP memory-curator provider when either fallback resolves to Codex.</p></div>
                 <button disabled={!providers.some((provider) => provider.isDefaultMemoryCurator) || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(), 'DELETE', 'clear-memory-curator', 'Explicit memory curator default cleared.')} type="button">Clear explicit default</button>
               </section>
               <section aria-labelledby="completion-headroom-title">

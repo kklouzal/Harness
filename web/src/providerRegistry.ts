@@ -1,8 +1,8 @@
 export type ProviderRecord = {
   id: string
   name: string
-  type: 'llama.cpp' | 'vllm'
-  baseUrl: string
+  type: 'llama.cpp' | 'vllm' | 'codex'
+  baseUrl: string | null
   model: string
   requestTimeoutSeconds: number
   enabled: boolean
@@ -16,7 +16,7 @@ export type ProviderRecord = {
 
 export type ProviderDraft = {
   name: string
-  type: 'llama.cpp' | 'vllm'
+  type: 'llama.cpp' | 'vllm' | 'codex'
   baseUrl: string
   model: string
   requestTimeoutSeconds: string
@@ -59,7 +59,9 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
     if (!item || typeof item !== 'object') throw new Error('Provider registry returned an invalid record.')
     const record = item as Record<string, unknown>
     const type = requireString(record.type, 'type')
-    if (type !== 'llama.cpp' && type !== 'vllm') throw new Error('Provider registry returned an unsupported type.')
+    if (type !== 'llama.cpp' && type !== 'vllm' && type !== 'codex') {
+      throw new Error('Provider registry returned an unsupported type.')
+    }
     const requestTimeoutSeconds = record.requestTimeoutSeconds
     const displayOrder = record.displayOrder
     if (!Number.isInteger(requestTimeoutSeconds) || (requestTimeoutSeconds as number) < 1
@@ -76,6 +78,12 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
         || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
       throw new Error('Provider embedding dimensions are invalid.')
     }
+    if (type === 'codex' && record.baseUrl !== null) {
+      throw new Error('Provider base URL is invalid.')
+    }
+    if (type === 'codex' && embeddingDimensions !== null) {
+      throw new Error('Provider embedding dimensions are invalid.')
+    }
     if (typeof record.enabled !== 'boolean' || typeof record.isDefaultChat !== 'boolean'
         || typeof record.isDefaultCompaction !== 'boolean' || typeof isDefaultMemoryCurator !== 'boolean'
         || typeof isDefaultEmbedding !== 'boolean') {
@@ -85,7 +93,7 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
       id: requireString(record.id, 'id'),
       name: requireString(record.name, 'name'),
       type,
-      baseUrl: requireString(record.baseUrl, 'base URL'),
+      baseUrl: type === 'codex' ? null : requireString(record.baseUrl, 'base URL'),
       model: requireString(record.model, 'model'),
       requestTimeoutSeconds: requestTimeoutSeconds as number,
       enabled: record.enabled,
@@ -104,7 +112,7 @@ export function providerDraft(provider?: ProviderRecord): ProviderDraft {
   return provider ? {
     name: provider.name,
     type: provider.type,
-    baseUrl: provider.baseUrl,
+    baseUrl: provider.baseUrl ?? '',
     model: provider.model,
     requestTimeoutSeconds: String(provider.requestTimeoutSeconds),
     embeddingDimensions: provider.embeddingDimensions === null ? '' : String(provider.embeddingDimensions),
@@ -124,7 +132,9 @@ export function validateProviderDraft(draft: ProviderDraft): ProviderDraftErrors
   const errors: ProviderDraftErrors = {}
   const name = draft.name.trim()
   if (name.length < 1 || name.length > 100) errors.name = 'Enter 1–100 characters.'
-  if (draft.type !== 'llama.cpp' && draft.type !== 'vllm') errors.type = 'Choose llama.cpp or vLLM.'
+  if (draft.type !== 'llama.cpp' && draft.type !== 'vllm' && draft.type !== 'codex') {
+    errors.type = 'Choose llama.cpp, vLLM, or Codex.'
+  }
   const model = draft.model.trim()
   if (model.length < 1 || model.length > 500) errors.model = 'Enter 1–500 characters.'
   const timeout = Number(draft.requestTimeoutSeconds)
@@ -132,15 +142,21 @@ export function validateProviderDraft(draft: ProviderDraft): ProviderDraftErrors
     errors.requestTimeoutSeconds = 'Enter a whole number from 1 to 600.'
   }
   const dimensions = draft.embeddingDimensions.trim()
-  if (dimensions && (!Number.isInteger(Number(dimensions)) || Number(dimensions) < 1 || Number(dimensions) > 4096)) {
+  if (draft.type === 'codex' && dimensions) {
+    errors.embeddingDimensions = 'Codex does not support embedding dimensions.'
+  } else if (dimensions && (!Number.isInteger(Number(dimensions)) || Number(dimensions) < 1 || Number(dimensions) > 4096)) {
     errors.embeddingDimensions = 'Leave empty or enter a whole number from 1 to 4096.'
   }
-  try {
-    const url = new URL(draft.baseUrl.trim())
-    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
-        || url.search || url.hash) throw new Error()
-  } catch {
-    errors.baseUrl = 'Enter an absolute HTTP(S) URL without credentials, query, or fragment.'
+  if (draft.type === 'codex') {
+    if (draft.baseUrl.trim()) errors.baseUrl = 'Codex uses the local app-server and cannot have a base URL.'
+  } else {
+    try {
+      const url = new URL(draft.baseUrl.trim())
+      if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
+          || url.search || url.hash) throw new Error()
+    } catch {
+      errors.baseUrl = 'Enter an absolute HTTP(S) URL without credentials, query, or fragment.'
+    }
   }
   return errors
 }
@@ -149,13 +165,15 @@ export function providerRequest(draft: ProviderDraft, displayOrder: number) {
   const request: Record<string, unknown> = {
     name: draft.name.trim(),
     type: draft.type,
-    baseUrl: draft.baseUrl.trim(),
+    baseUrl: draft.type === 'codex' ? null : draft.baseUrl.trim(),
     model: draft.model.trim(),
     requestTimeoutSeconds: Number(draft.requestTimeoutSeconds),
     enabled: draft.enabled,
     displayOrder,
   }
-  if (draft.embeddingDimensions.trim()) request.embeddingDimensions = Number(draft.embeddingDimensions)
+  if (draft.type !== 'codex' && draft.embeddingDimensions.trim()) {
+    request.embeddingDimensions = Number(draft.embeddingDimensions)
+  }
   return request
 }
 
