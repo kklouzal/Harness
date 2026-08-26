@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -73,7 +74,11 @@ internal sealed class CodexAccountService(
     private readonly ConcurrentQueue<string> _expiredLoginIdOrder = new();
     private readonly SemaphoreSlim _activeLoginSlots = new(MaxActiveLoginSessions, MaxActiveLoginSessions);
     private readonly SemaphoreSlim _retainedLoginSlots = new(MaxRetainedLoginSessions, MaxRetainedLoginSessions);
-    private int _disposed;
+    private readonly object _loginAdmissionGate = new();
+    private int _activeLoginAdmissions;
+    private TaskCompletionSource? _loginAdmissionsDrained;
+    private Task? _disposeTask;
+    private bool _disposed;
 
     public async Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default)
     {
@@ -91,12 +96,16 @@ internal sealed class CodexAccountService(
     public async Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(
         CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-        if (!_activeLoginSlots.Wait(0)) throw new CodexLoginCapacityException();
-        if (!_retainedLoginSlots.Wait(0))
+        lock (_loginAdmissionGate)
         {
-            _activeLoginSlots.Release();
-            throw new CodexLoginCapacityException();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_activeLoginSlots.Wait(0)) throw new CodexLoginCapacityException();
+            if (!_retainedLoginSlots.Wait(0))
+            {
+                _activeLoginSlots.Release();
+                throw new CodexLoginCapacityException();
+            }
+            _activeLoginAdmissions++;
         }
 
         CodexAppServerConnection? connection = null;
@@ -120,10 +129,14 @@ internal sealed class CodexAccountService(
                 notifications,
                 lifetime);
             string publicLoginId;
-            do
+            lock (_loginAdmissionGate)
             {
-                publicLoginId = CreatePublicLoginId();
-            } while (!_loginSessions.TryAdd(publicLoginId, session));
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                do
+                {
+                    publicLoginId = CreatePublicLoginId();
+                } while (!_loginSessions.TryAdd(publicLoginId, session));
+            }
 
             session.ObserverTask = ObserveLoginSessionAsync(publicLoginId, session);
             connection = null;
@@ -132,10 +145,21 @@ internal sealed class CodexAccountService(
         }
         catch
         {
-            notifications?.Dispose();
-            if (connection is not null) await connection.DisposeAsync();
-            _retainedLoginSlots.Release();
-            _activeLoginSlots.Release();
+            try
+            {
+                notifications?.Dispose();
+            }
+            finally
+            {
+                try
+                {
+                    if (connection is not null) await connection.DisposeAsync();
+                }
+                finally
+                {
+                    ReleaseLoginAdmission(releaseRetainedSlot: true);
+                }
+            }
             throw;
         }
     }
@@ -192,18 +216,31 @@ internal sealed class CodexAccountService(
         return response;
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        var sessions = _loginSessions.ToArray();
-        foreach (var (_, session) in sessions) session.Lifetime.Cancel();
-        foreach (var (_, session) in sessions)
+        lock (_loginAdmissionGate)
         {
-            if (session.ObserverTask is not null)
-            {
-                try { await session.ObserverTask; }
-                catch (OperationCanceledException) { }
-            }
+            if (_disposeTask is not null) return new(_disposeTask);
+            _disposed = true;
+            var sessions = _loginSessions.Values.ToArray();
+            var admissionsDrained = _activeLoginAdmissions == 0
+                ? Task.CompletedTask
+                : (_loginAdmissionsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            return new(_disposeTask = DisposeCoreAsync(sessions, admissionsDrained));
+        }
+    }
+
+    private static async Task DisposeCoreAsync(LoginSession[] sessions, Task admissionsDrained)
+    {
+        foreach (var session in sessions) session.Lifetime.Cancel();
+        try
+        {
+            await Task.WhenAll(sessions
+                .Select(session => session.ObserverTask ?? Task.CompletedTask));
+        }
+        finally
+        {
+            await admissionsDrained;
         }
     }
 
@@ -233,11 +270,25 @@ internal sealed class CodexAccountService(
         {
             session.Completion.TrySetResult(new(CodexLoginCompletionState.Unavailable, session.ExpiresAt));
         }
+        Exception? cleanupFailure = null;
+        try
+        {
+            try
+            {
+                session.Notifications.Dispose();
+            }
+            finally
+            {
+                await session.Connection.DisposeAsync();
+            }
+        }
+        catch (Exception exception)
+        {
+            cleanupFailure = exception;
+        }
         finally
         {
-            session.Notifications.Dispose();
-            await session.Connection.DisposeAsync();
-            _activeLoginSlots.Release();
+            ReleaseLoginAdmission(releaseRetainedSlot: false);
         }
 
         var remaining = session.ExpiresAt - timeProvider.GetUtcNow();
@@ -253,6 +304,7 @@ internal sealed class CodexAccountService(
             _retainedLoginSlots.Release();
         }
         session.Lifetime.Dispose();
+        if (cleanupFailure is not null) ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
     }
 
     private void RememberExpiredLoginId(string loginId)
@@ -262,6 +314,22 @@ internal sealed class CodexAccountService(
         while (_expiredLoginIds.Count > MaxExpiredLoginIds
                && _expiredLoginIdOrder.TryDequeue(out var oldest))
             _expiredLoginIds.TryRemove(oldest, out _);
+    }
+
+    private void ReleaseLoginAdmission(bool releaseRetainedSlot)
+    {
+        TaskCompletionSource? admissionsDrained = null;
+        lock (_loginAdmissionGate)
+        {
+            if (releaseRetainedSlot) _retainedLoginSlots.Release();
+            _activeLoginSlots.Release();
+            if (--_activeLoginAdmissions == 0)
+            {
+                admissionsDrained = _loginAdmissionsDrained;
+                _loginAdmissionsDrained = null;
+            }
+        }
+        admissionsDrained?.TrySetResult();
     }
 
     private Task<CodexAppServerConnection> ConnectAsync(CancellationToken cancellationToken) =>
@@ -341,7 +409,7 @@ internal sealed class CodexAccountService(
     }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(
-        Volatile.Read(ref _disposed) != 0, this);
+        Volatile.Read(ref _disposed), this);
 
     private sealed class LoginSession(
         string protocolLoginId,

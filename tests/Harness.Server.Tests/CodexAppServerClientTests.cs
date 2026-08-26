@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Text.Json;
@@ -701,6 +702,120 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
+    public async Task ConcurrentDeviceCodeLoginAdmissionStartsAtMostFourProcessesAndReusesFailedSlot()
+    {
+        var releaseStarts = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new CountingFakeProcessFactory(async (ordinal, process) =>
+        {
+            using var initialize = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, initialize, new
+            {
+                userAgent = "codex-test", platformFamily = "unix", platformOs = "linux", codexHome = "/tmp/codex-home"
+            });
+            using var initialized = await process.ReadClientMessageAsync();
+            await releaseStarts.Task;
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode", loginId = $"login-{ordinal}",
+                verificationUrl = ordinal == 1 ? "http://invalid.example.test" : "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+
+        var starts = Enumerable.Range(0, 5).Select(_ => service.StartDeviceCodeLoginAsync()).ToArray();
+        await factory.FourStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(4, factory.StartCount);
+        _ = Assert.Single(starts, task => task.IsFaulted);
+        releaseStarts.SetResult();
+        var outcomes = await Task.WhenAll(starts.Select(async task =>
+        {
+            try { await task; return true; }
+            catch (Exception exception) when (exception is CodexAppServerProtocolException or CodexLoginCapacityException)
+            { return false; }
+        }));
+        Assert.Equal(3, outcomes.Count(success => success));
+
+        _ = await service.StartDeviceCodeLoginAsync();
+        Assert.Equal(5, factory.StartCount);
+    }
+
+    [Fact]
+    public async Task DisposalRejectsAndReleasesStartsReservedBeforeSessionPublication()
+    {
+        var releaseStarts = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new CountingFakeProcessFactory(async (ordinal, process) =>
+        {
+            using var initialize = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, initialize, new
+            {
+                userAgent = "codex-test", platformFamily = "unix", platformOs = "linux", codexHome = "/tmp/codex-home"
+            });
+            using var initialized = await process.ReadClientMessageAsync();
+            await releaseStarts.Task;
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode", loginId = $"login-{ordinal}",
+                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+            });
+            await process.ServerLifetime;
+        });
+        var service = CreateAccountService(factory);
+        var starts = Enumerable.Range(0, 4).Select(_ => service.StartDeviceCodeLoginAsync()).ToArray();
+        await factory.FourStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var disposal = service.DisposeAsync().AsTask();
+        Assert.False(disposal.IsCompleted);
+        releaseStarts.SetResult();
+
+        await Task.WhenAll(starts.Select(task => Assert.ThrowsAsync<ObjectDisposedException>(() => task)));
+        await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => service.StartDeviceCodeLoginAsync());
+        Assert.Equal(4, factory.StartCount);
+        Assert.All(factory.Processes, process => Assert.True(process.Disposed));
+    }
+
+    [Fact]
+    public async Task ConcurrentDisposalsShareDrainAndRejectNewStarts()
+    {
+        var releaseStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new CountingFakeProcessFactory(async (ordinal, process) =>
+        {
+            using var initialize = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, initialize, new
+            {
+                userAgent = "codex-test", platformFamily = "unix", platformOs = "linux", codexHome = "/tmp/codex-home"
+            });
+            using var initialized = await process.ReadClientMessageAsync();
+            await releaseStart.Task;
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode", loginId = $"login-{ordinal}",
+                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+            });
+            await process.ServerLifetime;
+        });
+        var service = CreateAccountService(factory);
+        var start = service.StartDeviceCodeLoginAsync();
+        await factory.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var disposals = Enumerable.Range(0, 8).Select(_ => service.DisposeAsync().AsTask()).ToArray();
+        Assert.All(disposals, disposal => Assert.False(disposal.IsCompleted));
+        Assert.All(disposals, disposal => Assert.Same(disposals[0], disposal));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => service.StartDeviceCodeLoginAsync());
+        releaseStart.SetResult();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => start);
+        await Task.WhenAll(disposals).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Single(factory.Processes);
+        Assert.All(factory.Processes, process => Assert.True(process.Disposed));
+    }
+
+    [Fact]
     public async Task DeviceCodeLoginCapsConcurrentProcessesAtFour()
     {
         var factory = InitializedFactory(async process =>
@@ -795,7 +910,7 @@ public sealed class CodexAppServerClientTests
         Assert.Equal(CodexLoginCompletionState.Succeeded, result.State);
     }
 
-    private static CodexAccountService CreateAccountService(FakeProcessFactory factory) =>
+    private static CodexAccountService CreateAccountService(ICodexAppServerProcessFactory factory) =>
         new(new CodexAppServerClient(factory), new CodexSettings(
             "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.149.0"),
             TimeProvider.System);
@@ -1468,6 +1583,26 @@ public sealed class CodexAppServerClientTests
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class CountingFakeProcessFactory(Func<int, FakeProcess, Task> server) : ICodexAppServerProcessFactory
+    {
+        private int _startCount;
+        private readonly ConcurrentBag<FakeProcess> _processes = [];
+        internal int StartCount => Volatile.Read(ref _startCount);
+        internal IReadOnlyCollection<FakeProcess> Processes => _processes;
+        internal TaskCompletionSource FirstStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource FourStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ICodexAppServerProcess Start(CodexAppServerLaunchOptions options)
+        {
+            var ordinal = Interlocked.Increment(ref _startCount);
+            var process = new FakeProcess(candidate => server(ordinal, candidate));
+            _processes.Add(process);
+            if (ordinal == 1) FirstStarted.TrySetResult();
+            if (ordinal == 4) FourStarted.TrySetResult();
+            return process;
+        }
     }
 
     private sealed class FakeProcessFactory(Func<FakeProcess, Task> server) : ICodexAppServerProcessFactory
