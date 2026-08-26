@@ -9,14 +9,28 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     internal const int MaxDeltaBytes = 65_536;
 
     private readonly ConcurrentDictionary<ConversationKey, Hub> _hubs = new();
+    private readonly object _hubLifecycleGate = new();
+    private readonly Action? _beforeIdleHubRemoval;
     private int _disposed;
+
+    public AssistantDeltaBroadcaster()
+    {
+    }
+
+    internal AssistantDeltaBroadcaster(Action beforeIdleHubRemoval)
+    {
+        _beforeIdleHubRemoval = beforeIdleHubRemoval;
+    }
 
     internal bool Start(Guid ownerUserId, Guid conversationId, Guid runId)
     {
-        if (Volatile.Read(ref _disposed) != 0) return false;
-        var key = new ConversationKey(ownerUserId, conversationId);
-        var hub = _hubs.GetOrAdd(key, value => new Hub(this, value));
-        return hub.Start(runId);
+        lock (_hubLifecycleGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return false;
+            var key = new ConversationKey(ownerUserId, conversationId);
+            var hub = _hubs.GetOrAdd(key, value => new Hub(this, value));
+            return hub.Start(runId);
+        }
     }
 
     internal void Publish(Guid ownerUserId, Guid conversationId, Guid runId, string text)
@@ -35,12 +49,15 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
 
     internal Subscription? Subscribe(Guid ownerUserId, Guid conversationId)
     {
-        if (Volatile.Read(ref _disposed) != 0) return null;
-        var key = new ConversationKey(ownerUserId, conversationId);
-        var hub = _hubs.GetOrAdd(key, value => new Hub(this, value));
-        var subscription = hub.Subscribe();
-        if (subscription is null) RemoveIfIdle(key, hub);
-        return subscription;
+        lock (_hubLifecycleGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return null;
+            var key = new ConversationKey(ownerUserId, conversationId);
+            var hub = _hubs.GetOrAdd(key, value => new Hub(this, value));
+            var subscription = hub.Subscribe();
+            if (subscription is null) RemoveIfIdle(key, hub);
+            return subscription;
+        }
     }
 
     internal void NotifyDurableStateChanged(Guid ownerUserId, Guid conversationId)
@@ -67,14 +84,22 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
 
     private void RemoveIfIdle(ConversationKey key, Hub hub)
     {
-        if (hub.IsIdle) _hubs.TryRemove(new KeyValuePair<ConversationKey, Hub>(key, hub));
+        lock (_hubLifecycleGate)
+        {
+            if (!hub.IsIdle) return;
+            _beforeIdleHubRemoval?.Invoke();
+            _hubs.TryRemove(new KeyValuePair<ConversationKey, Hub>(key, hub));
+        }
     }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        foreach (var pair in _hubs)
-            if (_hubs.TryRemove(pair)) pair.Value.Dispose();
+        lock (_hubLifecycleGate)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            foreach (var pair in _hubs)
+                if (_hubs.TryRemove(pair)) pair.Value.Dispose();
+        }
     }
 
     internal sealed record DeltaEvent(Guid ConversationId, Guid RunId, long Sequence, string? Text, bool Reset, bool Complete, bool Reasoning = false);

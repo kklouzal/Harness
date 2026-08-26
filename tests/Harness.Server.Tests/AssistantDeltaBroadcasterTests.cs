@@ -5,6 +5,35 @@ namespace Harness.Server.Tests;
 public sealed class AssistantDeltaBroadcasterTests
 {
     [Fact]
+    public async Task StartingRunCannotBeOrphanedByConcurrentIdleRemoval()
+    {
+        using var removalReached = new ManualResetEventSlim();
+        using var allowRemoval = new ManualResetEventSlim();
+        using var broadcaster = new AssistantDeltaBroadcaster(() =>
+        {
+            removalReached.Set();
+            allowRemoval.Wait(TimeSpan.FromSeconds(5));
+        });
+        var owner = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var subscription = broadcaster.Subscribe(owner, conversation)!;
+
+        var removal = Task.Run(subscription.Dispose);
+        Assert.True(removalReached.Wait(TimeSpan.FromSeconds(5)));
+        var start = Task.Run(() => broadcaster.Start(owner, conversation, run));
+        Assert.False(start.IsCompleted);
+        allowRemoval.Set();
+        await removal;
+        Assert.True(await start);
+
+        using var replay = broadcaster.Subscribe(owner, conversation)!;
+        var reset = await replay.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(run, reset.RunId);
+        Assert.True(reset.Reset);
+    }
+
+    [Fact]
     public async Task IsolatesOwnershipAndConversationAndSequencesInOrder()
     {
         using var broadcaster = new AssistantDeltaBroadcaster();
