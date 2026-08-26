@@ -777,6 +777,70 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task ConversationProviderSwitch_ClearsCodexThreadOnlyWhenProviderChanges()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "conversation-thread-provider");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var http = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var codexA = await CreateProviderAsync(client, "Codex A", null, "gpt-5.6-codex", true, 1, type: "codex");
+            var codexB = await CreateProviderAsync(client, "Codex B", null, "gpt-5.6-codex", true, 2, type: "codex");
+
+            using var agentResult = await client.PostAsJsonAsync("/api/agents", new { name = "Thread switcher", systemPrompt = "Preserve coherent threads." });
+            var agent = (await agentResult.Content.ReadFromJsonAsync<AgentResponse>())!;
+            using var conversationResult = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/conversations", new { title = "Thread coherence" });
+            var conversation = (await conversationResult.Content.ReadFromJsonAsync<ProviderConversationResponse>())!;
+            Assert.Equal(http.Id, conversation.ProviderId);
+
+            await using var connection = await OpenAsync(connectionString);
+
+            async Task SetThreadAsync(string threadId)
+            {
+                await using var command = new NpgsqlCommand(
+                    "UPDATE conversations SET codex_thread_id=@thread WHERE id=@conversation AND owner_user_id=@owner",
+                    connection);
+                command.Parameters.AddWithValue("thread", threadId);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync());
+            }
+
+            async Task<string?> ReadThreadAsync()
+            {
+                await using var command = new NpgsqlCommand(
+                    "SELECT codex_thread_id FROM conversations WHERE id=@conversation AND owner_user_id=@owner",
+                    connection);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                var value = await command.ExecuteScalarAsync();
+                return value is DBNull ? null : (string?)value;
+            }
+
+            await SetThreadAsync("stale-http-thread");
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{codexA.Id}", null));
+            Assert.Null(await ReadThreadAsync());
+
+            await SetThreadAsync("codex-a-thread");
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{codexA.Id}", null));
+            Assert.Equal("codex-a-thread", await ReadThreadAsync());
+
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{codexB.Id}", null));
+            Assert.Null(await ReadThreadAsync());
+
+            await SetThreadAsync("codex-b-thread");
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{http.Id}", null));
+            Assert.Null(await ReadThreadAsync());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task InitializeAsync_BackfillsLegacyProviderReferencesAndSnapshots_AndIsIdempotent()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -914,16 +978,17 @@ public sealed class ProviderRegistryTests
     private static async Task<ProviderResponse> CreateProviderAsync(
         HttpClient client,
         string name,
-        string baseUrl,
+        string? baseUrl,
         string model,
         bool enabled,
         int displayOrder,
-        int timeout = 30)
+        int timeout = 30,
+        string type = "llama.cpp")
     {
         using var response = await client.PostAsJsonAsync("/api/providers", new
         {
             name,
-            type = "llama.cpp",
+            type,
             baseUrl,
             model,
             requestTimeoutSeconds = timeout,
