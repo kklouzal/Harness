@@ -57,7 +57,7 @@ internal static class CodexAccountAuthentication
     }
 }
 
-internal sealed record CodexProviderHealth(string Status, ProviderMetadata Metadata);
+internal sealed record CodexProviderHealth(string Status);
 
 internal static class CodexProviderHealthProbe
 {
@@ -72,11 +72,7 @@ internal static class CodexProviderHealthProbe
         {
             var account = await accountService.ReadAccountAsync(timeout.Token);
             var authenticated = account.Type is not null || !account.RequiresOpenaiAuth;
-            return new(
-                authenticated ? "reachable" : "unavailable",
-                Metadata(
-                    authenticated ? "compatible" : "incompatible",
-                    authenticated ? null : "Codex authentication is unavailable."));
+            return new(authenticated ? "reachable" : "unavailable");
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -96,12 +92,7 @@ internal static class CodexProviderHealthProbe
     }
 
     private static CodexProviderHealth Unavailable() =>
-        new("unavailable", Metadata("unavailable", "Codex app-server was unavailable."));
-
-    private static ProviderMetadata Metadata(string compatibilityStatus, string? detail) =>
-        new(
-            new ProviderContextCapability("unavailable", null),
-            new ProviderCompatibility(compatibilityStatus, detail));
+        new("unavailable");
 }
 
 internal sealed record CodexDeviceCodeLogin(

@@ -42,7 +42,7 @@ public sealed class ProviderStatusEndpointTests
         Assert.Equal("gpt-codex", body.RootElement.GetProperty("model").GetString());
         Assert.Equal("reachable", body.RootElement.GetProperty("status").GetString());
         Assert.Equal("unavailable", body.RootElement.GetProperty("contextCapabilityStatus").GetString());
-        Assert.Equal("compatible", body.RootElement.GetProperty("compatibilityStatus").GetString());
+        Assert.Equal("unavailable", body.RootElement.GetProperty("compatibilityStatus").GetString());
         Assert.Empty(handler.Requests);
     }
 
@@ -84,6 +84,15 @@ public sealed class ProviderStatusEndpointTests
         Assert.True(unavailable.HasFlag(ProviderCapabilities.ModelCatalog));
         Assert.True(unverified.HasFlag(ProviderCapabilities.Chat));
         Assert.True(unverified.HasFlag(ProviderCapabilities.InlineToolExecution));
+        Assert.Contains("health", body.RootElement
+            .GetProperty("verifiedCapabilityNames").EnumerateArray()
+            .Select(item => item.GetString()));
+        Assert.Contains("modelCatalog", body.RootElement
+            .GetProperty("unavailableCapabilityNames").EnumerateArray()
+            .Select(item => item.GetString()));
+        Assert.Contains("inlineToolExecution", body.RootElement
+            .GetProperty("unverifiedCapabilityNames").EnumerateArray()
+            .Select(item => item.GetString()));
         Assert.Empty(handler.Requests);
     }
 
@@ -279,7 +288,7 @@ public sealed class ProviderStatusEndpointTests
             uint? limit = null,
             bool? includeHidden = null,
             CancellationToken cancellationToken = default) =>
-            throw new InvalidOperationException("Model listing is not expected.");
+            throw new ProviderUnavailableException("Model listing is unavailable in this fixture.");
 
         public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(
             CancellationToken cancellationToken = default) =>

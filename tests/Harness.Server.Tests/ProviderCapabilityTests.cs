@@ -7,31 +7,31 @@ public sealed class ProviderCapabilityTests
     [Fact]
     public void BuiltInDescriptorsExpressWorkflowEligibilityWithoutTransportChecks()
     {
-        Assert.True(ProviderPluginDescriptors.LlamaCpp.Supports(ProviderPurpose.Chat));
-        Assert.True(ProviderPluginDescriptors.LlamaCpp.Supports(ProviderPurpose.Compaction));
-        Assert.True(ProviderPluginDescriptors.LlamaCpp.Supports(ProviderPurpose.Embedding));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Chat));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Compaction));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Embedding));
 
-        Assert.True(ProviderPluginDescriptors.Codex.Supports(ProviderPurpose.Chat));
-        Assert.False(ProviderPluginDescriptors.Codex.Supports(ProviderPurpose.Compaction));
-        Assert.False(ProviderPluginDescriptors.Codex.Supports(ProviderPurpose.Embedding));
-        Assert.True(ProviderPluginDescriptors.Codex.Supports(
+        Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Chat));
+        Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Compaction));
+        Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Embedding));
+        Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.NativeContinuation));
-        Assert.True(ProviderPluginDescriptors.Codex.Supports(
+        Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.InlineToolExecution));
-        Assert.False(ProviderPluginDescriptors.Codex.Supports(
+        Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.DeferredToolExecution));
-        Assert.False(ProviderPluginDescriptors.Codex.Supports(
+        Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.RequiredToolChoice));
-        Assert.True(ProviderPluginDescriptors.Codex.Supports(
+        Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.InteractiveAuthentication));
-        Assert.True(ProviderPluginDescriptors.LlamaCpp.Supports(
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.DeferredToolExecution));
-        Assert.False(ProviderPluginDescriptors.LlamaCpp.Supports(
+        Assert.False(LlamaCppProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.InlineToolExecution));
 
         var incompleteChat = new ProviderPluginDescriptor(
             "incomplete-chat", "Incomplete chat", ProviderCapabilities.Chat,
-            RequiresBaseUrl: false, SupportsEmbeddingDimensions: false);
+            []);
         Assert.False(incompleteChat.Supports(ProviderPurpose.Chat));
         var textOnly = incompleteChat with
         {
@@ -45,9 +45,14 @@ public sealed class ProviderCapabilityTests
             Type = "inline-chat",
             DisplayName = "Inline chat",
             Capabilities = ProviderCapabilities.Chat | ProviderCapabilities.Tools |
-                ProviderCapabilities.InlineToolExecution
+                ProviderCapabilities.InlineToolExecution | ProviderCapabilities.ModelCatalog
         };
-        Assert.True(inlineWithoutContinuation.Supports(ProviderPurpose.Chat));
+        Assert.False(inlineWithoutContinuation.Supports(ProviderPurpose.Chat));
+        Assert.True((inlineWithoutContinuation with
+        {
+            Capabilities = inlineWithoutContinuation.Capabilities |
+                ProviderCapabilities.PromptMetrics
+        }).Supports(ProviderPurpose.Chat));
     }
 
     [Fact]
@@ -57,8 +62,7 @@ public sealed class ProviderCapabilityTests
             "custom-native",
             "Custom Native",
             ProviderCapabilities.Chat,
-            RequiresBaseUrl: false,
-            SupportsEmbeddingDimensions: false);
+            []);
 
         Assert.True(ProviderConfig.TryNormalize(
             "Custom", "custom-native", null, "model", 30, true, 0, null,
@@ -83,11 +87,46 @@ public sealed class ProviderCapabilityTests
     }
 
     [Fact]
+    public void CoreNormalizesAndSnapshotsProviderNeutralModelCatalogs()
+    {
+        var modalities = new[] { "text" };
+        var normalized = ProviderModelCatalogContract.Normalize([
+            new ProviderModel(
+                "model-a",
+                Description: "A model",
+                InputModalities: modalities,
+                SupportedReasoningEfforts: ["low", "high"],
+                DefaultReasoningEffort: "high",
+                IsDefault: true)
+        ]);
+
+        modalities[0] = "changed";
+        Assert.Equal(["text"], normalized[0].InputModalities);
+        Assert.Throws<ProviderModelCatalogException>(() =>
+            ProviderModelCatalogContract.Normalize([
+                new ProviderModel("duplicate", IsDefault: true),
+                new ProviderModel("duplicate", IsDefault: false)
+            ]));
+        Assert.Throws<ProviderModelCatalogException>(() =>
+            ProviderModelCatalogContract.Normalize([
+                new ProviderModel("model-a", IsDefault: true),
+                new ProviderModel("model-b", IsDefault: true)
+            ]));
+        Assert.Throws<ProviderModelCatalogException>(() =>
+            ProviderModelCatalogContract.Normalize([
+                new ProviderModel(
+                    "model-a",
+                    SupportedReasoningEfforts: ["low"],
+                    DefaultReasoningEffort: "high")
+            ]));
+    }
+
+    [Fact]
     public void PluginCatalogAllowsNonChatPluginsAndRejectsDescriptorImplementationDrift()
     {
         var metadataOnly = new DescriptorOnlyPlugin(new ProviderPluginDescriptor(
             "metadata-only", "Metadata only", ProviderCapabilities.None,
-            RequiresBaseUrl: false, SupportsEmbeddingDimensions: false));
+            []));
         var catalog = new ProviderAdapterCatalog([metadataOnly]);
         Assert.Same(metadataOnly, catalog.ResolvePlugin("metadata-only"));
 
@@ -109,10 +148,10 @@ public sealed class ProviderCapabilityTests
         var descriptor = new ProviderPluginDescriptor(
             "invalid-required", "Invalid required",
             ProviderCapabilities.Chat | ProviderCapabilities.RequiredToolChoice,
-            RequiresBaseUrl: false, SupportsEmbeddingDimensions: false);
+            []);
 
         var error = Assert.Throws<InvalidOperationException>(() =>
-            new ProviderPluginDescriptorCatalog([descriptor]));
+            new ProviderPluginDescriptorCatalog([new DescriptorOnlyPlugin(descriptor)]));
         Assert.Contains("requires Tools", error.Message, StringComparison.Ordinal);
 
         var missingExecutionMode = descriptor with
@@ -122,7 +161,7 @@ public sealed class ProviderCapabilityTests
             Capabilities = ProviderCapabilities.Chat | ProviderCapabilities.Tools
         };
         Assert.Contains("exactly one tool execution mode", Assert.Throws<InvalidOperationException>(() =>
-            new ProviderPluginDescriptorCatalog([missingExecutionMode])).Message,
+            new ProviderPluginDescriptorCatalog([new DescriptorOnlyPlugin(missingExecutionMode)])).Message,
             StringComparison.Ordinal);
 
         var conflictingExecutionModes = missingExecutionMode with
@@ -134,24 +173,154 @@ public sealed class ProviderCapabilityTests
                 | ProviderCapabilities.InlineToolExecution
         };
         Assert.Contains("exactly one tool execution mode", Assert.Throws<InvalidOperationException>(() =>
-            new ProviderPluginDescriptorCatalog([conflictingExecutionModes])).Message,
+            new ProviderPluginDescriptorCatalog([new DescriptorOnlyPlugin(conflictingExecutionModes)])).Message,
             StringComparison.Ordinal);
+
+        var nativeDeferred = missingExecutionMode with
+        {
+            Type = "native-deferred",
+            DisplayName = "Native deferred",
+            Capabilities = ProviderCapabilities.Chat | ProviderCapabilities.Tools
+                | ProviderCapabilities.DeferredToolExecution
+                | ProviderCapabilities.NativeContinuation
+        };
+        Assert.Contains("requires inline tool execution", Assert.Throws<InvalidOperationException>(() =>
+            new ProviderPluginDescriptorCatalog([new DescriptorOnlyPlugin(nativeDeferred)])).Message,
+            StringComparison.Ordinal);
+
+        var reasoningWithoutModels = descriptor with
+        {
+            Type = "reasoning-without-models",
+            DisplayName = "Reasoning without models",
+            Capabilities = ProviderCapabilities.ReasoningEffortSelection
+        };
+        Assert.Contains("requires a model catalog", Assert.Throws<InvalidOperationException>(() =>
+            new ProviderPluginDescriptorCatalog([
+                new DescriptorOnlyPlugin(reasoningWithoutModels)
+            ])).Message, StringComparison.Ordinal);
+
+        var interactiveWithoutStatus = descriptor with
+        {
+            Type = "interactive-without-status",
+            DisplayName = "Interactive without status",
+            Capabilities = ProviderCapabilities.InteractiveAuthentication
+        };
+        Assert.Contains("requires authentication status", Assert.Throws<InvalidOperationException>(() =>
+            new ProviderPluginDescriptorCatalog([
+                new DescriptorOnlyPlugin(interactiveWithoutStatus)
+            ])).Message, StringComparison.Ordinal);
+
+        var invalidProjection = descriptor with
+        {
+            Type = "invalid-projection",
+            DisplayName = "Invalid projection",
+            Capabilities = ProviderCapabilities.None,
+            ConfigurationFields =
+            [
+                new("endpoint", "Endpoint", ProviderConfigurationFieldType.Integer,
+                    Projection: ProviderConfigurationProjection.BaseUrl)
+            ]
+        };
+        Assert.Contains("incompatible configuration projection",
+            Assert.Throws<InvalidOperationException>(() =>
+                new ProviderPluginDescriptorCatalog([
+                    new DescriptorOnlyPlugin(invalidProjection)
+                ])).Message, StringComparison.Ordinal);
+
+        var unsupportedEmbeddingProjection = invalidProjection with
+        {
+            Type = "unsupported-embedding-projection",
+            DisplayName = "Unsupported embedding projection",
+            ConfigurationFields =
+            [
+                new("dimensions", "Dimensions", ProviderConfigurationFieldType.Integer,
+                    Projection: ProviderConfigurationProjection.EmbeddingDimensions)
+            ]
+        };
+        Assert.Contains("without Embeddings",
+            Assert.Throws<InvalidOperationException>(() =>
+                new ProviderPluginDescriptorCatalog([
+                    new DescriptorOnlyPlugin(unsupportedEmbeddingProjection)
+                ])).Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void RuntimeAndPublishedPluginCatalogsMustMatchExactly()
+    public void PublishedPluginCatalogIsDerivedFromRuntimePlugins()
     {
+        var mutableFields = new ProviderConfigurationFieldDescriptor[]
+        {
+            new("label", "Label", ProviderConfigurationFieldType.String,
+                MaximumLength: 20)
+        };
         var plugin = new DescriptorOnlyPlugin(new ProviderPluginDescriptor(
             "runtime-only", "Runtime only", ProviderCapabilities.None,
-            RequiresBaseUrl: false, SupportsEmbeddingDimensions: false));
-        var published = new ProviderPluginDescriptorCatalog([
-            plugin.Descriptor with { Type = "published-only", DisplayName = "Published only" }
-        ]);
+            mutableFields));
+        var published = new ProviderPluginDescriptorCatalog([plugin]);
 
+        Assert.NotSame(plugin.Descriptor, published.Get("runtime-only"));
+        Assert.Equal(plugin.Descriptor.Type, published.Get("runtime-only").Type);
+        mutableFields[0] = new(
+            "changed", "Changed", ProviderConfigurationFieldType.Boolean);
+        Assert.Equal("label", published.Get("runtime-only").ConfigurationFields[0].Key);
+        Assert.Throws<NotSupportedException>(() =>
+            ((IList<ProviderConfigurationFieldDescriptor>)published
+                .Get("runtime-only").ConfigurationFields).Clear());
+    }
+
+    [Fact]
+    public void AuthenticationReconcilerCatalogRejectsDuplicatesAndTreatsMissingAsOptional()
+    {
+        var first = new StaticReconciler("custom");
+        var plugins = new ProviderPluginDescriptorCatalog([new AuthenticationPlugin(
+            new ProviderPluginDescriptor(
+                "custom", "Custom",
+                ProviderCapabilities.Authentication |
+                ProviderCapabilities.InteractiveAuthentication,
+                []))]);
+        var catalog = new ProviderAuthenticationReconcilerCatalog([first], plugins);
+
+        Assert.Same(Task.CompletedTask,
+            catalog.ReconcileAsync("missing", Guid.NewGuid(), CancellationToken.None));
         var error = Assert.Throws<InvalidOperationException>(() =>
-            new ProviderAdapterCatalog([plugin], published));
-        Assert.Contains("do not match", error.Message, StringComparison.Ordinal);
+            new ProviderAuthenticationReconcilerCatalog([
+                first,
+                new StaticReconciler("custom")
+            ], plugins));
+        Assert.Contains("registered more than once", error.Message, StringComparison.Ordinal);
+
+        var unknown = Assert.Throws<UnsupportedProviderTypeException>(() =>
+            new ProviderAuthenticationReconcilerCatalog([
+                new StaticReconciler("missing")
+            ], plugins));
+        Assert.Contains("not supported", unknown.Message, StringComparison.Ordinal);
     }
 
     private sealed record DescriptorOnlyPlugin(ProviderPluginDescriptor Descriptor) : IProviderPlugin;
+
+    private sealed record AuthenticationPlugin(ProviderPluginDescriptor Descriptor) :
+        IProviderPlugin,
+        IProviderAuthenticationCapability,
+        IProviderInteractiveAuthenticationCapability
+    {
+        public Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
+            ProviderConfig provider,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(
+            string loginId,
+            TimeSpan wait,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed record StaticReconciler(string ProviderType) : IProviderAuthenticationReconciler
+    {
+        public Task ReconcileAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+    }
 }

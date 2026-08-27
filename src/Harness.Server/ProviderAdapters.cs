@@ -4,33 +4,49 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
-    OpenAiEmbeddingTransport? embeddingTransport = null) : IProviderPlugin,
+    OpenAiEmbeddingTransport embeddingTransport) : IProviderPlugin,
     IProviderChatCapability,
     IProviderHealthCapability, IProviderCompactionCapability,
-    IProviderToolAwareChatCapability,
+    IProviderDeferredToolChatCapability,
     IProviderModelCatalogCapability, IProviderEmbeddingCapability,
     IProviderStreamingChatCapability, IProviderRequiredToolChoiceCapability,
     IProviderDeferredToolExecutionCapability
 {
+    internal static readonly IReadOnlyList<ProviderConfigurationFieldDescriptor> ConfigurationFields =
+    [
+        new(
+            "baseUrl", "Base URL", ProviderConfigurationFieldType.HttpUrl,
+            Required: true,
+            HelpText: "Absolute HTTP(S) endpoint without credentials, query, or fragment.",
+            MaximumLength: ProviderConfig.MaxBaseUrlLength,
+            Projection: ProviderConfigurationProjection.BaseUrl),
+        new(
+            "embeddingDimensions", "Embedding dimensions",
+            ProviderConfigurationFieldType.Integer,
+            HelpText: "Optional exact vector dimensions when this provider is used for embeddings.",
+            Minimum: 1,
+            Maximum: EmbeddingSettings.MaxDimensions,
+            Projection: ProviderConfigurationProjection.EmbeddingDimensions)
+    ];
+
     public abstract ProviderPluginDescriptor Descriptor { get; }
     public string ProviderType => Descriptor.Type;
     protected abstract bool IsVllm { get; }
-    public IProviderTurnExecutor TurnExecutor => new OpenAiHttpProviderTurnExecutor(this);
+    public IProviderTurnExecutor TurnExecutor =>
+        new OpenAiHttpProviderTurnExecutor(ProviderType, this);
 
-    public async Task<(string Status, ProviderMetadata Metadata)> GetHealthAsync(
+    public async Task<ProviderHealthStatus> GetHealthAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var statusTask = statusProbe.GetStatusAsync(provider, cancellationToken);
-        var metadataTask = GetMetadataAsync(provider, cancellationToken);
-        await Task.WhenAll(statusTask, metadataTask);
-        return (await statusTask, await metadataTask);
+        return new(await statusProbe.GetStatusAsync(provider, cancellationToken));
     }
 
     public async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) =>
-        (await contextService.ListModelsAsync(provider, cancellationToken))
+        (await contextService.ListModelsAsync(
+            provider, cancellationToken, Descriptor.DisplayName))
             .Select(model => new ProviderModel(model.Id, model.ContextMaximum)).ToArray();
 
     public Task<float[]> EmbedAsync(
@@ -38,9 +54,12 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         string input,
         int expectedDimensions,
         CancellationToken cancellationToken) =>
-        (embeddingTransport ?? throw new UnsupportedProviderCapabilityException(
-            provider.Type, nameof(IProviderEmbeddingCapability)))
-        .EmbedAsync(provider, input, expectedDimensions, cancellationToken);
+        embeddingTransport.EmbedAsync(provider, input, expectedDimensions, cancellationToken);
+
+    public int GetDimensions(ProviderConfig provider) =>
+        provider.EmbeddingDimensions
+        ?? throw new InvalidOperationException(
+            $"Provider '{provider.Name}' does not configure embedding dimensions.");
 
     public Task<ProviderMetadata> GetMetadataAsync(
         ProviderConfig provider,
@@ -53,11 +72,6 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        if (await statusProbe.GetStatusAsync(provider, cancellationToken) != "reachable")
-            return new(
-                new ProviderContextCapability("unavailable", null),
-                new ProviderCompatibility(
-                    "unavailable", $"{Descriptor.DisplayName} was unavailable."));
         var metadata = await GetMetadataAsync(provider, cancellationToken);
         if (!IsVllm
             && !await contextService.HasLlamaCppCompletionCapabilityAsync(
@@ -65,21 +79,10 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             return metadata with
             {
                 Compatibility = new ProviderCompatibility(
-                    "incompatible", "The configured llama.cpp model does not advertise completion capability.")
+                    "incompatible", $"The configured {Descriptor.DisplayName} model does not advertise completion capability.")
             };
         return metadata;
     }
-
-    public Task<ProviderAdmission> GetAdmissionAsync(
-        ProviderConfig provider,
-        IReadOnlyList<HarnessMessage> messages,
-        string toolChoice,
-        CancellationToken cancellationToken) =>
-        IsVllm
-            ? contextService.GetVllmAdmissionAsync(
-                provider, messages, toolChoice, cancellationToken)
-            : contextService.GetAdmissionAsync(
-                provider, messages, toolChoice, cancellationToken);
 
     public Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
@@ -116,26 +119,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         int maxResponseBytes,
         CancellationToken cancellationToken) =>
         chatTransport.CompleteNonStreamingAsync(
-            provider, messages, maxCompletionTokens, temperature, maxResponseBytes, cancellationToken);
-
-    public Task<HarnessTurnResult> CompleteChatAsync(
-        ProviderConfig provider,
-        IReadOnlyList<HarnessMessage> messages,
-        int maxCompletionTokens,
-        string toolChoice,
-        Func<string, ValueTask> onContentDelta,
-        Func<string, ValueTask> onReasoningDelta,
-        Action<int> onResponseBytes,
-        CancellationToken cancellationToken) =>
-        chatTransport.CompleteStreamingAsync(
-            provider,
-            messages,
-            maxCompletionTokens,
-            toolChoice,
-            onContentDelta,
-            onReasoningDelta,
-            onResponseBytes,
-            cancellationToken);
+            provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
+            maxResponseBytes, cancellationToken);
 
     public Task<HarnessTurnResult> CompleteChatAsync(
         ProviderConfig provider,
@@ -143,6 +128,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken) =>
         chatTransport.CompleteStreamingWithToolsAsync(
             provider,
+            Descriptor.DisplayName,
             request.Messages,
             request.MaxCompletionTokens!.Value,
             request.ToolChoice.ToWireValue(),
@@ -157,10 +143,21 @@ internal sealed class LlamaCppProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
-    OpenAiEmbeddingTransport? embeddingTransport = null) : OpenAiCompatibleProviderAdapter(
+    OpenAiEmbeddingTransport embeddingTransport) : OpenAiCompatibleProviderAdapter(
         contextService, statusProbe, chatTransport, embeddingTransport)
 {
-    public override ProviderPluginDescriptor Descriptor => ProviderPluginDescriptors.LlamaCpp;
+    internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
+        ProviderTypes.LlamaCpp,
+        "llama.cpp",
+        ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
+        ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution |
+        ProviderCapabilities.RequiredToolChoice |
+        ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
+        ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
+        ProviderCapabilities.Health,
+        OpenAiCompatibleProviderAdapter.ConfigurationFields);
+
+    public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     protected override bool IsVllm => false;
 }
 
@@ -168,51 +165,72 @@ internal sealed class VllmProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
-    OpenAiEmbeddingTransport? embeddingTransport = null) : OpenAiCompatibleProviderAdapter(
+    OpenAiEmbeddingTransport embeddingTransport) : OpenAiCompatibleProviderAdapter(
         contextService, statusProbe, chatTransport, embeddingTransport)
 {
-    public override ProviderPluginDescriptor Descriptor => ProviderPluginDescriptors.Vllm;
+    internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
+        ProviderTypes.Vllm,
+        "vLLM",
+        ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
+        ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution |
+        ProviderCapabilities.RequiredToolChoice |
+        ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
+        ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
+        ProviderCapabilities.Health,
+        OpenAiCompatibleProviderAdapter.ConfigurationFields);
+
+    public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     protected override bool IsVllm => true;
 }
 
 internal sealed class ProviderAdapterCatalog
 {
     private readonly Dictionary<string, IProviderPlugin> _plugins;
+    private readonly Dictionary<string, ProviderPluginDescriptor> _descriptors;
 
-    public ProviderAdapterCatalog(
-        LlamaCppProviderAdapter llamaCpp,
-        VllmProviderAdapter vllm,
-        CodexProviderAdapter? codex = null)
-        : this(codex is null
-            ? [llamaCpp, vllm]
-            : [llamaCpp, vllm, codex])
-    {
-    }
-
-    internal ProviderAdapterCatalog(
-        IEnumerable<IProviderPlugin> plugins,
-        ProviderPluginDescriptorCatalog? descriptors = null)
+    internal ProviderAdapterCatalog(IEnumerable<IProviderPlugin> plugins)
     {
         _plugins = new Dictionary<string, IProviderPlugin>(StringComparer.Ordinal);
+        _descriptors = new Dictionary<string, ProviderPluginDescriptor>(StringComparer.Ordinal);
         foreach (var plugin in plugins)
         {
             ArgumentNullException.ThrowIfNull(plugin);
-            if (!_plugins.TryAdd(plugin.Descriptor.Type, plugin))
+            var descriptor = plugin.Descriptor
+                ?? throw new InvalidOperationException("Provider plugin returned no descriptor.");
+            var configurationFields = descriptor.ConfigurationFields
+                ?? throw new InvalidOperationException(
+                    $"Provider plugin '{descriptor.Type}' returned no configuration schema.");
+            descriptor = descriptor with
+            {
+                ConfigurationFields = Array.AsReadOnly(configurationFields.ToArray())
+            };
+            ValidatePlugin(plugin, descriptor);
+            if (!_plugins.TryAdd(descriptor.Type, plugin))
                 throw new InvalidOperationException(
-                    $"Provider plugin type '{plugin.Descriptor.Type}' was registered more than once.");
-            ValidatePlugin(plugin);
+                    $"Provider plugin type '{descriptor.Type}' was registered more than once.");
+            _descriptors.Add(descriptor.Type, descriptor);
         }
         if (_plugins.Count == 0)
             throw new InvalidOperationException("At least one provider plugin must be registered.");
-        if (descriptors is not null)
-        {
-            var registered = _plugins.Values.Select(plugin => plugin.Descriptor)
-                .OrderBy(descriptor => descriptor.Type).ToArray();
-            if (!registered.SequenceEqual(descriptors.All))
-                throw new InvalidOperationException(
-                    "Provider plugin runtime and descriptor registrations do not match.");
-        }
     }
+
+    internal IReadOnlyList<IProviderPlugin> All =>
+        _plugins.OrderBy(item => item.Key).Select(item => item.Value).ToArray();
+
+    internal IReadOnlyList<ProviderPluginDescriptor> Descriptors =>
+        Array.AsReadOnly(_descriptors.Values
+            .OrderBy(descriptor => descriptor.Type).ToArray());
+
+    internal bool TryGetDescriptor(string providerType, out ProviderPluginDescriptor descriptor) =>
+        _descriptors.TryGetValue(providerType, out descriptor!);
+
+    internal ProviderPluginDescriptor GetDescriptor(string providerType) =>
+        _descriptors.TryGetValue(providerType, out var descriptor)
+            ? descriptor
+            : throw new UnsupportedProviderTypeException(providerType);
+
+    internal bool TryResolvePlugin(string providerType, out IProviderPlugin? plugin) =>
+        _plugins.TryGetValue(providerType, out plugin);
 
     internal IProviderPlugin ResolvePlugin(string providerType)
     {
@@ -239,30 +257,40 @@ internal sealed class ProviderAdapterCatalog
         return capability is not null;
     }
 
-    private static void ValidatePlugin(IProviderPlugin plugin)
+    internal async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken) =>
+        ProviderModelCatalogContract.Normalize(await ResolveCapability<IProviderModelCatalogCapability>(
+            provider.Type).ListModelsAsync(provider, cancellationToken));
+
+    private static void ValidatePlugin(IProviderPlugin plugin, ProviderPluginDescriptor descriptor)
     {
-        var descriptor = plugin.Descriptor;
         ProviderPluginDescriptorCatalog.ValidateDescriptor(descriptor);
-        ValidateCapability<IProviderChatCapability>(plugin, ProviderCapabilities.Chat);
-        ValidateCapability<IProviderHealthCapability>(plugin, ProviderCapabilities.Health);
-        ValidateCapability<IProviderPromptMetricsCapability>(plugin, ProviderCapabilities.PromptMetrics);
-        ValidateCapability<IProviderTextCompletionCapability>(plugin, ProviderCapabilities.TextCompletion);
-        ValidateCapability<IProviderEmbeddingCapability>(plugin, ProviderCapabilities.Embeddings);
-        ValidateCapability<IProviderModelCatalogCapability>(plugin, ProviderCapabilities.ModelCatalog);
-        ValidateCapability<IProviderStreamingChatCapability>(plugin, ProviderCapabilities.Streaming);
-        ValidateCapability<IProviderRequiredToolChoiceCapability>(plugin, ProviderCapabilities.RequiredToolChoice);
-        ValidateCapability<IProviderReasoningCapability>(plugin, ProviderCapabilities.Reasoning);
-        ValidateCapability<IProviderNativeContinuationCapability>(plugin, ProviderCapabilities.NativeContinuation);
-        ValidateCapability<IProviderDeferredToolExecutionCapability>(plugin, ProviderCapabilities.DeferredToolExecution);
-        ValidateCapability<IProviderInlineToolExecutionCapability>(plugin, ProviderCapabilities.InlineToolExecution);
-        ValidateCapability<IProviderAuthenticationCapability>(plugin, ProviderCapabilities.Authentication);
+        ValidateCapability<IProviderChatCapability>(plugin, descriptor, ProviderCapabilities.Chat);
+        ValidateCapability<IProviderHealthCapability>(plugin, descriptor, ProviderCapabilities.Health);
+        ValidateCapability<IProviderPromptMetricsCapability>(plugin, descriptor, ProviderCapabilities.PromptMetrics);
+        ValidateCapability<IProviderTextCompletionCapability>(plugin, descriptor, ProviderCapabilities.TextCompletion);
+        ValidateCapability<IProviderEmbeddingCapability>(plugin, descriptor, ProviderCapabilities.Embeddings);
+        ValidateCapability<IProviderModelCatalogCapability>(plugin, descriptor, ProviderCapabilities.ModelCatalog);
+        ValidateCapability<IProviderStreamingChatCapability>(plugin, descriptor, ProviderCapabilities.Streaming);
+        ValidateCapability<IProviderRequiredToolChoiceCapability>(plugin, descriptor, ProviderCapabilities.RequiredToolChoice);
+        ValidateCapability<IProviderReasoningEffortSelectionCapability>(
+            plugin, descriptor, ProviderCapabilities.ReasoningEffortSelection);
+        ValidateCapability<IProviderNativeContinuationCapability>(plugin, descriptor, ProviderCapabilities.NativeContinuation);
+        ValidateCapability<IProviderDeferredToolExecutionCapability>(plugin, descriptor, ProviderCapabilities.DeferredToolExecution);
+        ValidateCapability<IProviderInlineToolExecutionCapability>(plugin, descriptor, ProviderCapabilities.InlineToolExecution);
+        ValidateCapability<IProviderAuthenticationCapability>(plugin, descriptor, ProviderCapabilities.Authentication);
         ValidateCapability<IProviderInteractiveAuthenticationCapability>(
-            plugin, ProviderCapabilities.InteractiveAuthentication);
+            plugin, descriptor, ProviderCapabilities.InteractiveAuthentication);
 
         if (plugin is IProviderDeferredToolExecutionCapability
-            && plugin is not IProviderToolAwareChatCapability)
+            && plugin is not IProviderDeferredToolChatCapability)
             throw new InvalidOperationException(
                 $"Provider plugin '{descriptor.Type}' advertises deferred tools without a deferred tool contract.");
+        if (descriptor.Supports(ProviderPurpose.Compaction)
+            && plugin is not IProviderCompactionCapability)
+            throw new InvalidOperationException(
+                $"Provider plugin '{descriptor.Type}' advertises compaction primitives without the composed compaction contract.");
 
         if (plugin is IProviderChatCapability chat)
         {
@@ -275,13 +303,14 @@ internal sealed class ProviderAdapterCatalog
 
     private static void ValidateCapability<TCapability>(
         IProviderPlugin plugin,
+        ProviderPluginDescriptor descriptor,
         ProviderCapabilities flag)
     {
-        var advertised = plugin.Descriptor.Supports(flag);
+        var advertised = descriptor.Supports(flag);
         var implemented = plugin is TCapability;
         if (advertised != implemented)
             throw new InvalidOperationException(
-                $"Provider plugin '{plugin.Descriptor.Type}' capability '{flag}' is " +
+                $"Provider plugin '{descriptor.Type}' capability '{flag}' is " +
                 $"advertised={advertised} but implemented={implemented}.");
     }
 

@@ -2,7 +2,8 @@ using Npgsql;
 
 internal sealed class ConversationContextService(
     IConfiguration configuration,
-    ProviderAdapterCatalog providerAdapters)
+    ProviderAdapterCatalog providerAdapters,
+    ProviderPluginDescriptorCatalog providerPlugins)
 {
     internal async Task<ConversationContextEstimate?> EstimateAsync(
         Guid conversationId,
@@ -25,7 +26,9 @@ internal sealed class ConversationContextService(
         var capability = (await adapter!.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
         if (capability.ContextMaximum is not int contextMaximum)
         {
-            var providerLabel = RunWorker.ProviderLabel(loaded.Provider.Type);
+            var providerLabel = providerPlugins.TryGet(loaded.Provider.Type, out var descriptor)
+                ? descriptor.DisplayName
+                : "Provider";
             throw new ProviderContextUnavailableException(
                 capability.Status == "inconsistent"
                     ? $"{providerLabel} context metadata was inconsistent."
@@ -69,7 +72,8 @@ internal sealed class ConversationContextService(
     {
         const string sql = """
             SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
-                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
+                   p.configuration::text
             FROM conversations c
             INNER JOIN agents a
                 ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id

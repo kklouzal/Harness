@@ -94,6 +94,50 @@ public sealed class LlamaCppSettingsTests
 public sealed class RunWorkerFailureTextTests
 {
     [Theory]
+    [InlineData(-1L, 0L, null)]
+    [InlineData(1L, null, null)]
+    [InlineData(null, null, 1L)]
+    [InlineData(1L, 0L, 2L)]
+    public void ProviderUsageMustBeCompleteNonnegativeAndInternallyConsistent(
+        long? promptTokens,
+        long? completionTokens,
+        long? cachedPromptTokens)
+    {
+        var error = Assert.Throws<ProviderProtocolException>(() =>
+            RunWorker.ValidateProviderUsage(
+                new HarnessTurnUsage(promptTokens, completionTokens, cachedPromptTokens),
+                "Custom"));
+
+        Assert.Equal("Custom returned invalid token usage.", error.Message);
+        RunWorker.ValidateProviderUsage(new HarnessTurnUsage(null, null, null));
+        RunWorker.ValidateProviderUsage(new HarnessTurnUsage(5, 2, 3));
+    }
+
+    [Fact]
+    public void ProviderTurnEnvelopeMustMatchTheAdvertisedExecutionMode()
+    {
+        var completed = new HarnessTurnResult(
+            null, null, "done", null, [],
+            new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
+        RunWorker.ValidateProviderTurnResult(
+            completed, "Custom", true, false, false);
+
+        var inconsistent = completed with
+        {
+            ToolCalls = [new HarnessToolCall("call", "exec", "{}")]
+        };
+        var error = Assert.Throws<ProviderProtocolException>(() =>
+            RunWorker.ValidateProviderTurnResult(
+                inconsistent, "Custom", true, false, false));
+        Assert.Equal("Custom returned an inconsistent turn envelope.", error.Message);
+
+        var nativeIdsFromNonNative = completed with { ContinuationId = "opaque" };
+        Assert.Throws<ProviderProtocolException>(() =>
+            RunWorker.ValidateProviderTurnResult(
+                nativeIdsFromNonNative, "Custom", true, false, false));
+    }
+
+    [Theory]
     [InlineData(1, 1_049_088)]
     [InlineData(4_096, 3_145_728)]
     [InlineData(131_072, RunWorker.MaxProviderStreamBytes)]
@@ -162,7 +206,7 @@ public sealed class RunWorkerFailureTextTests
     {
         Assert.Equal(
             "Provider call timed out.",
-            RunWorker.FailureText(new TimeoutException("native detail"), ProviderTypes.Codex));
+            RunWorker.FailureText(new TimeoutException("native detail"), "Codex"));
     }
 
     [Fact]
@@ -231,30 +275,25 @@ public sealed class RunWorkerFailureTextTests
     }
 
     [Theory]
-    [InlineData(ProviderTypes.LlamaCpp, "llama.cpp")]
-    [InlineData(ProviderTypes.Vllm, "vLLM")]
-    [InlineData(ProviderTypes.Codex, "Codex")]
-    public void JsonAndHttpFailuresUseTrustedProviderTypeLabel(string providerType, string providerLabel)
+    [InlineData("llama.cpp")]
+    [InlineData("vLLM")]
+    [InlineData("Codex")]
+    public void JsonAndHttpFailuresUseTrustedProviderDisplayLabel(string providerLabel)
     {
         Assert.Equal(
             $"{providerLabel} returned invalid JSON.",
-            RunWorker.FailureText(new JsonException("raw parser detail"), providerType));
+            RunWorker.FailureText(new JsonException("raw parser detail"), providerLabel));
         Assert.Equal(
             $"{providerLabel} request failed: upstream unavailable",
-            RunWorker.FailureText(new HttpRequestException("upstream unavailable"), providerType));
+            RunWorker.FailureText(new HttpRequestException("upstream unavailable"), providerLabel));
     }
 
     [Fact]
-    public void UnknownProviderTypeDoesNotLeakAsFailureLabel()
+    public void DefaultProviderLabelDoesNotDependOnAProviderTypeRegistry()
     {
-        const string untrustedProviderType = "private-provider-label";
-
-        var failure = RunWorker.FailureText(
-            new HttpRequestException("upstream unavailable"),
-            untrustedProviderType);
+        var failure = RunWorker.FailureText(new HttpRequestException("upstream unavailable"));
 
         Assert.Equal("Provider request failed: upstream unavailable", failure);
-        Assert.DoesNotContain(untrustedProviderType, failure, StringComparison.Ordinal);
     }
 
     private static OpenAiChatStreamParser.ProviderStreamCanceledException ProviderTimeout(
@@ -310,7 +349,7 @@ public sealed class RunWorkerWakeSignalTests
 public sealed class RunWorkerPostgreSqlTests
 {
     [PostgreSqlFact]
-    public async Task CodexTextRunsPersistNativeIdsNullUsageAndResumeConversationThread()
+    public async Task InlineTextRunsPersistNativeIdsUsageAndResumeConversationThread()
     {
         var fixture = await CreateFixture();
         try
@@ -323,12 +362,14 @@ public sealed class RunWorkerPostgreSqlTests
                 requests.Add(request);
                 turns++;
                 return Task.FromResult(new HarnessTurnResult(
-                    request.ProviderThreadId ?? "thread-native-1",
+                    request.ContinuationId ?? "thread-native-1",
                     $"turn-native-{turns}",
                     $"Codex answer {turns}",
                     turns == 1 ? "Codex reasoning" : null,
                     [],
-                    new HarnessTurnUsage(null, null, null),
+                    turns == 1
+                        ? new HarnessTurnUsage(5, 2, 1)
+                        : new HarnessTurnUsage(7, 3, null),
                     HarnessFinishReason.Completed));
             });
             using var client = new HttpClient(new StubHandler(_ =>
@@ -368,8 +409,8 @@ public sealed class RunWorkerPostgreSqlTests
                 providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
 
             Assert.Equal(2, requests.Count);
-            Assert.Null(requests[0].ProviderThreadId);
-            Assert.Equal("thread-native-1", requests[1].ProviderThreadId);
+            Assert.Null(requests[0].ContinuationId);
+            Assert.Equal("thread-native-1", requests[1].ContinuationId);
             Assert.Equal(HarnessMessageKind.Instruction, requests[0].Messages[0].Kind);
             Assert.Equal(HarnessMessageKind.User, requests[0].Messages[^1].Kind);
             Assert.Equal("Follow up", requests[1].Messages[^1].Content);
@@ -395,11 +436,22 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 Assert.Equal("succeeded", reader.GetString(0));
                 Assert.Equal("thread-native-1", reader.GetString(1));
-                observedTurns.Add(reader.GetString(2));
-                Assert.True(reader.IsDBNull(3));
-                Assert.True(reader.IsDBNull(4));
-                Assert.True(reader.IsDBNull(5));
-                Assert.True(reader.IsDBNull(6));
+                var nativeTurn = reader.GetString(2);
+                observedTurns.Add(nativeTurn);
+                if (nativeTurn == "turn-native-1")
+                {
+                    Assert.Equal(5, reader.GetInt64(3));
+                    Assert.Equal(2, reader.GetInt64(4));
+                    Assert.Equal(7, reader.GetInt64(5));
+                    Assert.Equal(1, reader.GetInt64(6));
+                }
+                else
+                {
+                    Assert.Equal(7, reader.GetInt64(3));
+                    Assert.Equal(3, reader.GetInt64(4));
+                    Assert.Equal(10, reader.GetInt64(5));
+                    Assert.True(reader.IsDBNull(6));
+                }
             }
             Assert.Equal(["turn-native-1", "turn-native-2"], observedTurns.Order());
             Assert.True(await reader.NextResultAsync());
@@ -874,8 +926,8 @@ public sealed class RunWorkerPostgreSqlTests
                     Workspace(fixture), client, claim,
                     providerContextService: CreateProviderContextService(
                         contextMaximum: 5,
-                        promptTokenCount: 3,
-                        reservedHeadroomTokens: 1)));
+                        promptTokenCount: 3),
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(1)));
             await RunWorker.MarkFailedAsync(
                 fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
 
@@ -1071,22 +1123,28 @@ public sealed class RunWorkerPostgreSqlTests
         try
         {
             var providerCalls = 0;
-            using var client = new HttpClient(new StubHandler(_ =>
-            {
-                providerCalls++;
-                return Task.FromResult(Sse(HttpStatusCode.OK, TextStream("unexpected")));
-            }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            var executor = new DelegateTurnExecutor((_, _, _) =>
+            {
+                providerCalls++;
+                return Task.FromResult(new HarnessTurnResult(
+                    null, null, "unexpected", null, [],
+                    new HarnessTurnUsage(null, null, null),
+                    HarnessFinishReason.Completed));
+            }, claim.ProviderType);
+            var exception = await Assert.ThrowsAsync<UnsupportedProviderCapabilityException>(() =>
                 ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
-                    client,
-                    claim));
+                    null,
+                    claim,
+                    providerTurnExecutor: executor,
+                    providerCapabilities: ProviderCapabilities.DeferredToolExecution));
 
-            Assert.Equal("Provider context admission is required before chat generation.", exception.Message);
+            Assert.Contains(nameof(IProviderPromptMetricsCapability), exception.Message,
+                StringComparison.Ordinal);
             Assert.Equal(0, providerCalls);
         }
         finally
@@ -2325,7 +2383,7 @@ public sealed class RunWorkerPostgreSqlTests
                 : Sse(HttpStatusCode.InternalServerError, "provider failed"))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            var exception = await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
                 ExecuteClaimedRunAsync(fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture), client, claim,
@@ -3315,7 +3373,8 @@ public sealed class RunWorkerPostgreSqlTests
                     claim,
                     runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(4096),
                     providerTurnExecutor: adapter,
-                    providerPromptMetrics: adapter));
+                    providerPromptMetrics: adapter,
+                    providerDisplayName: providerLabel));
 
             Assert.Equal($"{providerLabel} returned an empty terminal assistant response.", exception.Message);
         }
@@ -3354,7 +3413,8 @@ public sealed class RunWorkerPostgreSqlTests
                     claim,
                     runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(4096),
                     providerTurnExecutor: adapter,
-                    providerPromptMetrics: adapter));
+                    providerPromptMetrics: adapter,
+                    providerDisplayName: providerLabel));
 
             Assert.Equal($"{providerLabel} reused duplicate tool-call ID 'duplicate_1'.", exception.Message);
         }
@@ -3385,7 +3445,8 @@ public sealed class RunWorkerPostgreSqlTests
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
                     client,
-                    claim));
+                    claim,
+                    providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
 
             Assert.Equal(0, providerCalls);
@@ -3766,8 +3827,7 @@ public sealed class RunWorkerPostgreSqlTests
 
     private static OpenAiCompatibleContextService CreateProviderContextService(
         int contextMaximum = 8195,
-        int promptTokenCount = 3,
-        int reservedHeadroomTokens = 4096) => new(
+        int promptTokenCount = 3) => new(
         new StubHttpClientFactory(new StubHandler(request => Task.FromResult(
             request.RequestUri!.AbsolutePath switch
             {
@@ -3783,8 +3843,7 @@ public sealed class RunWorkerPostgreSqlTests
                 "/prefix/tokenize" => Json(HttpStatusCode.OK,
                     JsonSerializer.Serialize(new { tokens = Enumerable.Range(1, promptTokenCount) })),
                 _ => new HttpResponseMessage(HttpStatusCode.NotFound)
-            }))),
-        new StaticRuntimeSettingsAccessor(reservedHeadroomTokens));
+            }))));
 
     private static async Task ExecuteClaimedRunAsync(
         string connectionString,
@@ -3805,8 +3864,10 @@ public sealed class RunWorkerPostgreSqlTests
         IRuntimeSettingsAccessor? runtimeSettingsAccessor = null,
         IProviderTurnExecutor? providerTurnExecutor = null,
         IProviderPromptMetricsCapability? providerPromptMetrics = null,
-        ProviderCapabilities providerCapabilities = ProviderCapabilities.None)
+        ProviderCapabilities providerCapabilities = ProviderCapabilities.None,
+        string? providerDisplayName = null)
     {
+        ProviderPluginDescriptor? descriptor = null;
         if (providerTurnExecutor is null)
         {
             if (client is null || providerContextService is null)
@@ -3816,15 +3877,18 @@ public sealed class RunWorkerPostgreSqlTests
             OpenAiCompatibleProviderAdapter adapter = claim.ProviderType == ProviderTypes.Vllm
                 ? new VllmProviderAdapter(
                     providerContextService, new ProviderStatusProbe(factory),
-                    new OpenAiChatTransport(factory))
+                    new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory))
                 : new LlamaCppProviderAdapter(
                     providerContextService, new ProviderStatusProbe(factory),
-                    new OpenAiChatTransport(factory));
+                    new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+            descriptor = adapter.Descriptor;
             providerTurnExecutor = adapter.TurnExecutor;
             providerPromptMetrics = adapter;
         }
         if (providerCapabilities == ProviderCapabilities.None)
-            providerCapabilities = ProviderCapabilities.DeferredToolExecution;
+            providerCapabilities = descriptor?.Capabilities
+                ?? ProviderCapabilities.DeferredToolExecution;
+        providerDisplayName ??= descriptor?.DisplayName ?? "Provider";
         runtimeSettingsAccessor ??= new StaticRuntimeSettingsAccessor(4096);
 
         await RunWorker.ExecuteClaimedRunAsync(
@@ -3832,7 +3896,7 @@ public sealed class RunWorkerPostgreSqlTests
             providerPromptMetrics, providerCapabilities, deltaBroadcaster,
             cancellationToken, memoryStore, memoryWikiStore, memoryWriteQueue,
             toolPairCompactionMaintenance, maintenanceAsOf, execJobStore, logger,
-            runtimeSettingsAccessor);
+            runtimeSettingsAccessor, providerDisplayName);
     }
 
     private static MemoryStore CreateMemoryStore(Fixture fixture)
@@ -3847,18 +3911,16 @@ public sealed class RunWorkerPostgreSqlTests
             Content = new StringContent("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}",
                     Encoding.UTF8, "application/json")
         })));
-        var context = new OpenAiCompatibleContextService(
-            factory,
-            new StaticRuntimeSettingsAccessor(4096));
+        var context = new OpenAiCompatibleContextService(factory);
         var status = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory);
         var embeddings = new OpenAiEmbeddingTransport(factory);
         return new MemoryStore(
             configuration,
             new ProviderRegistryStore(configuration),
-            new ProviderAdapterCatalog(
+            new ProviderAdapterCatalog([
                 new LlamaCppProviderAdapter(context, status, transport, embeddings),
-                new VllmProviderAdapter(context, status, transport, embeddings)));
+                new VllmProviderAdapter(context, status, transport, embeddings)]));
     }
 
     private static string ToolCallsStream(IEnumerable<object> calls) =>
@@ -4052,10 +4114,11 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     private sealed class DelegateTurnExecutor(
-        Func<ProviderConfig, HarnessTurnRequest, CancellationToken, Task<HarnessTurnResult>> execute)
+        Func<ProviderConfig, HarnessTurnRequest, CancellationToken, Task<HarnessTurnResult>> execute,
+        string providerType = ProviderTypes.Codex)
         : IProviderTurnExecutor
     {
-        public string ProviderType => ProviderTypes.Codex;
+        public string ProviderType => providerType;
 
         public Task<HarnessTurnResult> ExecuteTurnAsync(
             ProviderConfig provider,

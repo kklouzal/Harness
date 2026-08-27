@@ -46,7 +46,7 @@ internal sealed class CodexAppServerPartialCancellationException(
 
 internal sealed class CodexAppServerPartialTimeoutException(
     HarnessPartialTurn partialTurn) : TimeoutException(
-        "Codex app-server execution exceeded its configured timeout."),
+        "Codex app-server did not make progress within its configured timeout."),
     IHarnessProviderStreamFailure
 {
     public HarnessPartialTurn PartialTurn { get; } = partialTurn;
@@ -165,9 +165,6 @@ internal sealed class CodexAppServerRuntime(
                 "Codex history can only be injected while creating a new thread.", nameof(execution));
         var executionTimeout = timeout ?? DefaultExecutionTimeout;
         if (executionTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
-        using var timeoutSource = new CancellationTokenSource(executionTimeout);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
-        var deadline = DateTime.UtcNow + executionTimeout;
         CodexAppServerConnectionLease? lease = null;
         CodexAppServerConnection? connection = null;
         string? threadId = null;
@@ -177,7 +174,7 @@ internal sealed class CodexAppServerRuntime(
             lease = await connectionHost.AcquireAsync(
                 launchOptions, clientInfo, executionTimeout,
                 requireAuthentication: true,
-                cancellationToken: linked.Token);
+                cancellationToken: cancellationToken);
             connection = lease.Connection;
 
             threadId = execution.ThreadId is null
@@ -191,7 +188,7 @@ internal sealed class CodexAppServerRuntime(
                         DeveloperInstructions: execution.DeveloperInstructions,
                         Config: IsolatedThreadConfig,
                         Environments: NoEnvironments,
-                        Ephemeral: false), executionTimeout, linked.Token)).Thread?.Id, "thread")
+                        Ephemeral: false), executionTimeout, cancellationToken)).Thread?.Id, "thread")
                 : RequireMatchingId((await connection.RequestAsync<CodexAppServerProtocol.ThreadResumeResponse>(
                     CodexAppServerProtocol.ThreadResumeMethod,
                     new CodexAppServerProtocol.ThreadResumeParams(
@@ -199,29 +196,25 @@ internal sealed class CodexAppServerRuntime(
                         Cwd: execution.Cwd,
                         Model: execution.Model,
                         ModelProvider: execution.ModelProvider,
-                        Config: IsolatedThreadConfig), executionTimeout, linked.Token)).Thread?.Id,
+                        Config: IsolatedThreadConfig), executionTimeout, cancellationToken)).Thread?.Id,
                     execution.ThreadId, "resumed thread");
 
             if (execution.HistoryItems is { Count: > 0 } historyItems)
             {
-                var injectRemaining = deadline - DateTime.UtcNow;
-                if (injectRemaining <= TimeSpan.Zero) linked.Token.ThrowIfCancellationRequested();
                 await connection.RequestAsync<CodexAppServerProtocol.ThreadInjectItemsResponse>(
                     CodexAppServerProtocol.ThreadInjectItemsMethod,
                     new CodexAppServerProtocol.ThreadInjectItemsParams(threadId, historyItems),
-                    injectRemaining,
-                    linked.Token);
+                    executionTimeout,
+                    cancellationToken);
             }
 
-            var remaining = deadline - DateTime.UtcNow;
-            if (remaining <= TimeSpan.Zero) linked.Token.ThrowIfCancellationRequested();
             using var notifications = connection.CollectProtocolNotifications(threadId);
             var turnResponse = await connection.RequestAsync<CodexAppServerProtocol.TurnStartResponse>(
                 CodexAppServerProtocol.TurnStartMethod,
                 new CodexAppServerProtocol.TurnStartParams(
                     threadId, [CodexAppServerProtocol.TextUserInput.FromText(execution.UserText)],
                     execution.Cwd, execution.Model, execution.ReasoningEffort,
-                    Environments: NoEnvironments), remaining, linked.Token);
+                    Environments: NoEnvironments), executionTimeout, cancellationToken);
             var startedTurn = turnResponse.Turn
                 ?? throw new CodexAppServerProtocolException("Codex app-server turn/start omitted a turn.");
             turnId = RequireId(startedTurn.Id, "turn");
@@ -230,15 +223,14 @@ internal sealed class CodexAppServerRuntime(
 
             var result = await CollectAsync(
                 connection, notifications, threadId, turnId, null,
-                orderedDynamicToolHandler, onContentDelta, onReasoningDelta, linked.Token);
+                orderedDynamicToolHandler, onContentDelta, onReasoningDelta,
+                executionTimeout, cancellationToken);
             return result;
         }
-        catch (OperationCanceledException exception) when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (TimeoutException)
         {
             await TryInterruptAsync(connection, threadId, turnId);
-            if (exception is IHarnessProviderStreamFailure failure)
-                throw new CodexAppServerPartialTimeoutException(failure.PartialTurn);
-            throw new TimeoutException("Codex app-server execution exceeded its configured timeout.");
+            throw;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -266,6 +258,7 @@ internal sealed class CodexAppServerRuntime(
             Task<CodexAppServerProtocol.DynamicToolCallResponse>>? orderedDynamicToolHandler,
         Func<string, ValueTask>? onContentDelta,
         Func<string, ValueTask>? onReasoningDelta,
+        TimeSpan inactivityTimeout,
         CancellationToken cancellationToken)
     {
         var assistant = new StringBuilder();
@@ -292,7 +285,19 @@ internal sealed class CodexAppServerRuntime(
         {
             while (true)
             {
-                await Task.WhenAny(notificationWait, requestWait);
+                try
+                {
+                    await Task.WhenAny(notificationWait, requestWait)
+                        .WaitAsync(inactivityTimeout, cancellationToken);
+                }
+                catch (TimeoutException)
+                {
+                    var partial = PartialTurn(pendingOutput);
+                    if (partial.Content is not null || partial.ReasoningContent is not null)
+                        throw new CodexAppServerPartialTimeoutException(partial);
+                    throw new TimeoutException(
+                        "Codex app-server did not make progress within its configured timeout.");
+                }
 
                 // Notifications are processed first so a queued terminal cannot be bypassed by
                 // a simultaneously actionable request. A request observed with that terminal is
@@ -506,7 +511,9 @@ internal sealed class CodexAppServerRuntime(
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
                     var response = await handlerTask.WaitAsync(cancellationToken)
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
-                    await connection.RespondAsync(request, response, cancellationToken: cancellationToken);
+                    await connection.RespondAsync(
+                            request, response, cancellationToken: cancellationToken)
+                        .WaitAsync(inactivityTimeout, cancellationToken);
                     RetainEvent(events, new("toolCall", threadId, turnId, CallId: toolCall.CallId));
                 }
             }

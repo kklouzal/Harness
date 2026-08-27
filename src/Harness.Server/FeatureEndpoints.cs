@@ -1,5 +1,6 @@
 using Npgsql;
 using NpgsqlTypes;
+using System.Text.Json;
 
 internal static class FeatureEndpoints
 {
@@ -58,6 +59,7 @@ internal static class FeatureEndpoints
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
                    p.request_timeout_seconds, p.enabled, p.display_order,
                    p.embedding_dimensions,
+                   p.configuration::text,
                    COALESCE(p.id = d.default_chat_provider_id, FALSE),
                    COALESCE(p.id = d.default_compaction_provider_id, FALSE),
                    COALESCE(p.id = d.default_memory_curator_provider_id, FALSE),
@@ -79,17 +81,18 @@ internal static class FeatureEndpoints
     {
         if (!providerPlugins.TryGet(request.Type, out var descriptor))
             return Invalid("Provider type is not installed.");
-        if (!ProviderConfig.TryNormalize(request.Name, request.Type, request.BaseUrl, request.Model, request.RequestTimeoutSeconds,
-                request.Enabled, request.DisplayOrder, request.EmbeddingDimensions, descriptor,
-                out var input, out var error)) return Invalid(error!);
+        if (!TryNormalizeProviderRequest(request, descriptor, out var input, out var error))
+            return Invalid(error!);
         var id = Guid.NewGuid();
         const string sql = """
             UPDATE providers
             SET display_order = display_order + 1
             WHERE owner_user_id = @owner AND display_order >= @display_order;
 
-            INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions)
-            VALUES (@id, @owner, @name, @type, @base_url, @model, @timeout, @enabled, @display_order, @embedding_dimensions);
+            INSERT INTO providers (id, owner_user_id, name, type, base_url, model,
+                request_timeout_seconds, enabled, display_order, embedding_dimensions, configuration)
+            VALUES (@id, @owner, @name, @type, @base_url, @model, @timeout,
+                @enabled, @display_order, @embedding_dimensions, @configuration::jsonb);
             """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
@@ -104,22 +107,24 @@ internal static class FeatureEndpoints
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return Results.Created($"/api/providers/{id}", new ProviderResponse(id, currentIdentity.User.Id, input.Name, input.Type,
-            input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder, input.EmbeddingDimensions, false, false, false, false));
+            input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder,
+            input.EmbeddingDimensions, ProviderConfiguration.Parse(input.ConfigurationJson),
+            false, false, false, false));
     }
 
-    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         if (!providerPlugins.TryGet(request.Type, out var requestedDescriptor))
             return Invalid("Provider type is not installed.");
-        if (!ProviderConfig.TryNormalize(request.Name, request.Type, request.BaseUrl, request.Model, request.RequestTimeoutSeconds,
-                request.Enabled, request.DisplayOrder, request.EmbeddingDimensions, requestedDescriptor,
-                out var input, out var error)) return Invalid(error!);
+        if (!TryNormalizeProviderRequest(
+                request, requestedDescriptor, out var input, out var error))
+            return Invalid(error!);
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
         const string stateSql = """
-            SELECT p.display_order,
+            SELECT p.display_order, p.type,
                    COALESCE(p.id = d.default_chat_provider_id, FALSE),
                    COALESCE(p.id = d.default_compaction_provider_id, FALSE),
                    COALESCE(p.id = d.default_memory_curator_provider_id, FALSE),
@@ -129,6 +134,7 @@ internal static class FeatureEndpoints
             WHERE p.id = @id AND p.owner_user_id = @owner;
             """;
         int oldOrder;
+        string existingType;
         bool isDefaultChat;
         bool isDefaultCompaction;
         bool isDefaultMemoryCurator;
@@ -140,21 +146,46 @@ internal static class FeatureEndpoints
             await using var reader = await state.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
             oldOrder = reader.GetInt32(0);
-            isDefaultChat = reader.GetBoolean(1);
-            isDefaultCompaction = reader.GetBoolean(2);
-            isDefaultMemoryCurator = reader.GetBoolean(3);
-            isDefaultEmbedding = reader.GetBoolean(4);
+            existingType = reader.GetString(1);
+            isDefaultChat = reader.GetBoolean(2);
+            isDefaultCompaction = reader.GetBoolean(3);
+            isDefaultMemoryCurator = reader.GetBoolean(4);
+            isDefaultEmbedding = reader.GetBoolean(5);
         }
+        if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
+            return Results.Conflict(new
+            {
+                error = "Provider plugin type cannot be changed; create a new provider record instead."
+            });
         var isDefault = isDefaultChat || isDefaultCompaction
             || isDefaultMemoryCurator || isDefaultEmbedding;
-        if (!input!.Enabled && isDefault)
+        if (!input.Enabled && isDefault)
             return Results.Conflict(new { error = "A current default provider cannot be disabled." });
         var descriptor = providerPlugins.Get(input.Type);
+        var embeddingDimensionsAvailable = true;
+        if (isDefaultEmbedding)
+        {
+            try
+            {
+                var candidate = new ProviderConfig(
+                    providerId, currentIdentity.User.Id, input.Name, input.Type,
+                    input.BaseUrl is null ? null : new Uri(input.BaseUrl), input.Model,
+                    TimeSpan.FromSeconds(input.RequestTimeoutSeconds), input.Enabled,
+                    input.DisplayOrder, input.EmbeddingDimensions, input.ConfigurationJson);
+                _ = providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(input.Type)
+                    .GetDimensions(candidate);
+            }
+            catch (Exception exception) when (exception is
+                       InvalidOperationException or ArgumentOutOfRangeException)
+            {
+                embeddingDimensionsAvailable = false;
+            }
+        }
         if ((isDefaultChat && !descriptor.Supports(ProviderPurpose.Chat))
             || (isDefaultCompaction && !descriptor.Supports(ProviderPurpose.Compaction))
             || (isDefaultMemoryCurator && !descriptor.Supports(ProviderPurpose.MemoryCurator))
             || (isDefaultEmbedding && (!descriptor.Supports(ProviderPurpose.Embedding)
-                || input.EmbeddingDimensions is null)))
+                || !embeddingDimensionsAvailable)))
             return Results.Conflict(new
             {
                 error = "The updated provider would no longer support one of its current default purposes."
@@ -181,7 +212,7 @@ internal static class FeatureEndpoints
         const string updateSql = """
             UPDATE providers SET name=@name, type=@type, base_url=@base_url, model=@model,
                 request_timeout_seconds=@timeout, enabled=@enabled, display_order=@display_order,
-                embedding_dimensions=@embedding_dimensions
+                embedding_dimensions=@embedding_dimensions, configuration=@configuration::jsonb
             WHERE id=@id AND owner_user_id=@owner;
             """;
         await using var command = ProviderCommand(updateSql, connection, transaction, providerId, currentIdentity.User.Id, input);
@@ -252,11 +283,11 @@ internal static class FeatureEndpoints
         await command.ExecuteNonQueryAsync(cancellationToken); await transaction.CommitAsync(cancellationToken); return Results.NoContent();
     }
 
-    private static Task<IResult> SetDefaultChatProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Chat, c, p, i, t);
-    private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Compaction, c, p, i, t);
-    private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MemoryCurator, c, p, i, t);
-    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, i, t);
-    private static async Task<IResult> SetDefaultAsync(Guid providerId, ProviderPurpose purpose, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static Task<IResult> SetDefaultChatProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Chat, c, p, a, i, t);
+    private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Compaction, c, p, a, i, t);
+    private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MemoryCurator, c, p, a, i, t);
+    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, i, t);
+    private static async Task<IResult> SetDefaultAsync(Guid providerId, ProviderPurpose purpose, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         var column = purpose switch
         {
@@ -270,17 +301,33 @@ internal static class FeatureEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
-        await using (var state = new NpgsqlCommand("SELECT type, enabled, embedding_dimensions FROM providers WHERE id=@id AND owner_user_id=@owner", connection, transaction))
+        await using (var state = new NpgsqlCommand("""
+            SELECT id, owner_user_id, name, type, base_url, model,
+                   request_timeout_seconds, enabled, display_order,
+                   embedding_dimensions, configuration::text
+            FROM providers WHERE id=@id AND owner_user_id=@owner
+            """, connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
             state.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await state.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-            var providerType = reader.GetString(0);
-            if (!reader.GetBoolean(1)) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
-            if (purpose == ProviderPurpose.Embedding && reader.IsDBNull(2))
-                return Results.Conflict(new { error = "An embedding default must declare embedding dimensions." });
-            if (!providerPlugins.TryGet(providerType, out var descriptor)
+            var provider = ProviderConfig.Read(reader);
+            if (!provider.Enabled) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
+            if (purpose == ProviderPurpose.Embedding)
+            {
+                try
+                {
+                    _ = providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(provider.Type)
+                        .GetDimensions(provider);
+                }
+                catch (Exception exception) when (exception is
+                           InvalidOperationException or ArgumentOutOfRangeException)
+                {
+                    return Results.Conflict(new { error = "An embedding default must expose exact embedding dimensions." });
+                }
+            }
+            if (!providerPlugins.TryGet(provider.Type, out var descriptor)
                 || !descriptor.Supports(purpose))
                 return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
         }
@@ -319,11 +366,20 @@ internal static class FeatureEndpoints
             var health = await providerAdapters
                 .ResolveCapability<IProviderHealthCapability>(provider.Type)
                 .GetHealthAsync(provider, cancellationToken);
+            ProviderMetadata? metadata = null;
+            if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+                    provider.Type, out var promptMetrics))
+            {
+                try { metadata = await promptMetrics!.GetMetadataAsync(provider, cancellationToken); }
+                catch (Exception exception) when (IsProviderCapabilityFailure(
+                           exception, cancellationToken))
+                { }
+            }
             return Results.Ok(new
             {
                 providerId,
                 status = health.Status,
-                metadata = health.Metadata
+                metadata
             });
         }
         catch (Exception exception) when (exception is
@@ -347,16 +403,14 @@ internal static class FeatureEndpoints
 
         try
         {
-            var models = (await providerAdapters
-                    .ResolveCapability<IProviderModelCatalogCapability>(provider.Type)
-                    .ListModelsAsync(provider, cancellationToken))
+            var models = (await providerAdapters.ListModelsAsync(provider, cancellationToken))
                 .Select(ProviderModelResponse.FromProviderModel)
                 .ToArray();
 
             return Results.Ok(new ProviderModelsResponse(
                 provider.Id, provider.Type, "available", null, models));
         }
-        catch (Exception exception) when (IsProviderModelDiscoveryFailure(exception, cancellationToken))
+        catch (Exception exception) when (IsProviderCapabilityFailure(exception, cancellationToken))
         {
             return ProviderModelsUnavailable(provider, "Provider model catalog is unavailable.");
         }
@@ -382,7 +436,7 @@ internal static class FeatureEndpoints
             return Results.Ok(await authentication!.GetAuthenticationStatusAsync(
                 provider, cancellationToken));
         }
-        catch (Exception exception) when (IsProviderModelDiscoveryFailure(
+        catch (Exception exception) when (IsProviderCapabilityFailure(
                    exception, cancellationToken))
         {
             return Results.Json(
@@ -403,7 +457,7 @@ internal static class FeatureEndpoints
         if (provider is null) return Results.NotFound();
 
         var plugin = providerAdapters.ResolvePlugin(provider.Type);
-        var declared = plugin.Descriptor.Capabilities;
+        var declared = providerAdapters.GetDescriptor(provider.Type).Capabilities;
         var verified = ProviderCapabilities.None;
         var unavailable = provider.Enabled ? ProviderCapabilities.None : declared;
         var notes = new List<string>();
@@ -423,7 +477,7 @@ internal static class FeatureEndpoints
                         notes.Add($"Health: {status.Status}.");
                     }
                 }
-                catch (Exception exception) when (IsProviderModelDiscoveryFailure(
+                catch (Exception exception) when (IsProviderCapabilityFailure(
                            exception, cancellationToken))
                 {
                     unavailable |= ProviderCapabilities.Health;
@@ -431,14 +485,14 @@ internal static class FeatureEndpoints
                 }
             }
 
-            if (plugin is IProviderModelCatalogCapability models)
+            if (plugin is IProviderModelCatalogCapability)
             {
                 try
                 {
-                    _ = await models.ListModelsAsync(provider, cancellationToken);
+                    _ = await providerAdapters.ListModelsAsync(provider, cancellationToken);
                     verified |= ProviderCapabilities.ModelCatalog;
                 }
-                catch (Exception exception) when (IsProviderModelDiscoveryFailure(
+                catch (Exception exception) when (IsProviderCapabilityFailure(
                            exception, cancellationToken))
                 {
                     unavailable |= ProviderCapabilities.ModelCatalog;
@@ -462,7 +516,7 @@ internal static class FeatureEndpoints
                             ?? "Prompt metrics were unavailable or incompatible.");
                     }
                 }
-                catch (Exception exception) when (IsProviderModelDiscoveryFailure(
+                catch (Exception exception) when (IsProviderCapabilityFailure(
                            exception, cancellationToken))
                 {
                     unavailable |= ProviderCapabilities.PromptMetrics;
@@ -484,7 +538,7 @@ internal static class FeatureEndpoints
                         notes.Add("Provider authentication is required.");
                     }
                 }
-                catch (Exception exception) when (IsProviderModelDiscoveryFailure(
+                catch (Exception exception) when (IsProviderCapabilityFailure(
                            exception, cancellationToken))
                 {
                     unavailable |= ProviderCapabilities.Authentication;
@@ -503,17 +557,17 @@ internal static class FeatureEndpoints
             notes));
     }
 
-    private static bool IsProviderModelDiscoveryFailure(
+    private static bool IsProviderCapabilityFailure(
         Exception exception,
         CancellationToken callerToken) =>
         exception is ProviderContextUnavailableException
-            or CodexStartupAdmissionException
-            or CodexAppServerProtocolException
+            or ProviderUnavailableException
+            or ProviderProtocolException
             or System.ComponentModel.Win32Exception
             or TimeoutException
             or HttpRequestException
             or IOException
-            or InvalidOperationException
+            or ProviderModelCatalogException
             or UnsupportedProviderCapabilityException
             or UnsupportedProviderTypeException
         || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
@@ -617,19 +671,18 @@ internal static class FeatureEndpoints
             || !descriptor.Supports(ProviderPurpose.Chat))
             return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
         if (request.ReasoningEffort is not null
-            && !descriptor.Supports(ProviderCapabilities.Reasoning))
+            && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
             return Invalid("This provider does not support reasoning-effort selection.");
 
         IReadOnlyList<ProviderModelResponse> models;
         try
         {
-            models = (await providerAdapters
-                    .ResolveCapability<IProviderModelCatalogCapability>(discoveredProvider.Type)
-                    .ListModelsAsync(discoveredProvider, cancellationToken))
+            models = (await providerAdapters.ListModelsAsync(
+                    discoveredProvider, cancellationToken))
                 .Select(ProviderModelResponse.FromProviderModel)
                 .ToArray();
         }
-        catch (Exception exception) when (IsProviderModelDiscoveryFailure(exception, cancellationToken))
+        catch (Exception exception) when (IsProviderCapabilityFailure(exception, cancellationToken))
         {
             return Results.Json(
                 new { error = "Provider model catalog is unavailable; explicit model or reasoning selection was not changed." },
@@ -668,7 +721,7 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "Conversation has queued or running work." });
         }
         await using (var provider = new NpgsqlCommand(
-            "SELECT enabled, type, base_url, model, request_timeout_seconds FROM providers WHERE id=@provider AND owner_user_id=@owner FOR SHARE",
+            "SELECT enabled, type, base_url, model, request_timeout_seconds, configuration::text FROM providers WHERE id=@provider AND owner_user_id=@owner FOR SHARE",
             connection, transaction))
         {
             provider.Parameters.AddWithValue("provider", request.ProviderId);
@@ -681,7 +734,9 @@ internal static class FeatureEndpoints
             if (!string.Equals(reader.GetString(1), discoveredProvider.Type, StringComparison.Ordinal)
                 || !string.Equals(baseUrl, discoveredProvider.BaseUrl?.AbsoluteUri, StringComparison.Ordinal)
                 || !string.Equals(reader.GetString(3), discoveredProvider.Model, StringComparison.Ordinal)
-                || reader.GetInt32(4) != (int)discoveredProvider.RequestTimeout.TotalSeconds)
+                || reader.GetInt32(4) != (int)discoveredProvider.RequestTimeout.TotalSeconds
+                || !string.Equals(reader.GetString(5), discoveredProvider.ConfigurationJson,
+                    StringComparison.Ordinal))
                 return Results.Conflict(new { error = "Provider configuration changed during model discovery; retry the selection." });
         }
 
@@ -731,7 +786,9 @@ internal static class FeatureEndpoints
         var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("name", input.Name); command.Parameters.AddWithValue("type", input.Type); command.Parameters.AddWithValue("base_url", (object?)input.BaseUrl ?? DBNull.Value);
         command.Parameters.AddWithValue("model", input.Model); command.Parameters.AddWithValue("timeout", input.RequestTimeoutSeconds); command.Parameters.AddWithValue("enabled", input.Enabled); command.Parameters.AddWithValue("display_order", input.DisplayOrder);
-        command.Parameters.AddWithValue("embedding_dimensions", (object?)input.EmbeddingDimensions ?? DBNull.Value); return command;
+        command.Parameters.AddWithValue("embedding_dimensions", (object?)input.EmbeddingDimensions ?? DBNull.Value);
+        command.Parameters.Add("configuration", NpgsqlDbType.Jsonb).Value = input.ConfigurationJson;
+        return command;
     }
 
     private static async Task LockProviderRegistryAsync(
@@ -759,7 +816,12 @@ internal static class FeatureEndpoints
         return Math.Min(requestedOrder, updating ? count - 1 : count);
     }
 
-    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r) => new(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.GetString(5), r.GetInt32(6), r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9), r.GetBoolean(10), r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13));
+    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r) => new(
+        r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetString(3),
+        r.IsDBNull(4) ? null : r.GetString(4), r.GetString(5), r.GetInt32(6),
+        r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9),
+        ProviderConfiguration.Parse(r.GetString(10)),
+        r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13), r.GetBoolean(14));
 
     private static async Task<IResult> ListAgentsAsync(
         IConfiguration configuration,
@@ -1862,9 +1924,49 @@ internal static class FeatureEndpoints
     private sealed record CreateTurnRequest(string? Content, string? RequestId);
     private sealed record ConversationProviderSelectionRequest(Guid ProviderId, string? Model, string? ReasoningEffort);
     private sealed record ContextEstimateRequest(string? CandidateMessage);
-    private sealed record ProviderMutationRequest(string? Name, string? Type, string? BaseUrl, string? Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions);
+    private sealed record ProviderMutationRequest(
+        string? Name, string? Type, string? BaseUrl, string? Model,
+        int RequestTimeoutSeconds, bool Enabled, int DisplayOrder,
+        int? EmbeddingDimensions, JsonElement? Configuration);
+
+    private static bool TryNormalizeProviderRequest(
+        ProviderMutationRequest request,
+        ProviderPluginDescriptor descriptor,
+        out ProviderConfigInput? input,
+        out string? error)
+    {
+        if (request.Configuration is not { } configuration)
+            return ProviderConfig.TryNormalize(
+                request.Name, request.Type, request.BaseUrl, request.Model,
+                request.RequestTimeoutSeconds, request.Enabled, request.DisplayOrder,
+                request.EmbeddingDimensions, descriptor, out input, out error);
+
+        if (!ProviderConfig.TryNormalize(
+                request.Name, request.Type, request.Model,
+                request.RequestTimeoutSeconds, request.Enabled, request.DisplayOrder,
+                configuration, descriptor, out input, out error))
+            return false;
+
+        if (request.BaseUrl is not null
+            && (!ProviderConfig.TryNormalizeBaseUrl(request.BaseUrl, out var legacyBaseUrl)
+                || !string.Equals(legacyBaseUrl!.AbsoluteUri, input!.BaseUrl,
+                    StringComparison.Ordinal))
+            || request.EmbeddingDimensions is not null
+            && request.EmbeddingDimensions != input!.EmbeddingDimensions)
+        {
+            input = null;
+            error = "Legacy provider configuration projections conflict with configuration.";
+            return false;
+        }
+        return true;
+    }
     private sealed record ReorderProvidersRequest(IReadOnlyList<Guid>? ProviderIds);
-    private sealed record ProviderResponse(Guid Id, Guid OwnerUserId, string Name, string Type, string? BaseUrl, string Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions, bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator, bool IsDefaultEmbedding);
+    private sealed record ProviderResponse(
+        Guid Id, Guid OwnerUserId, string Name, string Type, string? BaseUrl, string Model,
+        int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions,
+        JsonElement Configuration,
+        bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator,
+        bool IsDefaultEmbedding);
     private sealed record ProviderModelsResponse(
         Guid ProviderId,
         string ProviderType,
@@ -1878,31 +1980,38 @@ internal static class FeatureEndpoints
         ProviderCapabilities VerifiedCapabilities,
         ProviderCapabilities UnavailableCapabilities,
         ProviderCapabilities UnverifiedCapabilities,
-        IReadOnlyList<string> Notes);
+        IReadOnlyList<string> Notes)
+    {
+        public IReadOnlyList<string> DeclaredCapabilityNames =>
+            ProviderPluginDescriptor.CapabilityNamesFor(DeclaredCapabilities);
+        public IReadOnlyList<string> VerifiedCapabilityNames =>
+            ProviderPluginDescriptor.CapabilityNamesFor(VerifiedCapabilities);
+        public IReadOnlyList<string> UnavailableCapabilityNames =>
+            ProviderPluginDescriptor.CapabilityNamesFor(UnavailableCapabilities);
+        public IReadOnlyList<string> UnverifiedCapabilityNames =>
+            ProviderPluginDescriptor.CapabilityNamesFor(UnverifiedCapabilities);
+    }
     private sealed record ProviderModelResponse(
         string Id,
         string? Name,
         string? DisplayName,
+        string? Description,
         int? ContextMaximum,
         IReadOnlyList<string>? SupportedReasoningEfforts,
         string? DefaultReasoningEffort,
         IReadOnlyList<string>? InputModalities,
-        bool? SupportsPersonality,
         bool? IsDefault)
     {
-        internal static ProviderModelResponse ForHttp(string id, int? contextMaximum) =>
-            new(id, null, null, contextMaximum, null, null, null, null, null);
-
         internal static ProviderModelResponse FromProviderModel(ProviderModel model) =>
             new(
                 model.Id,
                 model.Name,
                 model.DisplayName,
+                model.Description,
                 model.ContextMaximum,
                 model.SupportedReasoningEfforts,
                 model.DefaultReasoningEffort,
                 model.InputModalities,
-                model.SupportsPersonality,
                 model.IsDefault);
     }
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);

@@ -1611,7 +1611,7 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
-    public async Task RuntimeTimeoutBoundsCancellationIgnoringDynamicToolAndCleansUp()
+    public async Task RuntimeCallerCancellationBoundsCancellationIgnoringDynamicToolAndCleansUp()
     {
         var toolRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var neverCompletes = new TaskCompletionSource<CodexAppServerProtocol.DynamicToolCallResponse>(
@@ -1643,19 +1643,89 @@ public sealed class CodexAppServerClientTests
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
         var stopwatch = Stopwatch.StartNew();
+        using var cancellation = new CancellationTokenSource();
 
         var pending = runtime.ExecuteAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo,
             new CodexAppServerExecution("hello"),
             (_, _) => neverCompletes.Task,
-            TimeSpan.FromMilliseconds(100));
+            TimeSpan.FromSeconds(5),
+            cancellationToken: cancellation.Token);
         await toolRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.CancelAfter(TimeSpan.FromMilliseconds(100));
 
-        await Assert.ThrowsAsync<TimeoutException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => pending.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5));
         Assert.False(factory.Process!.Disposed);
         await runtime.DisposeAsync();
         Assert.True(factory.Process.Disposed);
+    }
+
+    [Fact]
+    public async Task RuntimeProviderInactivityTimeoutIsPausedDuringHarnessToolExecution()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-slow-tool" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new { id = "turn-slow-tool", status = "inProgress", items = Array.Empty<object>() }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                id = "request-slow-tool",
+                method = "item/tool/call",
+                @params = new
+                {
+                    threadId = "thread-slow-tool",
+                    turnId = "turn-slow-tool",
+                    callId = "call-slow-tool",
+                    tool = "slow",
+                    arguments = new { }
+                }
+            });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.True(response.RootElement.GetProperty("result").GetProperty("success").GetBoolean());
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/completed",
+                @params = new
+                {
+                    threadId = "thread-slow-tool",
+                    turnId = "turn-slow-tool",
+                    item = new { id = "answer-slow-tool", type = "agentMessage", text = "done" }
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "turn/completed",
+                @params = new
+                {
+                    threadId = "thread-slow-tool",
+                    turn = new { id = "turn-slow-tool", status = "completed", items = Array.Empty<object>() }
+                }
+            });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var result = await runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default,
+            ClientInfo,
+            new CodexAppServerExecution("hello"),
+            async (_, _) =>
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(350));
+                return new CodexAppServerProtocol.DynamicToolCallResponse(
+                    [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("ok")], true);
+            },
+            timeout: TimeSpan.FromMilliseconds(200));
+
+        Assert.Equal("done", result.AssistantText);
+        await runtime.DisposeAsync();
     }
 
     [Fact]

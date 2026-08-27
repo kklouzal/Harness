@@ -195,6 +195,7 @@ internal sealed class ProviderCompactionService
             or JsonException
             or OverflowException
             or ProviderProtocolException
+            or ProviderUnavailableException
             or ProviderContextUnavailableException
         || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
 

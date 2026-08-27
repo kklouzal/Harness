@@ -14,7 +14,7 @@ internal enum ProviderCapabilities
     Streaming = 1 << 1,
     Tools = 1 << 2,
     RequiredToolChoice = 1 << 3,
-    Reasoning = 1 << 4,
+    ReasoningEffortSelection = 1 << 4,
     NativeContinuation = 1 << 5,
     PromptMetrics = 1 << 6,
     TextCompletion = 1 << 7,
@@ -31,19 +31,32 @@ internal sealed record ProviderPluginDescriptor(
     string Type,
     string DisplayName,
     ProviderCapabilities Capabilities,
-    bool RequiresBaseUrl,
-    bool SupportsEmbeddingDimensions)
+    IReadOnlyList<ProviderConfigurationFieldDescriptor> ConfigurationFields)
 {
+    public IReadOnlyList<string> CapabilityNames => CapabilityNamesFor(Capabilities);
+
+    internal static IReadOnlyList<string> CapabilityNamesFor(ProviderCapabilities capabilities) =>
+        Enum.GetValues<ProviderCapabilities>()
+        .Where(capability => capability != ProviderCapabilities.None
+                             && (capabilities & capability) == capability)
+        .Select(capability => LowerCamel(capability.ToString()))
+        .ToArray();
+
+    public IReadOnlyList<string> SupportedPurposes => Enum.GetValues<ProviderPurpose>()
+        .Where(Supports)
+        .Select(purpose => LowerCamel(purpose.ToString()))
+        .ToArray();
+
     internal bool Supports(ProviderCapabilities capability) =>
         (Capabilities & capability) == capability;
 
     internal bool Supports(ProviderPurpose purpose) => purpose switch
     {
         ProviderPurpose.Chat =>
-            Supports(ProviderCapabilities.Chat | ProviderCapabilities.Tools)
-            && (Supports(ProviderCapabilities.InlineToolExecution)
-                || Supports(ProviderCapabilities.DeferredToolExecution)
-                && Supports(ProviderCapabilities.PromptMetrics)),
+            Supports(ProviderCapabilities.Chat | ProviderCapabilities.Tools |
+                     ProviderCapabilities.ModelCatalog)
+            && (Supports(ProviderCapabilities.NativeContinuation)
+                || Supports(ProviderCapabilities.PromptMetrics)),
         ProviderPurpose.Compaction =>
             Supports(ProviderCapabilities.PromptMetrics |
                      ProviderCapabilities.TextCompletion),
@@ -51,6 +64,41 @@ internal sealed record ProviderPluginDescriptor(
         ProviderPurpose.Embedding => Supports(ProviderCapabilities.Embeddings),
         _ => false
     };
+
+    private static string LowerCamel(string value) =>
+        char.ToLowerInvariant(value[0]) + value[1..];
+}
+
+internal enum ProviderConfigurationFieldType
+{
+    String,
+    HttpUrl,
+    Integer,
+    Boolean
+}
+
+internal enum ProviderConfigurationProjection
+{
+    None,
+    BaseUrl,
+    EmbeddingDimensions
+}
+
+internal sealed record ProviderConfigurationFieldDescriptor(
+    string Key,
+    string Label,
+    ProviderConfigurationFieldType Type,
+    bool Required = false,
+    string? HelpText = null,
+    int? Minimum = null,
+    int? Maximum = null,
+    int? MaximumLength = null,
+    ProviderConfigurationProjection Projection = ProviderConfigurationProjection.None)
+{
+    public string Kind => char.ToLowerInvariant(Type.ToString()[0]) + Type.ToString()[1..];
+    public string? ProjectionName => Projection == ProviderConfigurationProjection.None
+        ? null
+        : char.ToLowerInvariant(Projection.ToString()[0]) + Projection.ToString()[1..];
 }
 
 internal interface IProviderPlugin
@@ -65,7 +113,7 @@ internal interface IProviderChatCapability
 
 internal interface IProviderStreamingChatCapability;
 internal interface IProviderRequiredToolChoiceCapability;
-internal interface IProviderReasoningCapability;
+internal interface IProviderReasoningEffortSelectionCapability;
 internal interface IProviderNativeContinuationCapability;
 internal interface IProviderDeferredToolExecutionCapability;
 internal interface IProviderInlineToolExecutionCapability;
@@ -74,9 +122,7 @@ internal sealed record ProviderAuthenticationStatus(
     bool Authenticated,
     string? AccountType,
     string? DisplayIdentifier = null,
-    string? PlanType = null,
-    bool? UsesManagedCredentials = null,
-    bool? RequiresProviderAuthentication = null);
+    string? PlanType = null);
 
 internal interface IProviderAuthenticationCapability
 {
@@ -122,6 +168,42 @@ internal interface IProviderAuthenticationReconciler
     Task ReconcileAsync(Guid ownerUserId, CancellationToken cancellationToken);
 }
 
+internal sealed class ProviderAuthenticationReconcilerCatalog
+{
+    private readonly IReadOnlyDictionary<string, IProviderAuthenticationReconciler> _reconcilers;
+
+    public ProviderAuthenticationReconcilerCatalog(
+        IEnumerable<IProviderAuthenticationReconciler> reconcilers,
+        ProviderPluginDescriptorCatalog plugins)
+    {
+        var byType = new Dictionary<string, IProviderAuthenticationReconciler>(StringComparer.Ordinal);
+        foreach (var reconciler in reconcilers)
+        {
+            ArgumentNullException.ThrowIfNull(reconciler);
+            if (string.IsNullOrWhiteSpace(reconciler.ProviderType)
+                || reconciler.ProviderType != reconciler.ProviderType.Trim())
+                throw new InvalidOperationException(
+                    "Provider authentication reconciler types must be non-empty and trim-stable.");
+            if (!byType.TryAdd(reconciler.ProviderType, reconciler))
+                throw new InvalidOperationException(
+                    $"Provider authentication reconciler '{reconciler.ProviderType}' was registered more than once.");
+            var descriptor = plugins.Get(reconciler.ProviderType);
+            if (!descriptor.Supports(ProviderCapabilities.InteractiveAuthentication))
+                throw new InvalidOperationException(
+                    $"Provider authentication reconciler '{reconciler.ProviderType}' requires an installed plugin with interactive authentication.");
+        }
+        _reconcilers = byType;
+    }
+
+    internal Task ReconcileAsync(
+        string providerType,
+        Guid ownerUserId,
+        CancellationToken cancellationToken) =>
+        _reconcilers.TryGetValue(providerType, out var reconciler)
+            ? reconciler.ReconcileAsync(ownerUserId, cancellationToken)
+            : Task.CompletedTask;
+}
+
 internal sealed class ProviderAuthenticationCapacityException(Exception innerException)
     : Exception("Too many provider authentication sessions are active.", innerException);
 internal sealed class ProviderAuthenticationSessionNotFoundException(Exception innerException)
@@ -129,10 +211,12 @@ internal sealed class ProviderAuthenticationSessionNotFoundException(Exception i
 
 internal interface IProviderHealthCapability
 {
-    Task<(string Status, ProviderMetadata Metadata)> GetHealthAsync(
+    Task<ProviderHealthStatus> GetHealthAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken);
 }
+
+internal sealed record ProviderHealthStatus(string Status);
 
 internal interface IProviderPromptMetricsCapability
 {
@@ -178,7 +262,7 @@ internal interface IProviderCompactionCapability :
     IProviderPromptMetricsCapability,
     IProviderTextCompletionCapability;
 
-internal interface IProviderToolAwareChatCapability
+internal interface IProviderDeferredToolChatCapability
 {
     Task<HarnessTurnResult> CompleteChatAsync(
         ProviderConfig provider,
@@ -195,8 +279,7 @@ internal sealed record ProviderModel(
     IReadOnlyList<string>? InputModalities = null,
     IReadOnlyList<string>? SupportedReasoningEfforts = null,
     string? DefaultReasoningEffort = null,
-    bool? SupportsPersonality = null,
-    bool IsDefault = false);
+    bool? IsDefault = null);
 
 internal interface IProviderModelCatalogCapability
 {
@@ -205,8 +288,81 @@ internal interface IProviderModelCatalogCapability
         CancellationToken cancellationToken);
 }
 
+internal static class ProviderModelCatalogContract
+{
+    internal static IReadOnlyList<ProviderModel> Normalize(
+        IReadOnlyList<ProviderModel>? models)
+    {
+        if (models is null || models.Count > 1_000)
+            throw new ProviderModelCatalogException();
+        var result = new List<ProviderModel>(models.Count);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var defaultSeen = false;
+        foreach (var model in models)
+        {
+            if (model is null
+                || !ValidText(model.Id, ProviderConfig.MaxModelLength)
+                || !ids.Add(model.Id)
+                || !ValidOptionalText(model.Name, 500)
+                || !ValidOptionalText(model.DisplayName, 500)
+                || !ValidOptionalText(model.Description, 10_000)
+                || model.ContextMaximum is <= 0
+                || !TryNormalizeStrings(model.InputModalities, out var modalities)
+                || !TryNormalizeStrings(
+                    model.SupportedReasoningEfforts, out var reasoningEfforts)
+                || model.DefaultReasoningEffort is not null
+                && (reasoningEfforts is null
+                    || !reasoningEfforts.Contains(
+                        model.DefaultReasoningEffort, StringComparer.Ordinal))
+                || model.IsDefault == true && defaultSeen)
+                throw new ProviderModelCatalogException();
+            defaultSeen |= model.IsDefault == true;
+            result.Add(model with
+            {
+                InputModalities = modalities,
+                SupportedReasoningEfforts = reasoningEfforts
+            });
+        }
+        return result.AsReadOnly();
+    }
+
+    private static bool TryNormalizeStrings(
+        IReadOnlyList<string>? values,
+        out IReadOnlyList<string>? normalized)
+    {
+        normalized = null;
+        if (values is null) return true;
+        if (values.Count > 100) return false;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var copy = new string[values.Count];
+        for (var index = 0; index < values.Count; index++)
+        {
+            var value = values[index];
+            if (!ValidText(value, 100) || !seen.Add(value)) return false;
+            copy[index] = value;
+        }
+        normalized = Array.AsReadOnly(copy);
+        return true;
+    }
+
+    private static bool ValidOptionalText(string? value, int maximum) =>
+        value is null || ValidText(value, maximum);
+
+    private static bool ValidText(string? value, int maximum) =>
+        !string.IsNullOrWhiteSpace(value) && value.Length <= maximum
+        && value == value.Trim();
+}
+
+internal sealed class ProviderModelCatalogException : InvalidOperationException
+{
+    internal ProviderModelCatalogException()
+        : base("Provider returned an invalid model catalog.") { }
+}
+
 internal interface IProviderEmbeddingCapability
 {
+    int GetDimensions(ProviderConfig provider);
+
     Task<float[]> EmbedAsync(
         ProviderConfig provider,
         string input,
@@ -224,80 +380,22 @@ internal static class HarnessToolChoiceExtensions
     };
 }
 
-internal static class ProviderPluginDescriptors
-{
-    internal static readonly ProviderPluginDescriptor LlamaCpp = new(
-        ProviderTypes.LlamaCpp,
-        "llama.cpp",
-        ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
-        ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution |
-        ProviderCapabilities.RequiredToolChoice |
-        ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
-        ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
-        ProviderCapabilities.Health,
-        RequiresBaseUrl: true,
-        SupportsEmbeddingDimensions: true);
-
-    internal static readonly ProviderPluginDescriptor Vllm = new(
-        ProviderTypes.Vllm,
-        "vLLM",
-        ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
-        ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution |
-        ProviderCapabilities.RequiredToolChoice |
-        ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
-        ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
-        ProviderCapabilities.Health,
-        RequiresBaseUrl: true,
-        SupportsEmbeddingDimensions: true);
-
-    internal static readonly ProviderPluginDescriptor Codex = new(
-        ProviderTypes.Codex,
-        "Codex",
-        ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
-        ProviderCapabilities.Tools | ProviderCapabilities.InlineToolExecution |
-        ProviderCapabilities.Reasoning | ProviderCapabilities.NativeContinuation |
-        ProviderCapabilities.ModelCatalog | ProviderCapabilities.Health |
-        ProviderCapabilities.Authentication |
-        ProviderCapabilities.InteractiveAuthentication,
-        RequiresBaseUrl: false,
-        SupportsEmbeddingDimensions: false);
-
-    internal static IReadOnlyList<ProviderPluginDescriptor> All { get; } =
-        [LlamaCpp, Vllm, Codex];
-
-    internal static bool TryGet(string? type, out ProviderPluginDescriptor descriptor)
-    {
-        descriptor = All.FirstOrDefault(item =>
-            string.Equals(item.Type, type, StringComparison.Ordinal))!;
-        return descriptor is not null;
-    }
-}
-
 internal sealed class ProviderPluginDescriptorCatalog
 {
-    private readonly Dictionary<string, ProviderPluginDescriptor> _descriptors;
+    private readonly ProviderAdapterCatalog _plugins;
 
-    public ProviderPluginDescriptorCatalog(IEnumerable<ProviderPluginDescriptor> descriptors)
-    {
-        _descriptors = new(StringComparer.Ordinal);
-        foreach (var descriptor in descriptors)
-        {
-            ValidateDescriptor(descriptor);
-            if (!_descriptors.TryAdd(descriptor.Type, descriptor))
-                throw new InvalidOperationException(
-                    $"Provider plugin descriptor '{descriptor.Type}' was registered more than once.");
-        }
-        if (_descriptors.Count == 0)
-            throw new InvalidOperationException("At least one provider plugin descriptor must be registered.");
-    }
+    public ProviderPluginDescriptorCatalog(ProviderAdapterCatalog plugins) =>
+        _plugins = plugins;
+
+    internal ProviderPluginDescriptorCatalog(IEnumerable<IProviderPlugin> plugins)
+        : this(new ProviderAdapterCatalog(plugins)) { }
 
     internal IReadOnlyList<ProviderPluginDescriptor> All =>
-        _descriptors.Values.OrderBy(item => item.Type).ToArray();
+        _plugins.Descriptors;
 
     internal bool TryGet(string? type, out ProviderPluginDescriptor descriptor)
     {
-        if (type is not null && _descriptors.TryGetValue(type, out descriptor!))
-            return true;
+        if (type is not null && _plugins.TryGetDescriptor(type, out descriptor!)) return true;
         descriptor = null!;
         return false;
     }
@@ -330,17 +428,23 @@ internal sealed class ProviderPluginDescriptorCatalog
             throw new InvalidOperationException(
                 $"Provider plugin '{descriptor.Type}' must advertise exactly one tool execution mode when Tools is advertised.");
         if (descriptor.Supports(ProviderCapabilities.NativeContinuation)
-            && !descriptor.Supports(ProviderCapabilities.Chat))
+            && !descriptor.Supports(ProviderCapabilities.InlineToolExecution))
             throw new InvalidOperationException(
-                $"Provider plugin '{descriptor.Type}' requires Chat when NativeContinuation is advertised.");
+                $"Provider plugin '{descriptor.Type}' requires inline tool execution when NativeContinuation is advertised.");
+        if (descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection)
+            && !descriptor.Supports(
+                ProviderCapabilities.Chat | ProviderCapabilities.ModelCatalog))
+            throw new InvalidOperationException(
+                $"Provider plugin '{descriptor.Type}' requires a model catalog and chat when reasoning-effort selection is advertised.");
+        if (descriptor.Supports(ProviderCapabilities.InteractiveAuthentication)
+            && !descriptor.Supports(ProviderCapabilities.Authentication))
+            throw new InvalidOperationException(
+                $"Provider plugin '{descriptor.Type}' requires authentication status when interactive authentication is advertised.");
         if ((descriptor.Supports(ProviderCapabilities.Streaming)
              || descriptor.Supports(ProviderCapabilities.Tools))
             && !descriptor.Supports(ProviderCapabilities.Chat))
             throw new InvalidOperationException(
                 $"Provider plugin '{descriptor.Type}' requires Chat when Streaming or Tools is advertised.");
-        if (descriptor.SupportsEmbeddingDimensions
-            && !descriptor.Supports(ProviderCapabilities.Embeddings))
-            throw new InvalidOperationException(
-                $"Provider plugin '{descriptor.Type}' cannot configure embedding dimensions without Embeddings.");
+        ProviderConfiguration.ValidateDescriptor(descriptor);
     }
 }

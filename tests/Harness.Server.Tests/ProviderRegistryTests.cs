@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -15,7 +16,7 @@ public sealed class ProviderRegistryTests
     {
         Assert.True(ProviderConfig.TryNormalize(
             " Codex subscription ", "codex", null, " gpt-5.6-codex ", 120,
-            true, 0, null, ProviderPluginDescriptors.Codex,
+            true, 0, null, CodexProviderAdapter.PluginDescriptor,
             out var codex, out var codexError), codexError);
         Assert.Equal("Codex subscription", codex!.Name);
         Assert.Equal("gpt-5.6-codex", codex.Model);
@@ -23,22 +24,65 @@ public sealed class ProviderRegistryTests
 
         Assert.False(ProviderConfig.TryNormalize(
             "Codex", "codex", "https://sentinel.invalid", "model", 120,
-            true, 0, null, ProviderPluginDescriptors.Codex, out _, out _));
+            true, 0, null, CodexProviderAdapter.PluginDescriptor, out _, out _));
         Assert.False(ProviderConfig.TryNormalize(
             "Codex", "codex", null, "model", 120,
-            true, 0, 1, ProviderPluginDescriptors.Codex, out _, out _));
+            true, 0, 1, CodexProviderAdapter.PluginDescriptor, out _, out _));
 
         Assert.True(ProviderConfig.TryNormalize(
             "HTTP", "llama.cpp", "https://example.invalid/root", "model", 120,
-            true, 0, null, ProviderPluginDescriptors.LlamaCpp,
+            true, 0, null, LlamaCppProviderAdapter.PluginDescriptor,
             out var http, out var httpError), httpError);
         Assert.Equal("https://example.invalid/root/", http!.BaseUrl);
         Assert.False(ProviderConfig.TryNormalize(
             "HTTP", "vllm", null, "model", 120,
-            true, 0, null, ProviderPluginDescriptors.Vllm, out _, out _));
+            true, 0, null, VllmProviderAdapter.PluginDescriptor, out _, out _));
         Assert.False(ProviderConfig.TryNormalize(
             "HTTP", "vllm", "https://example.invalid/" + new string('x', 2_000), "model", 120,
-            true, 0, null, ProviderPluginDescriptors.Vllm, out _, out _));
+            true, 0, null, VllmProviderAdapter.PluginDescriptor, out _, out _));
+    }
+
+    [Fact]
+    public void ProviderConfig_NormalizesDescriptorDefinedConfigurationWithoutProviderBranches()
+    {
+        var descriptor = new ProviderPluginDescriptor(
+            "custom", "Custom", ProviderCapabilities.None,
+            [
+                new("endpoint", "Endpoint", ProviderConfigurationFieldType.HttpUrl,
+                    Required: true, MaximumLength: 2_000,
+                    Projection: ProviderConfigurationProjection.BaseUrl),
+                new("batchSize", "Batch size", ProviderConfigurationFieldType.Integer,
+                    Minimum: 1, Maximum: 64),
+                new("trace", "Trace", ProviderConfigurationFieldType.Boolean),
+                new("label", "Label", ProviderConfigurationFieldType.String,
+                    MaximumLength: 20)
+            ]);
+        using var document = JsonDocument.Parse("""
+            {"endpoint":"https://custom.invalid/api","batchSize":8,"trace":false,"label":"local"}
+            """);
+
+        Assert.True(ProviderConfig.TryNormalize(
+            "Custom", "custom", "model", 30, true, 0, document.RootElement,
+            descriptor, out var input, out var error), error);
+        Assert.Equal("https://custom.invalid/api/", input!.BaseUrl);
+        Assert.Null(input.EmbeddingDimensions);
+        Assert.Equal(
+            "{\"endpoint\":\"https://custom.invalid/api/\",\"batchSize\":8,\"trace\":false,\"label\":\"local\"}",
+            input.ConfigurationJson);
+
+        using var unknown = JsonDocument.Parse(
+            "{\"endpoint\":\"https://custom.invalid\",\"providerSpecificSecret\":true}");
+        Assert.False(ProviderConfig.TryNormalize(
+            "Custom", "custom", "model", 30, true, 0, unknown.RootElement,
+            descriptor, out _, out error));
+        Assert.Contains("not supported", error, StringComparison.Ordinal);
+
+        using var outOfRange = JsonDocument.Parse(
+            "{\"endpoint\":\"https://custom.invalid\",\"batchSize\":65}");
+        Assert.False(ProviderConfig.TryNormalize(
+            "Custom", "custom", "model", 30, true, 0, outOfRange.RootElement,
+            descriptor, out _, out error));
+        Assert.Contains("Batch size", error, StringComparison.Ordinal);
     }
 
     [PostgreSqlFact]
@@ -349,6 +393,90 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task Bootstrap_ImportsSectionsIndependentlyAndPreservesAnExistingChatDefault()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var identityKey = $"provider-independent-{Guid.NewGuid():N}";
+        var owner = await DatabaseInitializer.InitializeAsync(
+            Configuration(connectionString, identityKey, "Independent imports"));
+        try
+        {
+            var codexId = Guid.NewGuid();
+            await using (var connection = await OpenAsync(connectionString))
+            await using (var command = new NpgsqlCommand("""
+                INSERT INTO providers (
+                    id, owner_user_id, name, type, base_url, model,
+                    request_timeout_seconds, enabled, display_order)
+                VALUES (@id, @owner, 'Existing native provider', 'codex', NULL,
+                        'native-model', 30, TRUE, 0);
+                INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id)
+                VALUES (@owner, @id);
+                """, connection))
+            {
+                command.Parameters.AddWithValue("id", codexId);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var backgroundConfiguration = Configuration(
+                connectionString, identityKey, "Independent imports",
+                ("Compaction:BaseUrl", "https://background.invalid/v1"),
+                ("Compaction:Model", "background-model"),
+                ("Compaction:RequestTimeoutSeconds", "21"),
+                ("Embeddings:BaseUrl", "https://background.invalid/v1"),
+                ("Embeddings:Model", "background-model"),
+                ("Embeddings:RequestTimeoutSeconds", "21"),
+                ("Embeddings:Dimensions", "7"));
+            Assert.Equal(owner.Id, (await DatabaseInitializer.InitializeAsync(
+                backgroundConfiguration)).Id);
+
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                var providers = await ReadProvidersAsync(connection, owner.Id);
+                Assert.Equal(2, providers.Count);
+                var defaults = await ReadDefaultsAsync(connection, owner.Id);
+                Assert.Equal(codexId, defaults.Chat);
+                Assert.Equal(defaults.Compaction, defaults.Embedding);
+                Assert.Equal(7, providers.Single(item => item.Id == defaults.Embedding).EmbeddingDimensions);
+            }
+
+            var allSectionsConfiguration = Configuration(
+                connectionString, identityKey, "Independent imports",
+                ("LlamaCpp:BaseUrl", "https://chat-import.invalid/v1"),
+                ("LlamaCpp:Model", "imported-chat-model"),
+                ("LlamaCpp:RequestTimeoutSeconds", "22"),
+                ("Compaction:BaseUrl", "https://background.invalid/v1"),
+                ("Compaction:Model", "background-model"),
+                ("Compaction:RequestTimeoutSeconds", "21"),
+                ("Embeddings:BaseUrl", "https://background.invalid/v1"),
+                ("Embeddings:Model", "background-model"),
+                ("Embeddings:RequestTimeoutSeconds", "21"),
+                ("Embeddings:Dimensions", "7"));
+            await DatabaseInitializer.InitializeAsync(allSectionsConfiguration);
+
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                Assert.Equal(3, (await ReadProvidersAsync(connection, owner.Id)).Count);
+                Assert.Equal(codexId, (await ReadDefaultsAsync(connection, owner.Id)).Chat);
+                await using var marker = new NpgsqlCommand("""
+                    SELECT chat_imported, compaction_imported, embedding_imported
+                    FROM provider_registry_imports WHERE owner_user_id=@owner
+                    """, connection);
+                marker.Parameters.AddWithValue("owner", owner.Id);
+                await using var reader = await marker.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.True(reader.GetBoolean(0));
+                Assert.True(reader.GetBoolean(1));
+                Assert.True(reader.GetBoolean(2));
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task Bootstrap_ReusesMatchingImportedProviderForEmbeddings_Idempotently()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -491,6 +619,22 @@ public sealed class ProviderRegistryTests
             Assert.False(created.Enabled);
             Assert.Equal(0, created.DisplayOrder);
 
+            using (var typeChange = await client.PutAsJsonAsync($"/api/providers/{created.Id}", new
+            {
+                name = created.Name,
+                type = "vllm",
+                baseUrl = created.BaseUrl,
+                model = created.Model,
+                requestTimeoutSeconds = created.RequestTimeoutSeconds,
+                enabled = created.Enabled,
+                displayOrder = created.DisplayOrder
+            }))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, typeChange.StatusCode);
+                Assert.Contains("cannot be changed", await typeChange.Content.ReadAsStringAsync(),
+                    StringComparison.Ordinal);
+            }
+
             var providers = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
             Assert.Equal(2, providers.Length);
             Assert.Equal(created.Id, providers[0].Id);
@@ -500,15 +644,18 @@ public sealed class ProviderRegistryTests
             {
                 name = "vLLM",
                 type = "vllm",
-                baseUrl = "http://vllm.invalid/api",
                 model = "vllm-model",
                 requestTimeoutSeconds = 30,
                 enabled = true,
-                displayOrder = 2
+                displayOrder = 2,
+                configuration = new { baseUrl = "http://vllm.invalid/api" }
             });
             Assert.Equal(HttpStatusCode.Created, vllmResponse.StatusCode);
             var vllm = (await vllmResponse.Content.ReadFromJsonAsync<ProviderResponse>())!;
             Assert.Equal("vllm", vllm.Type);
+            Assert.Equal("http://vllm.invalid/api/", vllm.BaseUrl);
+            Assert.Equal("http://vllm.invalid/api/",
+                vllm.Configuration.GetProperty("baseUrl").GetString());
 
             using var codexResponse = await client.PostAsJsonAsync("/api/providers", new
             {
@@ -544,7 +691,9 @@ public sealed class ProviderRegistryTests
                 new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 601, enabled = true, displayOrder = 0 },
                 new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = -1 },
                 new { name = "x", type = "codex", baseUrl = "https://sentinel.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
-                new { name = "x", type = "codex", baseUrl = (string?)null, model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0, embeddingDimensions = 3 }
+                new { name = "x", type = "codex", baseUrl = (string?)null, model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0, embeddingDimensions = 3 },
+                new { name = "x", type = "vllm", baseUrl = "https://conflict.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0, configuration = (object)new { baseUrl = "https://configured.invalid" } },
+                new { name = "x", type = "vllm", baseUrl = (string?)null, model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0, configuration = (object)new { baseUrl = "https://configured.invalid", unexpected = true } }
             })
             {
                 using var invalidResponse = await client.PostAsJsonAsync("/api/providers", invalid);
@@ -783,7 +932,7 @@ public sealed class ProviderRegistryTests
             await using (var connection = await OpenAsync(connectionString))
             await using (var command = new NpgsqlCommand("""
                 SELECT provider_id, provider_name, provider_type, provider_base_url, provider_model,
-                       provider_request_timeout_seconds
+                       provider_request_timeout_seconds, provider_configuration::text
                 FROM runs WHERE id=@id
                 """, connection))
             {
@@ -796,6 +945,9 @@ public sealed class ProviderRegistryTests
                 Assert.Equal("https://selected.invalid/root/", reader.GetString(3));
                 Assert.Equal("selected-v1", reader.GetString(4));
                 Assert.Equal(31, reader.GetInt32(5));
+                using var providerConfiguration = JsonDocument.Parse(reader.GetString(6));
+                Assert.Equal("https://selected.invalid/root/", providerConfiguration.RootElement
+                    .GetProperty("baseUrl").GetString());
             }
 
             var runs = (await client.GetFromJsonAsync<ProviderRunResponse[]>($"/api/conversations/{conversation.Id}/runs"))!;
@@ -1276,6 +1428,7 @@ public sealed class ProviderRegistryTests
         bool Enabled,
         int DisplayOrder,
         int? EmbeddingDimensions,
+        JsonElement Configuration,
         bool IsDefaultChat,
         bool IsDefaultCompaction,
         bool IsDefaultMemoryCurator,

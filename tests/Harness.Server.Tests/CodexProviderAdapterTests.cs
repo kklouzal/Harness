@@ -48,7 +48,7 @@ public sealed class CodexProviderAdapterTests
         var selected = RunWorker.SelectNativeTurnMessages(
             durableTranscript,
             [HarnessMessage.User("new question")],
-            providerThreadId: null);
+            continuationId: null);
 
         Assert.Equal(durableTranscript, selected);
     }
@@ -116,16 +116,17 @@ public sealed class CodexProviderAdapterTests
     public void CatalogResolvesCodexNativeTurnExecutorWithoutChangingLegacyHttpResolution()
     {
         var httpFactory = new UnexpectedHttpClientFactory();
-        var contextService = new OpenAiCompatibleContextService(
-            httpFactory,
-            new StaticRuntimeSettingsAccessor(4096));
+        var contextService = new OpenAiCompatibleContextService(httpFactory);
+        var embeddingTransport = new OpenAiEmbeddingTransport(httpFactory);
         var llamaCpp = new LlamaCppProviderAdapter(
-            contextService, new ProviderStatusProbe(httpFactory), new OpenAiChatTransport(httpFactory));
+            contextService, new ProviderStatusProbe(httpFactory), new OpenAiChatTransport(httpFactory),
+            embeddingTransport);
         var vllm = new VllmProviderAdapter(
-            contextService, new ProviderStatusProbe(httpFactory), new OpenAiChatTransport(httpFactory));
+            contextService, new ProviderStatusProbe(httpFactory), new OpenAiChatTransport(httpFactory),
+            embeddingTransport);
         var codex = new CodexProviderAdapter(
             new RecordingRuntime(), new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"));
-        var catalog = new ProviderAdapterCatalog(llamaCpp, vllm, codex);
+        var catalog = new ProviderAdapterCatalog([llamaCpp, vllm, codex]);
 
         Assert.Same(llamaCpp, catalog.ResolvePlugin(ProviderTypes.LlamaCpp));
         Assert.Same(codex, catalog.ResolveCapability<IProviderChatCapability>(
@@ -198,8 +199,8 @@ public sealed class CodexProviderAdapterTests
         Assert.True(runtime.ToolResponse.Success);
         Assert.Equal(["answer"], contentDeltas);
         Assert.Equal(["consider"], reasoningDeltas);
-        Assert.Equal("thread-existing", result.ProviderThreadId);
-        Assert.Equal("turn-native-1", result.ProviderTurnId);
+        Assert.Equal("thread-existing", result.ContinuationId);
+        Assert.Equal("turn-native-1", result.NativeTurnId);
         Assert.Equal("answer", result.AssistantContent);
         Assert.Equal("consider", result.ReasoningContent);
         Assert.Null(result.Usage.PromptTokens);

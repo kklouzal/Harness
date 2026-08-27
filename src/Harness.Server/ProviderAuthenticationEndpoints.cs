@@ -18,7 +18,7 @@ internal static class ProviderAuthenticationEndpoints
         string providerType,
         HttpContext context,
         ProviderAdapterCatalog adapters,
-        IEnumerable<IProviderAuthenticationReconciler> reconcilers,
+        ProviderAuthenticationReconcilerCatalog reconcilers,
         CurrentIdentity identity,
         CancellationToken cancellationToken)
     {
@@ -30,15 +30,13 @@ internal static class ProviderAuthenticationEndpoints
         {
             var status = await authentication!.GetAuthenticationStatusAsync(cancellationToken);
             if (status.Authenticated)
-                await ReconcileAsync(reconcilers, providerType, identity.User.Id, cancellationToken);
+                await reconcilers.ReconcileAsync(providerType, identity.User.Id, cancellationToken);
             return Results.Ok(new
             {
                 authenticated = status.Authenticated,
                 accountType = status.AccountType,
                 displayIdentifier = status.DisplayIdentifier,
-                planType = status.PlanType,
-                usesManagedCredentials = status.UsesManagedCredentials,
-                requiresProviderAuthentication = status.RequiresProviderAuthentication
+                planType = status.PlanType
             });
         }
         catch (Exception exception) when (IsUnavailable(exception)) { return Unavailable(); }
@@ -81,7 +79,7 @@ internal static class ProviderAuthenticationEndpoints
         int? waitSeconds,
         HttpContext context,
         ProviderAdapterCatalog adapters,
-        IEnumerable<IProviderAuthenticationReconciler> reconcilers,
+        ProviderAuthenticationReconcilerCatalog reconcilers,
         CurrentIdentity identity,
         CancellationToken cancellationToken)
     {
@@ -101,7 +99,7 @@ internal static class ProviderAuthenticationEndpoints
             {
                 var status = await authentication.GetAuthenticationStatusAsync(cancellationToken);
                 if (!status.Authenticated) return Unavailable();
-                await ReconcileAsync(reconcilers, providerType, identity.User.Id, cancellationToken);
+                await reconcilers.ReconcileAsync(providerType, identity.User.Id, cancellationToken);
             }
             return completion.State switch
             {
@@ -119,15 +117,6 @@ internal static class ProviderAuthenticationEndpoints
 
     private static void PreventCaching(HttpContext context) =>
         context.Response.Headers.CacheControl = "no-store";
-    private static Task ReconcileAsync(
-        IEnumerable<IProviderAuthenticationReconciler> reconcilers,
-        string providerType,
-        Guid ownerUserId,
-        CancellationToken cancellationToken) =>
-        reconcilers.SingleOrDefault(item =>
-            string.Equals(item.ProviderType, providerType, StringComparison.Ordinal))
-            ?.ReconcileAsync(ownerUserId, cancellationToken)
-        ?? Task.CompletedTask;
     private static IResult Unsupported() => Results.Json(
         new { error = "Provider authentication capability is unsupported." },
         statusCode: StatusCodes.Status404NotFound);
@@ -135,7 +124,7 @@ internal static class ProviderAuthenticationEndpoints
         new { error = "Provider authentication is temporarily unavailable." },
         statusCode: StatusCodes.Status503ServiceUnavailable);
     private static bool IsUnavailable(Exception exception) => exception is
-        CodexStartupAdmissionException or CodexAppServerProtocolException
-        or IOException or TimeoutException or InvalidOperationException
+        ProviderUnavailableException or ProviderProtocolException
+        or IOException or TimeoutException
         or Npgsql.NpgsqlException or Win32Exception;
 }

@@ -728,13 +728,13 @@ internal sealed class MemoryStore
     private async Task<EmbeddingProviderSnapshot> ResolveProviderAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         var provider = await _providerRegistry.GetDefaultEmbeddingAsync(ownerUserId, cancellationToken);
-        if (provider is null || !provider.Enabled || provider.EmbeddingDimensions is null)
+        if (provider is null || !provider.Enabled)
             throw new InvalidOperationException("No enabled default embedding provider is configured for this owner.");
         if (!_providerAdapters.TryResolveCapability<IProviderEmbeddingCapability>(
-                provider.Type, out _))
+                provider.Type, out var embedding))
             throw new InvalidOperationException(
                 "The default embedding provider does not expose embedding capability.");
-        return new EmbeddingProviderSnapshot(provider, provider.EmbeddingDimensions.Value);
+        return new EmbeddingProviderSnapshot(provider, embedding!.GetDimensions(provider));
     }
 
     private async Task<float[]> EmbedAsync(
@@ -745,43 +745,6 @@ internal sealed class MemoryStore
         return await _providerAdapters
             .ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
             .EmbedAsync(provider.Provider, input, provider.Dimensions, cancellationToken);
-    }
-
-    internal static float[] ParseEmbeddingResponse(JsonElement root, int expectedDimensions)
-    {
-        if (!root.TryGetProperty("data", out var data)
-            || data.ValueKind != JsonValueKind.Array
-            || data.GetArrayLength() != 1
-            || data[0].ValueKind != JsonValueKind.Object
-            || !data[0].TryGetProperty("index", out var index)
-            || !index.TryGetInt32(out var indexValue)
-            || indexValue != 0
-            || !data[0].TryGetProperty("embedding", out var embeddingValue)
-            || embeddingValue.ValueKind != JsonValueKind.Array)
-        {
-            throw new InvalidOperationException("Embedding provider returned an invalid embedding response.");
-        }
-
-        var actualDimensions = embeddingValue.GetArrayLength();
-        if (actualDimensions != expectedDimensions)
-        {
-            throw new InvalidOperationException(
-                $"Embedding provider returned an embedding with {actualDimensions} dimensions; expected {expectedDimensions}.");
-        }
-
-        var embedding = new float[expectedDimensions];
-        var offset = 0;
-        foreach (var value in embeddingValue.EnumerateArray())
-        {
-            if (value.ValueKind != JsonValueKind.Number
-                || !value.TryGetSingle(out var component)
-                || !float.IsFinite(component))
-            {
-                throw new InvalidOperationException("Embedding provider returned an invalid embedding component.");
-            }
-            embedding[offset++] = component;
-        }
-        return embedding;
     }
 
     internal static string ToVectorLiteral(IReadOnlyList<float> values)

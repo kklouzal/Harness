@@ -1000,18 +1000,13 @@ internal sealed record SequencedServerRequest(long Sequence, CodexAppServerReque
 internal sealed record CodexAppServerNotification(string Method, JsonElement Params);
 internal sealed record CodexAppServerRequest(JsonElement Id, string Method, JsonElement Params);
 
-internal class CodexAppServerProtocolException : Exception, IHarnessProviderStreamFailure
+internal class CodexAppServerProtocolException : ProviderProtocolException
 {
     internal CodexAppServerProtocolException(
         string message,
         Exception? innerException = null,
         HarnessPartialTurn? partialTurn = null)
-        : base(message, innerException)
-    {
-        PartialTurn = partialTurn ?? new(null, null);
-    }
-
-    public HarnessPartialTurn PartialTurn { get; }
+        : base(message, innerException, partialTurn) { }
 }
 
 internal sealed class CodexAppServerRemoteException : CodexAppServerProtocolException

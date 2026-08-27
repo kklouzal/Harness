@@ -26,6 +26,7 @@ builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
 builder.Services.AddSingleton<ICodexProviderReconciler, CodexProviderReconciler>();
 builder.Services.AddSingleton<IProviderAuthenticationReconciler, CodexAuthenticationReconciler>();
+builder.Services.AddSingleton<ProviderAuthenticationReconcilerCatalog>();
 builder.Services.AddSingleton<OpenAiCompatibleContextService>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
@@ -41,19 +42,11 @@ builder.Services.AddSingleton<ICodexAppServerRuntime>(sp => sp.GetRequiredServic
 builder.Services.AddSingleton<CodexAccountService>();
 builder.Services.AddSingleton<ICodexAccountService>(sp => sp.GetRequiredService<CodexAccountService>());
 builder.Services.AddHostedService<CodexAppServerWarmupService>();
-builder.Services.AddSingleton<LlamaCppProviderAdapter>();
-builder.Services.AddSingleton<VllmProviderAdapter>();
-builder.Services.AddSingleton<CodexProviderAdapter>();
-builder.Services.AddSingleton(ProviderPluginDescriptors.LlamaCpp);
-builder.Services.AddSingleton(ProviderPluginDescriptors.Vllm);
-builder.Services.AddSingleton(ProviderPluginDescriptors.Codex);
+builder.Services.AddSingleton<IProviderPlugin, LlamaCppProviderAdapter>();
+builder.Services.AddSingleton<IProviderPlugin, VllmProviderAdapter>();
+builder.Services.AddSingleton<IProviderPlugin, CodexProviderAdapter>();
+builder.Services.AddSingleton(sp => new ProviderAdapterCatalog(sp.GetServices<IProviderPlugin>()));
 builder.Services.AddSingleton<ProviderPluginDescriptorCatalog>();
-builder.Services.AddSingleton<IProviderPlugin>(sp => sp.GetRequiredService<LlamaCppProviderAdapter>());
-builder.Services.AddSingleton<IProviderPlugin>(sp => sp.GetRequiredService<VllmProviderAdapter>());
-builder.Services.AddSingleton<IProviderPlugin>(sp => sp.GetRequiredService<CodexProviderAdapter>());
-builder.Services.AddSingleton(sp => new ProviderAdapterCatalog(
-    sp.GetServices<IProviderPlugin>(),
-    sp.GetRequiredService<ProviderPluginDescriptorCatalog>()));
 builder.Services.AddSingleton<ProviderCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<ToolPairCompactionMaintenance>();
@@ -125,15 +118,19 @@ app.MapGet("/api/provider/status", async (
         var health = await providerAdapters
             .ResolveCapability<IProviderHealthCapability>(provider.Type)
             .GetHealthAsync(provider, cancellationToken);
+        ProviderMetadata? metadata = null;
+        if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+                provider.Type, out var promptMetrics))
+            metadata = await promptMetrics!.GetMetadataAsync(provider, cancellationToken);
         var runtimeSettings = await runtimeSettingsStore.GetAsync(cancellationToken);
         return Results.Ok(new
         {
             provider = provider.Type,
             model = provider.Model,
             status = health.Status,
-            contextMaximum = health.Metadata.Capability.ContextMaximum,
-            contextCapabilityStatus = health.Metadata.Capability.Status,
-            compatibilityStatus = health.Metadata.Compatibility.Status,
+            contextMaximum = metadata?.Capability.ContextMaximum,
+            contextCapabilityStatus = metadata?.Capability.Status ?? "unavailable",
+            compatibilityStatus = metadata?.Compatibility.Status ?? "unavailable",
             reservedCompletionTokens = runtimeSettings.ReservedCompletionTokens,
             exactPromptCountingStatus = "not_probed"
         });

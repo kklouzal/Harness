@@ -401,12 +401,13 @@ internal static class OpenAiChatStreamParser
     internal sealed class ProviderStreamProtocolException(
         string message,
         PartialProviderTurn partialTurn,
-        Exception innerException) : InvalidOperationException(message, innerException),
-        IProviderStreamFailure, IHarnessProviderStreamFailure
+        Exception innerException) : ProviderProtocolException(
+            message,
+            innerException,
+            new HarnessPartialTurn(partialTurn.Content, partialTurn.ReasoningContent)),
+        IProviderStreamFailure
     {
-        public PartialProviderTurn PartialTurn { get; } = partialTurn;
-        HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
-            new(PartialTurn.Content, PartialTurn.ReasoningContent);
+        public new PartialProviderTurn PartialTurn { get; } = partialTurn;
     }
     internal sealed class ProviderStreamCanceledException(
             PartialProviderTurn partialTurn,

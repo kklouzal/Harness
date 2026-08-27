@@ -5,22 +5,9 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
 {
     internal const string HttpClientName = "openai.chat";
 
-    internal async Task<HarnessTurnResult> CompleteStreamingAsync(
-        ProviderConfig provider,
-        IReadOnlyList<HarnessMessage> messages,
-        int maxCompletionTokens,
-        string toolChoice,
-        Func<string, ValueTask> onContentDelta,
-        Func<string, ValueTask> onReasoningDelta,
-        Action<int> onResponseBytes,
-        CancellationToken cancellationToken)
-        => await CompleteStreamingWithToolsAsync(
-            provider, messages, maxCompletionTokens, toolChoice,
-            HarnessToolCatalog.All, onContentDelta, onReasoningDelta,
-            onResponseBytes, cancellationToken);
-
     internal async Task<HarnessTurnResult> CompleteStreamingWithToolsAsync(
         ProviderConfig provider,
+        string providerLabel,
         IReadOnlyList<HarnessMessage> messages,
         int maxCompletionTokens,
         string toolChoice,
@@ -56,19 +43,19 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException(
-                $"{ProviderLabel(provider)} returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
+            throw new ProviderUnavailableException(
+                $"{providerLabel} returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
         }
 
         var mediaType = response.Content.Headers.ContentType?.MediaType;
         if (!string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException($"{ProviderLabel(provider)} returned a non-SSE streaming response.");
+            throw new ProviderProtocolException($"{providerLabel} returned a non-SSE streaming response.");
         }
         if (response.Content.Headers.ContentLength > maxStreamBytes)
         {
-            throw new InvalidOperationException(
-                $"{ProviderLabel(provider)} response exceeded the {maxStreamBytes}-byte stream limit.");
+            throw new ProviderProtocolException(
+                $"{providerLabel} response exceeded the {maxStreamBytes}-byte stream limit.");
         }
 
         await using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -79,7 +66,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
             cancellationToken,
             onResponseBytes,
             maxStreamBytes,
-            ProviderLabel(provider));
+            providerLabel);
         var usage = turn.Usage is null
             ? new HarnessTurnUsage(null, null, null)
             : new HarnessTurnUsage(
@@ -99,6 +86,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
 
     internal async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
         ProviderConfig provider,
+        string providerLabel,
         IReadOnlyList<HarnessMessage> messages,
         int maxCompletionTokens,
         double? temperature,
@@ -121,22 +109,22 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
         using var response = await client.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException(
-                $"{ProviderLabel(provider)} returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
+            throw new ProviderUnavailableException(
+                $"{providerLabel} returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
         if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json",
                 StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException(
-                $"{ProviderLabel(provider)} returned a non-JSON completion response.");
+            throw new ProviderProtocolException(
+                $"{providerLabel} returned a non-JSON completion response.");
         if (response.Content.Headers.ContentLength is long length && length > maxResponseBytes)
-            throw new InvalidOperationException(
-                $"{ProviderLabel(provider)} response exceeded the {maxResponseBytes}-byte limit.");
+            throw new ProviderProtocolException(
+                $"{providerLabel} response exceeded the {maxResponseBytes}-byte limit.");
 
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
         await using var bounded = new BoundedReadStream(
             stream,
             maxResponseBytes,
-            () => new InvalidOperationException(
-                $"{ProviderLabel(provider)} response exceeded the {maxResponseBytes}-byte limit."));
+            () => new ProviderProtocolException(
+                $"{providerLabel} response exceeded the {maxResponseBytes}-byte limit."));
         try
         {
             using var document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
@@ -146,17 +134,14 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
                 MaxDepth = 32
             }, timeout.Token);
             return OpenAiNonStreamingCompletionParser.Parse(
-                document.RootElement, ProviderLabel(provider));
+                document.RootElement, providerLabel);
         }
         catch (JsonException exception)
         {
-            throw new InvalidOperationException(
-                $"{ProviderLabel(provider)} returned invalid completion JSON.", exception);
+            throw new ProviderProtocolException(
+                $"{providerLabel} returned invalid completion JSON.", exception);
         }
     }
-
-    private static string ProviderLabel(ProviderConfig provider) =>
-        provider.Type == ProviderTypes.Vllm ? "vLLM" : "llama.cpp";
 
 }
 
@@ -259,5 +244,18 @@ internal static class OpenAiNonStreamingCompletionParser
         new($"{providerLabel} returned an invalid completion envelope.");
 }
 
-internal sealed class ProviderProtocolException(string message, Exception? inner = null)
-    : InvalidOperationException(message, inner);
+internal class ProviderProtocolException : InvalidOperationException, IHarnessProviderStreamFailure
+{
+    internal ProviderProtocolException(
+        string message,
+        Exception? inner = null,
+        HarnessPartialTurn? partialTurn = null) : base(message, inner)
+    {
+        PartialTurn = partialTurn ?? new(null, null);
+    }
+
+    public HarnessPartialTurn PartialTurn { get; }
+}
+
+internal class ProviderUnavailableException(string message, Exception? inner = null)
+    : Exception(message, inner);

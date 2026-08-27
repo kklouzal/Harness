@@ -43,6 +43,7 @@ public sealed class ProviderModelEndpointTests
         Assert.Equal(JsonValueKind.Null, models[1].GetProperty("contextMaximum").ValueKind);
         Assert.Equal(JsonValueKind.Null, models[0].GetProperty("name").ValueKind);
         Assert.Equal(JsonValueKind.Null, models[0].GetProperty("supportedReasoningEfforts").ValueKind);
+        Assert.Equal(JsonValueKind.Null, models[0].GetProperty("isDefault").ValueKind);
         Assert.Equal(["/prefix/v1/models"], handler.Paths);
     }
 
@@ -72,13 +73,13 @@ public sealed class ProviderModelEndpointTests
         Assert.Equal("codex-id", model.GetProperty("id").GetString());
         Assert.Equal("gpt-5-codex", model.GetProperty("name").GetString());
         Assert.Equal("GPT-5 Codex", model.GetProperty("displayName").GetString());
+        Assert.Equal("Coding model", model.GetProperty("description").GetString());
         Assert.Equal(JsonValueKind.Null, model.GetProperty("contextMaximum").ValueKind);
         Assert.Equal(["low", "high"], model.GetProperty("supportedReasoningEfforts")
             .EnumerateArray().Select(value => value.GetString()));
         Assert.Equal("high", model.GetProperty("defaultReasoningEffort").GetString());
         Assert.Equal(["text", "image"], model.GetProperty("inputModalities")
             .EnumerateArray().Select(value => value.GetString()));
-        Assert.True(model.GetProperty("supportsPersonality").GetBoolean());
         Assert.True(model.GetProperty("isDefault").GetBoolean());
     }
 
@@ -190,6 +191,28 @@ public sealed class ProviderModelEndpointTests
         Assert.DoesNotContain("malformed", text, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Codex_InvalidNormalizedModelMetadataIsUnavailable()
+    {
+        var provider = Provider(ProviderTypes.Codex);
+        var account = new StubCodexAccountService
+        {
+            ListModels = (_, _, _, _) => Task.FromResult(
+                new CodexAppServerProtocol.ModelListResponse(
+                    [CodexModel(" padded-model-id ")], null))
+        };
+        await using var factory = new CatalogFactory(
+            provider, new StubHandler(_ => Json("{}")), account);
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("unavailable", body.RootElement.GetProperty("availability").GetString());
+        Assert.Empty(body.RootElement.GetProperty("models").EnumerateArray());
+    }
+
     [Theory]
     [InlineData(ProviderTypes.LlamaCpp)]
     [InlineData(ProviderTypes.Codex)]
@@ -229,9 +252,7 @@ public sealed class ProviderModelEndpointTests
             return Json("{}");
         });
         var provider = Provider(ProviderTypes.LlamaCpp) with { RequestTimeout = TimeSpan.FromMinutes(1) };
-        var service = new OpenAiCompatibleContextService(
-            new StubHttpClientFactory(handler),
-            new StaticRuntimeSettingsAccessor(4096));
+        var service = new OpenAiCompatibleContextService(new StubHttpClientFactory(handler));
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
 
@@ -255,7 +276,8 @@ public sealed class ProviderModelEndpointTests
     private static CodexAppServerProtocol.Model CodexModel(
         string id = "codex-id",
         bool hidden = false,
-        IReadOnlyList<string>? inputModalities = null) => new(
+        IReadOnlyList<string>? inputModalities = null,
+        bool? isDefault = null) => new(
         id,
         "gpt-5-codex",
         null,
@@ -273,7 +295,7 @@ public sealed class ProviderModelEndpointTests
         [],
         [],
         null,
-        true);
+        isDefault ?? id == "codex-id");
 
     private static HttpResponseMessage Json(string content) => new(HttpStatusCode.OK)
     {

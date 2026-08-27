@@ -75,7 +75,7 @@ internal sealed class ToolPairCompactionMaintenance(
             contextMaximum = maximum;
             protectedSuffix = settings.ProtectedSuffixTokens;
         }
-        else if (providerAdapters.ResolvePlugin(loaded.Provider.Type).Descriptor
+        else if (providerAdapters.GetDescriptor(loaded.Provider.Type)
                  .Supports(ProviderCapabilities.NativeContinuation))
         {
             // Native providers retain their own live context, but Core still needs a bounded,
@@ -231,6 +231,7 @@ internal sealed class ToolPairCompactionMaintenance(
         const string sql = """
             SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
+                   p.configuration::text,
                    (SELECT id FROM runs
                     WHERE conversation_id = c.id AND owner_user_id = c.owner_user_id
                       AND status = 'running'
@@ -269,7 +270,7 @@ internal sealed class ToolPairCompactionMaintenance(
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var systemPrompt = reader.GetString(0);
         var provider = ProviderConfig.Read(reader, 1);
-        var activeRunId = reader.IsDBNull(11) ? (Guid?)null : reader.GetGuid(11);
+        var activeRunId = reader.IsDBNull(12) ? (Guid?)null : reader.GetGuid(12);
 
         var messages = new List<LoadedMessage>();
         await reader.NextResultAsync(cancellationToken);
@@ -440,6 +441,6 @@ internal sealed class ToolPairCompactionMaintenance(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
     private sealed record LoadedTool(
         Guid Id, Guid RunId, int RunSequence, string ProviderCallId, string ToolName,
-        string ArgumentsJson, string ResultContent, string? PairSummary, Guid ProviderTurnId,
+        string ArgumentsJson, string ResultContent, string? PairSummary, Guid TurnGroupId,
         Guid? AssistantMessageId, DateTime CreatedAt, string Status);
 }

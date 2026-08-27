@@ -10,9 +10,11 @@ internal interface IProviderTurnExecutor
         CancellationToken cancellationToken);
 }
 
-internal sealed class OpenAiHttpProviderTurnExecutor(IProviderPlugin plugin) : IProviderTurnExecutor
+internal sealed class OpenAiHttpProviderTurnExecutor(
+    string providerType,
+    IProviderDeferredToolChatCapability toolAware) : IProviderTurnExecutor
 {
-    public string ProviderType => plugin.Descriptor.Type;
+    public string ProviderType { get; } = providerType;
 
     public async Task<HarnessTurnResult> ExecuteTurnAsync(
         ProviderConfig provider,
@@ -20,16 +22,13 @@ internal sealed class OpenAiHttpProviderTurnExecutor(IProviderPlugin plugin) : I
         CancellationToken cancellationToken)
     {
         ValidateRequest(provider, request);
-        if (request.ProviderThreadId is not null)
-            throw new InvalidOperationException($"{ProviderType} does not support durable provider thread IDs.");
+        if (request.ContinuationId is not null)
+            throw new InvalidOperationException($"{ProviderType} does not support durable continuation IDs.");
         if (request.ReasoningEffort is not null)
             throw new InvalidOperationException($"{ProviderType} does not advertise reasoning-effort selection.");
         if (request.MaxCompletionTokens is not > 0)
             throw new InvalidOperationException($"{ProviderType} requires caller-supplied positive completion-token admission.");
 
-        if (plugin is not IProviderToolAwareChatCapability toolAware)
-            throw new UnsupportedProviderCapabilityException(
-                ProviderType, nameof(IProviderToolAwareChatCapability));
         return await toolAware.CompleteChatAsync(provider, request, cancellationToken);
     }
 
@@ -58,7 +57,7 @@ internal sealed class CodexProviderAdapter(
     IProviderHealthCapability,
     IProviderModelCatalogCapability,
     IProviderStreamingChatCapability,
-    IProviderReasoningCapability,
+    IProviderReasoningEffortSelectionCapability,
     IProviderNativeContinuationCapability,
     IProviderInlineToolExecutionCapability,
     IProviderAuthenticationCapability,
@@ -66,8 +65,19 @@ internal sealed class CodexProviderAdapter(
 {
     private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
         new("harness", "1", "Harness");
+    internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
+        ProviderTypes.Codex,
+        "Codex",
+        ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
+        ProviderCapabilities.Tools | ProviderCapabilities.InlineToolExecution |
+        ProviderCapabilities.ReasoningEffortSelection | ProviderCapabilities.NativeContinuation |
+        ProviderCapabilities.ModelCatalog | ProviderCapabilities.Health |
+        ProviderCapabilities.Authentication |
+        ProviderCapabilities.InteractiveAuthentication,
+        []);
+
     public string ProviderType => ProviderTypes.Codex;
-    public ProviderPluginDescriptor Descriptor => ProviderPluginDescriptors.Codex;
+    public ProviderPluginDescriptor Descriptor => PluginDescriptor;
     public IProviderTurnExecutor TurnExecutor => this;
 
     public async Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
@@ -83,9 +93,7 @@ internal sealed class CodexProviderAdapter(
             account.IsAuthenticated(),
             account.Type,
             account.Email,
-            account.PlanType,
-            account.UsesCodexManagedCredentials,
-            account.RequiresOpenaiAuth);
+            account.PlanType);
     }
 
     public async Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
@@ -95,8 +103,7 @@ internal sealed class CodexProviderAdapter(
             throw new InvalidOperationException("Codex account capability is unavailable.");
         var account = await accountService.ReadAccountAsync(cancellationToken);
         return new(account.IsAuthenticated(), account.Type, account.Email,
-            account.PlanType, account.UsesCodexManagedCredentials,
-            account.RequiresOpenaiAuth);
+            account.PlanType);
     }
 
     public async Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(
@@ -142,7 +149,7 @@ internal sealed class CodexProviderAdapter(
         }
     }
 
-    public async Task<(string Status, ProviderMetadata Metadata)> GetHealthAsync(
+    public async Task<ProviderHealthStatus> GetHealthAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
@@ -150,7 +157,7 @@ internal sealed class CodexProviderAdapter(
             throw new InvalidOperationException("Codex account capability is unavailable.");
         var health = await CodexProviderHealthProbe.ProbeAsync(
             provider, accountService, cancellationToken);
-        return (health.Status, health.Metadata);
+        return new(health.Status);
     }
 
     public async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(
@@ -159,10 +166,19 @@ internal sealed class CodexProviderAdapter(
     {
         if (accountService is null)
             throw new InvalidOperationException("Codex model catalog capability is unavailable.");
+        return await ListVisibleTextModelsAsync(
+            accountService, provider.RequestTimeout, cancellationToken);
+    }
+
+    internal static async Task<IReadOnlyList<ProviderModel>> ListVisibleTextModelsAsync(
+        ICodexAccountService accountService,
+        TimeSpan requestTimeout,
+        CancellationToken cancellationToken)
+    {
         const int maxModels = 1_000;
         const int maxPages = 32;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(provider.RequestTimeout);
+        timeout.CancelAfter(requestTimeout);
         var models = new List<ProviderModel>();
         var ids = new HashSet<string>(StringComparer.Ordinal);
         var cursors = new HashSet<string>(StringComparer.Ordinal);
@@ -177,11 +193,32 @@ internal sealed class CodexProviderAdapter(
             {
                 if (ids.Count >= maxModels || model is null
                     || string.IsNullOrWhiteSpace(model.Id)
-                    || model.InputModalities is null || !ids.Add(model.Id))
+                    || model.Id != model.Id.Trim()
+                    || model.Id.Length > ProviderConfig.MaxModelLength
+                    || !ValidOptionalCatalogText(model.ModelName, ProviderConfig.MaxModelLength)
+                    || !ValidOptionalCatalogText(model.DisplayName, 500)
+                    || !ValidOptionalCatalogText(model.Description, 10_000)
+                    || model.InputModalities is null
+                    || model.InputModalities.Count > 32
+                    || !ValidCatalogStrings(model.InputModalities, 100)
+                    || model.SupportedReasoningEfforts is null
+                    || model.SupportedReasoningEfforts.Count > 32
+                    || model.SupportedReasoningEfforts.Any(option => option is null)
+                    || !ValidCatalogStrings(
+                        model.SupportedReasoningEfforts.Select(option => option.ReasoningEffort), 100)
+                    || !ValidOptionalCatalogText(model.DefaultReasoningEffort, 100)
+                    || model.DefaultReasoningEffort is not null
+                    && !model.SupportedReasoningEfforts.Any(option => string.Equals(
+                        option.ReasoningEffort, model.DefaultReasoningEffort,
+                        StringComparison.Ordinal))
+                    || !ids.Add(model.Id))
                     throw new CodexAppServerProtocolException(
                         "Codex app-server model catalog exceeded its limit or contained invalid or duplicate models.");
                 if (!model.Hidden && model.InputModalities.Contains("text", StringComparer.Ordinal))
                 {
+                    if (model.IsDefault && models.Any(item => item.IsDefault == true))
+                        throw new CodexAppServerProtocolException(
+                            "Codex app-server model catalog contained multiple default models.");
                     models.Add(new ProviderModel(
                         model.Id,
                         Name: model.ModelName,
@@ -191,13 +228,14 @@ internal sealed class CodexProviderAdapter(
                         SupportedReasoningEfforts: model.SupportedReasoningEfforts
                             .Select(option => option.ReasoningEffort).ToArray(),
                         DefaultReasoningEffort: model.DefaultReasoningEffort,
-                        SupportsPersonality: model.SupportsPersonality,
                         IsDefault: model.IsDefault));
                 }
             }
             if (response.NextCursor is null)
                 return models;
             if (string.IsNullOrWhiteSpace(response.NextCursor)
+                || response.NextCursor != response.NextCursor.Trim()
+                || response.NextCursor.Length > 1_024
                 || ids.Count >= maxModels || !cursors.Add(response.NextCursor))
                 throw new CodexAppServerProtocolException(
                     "Codex app-server returned invalid model pagination.");
@@ -205,6 +243,18 @@ internal sealed class CodexProviderAdapter(
         }
         throw new CodexAppServerProtocolException(
             "Codex app-server model catalog exceeded its page limit.");
+    }
+
+    private static bool ValidOptionalCatalogText(string? value, int maximum) =>
+        value is null || value.Length is > 0 && value.Length <= maximum
+            && value == value.Trim();
+
+    private static bool ValidCatalogStrings(IEnumerable<string?> values, int maximum)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        return values.All(value => value is not null
+            && value.Length is > 0 && value.Length <= maximum
+            && value == value.Trim() && seen.Add(value));
     }
 
     public async Task<HarnessTurnResult> ExecuteTurnAsync(
@@ -215,12 +265,12 @@ internal sealed class CodexProviderAdapter(
         ValidateRequest(provider, request);
         var input = CodexMessageTranslator.Translate(
             request.Messages,
-            resumedThread: request.ProviderThreadId is not null);
+            resumedThread: request.ContinuationId is not null);
         var tools = request.Tools?.Select(tool => new CodexAppServerProtocol.DynamicToolSpec(
             "function", tool.Name, tool.Description, tool.InputSchema)).ToArray();
         var execution = new CodexAppServerExecution(
                 UserText: input.UserText,
-                ThreadId: request.ProviderThreadId,
+                ThreadId: request.ContinuationId,
                 Cwd: request.WorkingDirectory,
                 Model: request.SelectedModel,
                 DynamicTools: tools,

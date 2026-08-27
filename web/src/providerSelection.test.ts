@@ -13,11 +13,11 @@ const rawModel = (overrides: Record<string, unknown> = {}) => ({
   id: 'model-a',
   name: 'model-a-name',
   displayName: 'Model A',
+  description: 'Model A description',
   contextMaximum: null,
   supportedReasoningEfforts: ['low', 'high'],
   defaultReasoningEffort: 'high',
   inputModalities: ['text'],
-  supportsPersonality: false,
   isDefault: true,
   ...overrides,
 })
@@ -36,6 +36,7 @@ test('model catalog decoding retains advertised model and reasoning metadata', (
   assert.equal(catalog.providerId, 'provider-a')
   assert.deepEqual(catalog.models[0].supportedReasoningEfforts, ['low', 'high'])
   assert.equal(catalog.models[0].defaultReasoningEffort, 'high')
+  assert.equal(catalog.models[0].description, 'Model A description')
   assert.equal(providerModelLabel(catalog.models[0]), 'Model A')
   assert.equal(providerModelLabel(catalog.models[1]), 'model-a-name')
 })
@@ -46,11 +47,11 @@ test('model catalog decoding preserves HTTP catalogs without invented reasoning 
     models: [rawModel({
       name: null,
       displayName: null,
+      description: null,
       contextMaximum: 32768,
       supportedReasoningEfforts: null,
       defaultReasoningEffort: null,
       inputModalities: null,
-      supportsPersonality: null,
       isDefault: null,
     })],
   }))
@@ -68,8 +69,22 @@ test('model catalog decoding accepts truthful unavailable responses and rejects 
   assert.deepEqual(unavailable.models, [])
 
   assert.throws(() => decodeProviderModelCatalog(null), /invalid response/)
-  assert.throws(() => decodeProviderModelCatalog(rawCatalog({ providerType: 'plugin' })), /type is invalid/)
+  assert.equal(
+    decodeProviderModelCatalog(rawCatalog({ providerType: 'plugin' })).providerType,
+    'plugin',
+  )
+  assert.throws(() => decodeProviderModelCatalog(rawCatalog({ providerType: ' plugin ' })), /type is invalid/)
   assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel(), rawModel()] })), /model ID is invalid/)
+  assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ id: ' padded ' })] })), /model ID is invalid/)
+  assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [
+    rawModel(), rawModel({ id: 'model-b', isDefault: true }),
+  ] })), /multiple default models/)
+  assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({
+    supportedReasoningEfforts: ['low', 'low'],
+  })] })), /reasoning efforts is invalid/)
+  assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({
+    description: 'x'.repeat(10_001),
+  })] })), /description is invalid/)
   assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ defaultReasoningEffort: 'medium' })] })), /not supported/)
   assert.throws(() => decodeProviderModelCatalog(rawCatalog({ availability: 'unavailable' })), /contains models/)
 })

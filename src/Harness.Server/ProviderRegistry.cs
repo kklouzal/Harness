@@ -1,4 +1,5 @@
 using Npgsql;
+using System.Text.Json;
 
 internal static class ProviderTypes
 {
@@ -17,7 +18,8 @@ internal sealed record ProviderConfig(
     TimeSpan RequestTimeout,
     bool Enabled,
     int DisplayOrder,
-    int? EmbeddingDimensions = null)
+    int? EmbeddingDimensions = null,
+    string ConfigurationJson = "{}")
 {
     internal const int MaxBaseUrlLength = 2_000;
     internal const int MaxModelLength = 500;
@@ -35,6 +37,35 @@ internal sealed record ProviderConfig(
         out ProviderConfigInput? input,
         out string? error)
     {
+        var supportsBaseUrl = descriptor.ConfigurationFields.Any(field =>
+            field.Projection == ProviderConfigurationProjection.BaseUrl);
+        var supportsEmbeddingDimensions = descriptor.ConfigurationFields.Any(field =>
+            field.Projection == ProviderConfigurationProjection.EmbeddingDimensions);
+        if (baseUrlValue is not null && !supportsBaseUrl
+            || embeddingDimensions is not null && !supportsEmbeddingDimensions)
+        {
+            input = null;
+            error = "The supplied legacy provider configuration is not supported by this plugin.";
+            return false;
+        }
+        return TryNormalize(
+            name, type, model, requestTimeoutSeconds, enabled, displayOrder,
+            ProviderConfiguration.LegacyConfiguration(descriptor, baseUrlValue, embeddingDimensions),
+            descriptor, out input, out error);
+    }
+
+    internal static bool TryNormalize(
+        string? name,
+        string? type,
+        string? model,
+        int requestTimeoutSeconds,
+        bool enabled,
+        int displayOrder,
+        JsonElement? configuration,
+        ProviderPluginDescriptor descriptor,
+        out ProviderConfigInput? input,
+        out string? error)
+    {
         if (!string.Equals(type, descriptor.Type, StringComparison.Ordinal))
         {
             input = null; error = "Provider type does not match the selected plugin."; return false;
@@ -43,15 +74,6 @@ internal sealed record ProviderConfig(
         if (string.IsNullOrEmpty(cleanName) || cleanName.Length > 100)
         {
             input = null; error = "Name must contain 1 to 100 characters after trimming."; return false;
-        }
-        Uri? baseUrl = null;
-        if (descriptor.RequiresBaseUrl && !TryNormalizeBaseUrl(baseUrlValue, out baseUrl))
-        {
-            input = null; error = "Base URL must be an absolute HTTP(S) URL of at most 2000 characters without query, fragment, or user information."; return false;
-        }
-        if (!descriptor.RequiresBaseUrl && !string.IsNullOrWhiteSpace(baseUrlValue))
-        {
-            input = null; error = "Base URL must be empty for this provider plugin."; return false;
         }
         var cleanModel = model?.Trim();
         if (string.IsNullOrEmpty(cleanModel) || cleanModel.Length > MaxModelLength)
@@ -66,15 +88,16 @@ internal sealed record ProviderConfig(
         {
             input = null; error = "Display order must be non-negative."; return false;
         }
-        if (embeddingDimensions is < 1 or > EmbeddingSettings.MaxDimensions)
+        if (!ProviderConfiguration.TryNormalize(
+                descriptor, configuration, out var providerConfiguration, out error))
         {
-            input = null; error = $"Embedding dimensions must be empty or an integer from 1 to {EmbeddingSettings.MaxDimensions}."; return false;
+            input = null;
+            return false;
         }
-        if (!descriptor.SupportsEmbeddingDimensions && embeddingDimensions is not null)
-        {
-            input = null; error = "Embedding dimensions are not supported by this provider plugin."; return false;
-        }
-        input = new(cleanName, type!, baseUrl?.AbsoluteUri, cleanModel, requestTimeoutSeconds, enabled, displayOrder, embeddingDimensions);
+        input = new(
+            cleanName, type!, providerConfiguration!.BaseUrl?.AbsoluteUri, cleanModel,
+            requestTimeoutSeconds, enabled, displayOrder,
+            providerConfiguration.EmbeddingDimensions, providerConfiguration.Json);
         error = null;
         return true;
     }
@@ -103,16 +126,20 @@ internal sealed record ProviderConfig(
             $"Provider type '{Type}' does not have a configured base URL.");
     }
 
+    internal JsonElement Configuration => ProviderConfiguration.Parse(ConfigurationJson);
+
     internal static ProviderConfig Read(NpgsqlDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetString(offset + 2),
         reader.GetString(offset + 3), reader.IsDBNull(offset + 4) ? null : new Uri(reader.GetString(offset + 4)), reader.GetString(offset + 5),
         TimeSpan.FromSeconds(reader.GetInt32(offset + 6)), reader.GetBoolean(offset + 7), reader.GetInt32(offset + 8),
-        reader.IsDBNull(offset + 9) ? null : reader.GetInt32(offset + 9));
+        reader.IsDBNull(offset + 9) ? null : reader.GetInt32(offset + 9),
+        reader.GetString(offset + 10));
 }
 
 internal sealed record ProviderConfigInput(
     string Name, string Type, string? BaseUrl, string Model,
-    int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions);
+    int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions,
+    string ConfigurationJson);
 
 internal interface IProviderRegistryReader
 {
@@ -133,7 +160,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     internal async Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions
+            SELECT id, owner_user_id, name, type, base_url, model, request_timeout_seconds,
+                   enabled, display_order, embedding_dimensions, configuration::text
             FROM providers WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -149,7 +177,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
-                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
+                   p.configuration::text
             FROM provider_defaults d
             INNER JOIN providers p ON p.id = d.default_chat_provider_id AND p.owner_user_id = d.owner_user_id
             WHERE d.owner_user_id = @owner_user_id;
@@ -168,7 +197,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
-                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
+                   p.configuration::text
             FROM provider_defaults d
             INNER JOIN providers p
                 ON p.id = COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)
@@ -189,7 +219,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
-                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
+                   p.configuration::text
             FROM provider_defaults d
             INNER JOIN providers p
                 ON p.id = d.default_embedding_provider_id
@@ -210,7 +241,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
-                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
+                   p.configuration::text
             FROM provider_defaults d
             INNER JOIN providers p
                 ON p.id = COALESCE(d.default_memory_curator_provider_id,
@@ -254,58 +286,116 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         IConfiguration configuration,
         CancellationToken cancellationToken)
     {
-        if (!HasCompleteConfiguration(configuration, "LlamaCpp"))
+        const string initializeImportsSql = """
+            INSERT INTO provider_registry_imports (
+                owner_user_id, chat_imported, compaction_imported, embedding_imported)
+            SELECT id, FALSE, FALSE, FALSE FROM users
+            ON CONFLICT (owner_user_id) DO NOTHING;
+            """;
+        await using (var initializeImports = new NpgsqlCommand(
+                         initializeImportsSql, connection, transaction))
         {
-            return;
+            await initializeImports.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        var chat = LlamaCppSettings.FromConfiguration(configuration);
-        var compaction = HasCompleteConfiguration(configuration, "Compaction")
-            ? CompactionSettings.FromConfiguration(configuration)
-            : new CompactionSettings(chat.BaseUrl, chat.Model, chat.RequestTimeout);
-        var chatUrl = chat.BaseUrl.AbsoluteUri;
-        var compactionUrl = compaction.BaseUrl.AbsoluteUri;
-        var distinctCompaction = chatUrl != compactionUrl
-            || chat.Model != compaction.Model
-            || chat.RequestTimeout != compaction.RequestTimeout;
-
-        const string importSql = """
-            WITH owners AS (
-                SELECT u.id
-                FROM users u
-                WHERE NOT EXISTS (SELECT 1 FROM provider_registry_imports i WHERE i.owner_user_id = u.id)
-            ), chat_insert AS (
-                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions)
-                SELECT gen_random_uuid(), id, 'Default llama.cpp', 'llama.cpp', @chat_url, @chat_model, @chat_timeout, TRUE, 0, NULL
-                FROM owners
-                RETURNING id, owner_user_id
-            ), compaction_insert AS (
-                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions)
-                SELECT gen_random_uuid(), owner_user_id, 'Compaction llama.cpp', 'llama.cpp', @compaction_url, @compaction_model, @compaction_timeout, TRUE, 1, NULL
-                FROM chat_insert
-                WHERE @distinct_compaction
-                RETURNING id, owner_user_id
-            ), defaults_insert AS (
-                INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id, default_compaction_provider_id)
-                SELECT chat_insert.owner_user_id, chat_insert.id,
-                       CASE WHEN @distinct_compaction THEN compaction_insert.id ELSE chat_insert.id END
-                FROM chat_insert
-                LEFT JOIN compaction_insert ON compaction_insert.owner_user_id = chat_insert.owner_user_id
-                RETURNING owner_user_id, default_chat_provider_id
-            )
-            INSERT INTO provider_registry_imports (owner_user_id)
-            SELECT owner_user_id FROM defaults_insert;
-            """;
-        await using (var command = new NpgsqlCommand(importSql, connection, transaction))
+        LlamaCppSettings? chat = null;
+        if (HasCompleteConfiguration(configuration, "LlamaCpp"))
         {
-            command.Parameters.AddWithValue("chat_url", chatUrl);
-            command.Parameters.AddWithValue("chat_model", chat.Model);
-            command.Parameters.AddWithValue("chat_timeout", (int)chat.RequestTimeout.TotalSeconds);
-            command.Parameters.AddWithValue("compaction_url", compactionUrl);
-            command.Parameters.AddWithValue("compaction_model", compaction.Model);
-            command.Parameters.AddWithValue("compaction_timeout", (int)compaction.RequestTimeout.TotalSeconds);
-            command.Parameters.AddWithValue("distinct_compaction", distinctCompaction);
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            chat = LlamaCppSettings.FromConfiguration(configuration);
+            const string chatSql = """
+                WITH owners AS (
+                    SELECT u.id
+                    FROM users u
+                    INNER JOIN provider_registry_imports i ON i.owner_user_id = u.id
+                    WHERE NOT i.chat_imported
+                ), inserted AS (
+                    INSERT INTO providers (
+                        id, owner_user_id, name, type, base_url, model,
+                        request_timeout_seconds, enabled, display_order, embedding_dimensions,
+                        configuration)
+                    SELECT gen_random_uuid(), o.id, 'Default llama.cpp', 'llama.cpp',
+                           @base_url, @model, @timeout, TRUE,
+                           (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id = o.id),
+                           NULL, jsonb_build_object('baseUrl', @base_url)
+                    FROM owners o
+                    RETURNING id, owner_user_id
+                ), defaults AS (
+                    INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id)
+                    SELECT owner_user_id, id FROM inserted
+                    ON CONFLICT (owner_user_id) DO NOTHING
+                )
+                UPDATE provider_registry_imports i
+                SET chat_imported=TRUE, imported_at=clock_timestamp()
+                FROM inserted p
+                WHERE i.owner_user_id=p.owner_user_id;
+                """;
+            await using var chatCommand = new NpgsqlCommand(chatSql, connection, transaction);
+            chatCommand.Parameters.AddWithValue("base_url", chat.BaseUrl.AbsoluteUri);
+            chatCommand.Parameters.AddWithValue("model", chat.Model);
+            chatCommand.Parameters.AddWithValue("timeout", (int)chat.RequestTimeout.TotalSeconds);
+            await chatCommand.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        CompactionSettings? compaction = null;
+        if (HasCompleteConfiguration(configuration, "Compaction"))
+            compaction = CompactionSettings.FromConfiguration(configuration);
+        else if (chat is not null)
+            compaction = new CompactionSettings(chat.BaseUrl, chat.Model, chat.RequestTimeout);
+        if (compaction is not null)
+        {
+            const string compactionSql = """
+                WITH owners AS (
+                    SELECT u.id
+                    FROM users u
+                    INNER JOIN provider_registry_imports i ON i.owner_user_id = u.id
+                    INNER JOIN provider_defaults d ON d.owner_user_id = u.id
+                    WHERE NOT i.compaction_imported
+                ), reusable AS (
+                    SELECT o.id AS owner_user_id, candidate.id
+                    FROM owners o
+                    JOIN LATERAL (
+                        SELECT p.id
+                        FROM providers p
+                        WHERE p.owner_user_id=o.id AND p.enabled AND p.type='llama.cpp'
+                          AND p.base_url=@base_url AND p.model=@model
+                          AND p.request_timeout_seconds=@timeout
+                        ORDER BY p.display_order, p.id
+                        LIMIT 1
+                    ) candidate ON TRUE
+                ), inserted AS (
+                    INSERT INTO providers (
+                        id, owner_user_id, name, type, base_url, model,
+                        request_timeout_seconds, enabled, display_order, embedding_dimensions,
+                        configuration)
+                    SELECT gen_random_uuid(), o.id, 'Compaction llama.cpp', 'llama.cpp',
+                           @base_url, @model, @timeout, TRUE,
+                           (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id=o.id),
+                           NULL, jsonb_build_object('baseUrl', @base_url)
+                    FROM owners o
+                    WHERE NOT EXISTS (SELECT 1 FROM reusable r WHERE r.owner_user_id=o.id)
+                    RETURNING id, owner_user_id
+                ), selected AS (
+                    SELECT id, owner_user_id FROM reusable
+                    UNION ALL
+                    SELECT id, owner_user_id FROM inserted
+                ), defaults AS (
+                    UPDATE provider_defaults d
+                    SET default_compaction_provider_id=COALESCE(d.default_compaction_provider_id, p.id)
+                    FROM selected p
+                    WHERE d.owner_user_id=p.owner_user_id
+                )
+                UPDATE provider_registry_imports i
+                SET compaction_imported=TRUE, imported_at=clock_timestamp()
+                FROM selected p
+                WHERE i.owner_user_id=p.owner_user_id;
+                """;
+            await using var compactionCommand = new NpgsqlCommand(
+                compactionSql, connection, transaction);
+            compactionCommand.Parameters.AddWithValue("base_url", compaction.BaseUrl.AbsoluteUri);
+            compactionCommand.Parameters.AddWithValue("model", compaction.Model);
+            compactionCommand.Parameters.AddWithValue(
+                "timeout", (int)compaction.RequestTimeout.TotalSeconds);
+            await compactionCommand.ExecuteNonQueryAsync(cancellationToken);
         }
 
         if (HasCompleteEmbeddingConfiguration(configuration))
@@ -316,8 +406,9 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                     SELECT u.id
                     FROM users u
                     INNER JOIN provider_registry_imports i ON i.owner_user_id = u.id
-                    LEFT JOIN provider_defaults d ON d.owner_user_id = u.id
-                    WHERE d.default_embedding_provider_id IS NULL
+                    INNER JOIN provider_defaults d ON d.owner_user_id = u.id
+                    WHERE NOT i.embedding_imported
+                      AND d.default_embedding_provider_id IS NULL
                 ), reusable AS (
                     SELECT o.id AS owner_user_id, candidate.id
                     FROM owners o
@@ -337,7 +428,9 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                     ) candidate ON TRUE
                 ), reusable_update AS (
                     UPDATE providers p
-                    SET embedding_dimensions = @dimensions
+                    SET embedding_dimensions = @dimensions,
+                        configuration = p.configuration ||
+                            jsonb_build_object('embeddingDimensions', @dimensions)
                     FROM reusable r
                     WHERE p.id = r.id
                       AND p.owner_user_id = r.owner_user_id
@@ -346,11 +439,14 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                 ), embedding_insert AS (
                     INSERT INTO providers (
                         id, owner_user_id, name, type, base_url, model,
-                        request_timeout_seconds, enabled, display_order, embedding_dimensions)
+                        request_timeout_seconds, enabled, display_order, embedding_dimensions,
+                        configuration)
                     SELECT gen_random_uuid(), o.id, 'Default embeddings', 'llama.cpp', @base_url, @model,
                            @timeout, TRUE,
                            (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id = o.id),
-                           @dimensions
+                           @dimensions, jsonb_build_object(
+                               'baseUrl', @base_url,
+                               'embeddingDimensions', @dimensions)
                     FROM owners o
                     WHERE NOT EXISTS (SELECT 1 FROM reusable r WHERE r.owner_user_id = o.id)
                     RETURNING id, owner_user_id
@@ -358,11 +454,16 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                     SELECT id, owner_user_id FROM reusable
                     UNION ALL
                     SELECT id, owner_user_id FROM embedding_insert
+                ), defaults AS (
+                    UPDATE provider_defaults d
+                    SET default_embedding_provider_id = e.id
+                    FROM selected e
+                    WHERE d.owner_user_id = e.owner_user_id
                 )
-                UPDATE provider_defaults d
-                SET default_embedding_provider_id = e.id
+                UPDATE provider_registry_imports i
+                SET embedding_imported=TRUE, imported_at=clock_timestamp()
                 FROM selected e
-                WHERE d.owner_user_id = e.owner_user_id;
+                WHERE i.owner_user_id=e.owner_user_id;
                 """;
             await using var embeddingCommand = new NpgsqlCommand(embeddingSql, connection, transaction);
             embeddingCommand.Parameters.AddWithValue("base_url", embedding.BaseUrl.AbsoluteUri);
@@ -395,6 +496,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                 provider_type = p.type,
                 provider_base_url = p.base_url,
                 provider_model = p.model,
+                provider_configuration = p.configuration,
                 provider_request_timeout_seconds = p.request_timeout_seconds
             FROM conversations c
             INNER JOIN providers p
@@ -405,6 +507,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                    OR r.provider_name IS NULL
                    OR r.provider_type IS NULL
                    OR r.provider_model IS NULL
+                   OR (r.provider_configuration = '{}'::jsonb
+                       AND r.provider_base_url IS NOT NULL)
                    OR r.provider_request_timeout_seconds IS NULL);
 
             UPDATE conversation_compactions cc
@@ -413,6 +517,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                 provider_type = p.type,
                 provider_base_url = p.base_url,
                 provider_model = cc.model,
+                provider_configuration = p.configuration,
                 provider_request_timeout_seconds = p.request_timeout_seconds
             FROM provider_defaults d
             INNER JOIN providers p
@@ -423,6 +528,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                    OR cc.provider_name IS NULL
                    OR cc.provider_type IS NULL
                    OR cc.provider_model IS NULL
+                   OR (cc.provider_configuration = '{}'::jsonb
+                       AND cc.provider_base_url IS NOT NULL)
                    OR cc.provider_request_timeout_seconds IS NULL);
 
             CREATE TRIGGER conversation_compactions_success_immutable
@@ -439,20 +546,54 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             ALTER TABLE runs VALIDATE CONSTRAINT runs_provider_snapshot_check;
             ALTER TABLE conversation_compactions
                 VALIDATE CONSTRAINT conversation_compactions_provider_snapshot_check;
-            ALTER TABLE conversations ALTER COLUMN provider_id SET NOT NULL;
-            ALTER TABLE conversations ALTER COLUMN selected_model SET NOT NULL;
-            ALTER TABLE runs ALTER COLUMN provider_id SET NOT NULL;
-            ALTER TABLE runs ALTER COLUMN provider_name SET NOT NULL;
-            ALTER TABLE runs ALTER COLUMN provider_type SET NOT NULL;
             ALTER TABLE runs ALTER COLUMN provider_base_url DROP NOT NULL;
-            ALTER TABLE runs ALTER COLUMN provider_model SET NOT NULL;
-            ALTER TABLE runs ALTER COLUMN provider_request_timeout_seconds SET NOT NULL;
-            ALTER TABLE conversation_compactions ALTER COLUMN provider_id SET NOT NULL;
-            ALTER TABLE conversation_compactions ALTER COLUMN provider_name SET NOT NULL;
-            ALTER TABLE conversation_compactions ALTER COLUMN provider_type SET NOT NULL;
             ALTER TABLE conversation_compactions ALTER COLUMN provider_base_url DROP NOT NULL;
-            ALTER TABLE conversation_compactions ALTER COLUMN provider_model SET NOT NULL;
-            ALTER TABLE conversation_compactions ALTER COLUMN provider_request_timeout_seconds SET NOT NULL;
+
+            -- A providerless owner is a valid pre-authentication state for an
+            -- interactive plugin. Harden legacy nullable columns only when every
+            -- owner has a chat default and every existing row was backfilled.
+            DO $migration$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1
+                    FROM users u
+                    LEFT JOIN provider_defaults d ON d.owner_user_id = u.id
+                    WHERE d.default_chat_provider_id IS NULL
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM conversations
+                    WHERE provider_id IS NULL OR selected_model IS NULL
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM runs
+                    WHERE provider_id IS NULL OR provider_name IS NULL
+                       OR provider_type IS NULL OR provider_model IS NULL
+                       OR provider_configuration IS NULL
+                       OR provider_request_timeout_seconds IS NULL
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM conversation_compactions
+                    WHERE provider_id IS NULL OR provider_name IS NULL
+                       OR provider_type IS NULL OR provider_model IS NULL
+                       OR provider_configuration IS NULL
+                       OR provider_request_timeout_seconds IS NULL
+                ) THEN
+                    ALTER TABLE conversations ALTER COLUMN provider_id SET NOT NULL;
+                    ALTER TABLE conversations ALTER COLUMN selected_model SET NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_id SET NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_name SET NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_type SET NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_model SET NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_configuration SET NOT NULL;
+                    ALTER TABLE runs ALTER COLUMN provider_request_timeout_seconds SET NOT NULL;
+                    ALTER TABLE conversation_compactions ALTER COLUMN provider_id SET NOT NULL;
+                    ALTER TABLE conversation_compactions ALTER COLUMN provider_name SET NOT NULL;
+                    ALTER TABLE conversation_compactions ALTER COLUMN provider_type SET NOT NULL;
+                    ALTER TABLE conversation_compactions ALTER COLUMN provider_model SET NOT NULL;
+                    ALTER TABLE conversation_compactions
+                        ALTER COLUMN provider_configuration SET NOT NULL;
+                    ALTER TABLE conversation_compactions
+                        ALTER COLUMN provider_request_timeout_seconds SET NOT NULL;
+                END IF;
+            END
+            $migration$;
             """;
         await using var constraints = new NpgsqlCommand(constraintsSql, connection, transaction);
         await constraints.ExecuteNonQueryAsync(cancellationToken);

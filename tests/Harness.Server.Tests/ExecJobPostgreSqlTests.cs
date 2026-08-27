@@ -73,7 +73,7 @@ public sealed class ExecJobPostgreSqlTests
             var factory = new FixedClientFactory(client);
             var adapter = new LlamaCppProviderAdapter(
                 CreateProviderContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory));
+                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
             await RunWorker.ExecuteClaimedRunAsync(
                 fixture.ConnectionString, workspace, claim, adapter.TurnExecutor,
                 adapter, ProviderCapabilities.DeferredToolExecution,
@@ -441,8 +441,7 @@ public sealed class ExecJobPostgreSqlTests
                 "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
                 "/prefix/tokenize" => Json("{\"tokens\":[1,2,3]}"),
                 _ => throw new InvalidOperationException(request.RequestUri.AbsolutePath)
-            }))),
-        new StaticRuntimeSettingsAccessor(4096));
+            }))));
 
     private static HttpResponseMessage Json(string content) =>
         new(System.Net.HttpStatusCode.OK)

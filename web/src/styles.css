@@ -388,24 +388,24 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .settings-timeouts label:not(:first-of-type) { margin-top: var(--space-3); }
 .settings-form > button { width: 100%; }
 .settings-success { padding: 0.55rem; border: 1px solid #397f72; border-radius: var(--radius-control); color: var(--color-success); background: #10251f; }
-.codex-account-card { border-color: var(--color-border-strong); }
-.codex-account-card .surface-header { align-items: center; }
-.codex-account-card .secondary-button, .codex-login-flow .secondary-button { min-height: 2.15rem; padding: 0.35rem 0.55rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); font-size: 0.7rem; font-weight: 750; }
-.codex-account-error { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 0.6rem; border: 1px solid var(--color-danger-border); border-radius: var(--radius-control); color: var(--color-danger); background: var(--color-danger-bg); }
-.codex-account-error p { margin: 0; font-size: 0.75rem; }
-.codex-account-error button { flex: none; min-height: 2.15rem; padding: 0.35rem 0.55rem; border: 1px solid var(--color-danger-border); border-radius: var(--radius-control); color: var(--color-danger); background: transparent; font-size: 0.7rem; font-weight: 750; }
-.codex-account-connected, .codex-login-status { display: flex; align-items: baseline; gap: 0.5rem; margin: 0; color: var(--color-muted-strong); font-size: 0.75rem; }
-.codex-account-connected strong, .codex-login-status strong { color: var(--color-success); }
-.codex-account-details { margin-top: var(--space-3); }
-.codex-login-error { margin: var(--space-3) 0; padding: 0.55rem; border: 1px solid var(--color-danger-border); border-radius: var(--radius-control); color: var(--color-danger); background: var(--color-danger-bg); font-size: 0.75rem; }
-.codex-connect-button { width: 100%; min-height: 2.6rem; margin-top: var(--space-3); padding: var(--space-2) 0.7rem; border: 1px solid var(--color-accent-border); border-radius: var(--radius-control); color: #06110f; background: var(--color-accent); font-weight: 850; }
-.codex-connect-button:hover:not(:disabled) { background: #80e4d2; }
-.codex-connect-button:disabled { cursor: not-allowed; opacity: 0.55; }
-.codex-login-flow { display: grid; gap: var(--space-3); margin-top: var(--space-3); padding: var(--space-4); border: 1px solid #397f72; border-radius: var(--radius-control); background: #10251f; }
-.codex-login-flow .codex-login-status { align-items: flex-start; flex-direction: column; gap: 0.2rem; }
-.codex-user-code { width: fit-content; max-width: 100%; margin: 0; padding: 0.55rem 0.75rem; overflow-wrap: anywhere; border: 1px dashed var(--color-accent-border); border-radius: var(--radius-control); color: var(--color-accent-soft); background: #08110f; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 1.1rem; font-weight: 850; letter-spacing: 0.08em; }
-.codex-verification-link { width: fit-content; max-width: 100%; overflow-wrap: anywhere; color: var(--color-accent-soft); font-size: 0.78rem; font-weight: 750; }
-.codex-login-flow ol { display: grid; gap: 0.3rem; margin: 0; padding-left: 1.3rem; color: var(--color-text-soft); font-size: 0.75rem; line-height: 1.4; }
+.provider-auth-card { border-color: var(--color-border-strong); }
+.provider-auth-card .surface-header { align-items: center; }
+.provider-auth-card .secondary-button, .provider-auth-login-flow .secondary-button { min-height: 2.15rem; padding: 0.35rem 0.55rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); font-size: 0.7rem; font-weight: 750; }
+.provider-auth-error { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 0.6rem; border: 1px solid var(--color-danger-border); border-radius: var(--radius-control); color: var(--color-danger); background: var(--color-danger-bg); }
+.provider-auth-error p { margin: 0; font-size: 0.75rem; }
+.provider-auth-error button { flex: none; min-height: 2.15rem; padding: 0.35rem 0.55rem; border: 1px solid var(--color-danger-border); border-radius: var(--radius-control); color: var(--color-danger); background: transparent; font-size: 0.7rem; font-weight: 750; }
+.provider-auth-connected, .provider-auth-login-status { display: flex; align-items: baseline; gap: 0.5rem; margin: 0; color: var(--color-muted-strong); font-size: 0.75rem; }
+.provider-auth-connected strong, .provider-auth-login-status strong { color: var(--color-success); }
+.provider-auth-details { margin-top: var(--space-3); }
+.provider-auth-login-error { margin: var(--space-3) 0; padding: 0.55rem; border: 1px solid var(--color-danger-border); border-radius: var(--radius-control); color: var(--color-danger); background: var(--color-danger-bg); font-size: 0.75rem; }
+.provider-auth-connect-button { width: 100%; min-height: 2.6rem; margin-top: var(--space-3); padding: var(--space-2) 0.7rem; border: 1px solid var(--color-accent-border); border-radius: var(--radius-control); color: #06110f; background: var(--color-accent); font-weight: 850; }
+.provider-auth-connect-button:hover:not(:disabled) { background: #80e4d2; }
+.provider-auth-connect-button:disabled { cursor: not-allowed; opacity: 0.55; }
+.provider-auth-login-flow { display: grid; gap: var(--space-3); margin-top: var(--space-3); padding: var(--space-4); border: 1px solid #397f72; border-radius: var(--radius-control); background: #10251f; }
+.provider-auth-login-flow .provider-auth-login-status { align-items: flex-start; flex-direction: column; gap: 0.2rem; }
+.provider-auth-user-code { width: fit-content; max-width: 100%; margin: 0; padding: 0.55rem 0.75rem; overflow-wrap: anywhere; border: 1px dashed var(--color-accent-border); border-radius: var(--radius-control); color: var(--color-accent-soft); background: #08110f; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 1.1rem; font-weight: 850; letter-spacing: 0.08em; }
+.provider-auth-verification-link { width: fit-content; max-width: 100%; overflow-wrap: anywhere; color: var(--color-accent-soft); font-size: 0.78rem; font-weight: 750; }
+.provider-auth-login-flow ol { display: grid; gap: 0.3rem; margin: 0; padding-left: 1.3rem; color: var(--color-text-soft); font-size: 0.75rem; line-height: 1.4; }
 
 /* Chat-only transcript, run, queue, and composer behavior. */
 .conversation-selection-field { display: grid; align-items: center; grid-template-columns: auto minmax(6rem, 10rem); gap: 0.35rem; margin: 0; color: var(--color-muted); font-size: 0.65rem; }
@@ -535,8 +535,8 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
   .agent-danger-zone > div { align-items: stretch; flex-direction: column; }
   .agent-danger-zone .danger-button { width: 100%; }
   .settings-body { max-width: none; overflow: visible; }
-  .codex-account-error, .codex-account-connected { align-items: stretch; flex-direction: column; }
-  .codex-account-error button { width: 100%; }
+  .provider-auth-error, .provider-auth-connected { align-items: stretch; flex-direction: column; }
+  .provider-auth-error button { width: 100%; }
   .messages { padding-inline: var(--space-2); }
   .messages article { padding-inline: 0.6rem; }
   .messages article .message-header { align-items: flex-start; flex-direction: column; gap: 0.15rem; }

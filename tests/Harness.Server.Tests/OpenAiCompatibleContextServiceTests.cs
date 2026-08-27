@@ -108,104 +108,6 @@ public sealed class OpenAiCompatibleContextServiceTests
     }
 
     [Fact]
-    public async Task Admission_ReservesCompletionBudgetAfterExactPromptCount()
-    {
-        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
-        {
-            "/prefix/props" => Json("""
-                {"default_generation_settings":{"n_ctx":5000},"chat_template_caps":{
-                  "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
-                """),
-            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":5000}]}"),
-            "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
-            "/prefix/tokenize" => Json("{\"tokens\":[1,2,3]}"),
-            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
-        });
-
-        var admission = await CreateService(handler).GetAdmissionAsync(
-            Provider(),
-            HarnessTranscript.Create("system", []),
-            CancellationToken.None);
-
-        Assert.Equal(new ProviderAdmission(5000, 3, 901), admission);
-        Assert.Equal(
-            ["/prefix/props", "/prefix/v1/models", "/prefix/apply-template", "/prefix/tokenize"],
-            handler.Requests.Select(x => x.Path));
-    }
-
-    [Fact]
-    public async Task Admission_UsesCurrentRuntimeCompletionReserve()
-    {
-        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
-        {
-            "/prefix/props" => Json("""
-                {"default_generation_settings":{"n_ctx":5000},"chat_template_caps":{
-                  "supports_tools":true,"supports_tool_calls":true,"supports_parallel_tool_calls":false,
-                  "supports_tool_responses":true,"supports_system_role":true}}
-                """),
-            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"meta\":{\"n_ctx_train\":5000}}]}"),
-            "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
-            "/prefix/tokenize" => Json("{\"tokens\":[1,2,3]}"),
-            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
-        });
-
-        var admission = await CreateService(handler, reservedCompletionTokens: 1024).GetAdmissionAsync(
-            Provider(),
-            HarnessTranscript.Create("system", []),
-            CancellationToken.None);
-
-        Assert.Equal(new ProviderAdmission(5000, 3, 3973), admission);
-    }
-
-    [Fact]
-    public async Task Admission_UsesLiveMaximumMinusHeadroomAndPromptFeasibility()
-    {
-        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
-        {
-            "/prefix/props" => Json("""
-                {"default_generation_settings":{"n_ctx":262144},"chat_template_caps":{
-                  "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
-                """),
-            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":262144}]}"),
-            "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
-            "/prefix/tokenize" => Json("{\"tokens\":[1,2,3]}"),
-            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
-        });
-
-        var admission = await CreateService(handler).GetAdmissionAsync(
-            Provider(),
-            HarnessTranscript.Create("system", []),
-            CancellationToken.None);
-
-        Assert.Equal(new ProviderAdmission(262144, 3, 258045), admission);
-    }
-
-    [Fact]
-    public async Task Admission_RejectsPromptThatWouldConsumeCompletionReserve()
-    {
-        var tokens = string.Join(',', Enumerable.Range(1, 905));
-        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
-        {
-            "/prefix/props" => Json("""
-                {"default_generation_settings":{"n_ctx":5000},"chat_template_caps":{
-                  "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
-                """),
-            "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":5000}]}"),
-            "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
-            "/prefix/tokenize" => Json($"{{\"tokens\":[{tokens}]}}"),
-            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
-        });
-
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            CreateService(handler).GetAdmissionAsync(
-                Provider(),
-                HarnessTranscript.Create("system", []),
-                CancellationToken.None));
-
-        Assert.Contains("4096 context tokens are reserved as headroom", exception.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public async Task Capability_MatchesOnlyExactConfiguredLiveModel_AndIgnoresTrainingContext()
     {
         var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
@@ -586,11 +488,8 @@ public sealed class OpenAiCompatibleContextServiceTests
         Assert.Equal(512, generation.RootElement.GetProperty("max_tokens").GetInt32());
     }
 
-    private static OpenAiCompatibleContextService CreateService(
-        HttpMessageHandler handler,
-        int reservedCompletionTokens = 4096) => new(
-        new StubHttpClientFactory(handler),
-        new StaticRuntimeSettingsAccessor(reservedCompletionTokens));
+    private static OpenAiCompatibleContextService CreateService(HttpMessageHandler handler) =>
+        new(new StubHttpClientFactory(handler));
 
     private static ProviderConfig Provider(string model = "selected") => new(
         Guid.NewGuid(),

@@ -68,11 +68,24 @@ internal sealed class DatabaseInitializer(
             enabled boolean NOT NULL DEFAULT TRUE,
             display_order integer NOT NULL CHECK (display_order >= 0),
             embedding_dimensions integer CHECK (embedding_dimensions BETWEEN 1 AND 4096),
+            configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
             UNIQUE (id, owner_user_id)
         );
 
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_dimensions integer;
+        ALTER TABLE providers ADD COLUMN IF NOT EXISTS configuration jsonb NOT NULL DEFAULT '{}'::jsonb;
         ALTER TABLE providers ALTER COLUMN base_url DROP NOT NULL;
+        UPDATE providers
+        SET configuration = jsonb_strip_nulls(jsonb_build_object(
+            'baseUrl', base_url,
+            'embeddingDimensions', embedding_dimensions))
+        WHERE configuration = '{}'::jsonb
+          AND (base_url IS NOT NULL OR embedding_dimensions IS NOT NULL);
+        DO $$ BEGIN
+            ALTER TABLE providers ADD CONSTRAINT providers_configuration_check CHECK (
+                jsonb_typeof(configuration) = 'object'
+                AND octet_length(configuration::text) <= 65536);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         DO $migration$
         DECLARE
             constraint_name text;
@@ -231,8 +244,27 @@ internal sealed class DatabaseInitializer(
 
         CREATE TABLE IF NOT EXISTS provider_registry_imports (
             owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+            chat_imported boolean NOT NULL DEFAULT FALSE,
+            compaction_imported boolean NOT NULL DEFAULT FALSE,
+            embedding_imported boolean NOT NULL DEFAULT FALSE,
             imported_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
+
+        ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS chat_imported boolean;
+        ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS compaction_imported boolean;
+        ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS embedding_imported boolean;
+        -- Rows created by the original all-or-nothing importer represent a completed
+        -- snapshot of every legacy section, including sections which were absent.
+        UPDATE provider_registry_imports
+        SET chat_imported = COALESCE(chat_imported, TRUE),
+            compaction_imported = COALESCE(compaction_imported, TRUE),
+            embedding_imported = COALESCE(embedding_imported, TRUE);
+        ALTER TABLE provider_registry_imports ALTER COLUMN chat_imported SET NOT NULL;
+        ALTER TABLE provider_registry_imports ALTER COLUMN chat_imported SET DEFAULT FALSE;
+        ALTER TABLE provider_registry_imports ALTER COLUMN compaction_imported SET NOT NULL;
+        ALTER TABLE provider_registry_imports ALTER COLUMN compaction_imported SET DEFAULT FALSE;
+        ALTER TABLE provider_registry_imports ALTER COLUMN embedding_imported SET NOT NULL;
+        ALTER TABLE provider_registry_imports ALTER COLUMN embedding_imported SET DEFAULT FALSE;
 
         CREATE TABLE IF NOT EXISTS agents (
             id uuid PRIMARY KEY,
@@ -811,6 +843,8 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_base_url text;
         ALTER TABLE runs ALTER COLUMN provider_base_url DROP NOT NULL;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_model text;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_configuration jsonb DEFAULT '{}'::jsonb;
+        ALTER TABLE runs ALTER COLUMN provider_configuration DROP NOT NULL;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_reasoning_effort text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_continuation_id text;
@@ -946,6 +980,9 @@ internal sealed class DatabaseInitializer(
                         (provider_base_url = btrim(provider_base_url)
                          AND char_length(provider_base_url) BETWEEN 1 AND 2000)) AND
                     provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
+                    (provider_configuration IS NULL OR (
+                        jsonb_typeof(provider_configuration) = 'object' AND
+                        octet_length(provider_configuration::text) <= 65536)) AND
                     (provider_reasoning_effort IS NULL OR
                         (provider_reasoning_effort = btrim(provider_reasoning_effort)
                          AND char_length(provider_reasoning_effort) BETWEEN 1 AND 100)) AND
@@ -2390,6 +2427,8 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_base_url text;
         ALTER TABLE conversation_compactions ALTER COLUMN provider_base_url DROP NOT NULL;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_model text;
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_configuration jsonb DEFAULT '{}'::jsonb;
+        ALTER TABLE conversation_compactions ALTER COLUMN provider_configuration DROP NOT NULL;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         DO $migration$
         BEGIN
@@ -2421,6 +2460,9 @@ internal sealed class DatabaseInitializer(
                         (provider_base_url = btrim(provider_base_url)
                          AND char_length(provider_base_url) BETWEEN 1 AND 2000)) AND
                     provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
+                    (provider_configuration IS NULL OR (
+                        jsonb_typeof(provider_configuration) = 'object' AND
+                        octet_length(provider_configuration::text) <= 65536)) AND
                     provider_request_timeout_seconds BETWEEN 1 AND 600
                 ) NOT VALID;
 
@@ -2482,10 +2524,10 @@ internal sealed class DatabaseInitializer(
         BEGIN
             IF NEW.provider_id IS NULL THEN
                 SELECT p.id, p.name, p.type, p.base_url, c.selected_model,
-                       c.reasoning_effort, p.request_timeout_seconds
+                       c.reasoning_effort, p.request_timeout_seconds, p.configuration
                 INTO NEW.provider_id, NEW.provider_name, NEW.provider_type, NEW.provider_base_url,
                      NEW.provider_model, NEW.provider_reasoning_effort,
-                     NEW.provider_request_timeout_seconds
+                     NEW.provider_request_timeout_seconds, NEW.provider_configuration
                 FROM conversations c
                 INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
                 WHERE c.id = NEW.conversation_id AND c.owner_user_id = NEW.owner_user_id;
@@ -2500,9 +2542,11 @@ internal sealed class DatabaseInitializer(
         CREATE OR REPLACE FUNCTION snapshot_compaction_provider() RETURNS trigger AS $function$
         BEGIN
             IF NEW.provider_id IS NULL THEN
-                SELECT p.id, p.name, p.type, p.base_url, p.model, p.request_timeout_seconds
+                SELECT p.id, p.name, p.type, p.base_url, p.model,
+                       p.request_timeout_seconds, p.configuration
                 INTO NEW.provider_id, NEW.provider_name, NEW.provider_type, NEW.provider_base_url,
-                     NEW.provider_model, NEW.provider_request_timeout_seconds
+                     NEW.provider_model, NEW.provider_request_timeout_seconds,
+                     NEW.provider_configuration
                 FROM provider_defaults d
                 INNER JOIN providers p ON p.id = COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)
                                       AND p.owner_user_id = d.owner_user_id

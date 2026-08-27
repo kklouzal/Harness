@@ -3,53 +3,115 @@ import test from 'node:test'
 import {
   defaultMemoryCuratorProviderPath,
   decodeProviderPlugins,
-  decodeProviders,
-  providerCapabilities,
-  providerDraft,
-  providerRequest,
+  decodeProviders as decodeProviderRecords,
+  providerDraft as makeProviderDraft,
+  providerRequest as makeProviderRequest,
   providerSupports,
   providerSupportsPurpose,
   providerStatusRequestIsCurrent,
   reorderedProviderIds,
-  validateProviderDraft,
+  validateProviderDraft as validateDraft,
 } from './providerRegistry.ts'
+
+const httpConfigurationFields = [
+  {
+    key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true,
+    helpText: null, minimum: null, maximum: null, maximumLength: 2000,
+    projectionName: 'baseUrl',
+  },
+  {
+    key: 'embeddingDimensions', label: 'Embedding dimensions', kind: 'integer', required: false,
+    helpText: null, minimum: 1, maximum: 4096, maximumLength: null,
+    projectionName: 'embeddingDimensions',
+  },
+]
+
+const plugins = decodeProviderPlugins([
+  {
+    type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0,
+    capabilityNames: ['health'],
+    supportedPurposes: ['chat', 'compaction', 'memoryCurator', 'embedding'],
+    configurationFields: httpConfigurationFields,
+  },
+  {
+    type: 'vllm', displayName: 'vLLM', capabilities: 0,
+    capabilityNames: ['health'],
+    supportedPurposes: ['chat', 'compaction', 'memoryCurator', 'embedding'],
+    configurationFields: httpConfigurationFields,
+  },
+  {
+    type: 'codex', displayName: 'Codex', capabilities: 0,
+    capabilityNames: ['health', 'authentication', 'interactiveAuthentication'],
+    supportedPurposes: ['chat'], configurationFields: [],
+  },
+])
+const decodeProviders = (value: unknown) => decodeProviderRecords(value, plugins)
+const providerDraft = (provider?: Parameters<typeof makeProviderDraft>[0]) =>
+  makeProviderDraft(provider, plugins)
+const providerRequest = (draft: Parameters<typeof makeProviderRequest>[0], displayOrder: number) =>
+  makeProviderRequest(draft, displayOrder, plugins)
+const validateProviderDraft = (draft: Parameters<typeof validateDraft>[0]) =>
+  validateDraft(draft, plugins)
 
 test('provider plugin descriptors drive dynamic provider validation and capabilities', () => {
   const plugins = decodeProviderPlugins([{
     type: 'custom',
     displayName: 'Custom',
-    capabilities: providerCapabilities.chat | providerCapabilities.health,
-    requiresBaseUrl: false,
-    supportsEmbeddingDimensions: false,
+    capabilities: 0,
+    capabilityNames: ['health'],
+    supportedPurposes: [],
+    configurationFields: [],
   }])
-  assert.equal(providerSupports(plugins[0], providerCapabilities.health), true)
-  assert.equal(providerSupports(plugins[0], providerCapabilities.embeddings), false)
+  assert.equal(providerSupports(plugins[0], 'health'), true)
+  assert.equal(providerSupports(plugins[0], 'authentication'), false)
   assert.equal(providerSupportsPurpose(plugins[0], 'chat'), false)
-  assert.equal(decodeProviders([rawProvider({
+  assert.equal(decodeProviderRecords([rawProvider({
     type: 'custom',
     baseUrl: null,
     embeddingDimensions: null,
+    configuration: {},
   })], plugins)[0].type, 'custom')
+
+  assert.throws(() => decodeProviderPlugins([{
+    type: 'invalid', displayName: 'Invalid', capabilities: 0,
+    capabilityNames: [], supportedPurposes: [],
+    configurationFields: [{
+      key: 'endpoint', label: 'Endpoint', kind: 'integer', required: true,
+      helpText: null, minimum: 1, maximum: 10, maximumLength: null,
+      projectionName: 'baseUrl',
+    }],
+  }]), /bounds are invalid/)
+})
+
+test('required boolean configuration has an explicit false default and request value', () => {
+  const booleanPlugins = decodeProviderPlugins([{
+    type: 'custom', displayName: 'Custom', capabilities: 0,
+    capabilityNames: [], supportedPurposes: [],
+    configurationFields: [{
+      key: 'trace', label: 'Trace', kind: 'boolean', required: true,
+      helpText: null, minimum: null, maximum: null, maximumLength: null,
+      projectionName: null,
+    }],
+  }])
+  const draft = makeProviderDraft(undefined, booleanPlugins)
+  Object.assign(draft, { name: 'Custom', model: 'model' })
+  assert.equal(draft.configuration.trace, false)
+  assert.deepEqual(validateDraft(draft, booleanPlugins), {})
+  assert.deepEqual(makeProviderRequest(draft, 0, booleanPlugins).configuration, { trace: false })
+  assert.ok(validateDraft({ ...draft, configuration: {} }, booleanPlugins).configuration?.trace)
 })
 
 test('provider workflow eligibility mirrors the server capability contract', () => {
-  const descriptor = (capabilities: number) => ({
-    type: 'custom', displayName: 'Custom', capabilities,
-    requiresBaseUrl: false, supportsEmbeddingDimensions: false,
+  const descriptor = (supportedPurposes: ('chat' | 'compaction' | 'memoryCurator' | 'embedding')[]) => ({
+    type: 'custom', displayName: 'Custom', capabilities: 0,
+    capabilityNames: [], supportedPurposes,
+    configurationFields: [],
   })
-  assert.equal(providerSupportsPurpose(descriptor(
-    providerCapabilities.chat | providerCapabilities.tools |
-      providerCapabilities.deferredToolExecution | providerCapabilities.promptMetrics,
-  ), 'chat'), true)
-  assert.equal(providerSupportsPurpose(descriptor(
-    providerCapabilities.chat | providerCapabilities.tools |
-      providerCapabilities.inlineToolExecution,
-  ), 'chat'), true)
-  assert.equal(providerSupportsPurpose(descriptor(providerCapabilities.textCompletion), 'compaction'), false)
-  assert.equal(providerSupportsPurpose(descriptor(
-    providerCapabilities.textCompletion | providerCapabilities.promptMetrics,
-  ), 'compaction'), true)
-  assert.equal(providerSupportsPurpose(descriptor(providerCapabilities.textCompletion), 'memoryCurator'), true)
+  assert.equal(providerSupportsPurpose(descriptor(['chat']), 'chat'), true)
+  assert.equal(providerSupportsPurpose(descriptor([]), 'chat'), false)
+  assert.equal(providerSupportsPurpose(descriptor([]), 'compaction'), false)
+  assert.equal(providerSupportsPurpose(descriptor(['compaction']), 'compaction'), true)
+  assert.equal(providerSupportsPurpose(descriptor(['memoryCurator']), 'memoryCurator'), true)
 })
 
 const rawProvider = (overrides: Record<string, unknown> = {}) => ({
@@ -65,6 +127,9 @@ const rawProvider = (overrides: Record<string, unknown> = {}) => ({
   isDefaultChat: true,
   isDefaultCompaction: false,
   isDefaultMemoryCurator: false,
+  isDefaultEmbedding: false,
+  embeddingDimensions: null,
+  configuration: { baseUrl: 'http://local.invalid/root/' },
   ...overrides,
 })
 
@@ -88,6 +153,7 @@ test('provider decoding accepts nullable local Codex records', () => {
     baseUrl: null,
     model: 'gpt-5.6-codex',
     embeddingDimensions: null,
+    configuration: {},
   })])
   assert.equal(provider.type, 'codex')
   assert.equal(provider.baseUrl, null)
@@ -101,9 +167,9 @@ test('provider decoding rejects unsupported and malformed records', () => {
   assert.throws(() => decodeProviders([rawProvider({ isDefaultMemoryCurator: undefined })]), /state is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ id: '' })]), /id is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ requestTimeoutSeconds: 601 })]), /timeout is invalid/)
-  assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: 'https://invalid.example/' })]), /base URL is invalid/)
-  assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: null, embeddingDimensions: 3 })]), /embedding dimensions are invalid/)
-  assert.throws(() => decodeProviders([rawProvider({ type: 'vllm', baseUrl: null })]), /base URL is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: 'https://invalid.example/', configuration: {} })]), /base URL is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: null, embeddingDimensions: 3, configuration: {} })]), /embedding dimensions are invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ type: 'vllm', baseUrl: null, configuration: {} })]), /required/)
   assert.throws(() => decodeProviders([rawProvider({ name: ` ${'x'.repeat(2)}` })]), /name is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ model: 'x'.repeat(501) })]), /model is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ baseUrl: 'https://user@host/' })]), /base URL is invalid/)
@@ -124,7 +190,7 @@ test('provider validation mirrors registry input bounds', () => {
   const valid = providerDraft()
   Object.assign(valid, {
     name: ' Local provider ',
-    baseUrl: 'https://provider.invalid/api',
+    configuration: { baseUrl: 'https://provider.invalid/api' },
     model: ' local-model ',
     requestTimeoutSeconds: '31',
   })
@@ -132,17 +198,17 @@ test('provider validation mirrors registry input bounds', () => {
   assert.deepEqual(providerRequest(valid, 2), {
     name: 'Local provider',
     type: 'llama.cpp',
-    baseUrl: 'https://provider.invalid/api',
     model: 'local-model',
     requestTimeoutSeconds: 31,
     enabled: true,
     displayOrder: 2,
+    configuration: { baseUrl: 'https://provider.invalid/api' },
   })
 
-  assert.ok(validateProviderDraft({ ...valid, name: ' ', model: '', baseUrl: 'ftp://host', requestTimeoutSeconds: '0' }).name)
-  assert.ok(validateProviderDraft({ ...valid, baseUrl: 'https://user@host/path' }).baseUrl)
-  assert.ok(validateProviderDraft({ ...valid, baseUrl: 'https://host/path?secret=yes' }).baseUrl)
-  assert.ok(validateProviderDraft({ ...valid, baseUrl: `https://host/${'x'.repeat(2000)}` }).baseUrl)
+  assert.ok(validateProviderDraft({ ...valid, name: ' ', model: '', configuration: { baseUrl: 'ftp://host' }, requestTimeoutSeconds: '0' }).name)
+  assert.ok(validateProviderDraft({ ...valid, configuration: { baseUrl: 'https://user@host/path' } }).configuration?.baseUrl)
+  assert.ok(validateProviderDraft({ ...valid, configuration: { baseUrl: 'https://host/path?secret=yes' } }).configuration?.baseUrl)
+  assert.ok(validateProviderDraft({ ...valid, configuration: { baseUrl: `https://host/${'x'.repeat(2000)}` } }).configuration?.baseUrl)
 })
 
 test('provider validation and requests preserve a selected vLLM type', () => {
@@ -150,7 +216,7 @@ test('provider validation and requests preserve a selected vLLM type', () => {
     ...providerDraft(),
     name: 'Local vLLM',
     type: 'vllm' as const,
-    baseUrl: 'http://provider.invalid/v1',
+    configuration: { baseUrl: 'http://provider.invalid/v1' },
     model: 'model',
   }
   assert.deepEqual(validateProviderDraft(draft), {})
@@ -168,15 +234,12 @@ test('Codex drafts use the backend local-app-server request shape', () => {
   assert.deepEqual(providerRequest(draft, 1), {
     name: 'Codex subscription',
     type: 'codex',
-    baseUrl: null,
     model: 'gpt-5.6-codex',
     requestTimeoutSeconds: 120,
     enabled: true,
     displayOrder: 1,
+    configuration: {},
   })
-
-  assert.match(validateProviderDraft({ ...draft, baseUrl: 'https://invalid.example/' }).baseUrl ?? '', /local app-server/)
-  assert.match(validateProviderDraft({ ...draft, embeddingDimensions: '768' }).embeddingDimensions ?? '', /does not support/)
 })
 
 test('HTTP provider drafts retain URL validation and embedding request fields', () => {
@@ -184,14 +247,17 @@ test('HTTP provider drafts retain URL validation and embedding request fields', 
     ...providerDraft(),
     name: 'HTTP embeddings',
     type: 'llama.cpp' as const,
-    baseUrl: 'https://provider.invalid/v1',
+    configuration: {
+      baseUrl: 'https://provider.invalid/v1',
+      embeddingDimensions: '768',
+    },
     model: 'embedding-model',
-    embeddingDimensions: '768',
   }
   assert.deepEqual(validateProviderDraft(draft), {})
-  assert.equal(providerRequest(draft, 0).baseUrl, 'https://provider.invalid/v1')
-  assert.equal(providerRequest(draft, 0).embeddingDimensions, 768)
-  assert.ok(validateProviderDraft({ ...draft, baseUrl: '' }).baseUrl)
+  assert.deepEqual(providerRequest(draft, 0).configuration, {
+    baseUrl: 'https://provider.invalid/v1', embeddingDimensions: 768,
+  })
+  assert.ok(validateProviderDraft({ ...draft, configuration: { baseUrl: '' } }).configuration?.baseUrl)
 })
 
 test('provider reordering swaps adjacent records and rejects boundaries', () => {

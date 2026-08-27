@@ -143,4 +143,4 @@ internal sealed class CodexStartupAdmission(
 }
 
 internal sealed class CodexStartupAdmissionException(string message, Exception? innerException = null)
-    : Exception(message, innerException);
+    : ProviderUnavailableException(message, innerException);

@@ -32,11 +32,9 @@ public sealed class CodexAuthEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(
-            ["accountType", "authenticated", "displayIdentifier", "planType", "requiresProviderAuthentication", "usesManagedCredentials"],
+            ["accountType", "authenticated", "displayIdentifier", "planType"],
             body.RootElement.EnumerateObject().Select(property => property.Name).Order());
         Assert.False(body.RootElement.GetProperty("authenticated").GetBoolean());
-        Assert.True(body.RootElement.GetProperty(
-            "requiresProviderAuthentication").GetBoolean());
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
         Assert.DoesNotContain("token", text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("auth.json", text, StringComparison.OrdinalIgnoreCase);
@@ -62,8 +60,7 @@ public sealed class CodexAuthEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(
-            ["accountType", "authenticated", "displayIdentifier", "planType",
-             "requiresProviderAuthentication", "usesManagedCredentials"],
+            ["accountType", "authenticated", "displayIdentifier", "planType"],
             body.RootElement.EnumerateObject().Select(property => property.Name).Order());
         Assert.Equal("owner@example.test",
             body.RootElement.GetProperty("displayIdentifier").GetString());

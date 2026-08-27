@@ -36,13 +36,11 @@ test('provider account decoding accepts nullable capability detail', () => {
     accountType: null,
     displayIdentifier: null,
     planType: null,
-    usesManagedCredentials: null,
-    requiresProviderAuthentication: null,
   })
 
-  assert.equal(account.usesManagedCredentials, null)
   assert.deepEqual(providerAccountDetails(account), [])
-  assert.throws(() => decodeProviderAccount({ ...account, usesManagedCredentials: 'yes' }))
+  assert.equal('usesManagedCredentials' in account, false)
+  assert.equal('requiresProviderAuthentication' in account, false)
 })
 
 test('provider authentication challenge accepts a bounded HTTPS browser contract only', () => {

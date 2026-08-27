@@ -30,14 +30,13 @@ public sealed class MemoryCuratorWorkerTests
                 }
             };
         });
-        var contextService = new OpenAiCompatibleContextService(
-            factory,
-            new StaticRuntimeSettingsAccessor(4096));
+        var contextService = new OpenAiCompatibleContextService(factory);
         var statusProbe = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory);
-        var catalog = new ProviderAdapterCatalog(
-            new LlamaCppProviderAdapter(contextService, statusProbe, transport),
-            new VllmProviderAdapter(contextService, statusProbe, transport));
+        var embeddings = new OpenAiEmbeddingTransport(factory);
+        var catalog = new ProviderAdapterCatalog([
+            new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings),
+            new VllmProviderAdapter(contextService, statusProbe, transport, embeddings)]);
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Curator", providerType,
             new Uri("http://curator.invalid/prefix/"), "curator-model",

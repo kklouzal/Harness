@@ -39,7 +39,7 @@ public sealed class ProviderCompactionServiceTests
 
         Assert.Equal(new CompactionProviderCapability("registry-model", 8192), capability);
         Assert.Equal(
-            ["/selected/health", "/selected/props", "/selected/v1/models", "/selected/v1/models"],
+            ["/selected/props", "/selected/v1/models", "/selected/v1/models"],
             factory.Requests.Select(request => request.Path));
     }
 
@@ -58,10 +58,10 @@ public sealed class ProviderCompactionServiceTests
 
         Assert.Equal(new CompactionProviderCapability("summary-model", 8192), capability);
         Assert.Equal(
-            Enumerable.Repeat(OpenAiCompatibleContextService.HttpClientName, 4),
+            Enumerable.Repeat(OpenAiCompatibleContextService.HttpClientName, 3),
             factory.ClientNames);
         Assert.Equal(
-            ["/compact/health", "/compact/props", "/compact/v1/models", "/compact/v1/models"],
+            ["/compact/props", "/compact/v1/models", "/compact/v1/models"],
             factory.Requests.Select(request => request.Path));
     }
 
@@ -173,7 +173,7 @@ public sealed class ProviderCompactionServiceTests
         Assert.Equal(4, result.PromptTokens);
         Assert.Equal(2, result.CompletionTokens);
         Assert.Equal(
-            ["/vllm/health", "/vllm/v1/models", "/vllm/tokenize", "/vllm/tokenize", "/vllm/v1/chat/completions"],
+            ["/vllm/v1/models", "/vllm/tokenize", "/vllm/tokenize", "/vllm/v1/chat/completions"],
             factory.Requests.Select(request => request.Path));
         using var completion = JsonDocument.Parse(factory.Requests[^1].Body!);
         Assert.Equal("vllm-model", completion.RootElement.GetProperty("model").GetString());
@@ -340,14 +340,13 @@ public sealed class ProviderCompactionServiceTests
     private static ProviderAdapterCatalog CreateCatalog(RecordingFactory factory)
     {
         var settings = Settings();
-        var contextService = new OpenAiCompatibleContextService(
-            factory,
-            new StaticRuntimeSettingsAccessor(settings.ReservedCompletionTokens));
+        var contextService = new OpenAiCompatibleContextService(factory);
         var statusProbe = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory);
-        return new ProviderAdapterCatalog(
-            new LlamaCppProviderAdapter(contextService, statusProbe, transport),
-            new VllmProviderAdapter(contextService, statusProbe, transport));
+        var embeddings = new OpenAiEmbeddingTransport(factory);
+        return new ProviderAdapterCatalog([
+            new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings),
+            new VllmProviderAdapter(contextService, statusProbe, transport, embeddings)]);
     }
 
     private static CompactionSettings Settings(TimeSpan? timeout = null) => new(

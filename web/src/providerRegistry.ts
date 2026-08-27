@@ -8,6 +8,7 @@ export type ProviderRecord = {
   enabled: boolean
   displayOrder: number
   embeddingDimensions: number | null
+  configuration: Record<string, ProviderConfigurationValue>
   isDefaultChat: boolean
   isDefaultCompaction: boolean
   isDefaultMemoryCurator: boolean
@@ -17,42 +18,101 @@ export type ProviderRecord = {
 export type ProviderDraft = {
   name: string
   type: string
-  baseUrl: string
   model: string
   requestTimeoutSeconds: string
-  embeddingDimensions: string
+  configuration: Record<string, string | boolean>
   enabled: boolean
 }
 
-export type ProviderDraftErrors = Partial<Record<keyof ProviderDraft, string>>
+export type ProviderDraftErrors = Partial<Record<'name' | 'type' | 'model' | 'requestTimeoutSeconds', string>> & {
+  configuration?: Record<string, string>
+}
+
+export type ProviderConfigurationValue = string | number | boolean
+
+export type ProviderConfigurationFieldDescriptor = {
+  key: string
+  label: string
+  kind: 'string' | 'httpUrl' | 'integer' | 'boolean'
+  required: boolean
+  helpText: string | null
+  minimum: number | null
+  maximum: number | null
+  maximumLength: number | null
+  projectionName: 'baseUrl' | 'embeddingDimensions' | null
+}
 
 export type ProviderPluginDescriptor = {
   type: string
   displayName: string
   capabilities: number
-  requiresBaseUrl: boolean
-  supportsEmbeddingDimensions: boolean
+  capabilityNames: string[]
+  supportedPurposes: ProviderPurpose[]
+  configurationFields: ProviderConfigurationFieldDescriptor[]
 }
 
-export const providerCapabilities = {
-  chat: 1,
-  tools: 1 << 2,
-  nativeContinuation: 1 << 5,
-  promptMetrics: 1 << 6,
-  textCompletion: 1 << 7,
-  embeddings: 1 << 8,
-  health: 1 << 10,
-  authentication: 1 << 11,
-  deferredToolExecution: 1 << 12,
-  inlineToolExecution: 1 << 13,
-  interactiveAuthentication: 1 << 14,
-} as const
+export type ProviderPurpose = 'chat' | 'compaction' | 'memoryCurator' | 'embedding'
+export type ProviderCapabilityName =
+  | 'health'
+  | 'authentication'
+  | 'interactiveAuthentication'
 
-const builtInPlugins: ProviderPluginDescriptor[] = [
-  { type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 1999 | providerCapabilities.deferredToolExecution, requiresBaseUrl: true, supportsEmbeddingDimensions: true },
-  { type: 'vllm', displayName: 'vLLM', capabilities: 1999 | providerCapabilities.deferredToolExecution, requiresBaseUrl: true, supportsEmbeddingDimensions: true },
-  { type: 'codex', displayName: 'Codex', capabilities: 1 | 2 | 4 | 16 | 32 | 512 | 1024 | 2048 | providerCapabilities.inlineToolExecution | providerCapabilities.interactiveAuthentication, requiresBaseUrl: false, supportsEmbeddingDimensions: false },
-]
+function nullableInteger(value: unknown, field: string): number | null {
+  if (value === null) return null
+  if (!Number.isSafeInteger(value)) throw new Error(`Provider plugin ${field} is invalid.`)
+  return value as number
+}
+
+function decodeConfigurationFields(value: unknown[]): ProviderConfigurationFieldDescriptor[] {
+  const keys = new Set<string>()
+  const projections = new Set<string>()
+  return value.map((item): ProviderConfigurationFieldDescriptor => {
+    if (!item || typeof item !== 'object') {
+      throw new Error('Provider plugin configuration field is invalid.')
+    }
+    const field = item as Record<string, unknown>
+    const key = requireBoundedString(field.key, 'configuration key', 100)
+    const label = requireBoundedString(field.label, 'configuration label', 100)
+    if (!/^[a-z][A-Za-z0-9]*$/.test(key) || keys.has(key)
+        || !['string', 'httpUrl', 'integer', 'boolean'].includes(String(field.kind))
+        || typeof field.required !== 'boolean'
+        || (field.helpText !== null && typeof field.helpText !== 'string')
+        || (typeof field.helpText === 'string' && field.helpText.length > 500)
+        || !['baseUrl', 'embeddingDimensions', null].includes(field.projectionName as never)) {
+      throw new Error('Provider plugin configuration field is invalid.')
+    }
+    const minimum = nullableInteger(field.minimum, 'configuration minimum')
+    const maximum = nullableInteger(field.maximum, 'configuration maximum')
+    const maximumLength = nullableInteger(field.maximumLength, 'configuration maximum length')
+    const kind = field.kind as ProviderConfigurationFieldDescriptor['kind']
+    const projectionName = field.projectionName as ProviderConfigurationFieldDescriptor['projectionName']
+    if (minimum !== null && maximum !== null && minimum > maximum
+        || maximumLength !== null && (maximumLength < 1 || maximumLength > 65536)
+        || (kind === 'string' || kind === 'httpUrl') && (minimum !== null || maximum !== null)
+        || kind === 'integer' && maximumLength !== null
+        || kind === 'boolean' && (minimum !== null || maximum !== null || maximumLength !== null)
+        || projectionName === 'baseUrl' && kind !== 'httpUrl'
+        || projectionName === 'embeddingDimensions' && kind !== 'integer') {
+      throw new Error('Provider plugin configuration bounds are invalid.')
+    }
+    if (projectionName !== null && projections.has(projectionName)) {
+      throw new Error('Provider plugin configuration projection is duplicated.')
+    }
+    keys.add(key)
+    if (projectionName !== null) projections.add(projectionName)
+    return {
+      key,
+      label,
+      kind,
+      required: field.required,
+      helpText: field.helpText as string | null,
+      minimum,
+      maximum,
+      maximumLength,
+      projectionName,
+    }
+  })
+}
 
 export function decodeProviderPlugins(value: unknown): ProviderPluginDescriptor[] {
   if (!Array.isArray(value)) throw new Error('Provider plugin catalog returned an invalid response.')
@@ -60,16 +120,18 @@ export function decodeProviderPlugins(value: unknown): ProviderPluginDescriptor[
     if (!item || typeof item !== 'object') throw new Error('Provider plugin catalog returned an invalid descriptor.')
     const record = item as Record<string, unknown>
     if (!Number.isInteger(record.capabilities) || (record.capabilities as number) < 0
-        || typeof record.requiresBaseUrl !== 'boolean'
-        || typeof record.supportsEmbeddingDimensions !== 'boolean') {
+        || !Array.isArray(record.capabilityNames)
+        || !Array.isArray(record.supportedPurposes)
+        || !Array.isArray(record.configurationFields)) {
       throw new Error('Provider plugin catalog returned an invalid descriptor.')
     }
     return {
       type: requireBoundedString(record.type, 'plugin type', 100),
       displayName: requireBoundedString(record.displayName, 'plugin display name', 100),
       capabilities: record.capabilities as number,
-      requiresBaseUrl: record.requiresBaseUrl,
-      supportsEmbeddingDimensions: record.supportsEmbeddingDimensions,
+      capabilityNames: uniqueBoundedStrings(record.capabilityNames, 'capability name'),
+      supportedPurposes: decodePurposes(record.supportedPurposes),
+      configurationFields: decodeConfigurationFields(record.configurationFields),
     }
   })
   if (new Set(plugins.map((plugin) => plugin.type)).size !== plugins.length) {
@@ -78,31 +140,18 @@ export function decodeProviderPlugins(value: unknown): ProviderPluginDescriptor[
   return plugins
 }
 
-export function providerSupports(plugin: ProviderPluginDescriptor | undefined, capability: number): boolean {
-  return plugin !== undefined && (plugin.capabilities & capability) === capability
+export function providerSupports(
+  plugin: ProviderPluginDescriptor | undefined,
+  capability: ProviderCapabilityName,
+): boolean {
+  return plugin?.capabilityNames.includes(capability) ?? false
 }
 
 export function providerSupportsPurpose(
   plugin: ProviderPluginDescriptor | undefined,
-  purpose: 'chat' | 'compaction' | 'memoryCurator' | 'embedding',
+  purpose: ProviderPurpose,
 ): boolean {
-  if (!plugin) return false
-  switch (purpose) {
-    case 'chat':
-      return providerSupports(plugin, providerCapabilities.chat | providerCapabilities.tools)
-        && (providerSupports(plugin, providerCapabilities.inlineToolExecution)
-          || providerSupports(plugin, providerCapabilities.deferredToolExecution)
-          && providerSupports(plugin, providerCapabilities.promptMetrics))
-    case 'compaction':
-      return providerSupports(
-        plugin,
-        providerCapabilities.promptMetrics | providerCapabilities.textCompletion,
-      )
-    case 'memoryCurator':
-      return providerSupports(plugin, providerCapabilities.textCompletion)
-    case 'embedding':
-      return providerSupports(plugin, providerCapabilities.embeddings)
-  }
+  return plugin?.supportedPurposes.includes(purpose) ?? false
 }
 
 export type ProviderStatusRequestIdentity = {
@@ -150,9 +199,47 @@ const requireHttpBaseUrl = (value: unknown) => {
   return text
 }
 
+function decodeProviderConfiguration(
+  value: unknown,
+  plugin: ProviderPluginDescriptor,
+): Record<string, ProviderConfigurationValue> {
+  if (!isRecord(value)) throw new Error('Provider configuration is invalid.')
+  const fields = new Map(plugin.configurationFields.map((field) => [field.key, field]))
+  if (Object.keys(value).some((key) => !fields.has(key))) {
+    throw new Error('Provider configuration contains an unsupported field.')
+  }
+  const result: Record<string, ProviderConfigurationValue> = {}
+  for (const field of plugin.configurationFields) {
+    const raw = value[field.key]
+    if (raw === undefined || raw === null) {
+      if (field.required) throw new Error(`Provider configuration ${field.label} is required.`)
+      continue
+    }
+    if (field.kind === 'httpUrl') result[field.key] = requireHttpBaseUrl(raw)
+    else if (field.kind === 'string') {
+      const text = requireBoundedString(raw, field.label, field.maximumLength ?? 4096)
+      result[field.key] = text
+    } else if (field.kind === 'integer') {
+      if (!Number.isSafeInteger(raw)
+          || (field.minimum !== null && (raw as number) < field.minimum)
+          || (field.maximum !== null && (raw as number) > field.maximum)) {
+        throw new Error(`Provider configuration ${field.label} is invalid.`)
+      }
+      result[field.key] = raw as number
+    } else {
+      if (typeof raw !== 'boolean') throw new Error(`Provider configuration ${field.label} is invalid.`)
+      result[field.key] = raw
+    }
+  }
+  return result
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
 export function decodeProviders(
   value: unknown,
-  plugins: ProviderPluginDescriptor[] = builtInPlugins,
+  plugins: ProviderPluginDescriptor[],
 ): ProviderRecord[] {
   if (!Array.isArray(value)) throw new Error('Provider registry returned an invalid response.')
   const providers = value.map((item): ProviderRecord => {
@@ -173,17 +260,23 @@ export function decodeProviders(
       throw new Error('Provider order is invalid.')
     }
     const embeddingDimensions = record.embeddingDimensions ?? null
+    const configuration = decodeProviderConfiguration(record.configuration, plugin)
     const isDefaultMemoryCurator = record.isDefaultMemoryCurator
     const isDefaultEmbedding = record.isDefaultEmbedding ?? false
     if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
         || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
       throw new Error('Provider embedding dimensions are invalid.')
     }
-    if (plugin.requiresBaseUrl && record.baseUrl === null
-        || !plugin.requiresBaseUrl && record.baseUrl !== null) {
+    const baseUrlField = plugin.configurationFields.find((field) => field.projectionName === 'baseUrl')
+    const dimensionsField = plugin.configurationFields.find(
+      (field) => field.projectionName === 'embeddingDimensions',
+    )
+    const configuredBaseUrl = baseUrlField ? configuration[baseUrlField.key] ?? null : null
+    const configuredDimensions = dimensionsField ? configuration[dimensionsField.key] ?? null : null
+    if ((configuredBaseUrl ?? null) !== (record.baseUrl ?? null)) {
       throw new Error('Provider base URL is invalid.')
     }
-    if (!plugin.supportsEmbeddingDimensions && embeddingDimensions !== null) {
+    if ((configuredDimensions ?? null) !== embeddingDimensions) {
       throw new Error('Provider embedding dimensions are invalid.')
     }
     if (typeof record.enabled !== 'boolean' || typeof record.isDefaultChat !== 'boolean'
@@ -201,6 +294,7 @@ export function decodeProviders(
       enabled: record.enabled,
       displayOrder: displayOrder as number,
       embeddingDimensions: embeddingDimensions as number | null,
+      configuration,
       isDefaultChat: record.isDefaultChat,
       isDefaultCompaction: record.isDefaultCompaction,
       isDefaultMemoryCurator,
@@ -213,29 +307,33 @@ export function decodeProviders(
   return providers.sort((left, right) => left.displayOrder - right.displayOrder || left.id.localeCompare(right.id))
 }
 
-export function providerDraft(provider?: ProviderRecord): ProviderDraft {
+export function providerDraft(
+  provider: ProviderRecord | undefined,
+  plugins: ProviderPluginDescriptor[],
+): ProviderDraft {
   return provider ? {
     name: provider.name,
     type: provider.type,
-    baseUrl: provider.baseUrl ?? '',
     model: provider.model,
     requestTimeoutSeconds: String(provider.requestTimeoutSeconds),
-    embeddingDimensions: provider.embeddingDimensions === null ? '' : String(provider.embeddingDimensions),
+    configuration: Object.fromEntries(Object.entries(provider.configuration)
+      .map(([key, value]) => [key, typeof value === 'boolean' ? value : String(value)])),
     enabled: provider.enabled,
   } : {
     name: '',
-    type: 'llama.cpp',
-    baseUrl: '',
+    type: plugins[0]?.type ?? '',
     model: '',
     requestTimeoutSeconds: '120',
-    embeddingDimensions: '',
+    configuration: Object.fromEntries((plugins[0]?.configurationFields ?? [])
+      .filter((field) => field.kind === 'boolean')
+      .map((field) => [field.key, false])),
     enabled: true,
   }
 }
 
 export function validateProviderDraft(
   draft: ProviderDraft,
-  plugins: ProviderPluginDescriptor[] = builtInPlugins,
+  plugins: ProviderPluginDescriptor[],
 ): ProviderDraftErrors {
   const errors: ProviderDraftErrors = {}
   const name = draft.name.trim()
@@ -248,26 +346,44 @@ export function validateProviderDraft(
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 600) {
     errors.requestTimeoutSeconds = 'Enter a whole number from 1 to 600.'
   }
-  const dimensions = draft.embeddingDimensions.trim()
-  if (plugin && !plugin.supportsEmbeddingDimensions && dimensions) {
-    errors.embeddingDimensions = `${plugin.displayName} does not support embedding dimensions.`
-  } else if (dimensions && (!Number.isInteger(Number(dimensions)) || Number(dimensions) < 1 || Number(dimensions) > 4096)) {
-    errors.embeddingDimensions = 'Leave empty or enter a whole number from 1 to 4096.'
-  }
-  if (plugin && !plugin.requiresBaseUrl) {
-    if (draft.baseUrl.trim()) errors.baseUrl = plugin.type === 'codex'
-      ? 'Codex uses the local app-server and cannot have a base URL.'
-      : `${plugin.displayName} uses a provider-managed transport and cannot have a base URL.`
-  } else if (plugin) {
-    try {
-      const baseUrl = draft.baseUrl.trim()
-      if (baseUrl.length < 1 || baseUrl.length > 2000) throw new Error()
-      const url = new URL(baseUrl)
-      if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
-          || url.search || url.hash) throw new Error()
-    } catch {
-      errors.baseUrl = 'Enter an absolute HTTP(S) URL of at most 2,000 characters without credentials, query, or fragment.'
+  if (plugin) {
+    const configurationErrors: Record<string, string> = {}
+    for (const field of plugin.configurationFields) {
+      const value = draft.configuration[field.key]
+      if (field.kind === 'boolean') {
+        if (value === undefined && field.required) {
+          configurationErrors[field.key] = `${field.label} is required.`
+        } else if (value !== undefined && typeof value !== 'boolean') {
+          configurationErrors[field.key] = 'Choose an enabled or disabled value.'
+        }
+        continue
+      }
+      const text = typeof value === 'string' ? value.trim() : ''
+      if (!text) {
+        if (field.required) configurationErrors[field.key] = `${field.label} is required.`
+        continue
+      }
+      if (field.kind === 'integer') {
+        const number = Number(text)
+        if (!Number.isSafeInteger(number)
+            || field.minimum !== null && number < field.minimum
+            || field.maximum !== null && number > field.maximum) {
+          configurationErrors[field.key] = `Enter a whole number${field.minimum === null ? '' : ` of at least ${field.minimum}`}${field.maximum === null ? '' : ` and at most ${field.maximum}`}.`
+        }
+      } else if (field.kind === 'httpUrl') {
+        try {
+          if (text.length > (field.maximumLength ?? 2000)) throw new Error()
+          const url = new URL(text)
+          if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
+              || url.search || url.hash) throw new Error()
+        } catch {
+          configurationErrors[field.key] = 'Enter an absolute HTTP(S) URL without credentials, query, or fragment.'
+        }
+      } else if (text.length > (field.maximumLength ?? 4096)) {
+        configurationErrors[field.key] = `Enter at most ${field.maximumLength ?? 4096} characters.`
+      }
     }
+    if (Object.keys(configurationErrors).length > 0) errors.configuration = configurationErrors
   }
   return errors
 }
@@ -275,22 +391,47 @@ export function validateProviderDraft(
 export function providerRequest(
   draft: ProviderDraft,
   displayOrder: number,
-  plugins: ProviderPluginDescriptor[] = builtInPlugins,
+  plugins: ProviderPluginDescriptor[],
 ) {
   const plugin = plugins.find((item) => item.type === draft.type)
   const request: Record<string, unknown> = {
     name: draft.name.trim(),
     type: draft.type,
-    baseUrl: plugin?.requiresBaseUrl === false ? null : draft.baseUrl.trim(),
     model: draft.model.trim(),
     requestTimeoutSeconds: Number(draft.requestTimeoutSeconds),
     enabled: draft.enabled,
     displayOrder,
   }
-  if (plugin?.supportsEmbeddingDimensions !== false && draft.embeddingDimensions.trim()) {
-    request.embeddingDimensions = Number(draft.embeddingDimensions)
+  const configuration: Record<string, ProviderConfigurationValue> = {}
+  for (const field of plugin?.configurationFields ?? []) {
+    const value = draft.configuration[field.key]
+    if (field.kind === 'boolean') {
+      if (typeof value === 'boolean') configuration[field.key] = value
+      continue
+    }
+    const text = typeof value === 'string' ? value.trim() : ''
+    if (!text) continue
+    configuration[field.key] = field.kind === 'integer' ? Number(text) : text
   }
+  request.configuration = configuration
   return request
+}
+
+function uniqueBoundedStrings(value: unknown[], label: string): string[] {
+  const strings = value.map((item) => requireBoundedString(item, label, 100))
+  if (new Set(strings).size !== strings.length) {
+    throw new Error(`Provider plugin catalog returned duplicate ${label}s.`)
+  }
+  return strings
+}
+
+function decodePurposes(value: unknown[]): ProviderPurpose[] {
+  const allowed = new Set<ProviderPurpose>(['chat', 'compaction', 'memoryCurator', 'embedding'])
+  const purposes = uniqueBoundedStrings(value, 'supported purpose')
+  if (purposes.some((purpose) => !allowed.has(purpose as ProviderPurpose))) {
+    throw new Error('Provider plugin catalog returned an invalid supported purpose.')
+  }
+  return purposes as ProviderPurpose[]
 }
 
 export function reorderedProviderIds(providers: ProviderRecord[], providerId: string, direction: -1 | 1): string[] | null {

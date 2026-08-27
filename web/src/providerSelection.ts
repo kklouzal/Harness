@@ -2,17 +2,17 @@ export type ProviderModel = {
   id: string
   name: string | null
   displayName: string | null
+  description: string | null
   contextMaximum: number | null
   supportedReasoningEfforts: string[] | null
   defaultReasoningEffort: string | null
   inputModalities: string[] | null
-  supportsPersonality: boolean | null
   isDefault: boolean | null
 }
 
 export type ProviderModelCatalog = {
   providerId: string
-  providerType: 'llama.cpp' | 'vllm' | 'codex'
+  providerType: string
   availability: 'available' | 'unavailable'
   error: string | null
   models: ProviderModel[]
@@ -30,15 +30,19 @@ export type ProviderSelectionRequestIdentity = {
   providerId: string
 }
 
-const nullableString = (value: unknown, field: string): string | null => {
+const nullableString = (value: unknown, field: string, maximum = 500): string | null => {
   if (value === null) return null
-  if (typeof value !== 'string' || value.length === 0) throw new Error(`Provider model ${field} is invalid.`)
+  if (typeof value !== 'string' || value.length === 0 || value.length > maximum
+      || value !== value.trim()) throw new Error(`Provider model ${field} is invalid.`)
   return value
 }
 
 const nullableStringArray = (value: unknown, field: string): string[] | null => {
   if (value === null) return null
-  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || item.length === 0)) {
+  if (!Array.isArray(value) || value.length > 100
+      || value.some((item) => typeof item !== 'string' || item.length === 0
+        || item.length > 100 || item !== item.trim())
+      || new Set(value).size !== value.length) {
     throw new Error(`Provider model ${field} is invalid.`)
   }
   return [...value]
@@ -50,19 +54,25 @@ export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog
   if (typeof record.providerId !== 'string' || record.providerId.length === 0) {
     throw new Error('Provider model catalog provider ID is invalid.')
   }
-  if (record.providerType !== 'llama.cpp' && record.providerType !== 'vllm' && record.providerType !== 'codex') {
+  if (typeof record.providerType !== 'string'
+      || record.providerType.length === 0
+      || record.providerType.length > 100
+      || record.providerType.trim() !== record.providerType) {
     throw new Error('Provider model catalog type is invalid.')
   }
   if (record.availability !== 'available' && record.availability !== 'unavailable') {
     throw new Error('Provider model catalog availability is invalid.')
   }
-  const error = nullableString(record.error, 'error')
-  if (!Array.isArray(record.models)) throw new Error('Provider model catalog models are invalid.')
+  const error = nullableString(record.error, 'error', 1_000)
+  if (!Array.isArray(record.models) || record.models.length > 1_000) {
+    throw new Error('Provider model catalog models are invalid.')
+  }
   const ids = new Set<string>()
   const models = record.models.map((item): ProviderModel => {
     if (!item || typeof item !== 'object') throw new Error('Provider model catalog returned an invalid model.')
     const model = item as Record<string, unknown>
-    if (typeof model.id !== 'string' || model.id.length === 0 || ids.has(model.id)) {
+    if (typeof model.id !== 'string' || model.id.length === 0
+        || model.id.length > 500 || model.id !== model.id.trim() || ids.has(model.id)) {
       throw new Error('Provider model catalog model ID is invalid.')
     }
     ids.add(model.id)
@@ -70,11 +80,7 @@ export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog
     if (contextMaximum !== null && (!Number.isSafeInteger(contextMaximum) || (contextMaximum as number) < 1)) {
       throw new Error('Provider model context maximum is invalid.')
     }
-    const supportsPersonality = model.supportsPersonality
     const isDefault = model.isDefault
-    if (supportsPersonality !== null && typeof supportsPersonality !== 'boolean') {
-      throw new Error('Provider model personality support is invalid.')
-    }
     if (isDefault !== null && typeof isDefault !== 'boolean') {
       throw new Error('Provider model default state is invalid.')
     }
@@ -91,16 +97,19 @@ export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog
       id: model.id,
       name: nullableString(model.name, 'name'),
       displayName: nullableString(model.displayName, 'display name'),
+      description: nullableString(model.description, 'description', 10_000),
       contextMaximum: contextMaximum as number | null,
       supportedReasoningEfforts,
       defaultReasoningEffort,
       inputModalities: nullableStringArray(model.inputModalities, 'input modalities'),
-      supportsPersonality: supportsPersonality as boolean | null,
       isDefault: isDefault as boolean | null,
     }
   })
   if (record.availability === 'unavailable' && models.length > 0) {
     throw new Error('Unavailable provider model catalog contains models.')
+  }
+  if (models.filter((model) => model.isDefault === true).length > 1) {
+    throw new Error('Provider model catalog contains multiple default models.')
   }
   return {
     providerId: record.providerId,

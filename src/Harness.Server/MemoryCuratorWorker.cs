@@ -185,7 +185,8 @@ internal sealed class MemoryCuratorWorker(
     private static string FailureCategory(Exception exception) => exception switch
     {
         OperationCanceledException => "provider_timeout",
-        HttpRequestException => "provider_unavailable",
+        HttpRequestException or ProviderUnavailableException
+            or ProviderContextUnavailableException => "provider_unavailable",
         JsonException or ProviderProtocolException => "invalid_provider_response",
         InvalidOperationException => "curation_failed",
         _ => "unexpected_failure"

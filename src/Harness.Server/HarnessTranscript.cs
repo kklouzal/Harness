@@ -104,11 +104,7 @@ internal sealed record HarnessTurnRequest(
     HarnessToolChoice ToolChoice = HarnessToolChoice.Auto,
     Action<int>? ResponseProgress = null,
     string? ReasoningEffort = null,
-    Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? OrderedToolCallback = null)
-{
-    // Compatibility alias for callers compiled against the initial neutral transcript.
-    internal string? ProviderThreadId => ContinuationId;
-}
+    Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? OrderedToolCallback = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,
@@ -133,11 +129,7 @@ internal sealed record HarnessTurnResult(
     IReadOnlyList<HarnessToolCall> ToolCalls,
     HarnessTurnUsage Usage,
     HarnessFinishReason FinishReason,
-    IReadOnlyList<HarnessOutputItem>? OrderedOutput = null)
-{
-    internal string? ProviderThreadId => ContinuationId;
-    internal string? ProviderTurnId => NativeTurnId;
-}
+    IReadOnlyList<HarnessOutputItem>? OrderedOutput = null);
 
 internal sealed record HarnessPartialTurn(string? Content, string? ReasoningContent);
 
@@ -248,7 +240,7 @@ internal sealed record HarnessDurableToolExecution(
     string ArgumentsJson,
     string ResultContent,
     bool IsSummary,
-    Guid ProviderTurnId,
+    Guid TurnGroupId,
     Guid? AssistantMessageId,
     DateTime CreatedAt);
 
@@ -330,20 +322,20 @@ internal static class HarnessTranscript
                 throw new InvalidOperationException(
                     $"Durable run '{runId}' contains an invalid or repeated run sequence.");
             var createdAt = messages.First(message => message.RunSequence == 0).CreatedAt;
-            foreach (var group in tools.GroupBy(tool => tool.ProviderTurnId))
+            foreach (var group in tools.GroupBy(tool => tool.TurnGroupId))
             {
                 var orderedToolSequences = group.Select(tool => tool.RunSequence).Order().ToArray();
                 if ((long)orderedToolSequences[^1] - orderedToolSequences[0] + 1
                     != orderedToolSequences.Length)
                 {
                     throw new InvalidOperationException(
-                        $"Durable provider turn '{group.Key}' has noncontiguous tool sequences.");
+                        $"Durable turn group '{group.Key}' has noncontiguous tool sequences.");
                 }
                 var assistantIds = group.Select(tool => tool.AssistantMessageId).Distinct().ToArray();
                 if (assistantIds.Length != 1)
                 {
                     throw new InvalidOperationException(
-                        $"Durable provider turn '{group.Key}' has inconsistent assistant linkage.");
+                        $"Durable turn group '{group.Key}' has inconsistent assistant linkage.");
                 }
                 if (assistantIds[0] is Guid assistantId
                     && durableMessages.Single(message => message.Id == assistantId) is { } assistant
@@ -356,7 +348,7 @@ internal static class HarnessTranscript
                                                    && message.RunSequence <= orderedToolSequences[^1])))
                 {
                     throw new InvalidOperationException(
-                        $"Durable provider turn '{group.Key}' has invalid assistant linkage.");
+                        $"Durable turn group '{group.Key}' has invalid assistant linkage.");
                 }
             }
 
@@ -366,7 +358,7 @@ internal static class HarnessTranscript
                     message.RunSequence ?? throw new InvalidOperationException(
                         $"Durable run message '{message.Id}' has no run sequence."),
                     0, message.Id, message, null))
-                .Concat(tools.GroupBy(tool => tool.ProviderTurnId)
+                .Concat(tools.GroupBy(tool => tool.TurnGroupId)
                     .Select(group =>
                     {
                         var ordered = group.OrderBy(tool => tool.RunSequence).ThenBy(tool => tool.Id).ToArray();
@@ -492,12 +484,12 @@ internal static class HarnessTranscript
             var assistantId = tool.AssistantMessageId!.Value;
             if (!messagesById.ContainsKey(assistantId))
                 throw new InvalidOperationException(
-                    $"Durable provider turn '{tool.ProviderTurnId}' references a missing assistant message.");
+                    $"Durable turn group '{tool.TurnGroupId}' references a missing assistant message.");
             if (assistantTurns.TryGetValue(assistantId, out var existingTurn)
-                && existingTurn != tool.ProviderTurnId)
+                && existingTurn != tool.TurnGroupId)
                 throw new InvalidOperationException(
-                    $"Durable assistant message '{assistantId}' is linked to multiple provider turns.");
-            assistantTurns[assistantId] = tool.ProviderTurnId;
+                    $"Durable assistant message '{assistantId}' is linked to multiple turn groups.");
+            assistantTurns[assistantId] = tool.TurnGroupId;
         }
     }
 

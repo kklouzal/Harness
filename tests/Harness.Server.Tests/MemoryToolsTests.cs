@@ -119,8 +119,8 @@ public sealed class MemoryToolsTests
             {"data":[{"index":0,"embedding":[0.1,0.2,0.3]}]}
             """);
 
-        var exception = Assert.Throws<InvalidOperationException>(() =>
-            MemoryStore.ParseEmbeddingResponse(document.RootElement, 4));
+        var exception = Assert.Throws<ProviderProtocolException>(() =>
+            OpenAiEmbeddingTransport.ParseEmbeddingResponse(document.RootElement, 4));
 
         Assert.Equal(
             "Embedding provider returned an embedding with 3 dimensions; expected 4.",
@@ -135,8 +135,8 @@ public sealed class MemoryToolsTests
     {
         using var document = JsonDocument.Parse(json);
 
-        var exception = Assert.Throws<InvalidOperationException>(() =>
-            MemoryStore.ParseEmbeddingResponse(document.RootElement, 1));
+        var exception = Assert.Throws<ProviderProtocolException>(() =>
+            OpenAiEmbeddingTransport.ParseEmbeddingResponse(document.RootElement, 1));
 
         Assert.Equal("Embedding provider returned an invalid embedding response.", exception.Message);
     }

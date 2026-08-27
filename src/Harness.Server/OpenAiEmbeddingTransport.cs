@@ -32,14 +32,14 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
         using var response = await client.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException(
+            throw new ProviderUnavailableException(
                 $"Embedding provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
         if (response.Content.Headers.ContentLength > MemoryTools.MaxProviderResponseBytes)
-            throw new InvalidOperationException("Embedding provider response exceeded the 1 MiB limit.");
+            throw new ProviderProtocolException("Embedding provider response exceeded the 1 MiB limit.");
 
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
         using var document = await ReadBoundedJsonAsync(stream, timeout.Token);
-        return MemoryStore.ParseEmbeddingResponse(document.RootElement, expectedDimensions);
+        return ParseEmbeddingResponse(document.RootElement, expectedDimensions);
     }
 
     private static async Task<JsonDocument> ReadBoundedJsonAsync(
@@ -53,7 +53,7 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
             var read = await stream.ReadAsync(chunk, cancellationToken);
             if (read == 0) break;
             if (buffer.Length + read > MemoryTools.MaxProviderResponseBytes)
-                throw new InvalidOperationException(
+                throw new ProviderProtocolException(
                     "Embedding provider response exceeded the 1 MiB limit.");
             await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken);
         }
@@ -68,8 +68,41 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
         }
         catch (JsonException exception)
         {
-            throw new InvalidOperationException(
+            throw new ProviderProtocolException(
                 "Embedding provider returned invalid JSON.", exception);
         }
+    }
+
+    internal static float[] ParseEmbeddingResponse(JsonElement root, int expectedDimensions)
+    {
+        if (!root.TryGetProperty("data", out var data)
+            || data.ValueKind != JsonValueKind.Array
+            || data.GetArrayLength() != 1
+            || data[0].ValueKind != JsonValueKind.Object
+            || !data[0].TryGetProperty("index", out var index)
+            || !index.TryGetInt32(out var indexValue)
+            || indexValue != 0
+            || !data[0].TryGetProperty("embedding", out var embeddingValue)
+            || embeddingValue.ValueKind != JsonValueKind.Array)
+            throw new ProviderProtocolException(
+                "Embedding provider returned an invalid embedding response.");
+
+        var actualDimensions = embeddingValue.GetArrayLength();
+        if (actualDimensions != expectedDimensions)
+            throw new ProviderProtocolException(
+                $"Embedding provider returned an embedding with {actualDimensions} dimensions; expected {expectedDimensions}.");
+
+        var embedding = new float[expectedDimensions];
+        var offset = 0;
+        foreach (var value in embeddingValue.EnumerateArray())
+        {
+            if (value.ValueKind != JsonValueKind.Number
+                || !value.TryGetSingle(out var component)
+                || !float.IsFinite(component))
+                throw new ProviderProtocolException(
+                    "Embedding provider returned an invalid embedding component.");
+            embedding[offset++] = component;
+        }
+        return embedding;
     }
 }

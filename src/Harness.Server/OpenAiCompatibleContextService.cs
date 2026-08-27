@@ -4,14 +4,10 @@ using System.Text.Json;
 internal sealed class OpenAiCompatibleContextService
 {
     private readonly IHttpClientFactory httpClientFactory;
-    private readonly IRuntimeSettingsAccessor runtimeSettingsStore;
 
-    public OpenAiCompatibleContextService(
-        IHttpClientFactory httpClientFactory,
-        IRuntimeSettingsAccessor runtimeSettingsStore)
+    public OpenAiCompatibleContextService(IHttpClientFactory httpClientFactory)
     {
         this.httpClientFactory = httpClientFactory;
-        this.runtimeSettingsStore = runtimeSettingsStore;
     }
 
     internal const string HttpClientName = "openai-compatible.context";
@@ -29,7 +25,8 @@ internal sealed class OpenAiCompatibleContextService
 
     internal async Task<IReadOnlyList<HttpProviderModel>> ListModelsAsync(
         ProviderConfig provider,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string providerLabel = "Provider")
     {
         var settings = new LlamaCppSettings(
             provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
@@ -40,7 +37,7 @@ internal sealed class OpenAiCompatibleContextService
             "v1/models",
             MaxMetadataResponseBytes,
             timeout.Token,
-            provider.Type == ProviderTypes.Vllm ? "vLLM" : "llama.cpp");
+            providerLabel);
         var root = document.RootElement;
         if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
             throw new ProviderContextUnavailableException("Provider returned invalid model catalog data.");
@@ -54,7 +51,8 @@ internal sealed class OpenAiCompatibleContextService
                 || !item.TryGetProperty("id", out var idElement)
                 || idElement.ValueKind != JsonValueKind.String
                 || string.IsNullOrWhiteSpace(idElement.GetString())
-                || idElement.GetString()!.Length > 1_024
+                || idElement.GetString()!.Length > ProviderConfig.MaxModelLength
+                || idElement.GetString() != idElement.GetString()!.Trim()
                 || !ids.Add(idElement.GetString()!))
                 throw new ProviderContextUnavailableException("Provider returned invalid or oversized model catalog data.");
 
@@ -146,35 +144,6 @@ internal sealed class OpenAiCompatibleContextService
         }
     }
 
-    internal async Task<ProviderAdmission> GetVllmAdmissionAsync(
-        ProviderConfig provider,
-        IReadOnlyList<HarnessMessage> messages,
-        string toolChoice,
-        CancellationToken cancellationToken)
-    {
-        var metadata = await GetVllmMetadataAsync(provider, cancellationToken);
-        if (metadata.Compatibility.Status != "compatible")
-        {
-            throw new ProviderContextUnavailableException(metadata.Compatibility.Detail!);
-        }
-        if (metadata.Capability.ContextMaximum is not int contextMaximum)
-        {
-            throw new ProviderContextUnavailableException("vLLM context metadata was unavailable.");
-        }
-
-        var promptTokens = await CountVllmPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
-        var reservedHeadroomTokens = (await runtimeSettingsStore.GetAsync(cancellationToken)).ReservedCompletionTokens;
-        var availableCompletionTokens = (long)contextMaximum - promptTokens - reservedHeadroomTokens;
-        if (availableCompletionTokens < 1)
-        {
-            throw new InvalidOperationException(
-                $"Provider prompt requires {promptTokens} tokens in a {contextMaximum}-token context; " +
-                $"{reservedHeadroomTokens} context tokens are reserved as headroom.");
-        }
-
-        return new(contextMaximum, promptTokens, checked((int)availableCompletionTokens));
-    }
-
     internal async Task<int> CountVllmPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
@@ -264,62 +233,6 @@ internal sealed class OpenAiCompatibleContextService
         }
     }
 
-    internal async Task<ProviderAdmission> GetAdmissionAsync(
-        ProviderConfig provider,
-        IReadOnlyList<HarnessMessage> messages,
-        CancellationToken cancellationToken) => await GetAdmissionAsync(
-            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), messages, cancellationToken);
-
-    internal async Task<ProviderAdmission> GetAdmissionAsync(
-        ProviderConfig provider,
-        IReadOnlyList<HarnessMessage> messages,
-        string toolChoice,
-        CancellationToken cancellationToken) => await GetAdmissionAsync(
-            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
-            messages,
-            toolChoice,
-            cancellationToken);
-
-    private async Task<ProviderAdmission> GetAdmissionAsync(
-        LlamaCppSettings provider,
-        IReadOnlyList<HarnessMessage> messages,
-        CancellationToken cancellationToken)
-        => await GetAdmissionAsync(provider, messages, "auto", cancellationToken);
-
-    private async Task<ProviderAdmission> GetAdmissionAsync(
-        LlamaCppSettings provider,
-        IReadOnlyList<HarnessMessage> messages,
-        string toolChoice,
-        CancellationToken cancellationToken)
-    {
-        var metadata = await GetMetadataAsync(provider, cancellationToken);
-        var capability = metadata.Capability;
-        var compatibility = metadata.Compatibility;
-        if (compatibility.Status != "compatible")
-        {
-            throw new ProviderContextUnavailableException(compatibility.Detail!);
-        }
-        if (capability.ContextMaximum is not int contextMaximum)
-        {
-            throw new ProviderContextUnavailableException(
-                capability.Status == "inconsistent"
-                    ? "llama.cpp context metadata was inconsistent."
-                    : "llama.cpp context metadata was unavailable.");
-        }
-
-        var promptTokens = await CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
-        var reservedHeadroomTokens = (await runtimeSettingsStore.GetAsync(cancellationToken)).ReservedCompletionTokens;
-        var availableCompletionTokens = (long)contextMaximum - promptTokens - reservedHeadroomTokens;
-        if (availableCompletionTokens < 1)
-        {
-            throw new InvalidOperationException(
-                $"Provider prompt requires {promptTokens} tokens in a {contextMaximum}-token context; " +
-                $"{reservedHeadroomTokens} context tokens are reserved as headroom.");
-        }
-
-        return new(contextMaximum, promptTokens, checked((int)availableCompletionTokens));
-    }
-
     internal async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
@@ -359,10 +272,12 @@ internal sealed class OpenAiCompatibleContextService
         try
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            templateTimeout.CancelAfter(CapabilityTimeout);
+            templateTimeout.CancelAfter(MinimumTimeout(
+                CapabilityTimeout, provider.RequestTimeout));
             var rendered = await ApplyTemplateAsync(provider, messages, toolChoice, templateTimeout.Token);
             using var tokenizeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            tokenizeTimeout.CancelAfter(CapabilityTimeout);
+            tokenizeTimeout.CancelAfter(MinimumTimeout(
+                CapabilityTimeout, provider.RequestTimeout));
             return await TokenizeAsync(provider, rendered, tokenizeTimeout.Token);
         }
         catch (ProviderContextUnavailableException)
@@ -389,7 +304,8 @@ internal sealed class OpenAiCompatibleContextService
         try
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            templateTimeout.CancelAfter(CapabilityTimeout);
+            templateTimeout.CancelAfter(MinimumTimeout(
+                CapabilityTimeout, provider.RequestTimeout));
             var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 messages = OpenAiChatMessageTranslator.Translate(messages),
@@ -410,7 +326,8 @@ internal sealed class OpenAiCompatibleContextService
             }
 
             using var tokenizeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            tokenizeTimeout.CancelAfter(CapabilityTimeout);
+            tokenizeTimeout.CancelAfter(MinimumTimeout(
+                CapabilityTimeout, provider.RequestTimeout));
             return await TokenizeAsync(provider, prompt.GetString()!, tokenizeTimeout.Token);
         }
         catch (ProviderContextUnavailableException)
@@ -707,7 +624,6 @@ internal sealed class OpenAiCompatibleContextService
 
 internal sealed record ProviderCompatibility(string Status, string? Detail);
 internal sealed record ProviderMetadata(ProviderContextCapability Capability, ProviderCompatibility Compatibility);
-internal sealed record ProviderAdmission(int ContextMaximum, int PromptTokens, int CompletionTokens);
 internal sealed record HttpProviderModel(string Id, int? ContextMaximum);
 
 internal sealed record ProviderContextCapability(

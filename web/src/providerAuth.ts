@@ -3,8 +3,6 @@ export type ProviderAccount = {
   accountType: string | null
   displayIdentifier: string | null
   planType: string | null
-  usesManagedCredentials: boolean | null
-  requiresProviderAuthentication: boolean | null
 }
 
 export type ProviderAuthenticationChallenge = {
@@ -37,12 +35,6 @@ function nullableBoundedString(value: unknown, label: string, maximum: number): 
   return boundedString(value, label, maximum)
 }
 
-function nullableBoolean(value: unknown, label: string): boolean | null {
-  if (value === null || value === undefined) return null
-  if (typeof value !== 'boolean') throw new Error(`Provider ${label} response was invalid.`)
-  return value
-}
-
 function boundedInteger(value: unknown, label: string, minimum: number, maximum: number): number {
   if (!Number.isInteger(value) || (value as number) < minimum || (value as number) > maximum) {
     throw new Error(`Provider ${label} response was invalid.`)
@@ -66,11 +58,6 @@ export function decodeProviderAccount(value: unknown): ProviderAccount {
     accountType: nullableBoundedString(value.accountType, 'account type', 100),
     displayIdentifier: nullableBoundedString(value.displayIdentifier, 'display identifier', 500),
     planType: nullableBoundedString(value.planType, 'plan type', 100),
-    usesManagedCredentials: nullableBoolean(value.usesManagedCredentials, 'managed credential state'),
-    requiresProviderAuthentication: nullableBoolean(
-      value.requiresProviderAuthentication,
-      'authentication requirement',
-    ),
   }
 }
 

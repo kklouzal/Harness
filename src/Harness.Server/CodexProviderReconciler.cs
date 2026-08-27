@@ -13,8 +13,6 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
     internal const string ManagedProviderName = "Codex subscription";
     internal const int ManagedProviderTimeoutSeconds = 120;
     private static readonly TimeSpan DiscoveryTimeout = TimeSpan.FromSeconds(30);
-    private const int MaxModels = 1_000;
-    private const int MaxPages = 32;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
@@ -31,7 +29,8 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
         if (visibleModels.Count == 0)
             throw new CodexAppServerProtocolException("Codex app-server returned no visible text-capable models.");
 
-        var preferredModel = visibleModels.FirstOrDefault(model => model.IsDefault) ?? visibleModels[0];
+        var preferredModel = visibleModels.FirstOrDefault(model => model.IsDefault == true)
+            ?? visibleModels[0];
         var availableIds = visibleModels.Select(model => model.Id).ToHashSet(StringComparer.Ordinal);
 
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -125,54 +124,20 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
         await transaction.CommitAsync(cancellationToken);
     }
 
-    private static async Task<IReadOnlyList<CodexAppServerProtocol.Model>> ListVisibleTextModelsAsync(
+    private static async Task<IReadOnlyList<ProviderModel>> ListVisibleTextModelsAsync(
         ICodexAccountService accountService,
         CancellationToken cancellationToken)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(DiscoveryTimeout);
-        var models = new List<CodexAppServerProtocol.Model>();
-        var modelIds = new HashSet<string>(StringComparer.Ordinal);
-        var cursors = new HashSet<string>(StringComparer.Ordinal);
-        string? cursor = null;
-
-        for (var page = 0; page < MaxPages; page++)
+        try
         {
-            CodexAppServerProtocol.ModelListResponse response;
-            try
-            {
-                response = await accountService.ListModelsAsync(
-                    cursor, (uint)(MaxModels - modelIds.Count), false, timeout.Token);
-            }
-            catch (OperationCanceledException) when (
-                timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-            {
-                throw new TimeoutException("Codex model discovery exceeded its configured timeout.");
-            }
-            if (response.Data is null)
-                throw new CodexAppServerProtocolException("Codex app-server returned invalid model metadata.");
-
-            foreach (var model in response.Data)
-            {
-                if (modelIds.Count >= MaxModels
-                    || model is null
-                    || string.IsNullOrWhiteSpace(model.Id)
-                    || model.InputModalities is null
-                    || !modelIds.Add(model.Id))
-                    throw new CodexAppServerProtocolException("Codex app-server returned an invalid model catalog.");
-                if (!model.Hidden && model.InputModalities.Contains("text", StringComparer.Ordinal))
-                    models.Add(model);
-            }
-
-            if (response.NextCursor is null) return models;
-            if (string.IsNullOrWhiteSpace(response.NextCursor)
-                || modelIds.Count >= MaxModels
-                || !cursors.Add(response.NextCursor))
-                throw new CodexAppServerProtocolException("Codex app-server returned invalid model pagination.");
-            cursor = response.NextCursor;
+            return await CodexProviderAdapter.ListVisibleTextModelsAsync(
+                accountService, DiscoveryTimeout, cancellationToken);
         }
-
-        throw new CodexAppServerProtocolException("Codex app-server model catalog exceeded its page limit.");
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                "Codex model discovery exceeded its configured timeout.");
+        }
     }
 }
 internal sealed class CodexAuthenticationReconciler(

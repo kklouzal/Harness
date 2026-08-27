@@ -95,7 +95,6 @@ import {
   defaultMemoryCuratorProviderPath,
   providerDraft,
   providerRequest,
-  providerCapabilities,
   providerSupports,
   providerSupportsPurpose,
   providerStatusRequestIsCurrent,
@@ -216,7 +215,7 @@ type RegistryProviderStatus = {
   metadata: {
     capability: { status: string; contextMaximum: number | null }
     compatibility: { status: string; detail: string | null }
-  }
+  } | null
 }
 type Turn = { message: Message; run: Run }
 type ToolExecution = {
@@ -402,19 +401,20 @@ export function App() {
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
-  const [codexAccount, setCodexAccount] = useState<ProviderAccount | null>(null)
-  const [codexAccountLoading, setCodexAccountLoading] = useState(false)
-  const [codexAccountError, setCodexAccountError] = useState<string | null>(null)
-  const [codexAccountRevision, setCodexAccountRevision] = useState(0)
-  const [codexLogin, setCodexLogin] = useState<ProviderAuthenticationChallenge | null>(null)
-  const [codexLoginStarting, setCodexLoginStarting] = useState(false)
-  const [codexLoginError, setCodexLoginError] = useState<string | null>(null)
-  const codexAccountGenerationRef = useRef(0)
-  const codexLoginGenerationRef = useRef(0)
-  const codexStartGenerationRef = useRef(0)
-  const codexStartAbortRef = useRef<AbortController | null>(null)
-  const codexPollAbortRef = useRef<AbortController | null>(null)
-  const codexPollTimerRef = useRef<number | null>(null)
+  const [providerAccount, setProviderAccount] = useState<ProviderAccount | null>(null)
+  const [providerAccountLoading, setProviderAccountLoading] = useState(false)
+  const [providerAccountError, setProviderAccountError] = useState<string | null>(null)
+  const [providerAccountRevision, setProviderAccountRevision] = useState(0)
+  const [providerLogin, setProviderLogin] = useState<ProviderAuthenticationChallenge | null>(null)
+  const [providerLoginStarting, setProviderLoginStarting] = useState(false)
+  const [providerLoginError, setProviderLoginError] = useState<string | null>(null)
+  const [authenticationPluginType, setAuthenticationPluginType] = useState<string | null>(null)
+  const providerAccountGenerationRef = useRef(0)
+  const providerLoginGenerationRef = useRef(0)
+  const providerStartGenerationRef = useRef(0)
+  const providerStartAbortRef = useRef<AbortController | null>(null)
+  const providerPollAbortRef = useRef<AbortController | null>(null)
+  const providerPollTimerRef = useRef<number | null>(null)
   const activeViewRef = useRef(activeView)
   activeViewRef.current = activeView
   const [providers, setProviders] = useState<ProviderRecord[]>([])
@@ -425,7 +425,7 @@ export function App() {
   const [providerNotice, setProviderNotice] = useState<string | null>(null)
   const [providerFormMode, setProviderFormMode] = useState<'closed' | 'add' | 'edit'>('closed')
   const [editingProviderId, setEditingProviderId] = useState<string | null>(null)
-  const [providerForm, setProviderForm] = useState<ProviderDraft>(() => providerDraft())
+  const [providerForm, setProviderForm] = useState<ProviderDraft>(() => providerDraft(undefined, []))
   const [providerFormErrors, setProviderFormErrors] = useState<ProviderDraftErrors>({})
   const [selectedStatusProviderId, setSelectedStatusProviderId] = useState<string | null>(null)
   const [registryProviderStatus, setRegistryProviderStatus] = useState<RegistryProviderStatus | null>(null)
@@ -559,8 +559,10 @@ export function App() {
   const selectedRegistryPlugin = providerPlugins.find(
     (plugin) => plugin.type === selectedRegistryProvider?.type,
   )
-  const authenticationPlugin = providerPlugins.find((plugin) =>
-    providerSupports(plugin, providerCapabilities.interactiveAuthentication))
+  const authenticationPlugins = providerPlugins.filter((plugin) =>
+    providerSupports(plugin, 'interactiveAuthentication'))
+  const authenticationPlugin = authenticationPlugins.find((plugin) =>
+    plugin.type === authenticationPluginType) ?? authenticationPlugins[0]
   const providerFormPlugin = providerPlugins.find((plugin) => plugin.type === providerForm.type)
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
@@ -570,6 +572,16 @@ export function App() {
     reasoningMessages.map((message) => ({ role: 'assistant' as const, runId: message.runId })),
     runs,
   )
+
+  useEffect(() => {
+    if (authenticationPluginType !== authenticationPlugin?.type) {
+      setAuthenticationPluginType(authenticationPlugin?.type ?? null)
+      setProviderAccount(null)
+      setProviderLogin(null)
+      setProviderAccountError(null)
+      setProviderLoginError(null)
+    }
+  }, [authenticationPlugin?.type, authenticationPluginType])
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? []
     : []
@@ -1026,7 +1038,7 @@ export function App() {
 
   useEffect(() => {
     if (activeView !== 'settings' || !selectedStatusProviderId
-        || !providerSupports(selectedRegistryPlugin, providerCapabilities.health)) {
+        || !providerSupports(selectedRegistryPlugin, 'health')) {
       registryStatusAbortRef.current?.abort()
       registryStatusAbortRef.current = null
       registryStatusRequestRef.current = null
@@ -1083,78 +1095,78 @@ export function App() {
   }, [activeView, selectedStatusProviderId, selectedRegistryPlugin?.capabilities, registryStatusRefreshRevision])
 
   useEffect(() => {
-    const generation = ++codexAccountGenerationRef.current
+    const generation = ++providerAccountGenerationRef.current
     if (activeView !== 'settings') {
-      codexStartAbortRef.current?.abort()
-      codexStartAbortRef.current = null
-      codexPollAbortRef.current?.abort()
-      codexPollAbortRef.current = null
-      if (codexPollTimerRef.current !== null) window.clearTimeout(codexPollTimerRef.current)
-      codexPollTimerRef.current = null
-      setCodexAccountLoading(false)
-      setCodexLoginStarting(false)
+      providerStartAbortRef.current?.abort()
+      providerStartAbortRef.current = null
+      providerPollAbortRef.current?.abort()
+      providerPollAbortRef.current = null
+      if (providerPollTimerRef.current !== null) window.clearTimeout(providerPollTimerRef.current)
+      providerPollTimerRef.current = null
+      setProviderAccountLoading(false)
+      setProviderLoginStarting(false)
       return
     }
     const controller = new AbortController()
-    setCodexAccountLoading(true)
-    setCodexAccountError(null)
+    setProviderAccountLoading(true)
+    setProviderAccountError(null)
     if (!authenticationPlugin) {
-      setCodexAccountLoading(false)
-      setCodexAccount(null)
+      setProviderAccountLoading(false)
+      setProviderAccount(null)
       return
     }
     void api<unknown>(`/api/provider-plugins/${encodeURIComponent(authenticationPlugin.type)}/authentication`, { signal: controller.signal })
       .then((response) => {
-        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
+        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
           const account = decodeProviderAccount(response)
-          setCodexAccount(account)
+          setProviderAccount(account)
           if (account.authenticated) void loadProviders(controller.signal)
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
-          setCodexAccount(null)
-          setCodexAccountError(`${authenticationPlugin.displayName} account status is temporarily unavailable. Please retry.`)
+        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
+          setProviderAccount(null)
+          setProviderAccountError(`${authenticationPlugin.displayName} account status is temporarily unavailable. Please retry.`)
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
-          setCodexAccountLoading(false)
+        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
+          setProviderAccountLoading(false)
         }
       })
     return () => controller.abort()
-  }, [activeView, codexAccountRevision, authenticationPlugin?.type])
+  }, [activeView, providerAccountRevision, authenticationPlugin?.type])
 
   useEffect(() => {
-    const generation = ++codexLoginGenerationRef.current
-    if (activeView !== 'settings' || !codexLogin) return
+    const generation = ++providerLoginGenerationRef.current
+    if (activeView !== 'settings' || !providerLogin) return
     const controller = new AbortController()
-    codexPollAbortRef.current = controller
+    providerPollAbortRef.current = controller
     let timer: number | null = null
     let polling = false
     const stopWithError = (message: string) => {
-      if (!providerAuthenticationRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
-      setCodexLogin(null)
-      setCodexLoginError(message)
+      if (!providerAuthenticationRequestIsCurrent(generation, providerLoginGenerationRef.current)) return
+      setProviderLogin(null)
+      setProviderLoginError(message)
     }
     const poll = async () => {
-      if (controller.signal.aborted || polling || !providerAuthenticationRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
-      if (providerAuthenticationIsExpired(codexLogin.expiresAt, Date.now())) {
+      if (controller.signal.aborted || polling || !providerAuthenticationRequestIsCurrent(generation, providerLoginGenerationRef.current)) return
+      if (providerAuthenticationIsExpired(providerLogin.expiresAt, Date.now())) {
         stopWithError(`This ${authenticationPlugin?.displayName ?? 'provider'} sign-in code expired. Start again.`)
         return
       }
       polling = true
       try {
         const response = await api<unknown>(
-          `/api/provider-plugins/${encodeURIComponent(authenticationPlugin?.type ?? '')}/authentication/login/${encodeURIComponent(codexLogin.loginId)}?waitSeconds=${codexLogin.maxWaitSeconds}`,
+          `/api/provider-plugins/${encodeURIComponent(authenticationPlugin?.type ?? '')}/authentication/login/${encodeURIComponent(providerLogin.loginId)}?waitSeconds=${providerLogin.maxWaitSeconds}`,
           { signal: controller.signal },
         )
-        if (controller.signal.aborted || !providerAuthenticationRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
+        if (controller.signal.aborted || !providerAuthenticationRequestIsCurrent(generation, providerLoginGenerationRef.current)) return
         const completion = decodeProviderAuthenticationPoll(response)
         if (completion.status === 'succeeded') {
-          setCodexLogin(null)
-          setCodexLoginError(null)
-          setCodexAccountRevision((current) => current + 1)
+          setProviderLogin(null)
+          setProviderLoginError(null)
+          setProviderAccountRevision((current) => current + 1)
           return
         }
         if (completion.status === 'failed') {
@@ -1165,10 +1177,10 @@ export function App() {
           stopWithError(`This ${authenticationPlugin?.displayName ?? 'provider'} sign-in code expired. Start again.`)
           return
         }
-        timer = window.setTimeout(poll, codexLogin.pollIntervalSeconds * 1000)
-        codexPollTimerRef.current = timer
+        timer = window.setTimeout(poll, providerLogin.pollIntervalSeconds * 1000)
+        providerPollTimerRef.current = timer
       } catch (error) {
-        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, codexLoginGenerationRef.current)) {
+        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerLoginGenerationRef.current)) {
           stopWithError(providerAuthenticationFailureMessage(
             authenticationPlugin?.displayName ?? 'Provider', error, 'poll'))
         }
@@ -1180,10 +1192,10 @@ export function App() {
     return () => {
       controller.abort()
       if (timer !== null) window.clearTimeout(timer)
-      if (codexPollTimerRef.current === timer) codexPollTimerRef.current = null
-      if (codexPollAbortRef.current === controller) codexPollAbortRef.current = null
+      if (providerPollTimerRef.current === timer) providerPollTimerRef.current = null
+      if (providerPollAbortRef.current === controller) providerPollAbortRef.current = null
     }
-  }, [activeView, codexLogin, authenticationPlugin?.type])
+  }, [activeView, providerLogin, authenticationPlugin?.type])
 
   useEffect(() => {
     const loadGeneration = ++conversationListGenerationRef.current
@@ -1984,47 +1996,47 @@ export function App() {
     }
   }
 
-  async function startCodexLogin() {
-    if (codexLoginStarting || codexLogin || activeViewRef.current !== 'settings') return
-    const generation = ++codexStartGenerationRef.current
+  async function startProviderLogin() {
+    if (providerLoginStarting || providerLogin || activeViewRef.current !== 'settings') return
+    const generation = ++providerStartGenerationRef.current
     const controller = new AbortController()
-    codexStartAbortRef.current?.abort()
-    codexStartAbortRef.current = controller
-    setCodexLoginStarting(true)
-    setCodexLoginError(null)
+    providerStartAbortRef.current?.abort()
+    providerStartAbortRef.current = controller
+    setProviderLoginStarting(true)
+    setProviderLoginError(null)
     try {
       if (!authenticationPlugin) return
       const login = decodeProviderAuthenticationChallenge(await api<unknown>(`/api/provider-plugins/${encodeURIComponent(authenticationPlugin.type)}/authentication/login`, {
         method: 'POST',
         signal: controller.signal,
       }))
-      if (controller.signal.aborted || generation !== codexStartGenerationRef.current || activeViewRef.current !== 'settings') return
-      setCodexLogin(login)
+      if (controller.signal.aborted || generation !== providerStartGenerationRef.current || activeViewRef.current !== 'settings') return
+      setProviderLogin(login)
     } catch (error) {
-      if (!controller.signal.aborted && generation === codexStartGenerationRef.current && activeViewRef.current === 'settings') {
-        setCodexLoginError(providerAuthenticationFailureMessage(
+      if (!controller.signal.aborted && generation === providerStartGenerationRef.current && activeViewRef.current === 'settings') {
+        setProviderLoginError(providerAuthenticationFailureMessage(
           authenticationPlugin?.displayName ?? 'Provider', error, 'start'))
       }
     } finally {
-      if (generation === codexStartGenerationRef.current) {
-        if (codexStartAbortRef.current === controller) codexStartAbortRef.current = null
-        if (activeViewRef.current === 'settings') setCodexLoginStarting(false)
+      if (generation === providerStartGenerationRef.current) {
+        if (providerStartAbortRef.current === controller) providerStartAbortRef.current = null
+        if (activeViewRef.current === 'settings') setProviderLoginStarting(false)
       }
     }
   }
 
-  function restartCodexLogin() {
-    codexStartAbortRef.current?.abort()
-    codexStartAbortRef.current = null
-    codexPollAbortRef.current?.abort()
-    codexPollAbortRef.current = null
-    if (codexPollTimerRef.current !== null) window.clearTimeout(codexPollTimerRef.current)
-    codexPollTimerRef.current = null
-    codexStartGenerationRef.current += 1
-    codexLoginGenerationRef.current += 1
-    setCodexLogin(null)
-    setCodexLoginError(null)
-    setCodexLoginStarting(false)
+  function restartProviderLogin() {
+    providerStartAbortRef.current?.abort()
+    providerStartAbortRef.current = null
+    providerPollAbortRef.current?.abort()
+    providerPollAbortRef.current = null
+    if (providerPollTimerRef.current !== null) window.clearTimeout(providerPollTimerRef.current)
+    providerPollTimerRef.current = null
+    providerStartGenerationRef.current += 1
+    providerLoginGenerationRef.current += 1
+    setProviderLogin(null)
+    setProviderLoginError(null)
+    setProviderLoginStarting(false)
   }
 
   async function saveRuntimeSettings(event: FormEvent) {
@@ -2069,7 +2081,7 @@ export function App() {
 
   function openProviderForm(provider?: ProviderRecord) {
     setEditingProviderId(provider?.id ?? null)
-    setProviderForm(providerDraft(provider))
+    setProviderForm(providerDraft(provider, providerPlugins))
     setProviderFormErrors({})
     setProviderError(null)
     setProviderNotice(null)
@@ -2140,7 +2152,7 @@ export function App() {
     setProviderNotice(null)
     try {
       await api<void>(`/api/providers/${provider.id}`, jsonRequest(
-        { ...providerRequest(providerDraft(provider), provider.displayOrder, providerPlugins), enabled: !provider.enabled },
+        { ...providerRequest(providerDraft(provider, providerPlugins), provider.displayOrder, providerPlugins), enabled: !provider.enabled },
         'PUT',
       ))
       await loadProviders()
@@ -2599,36 +2611,39 @@ export function App() {
               titleId="provider-management-title"
             />
             <div className="workspace-body provider-settings-body">
-              {authenticationPlugin && <section className={`${workspaceClasses.surface} codex-account-card`} aria-labelledby="codex-account-title">
+              {authenticationPlugin && <section className={`${workspaceClasses.surface} provider-auth-card`} aria-labelledby="provider-auth-title">
                 <div className="surface-header">
-                  <div><strong id="codex-account-title">{authenticationPlugin.displayName} account</strong><small>Connect this Harness workspace to the provider.</small></div>
-                  <button className="secondary-button" disabled={codexAccountLoading || codexLoginStarting} onClick={() => setCodexAccountRevision((current) => current + 1)} type="button">Refresh</button>
+                  <div><strong id="provider-auth-title">{authenticationPlugin.displayName} account</strong><small>Connect this Harness workspace to the provider.</small></div>
+                  <div className="provider-auth-actions">
+                    {authenticationPlugins.length > 1 && <label>Authentication provider<select value={authenticationPlugin.type} onChange={(event) => setAuthenticationPluginType(event.target.value)}>{authenticationPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>}
+                    <button className="secondary-button" disabled={providerAccountLoading || providerLoginStarting} onClick={() => setProviderAccountRevision((current) => current + 1)} type="button">Refresh</button>
+                  </div>
                 </div>
                 <div aria-live="polite">
-                  {codexAccountLoading && <p className="muted" role="status">Checking {authenticationPlugin.displayName} account…</p>}
-                  {!codexAccountLoading && codexAccountError && <div className="codex-account-error" role="alert"><p>{codexAccountError}</p><button onClick={() => setCodexAccountRevision((current) => current + 1)} type="button">Retry</button></div>}
-                  {!codexAccountLoading && !codexAccountError && codexAccount?.authenticated && <>
-                    <p className="codex-account-connected"><strong>Connected</strong><span>{authenticationPlugin.displayName} authentication is active for this workspace.</span></p>
-                    {providerAccountDetails(codexAccount).length > 0 && <dl className="provider-detail-grid codex-account-details">
-                      {providerAccountDetails(codexAccount).map((detail) => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.value}</dd></div>)}
+                  {providerAccountLoading && <p className="muted" role="status">Checking {authenticationPlugin.displayName} account…</p>}
+                  {!providerAccountLoading && providerAccountError && <div className="provider-auth-error" role="alert"><p>{providerAccountError}</p><button onClick={() => setProviderAccountRevision((current) => current + 1)} type="button">Retry</button></div>}
+                  {!providerAccountLoading && !providerAccountError && providerAccount?.authenticated && <>
+                    <p className="provider-auth-connected"><strong>Connected</strong><span>{authenticationPlugin.displayName} authentication is active for this workspace.</span></p>
+                    {providerAccountDetails(providerAccount).length > 0 && <dl className="provider-detail-grid provider-auth-details">
+                      {providerAccountDetails(providerAccount).map((detail) => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.value}</dd></div>)}
                     </dl>}
                   </>}
-                  {!codexAccountLoading && !codexAccountError && codexAccount && !codexAccount.authenticated && <>
-                    {!codexLogin && <>
+                  {!providerAccountLoading && !providerAccountError && providerAccount && !providerAccount.authenticated && <>
+                    {!providerLogin && <>
                       <p className="muted">No {authenticationPlugin.displayName} account is connected. Connect it here.</p>
-                      {codexLoginError && <p className="codex-login-error" role="alert">{codexLoginError}</p>}
-                      <button className="codex-connect-button" disabled={codexLoginStarting} onClick={() => void startCodexLogin()} type="button">{codexLoginStarting ? `Starting ${authenticationPlugin.displayName} sign-in…` : `Connect ${authenticationPlugin.displayName}`}</button>
+                      {providerLoginError && <p className="provider-auth-login-error" role="alert">{providerLoginError}</p>}
+                      <button className="provider-auth-connect-button" disabled={providerLoginStarting} onClick={() => void startProviderLogin()} type="button">{providerLoginStarting ? `Starting ${authenticationPlugin.displayName} sign-in…` : `Connect ${authenticationPlugin.displayName}`}</button>
                     </>}
-                    {codexLogin && <div className="codex-login-flow">
-                      <p className="codex-login-status" role="status"><strong>Waiting for sign-in</strong><span>Complete the device sign-in before {formatProviderAuthenticationExpiry(codexLogin.expiresAt)}.</span></p>
-                      <p className="codex-user-code" aria-label={`${authenticationPlugin.displayName} sign-in code: ${codexLogin.userCode}`}>{codexLogin.userCode}</p>
-                      <a className="codex-verification-link" href={codexLogin.verificationUrl} rel="noopener noreferrer" target="_blank">Open {authenticationPlugin.displayName} verification page</a>
+                    {providerLogin && <div className="provider-auth-login-flow">
+                      <p className="provider-auth-login-status" role="status"><strong>Waiting for sign-in</strong><span>Complete the device sign-in before {formatProviderAuthenticationExpiry(providerLogin.expiresAt)}.</span></p>
+                      <p className="provider-auth-user-code" aria-label={`${authenticationPlugin.displayName} sign-in code: ${providerLogin.userCode}`}>{providerLogin.userCode}</p>
+                      <a className="provider-auth-verification-link" href={providerLogin.verificationUrl} rel="noopener noreferrer" target="_blank">Open {authenticationPlugin.displayName} verification page</a>
                       <ol>
                         <li>Open the verification page in a new tab.</li>
                         <li>Enter the code shown above.</li>
                         <li>Finish sign-in and keep this page open.</li>
                       </ol>
-                      <button className="secondary-button" onClick={restartCodexLogin} type="button">Start over</button>
+                      <button className="secondary-button" onClick={restartProviderLogin} type="button">Start over</button>
                     </div>}
                   </>}
                 </div>
@@ -2643,21 +2658,23 @@ export function App() {
                   </div>
                   <div className="provider-form-grid">
                     <label>Name<input aria-invalid={Boolean(providerFormErrors.name)} maxLength={100} required value={providerForm.name} onChange={(event) => setProviderForm({ ...providerForm, name: event.target.value })} />{providerFormErrors.name && <small className="field-error">{providerFormErrors.name}</small>}</label>
-                    <label>Type<select value={providerForm.type} onChange={(event) => {
+                    <label>Type<select disabled={providerFormMode === 'edit'} value={providerForm.type} onChange={(event) => {
                       const type = event.target.value
                       const plugin = providerPlugins.find((item) => item.type === type)
                       setProviderForm({
                         ...providerForm,
                         type,
-                        baseUrl: plugin?.requiresBaseUrl === false ? '' : providerForm.baseUrl,
-                        embeddingDimensions: plugin?.supportsEmbeddingDimensions === false ? '' : providerForm.embeddingDimensions,
+                        configuration: Object.fromEntries((plugin?.configurationFields ?? [])
+                          .filter((field) => field.kind === 'boolean')
+                          .map((field) => [field.key, false])),
                       })
-                    }}>{providerPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>
-                    {providerFormPlugin?.requiresBaseUrl && <label className="provider-wide-field">Base URL<input aria-invalid={Boolean(providerFormErrors.baseUrl)} inputMode="url" maxLength={2000} required value={providerForm.baseUrl} onChange={(event) => setProviderForm({ ...providerForm, baseUrl: event.target.value })} />{providerFormErrors.baseUrl && <small className="field-error">{providerFormErrors.baseUrl}</small>}</label>}
-                    {providerFormPlugin && !providerFormPlugin.requiresBaseUrl && <div className="provider-wide-field"><strong>Provider-managed transport</strong><small>This plugin does not use a configurable base URL.</small></div>}
-                    <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormPlugin && providerSupports(providerFormPlugin, providerCapabilities.interactiveAuthentication) && <small>Connecting {providerFormPlugin.displayName} creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
+                    }}>{providerPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select>{providerFormMode === 'edit' && <small>Create a new provider to use a different plugin type.</small>}</label>
+                    {providerFormPlugin?.configurationFields.map((field) => field.kind === 'boolean'
+                      ? <label className="provider-checkbox" key={field.key}><input checked={providerForm.configuration[field.key] === true} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } })} type="checkbox" /> {field.label}{field.helpText && <small>{field.helpText}</small>}</label>
+                      : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input aria-invalid={Boolean(providerFormErrors.configuration?.[field.key])} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } })} />{field.helpText && <small>{field.helpText}</small>}{providerFormErrors.configuration?.[field.key] && <small className="field-error">{providerFormErrors.configuration[field.key]}</small>}</label>)}
+                    {providerFormPlugin && providerFormPlugin.configurationFields.length === 0 && <div className="provider-wide-field"><strong>Provider-managed configuration</strong><small>This plugin does not require additional configuration.</small></div>}
+                    <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') && <small>Connecting {providerFormPlugin.displayName} creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
                     <label>Timeout (seconds)<input aria-invalid={Boolean(providerFormErrors.requestTimeoutSeconds)} min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{providerFormErrors.requestTimeoutSeconds && <small className="field-error">{providerFormErrors.requestTimeoutSeconds}</small>}</label>
-                    {providerFormPlugin?.supportsEmbeddingDimensions && <label>Embedding dimensions<input aria-invalid={Boolean(providerFormErrors.embeddingDimensions)} min="1" max="4096" placeholder="Not an embedding provider" type="number" value={providerForm.embeddingDimensions} onChange={(event) => setProviderForm({ ...providerForm, embeddingDimensions: event.target.value })} />{providerFormErrors.embeddingDimensions && <small className="field-error">{providerFormErrors.embeddingDimensions}</small>}</label>}
                   </div>
                   <label className="provider-checkbox"><input checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
                   <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
@@ -2665,7 +2682,7 @@ export function App() {
               )}
               {providers.map((provider) => {
                 const plugin = providerPlugins.find((item) => item.type === provider.type)
-                const hasHealth = providerSupports(plugin, providerCapabilities.health)
+                const hasHealth = providerSupports(plugin, 'health')
                 const supportsChat = providerSupportsPurpose(plugin, 'chat')
                 const supportsCompaction = providerSupportsPurpose(plugin, 'compaction')
                 const supportsMemoryCurator = providerSupportsPurpose(plugin, 'memoryCurator')
@@ -2679,7 +2696,7 @@ export function App() {
                   <dl className="provider-detail-grid">
                     <div><dt>Type</dt><dd>{provider.type}</dd></div><div><dt>Model</dt><dd>{provider.model}</dd></div>
                     <div><dt>Timeout</dt><dd>{provider.requestTimeoutSeconds} seconds</dd></div><div><dt>Order</dt><dd>{provider.displayOrder + 1}</dd></div>
-                    <div><dt>Embedding dimensions</dt><dd>{plugin?.supportsEmbeddingDimensions === false ? 'Not supported' : provider.embeddingDimensions ?? 'Not configured'}</dd></div>
+                    <div><dt>Embedding dimensions</dt><dd>{supportsEmbeddings ? provider.embeddingDimensions ?? 'Provider-defined' : 'Not supported'}</dd></div>
                     <div className="provider-detail-wide"><dt>Transport</dt><dd>{provider.baseUrl ?? 'Provider-managed'}</dd></div>
                   </dl>
                   <div className="provider-badges provider-detail-badges">
@@ -2693,7 +2710,7 @@ export function App() {
                       <strong>Live status</strong>
                       {!hasHealth && <span>This plugin does not expose health information.</span>}
                       {hasHealth && registryStatusLoading && <span>Checking…</span>}
-                      {hasHealth && !registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status} · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status} · compatibility {registryProviderStatus.metadata.compatibility.status}</span>}
+                      {hasHealth && !registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status}{registryProviderStatus.metadata && <> · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status} · compatibility {registryProviderStatus.metadata.compatibility.status}</>}</span>}
                     </div>
                   )}
                   <div className="provider-detail-actions">
@@ -2703,7 +2720,7 @@ export function App() {
                     {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${provider.id}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
                     {supportsCompaction && <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${provider.id}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>}
                     {supportsMemoryCurator && <button disabled={!provider.enabled || provider.isDefaultMemoryCurator || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>}
-                    {supportsEmbeddings && <button disabled={!provider.enabled || provider.embeddingDimensions === null || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${provider.id}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
+                    {supportsEmbeddings && <button disabled={!provider.enabled || (plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions') && provider.embeddingDimensions === null) || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${provider.id}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
                     <button className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
                   </div>
                 </article>
