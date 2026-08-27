@@ -25,6 +25,7 @@ builder.Services.AddHostedService<MemoryIndexWorker>();
 builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
+builder.Services.AddSingleton<ICodexProviderReconciler, CodexProviderReconciler>();
 builder.Services.AddSingleton<LlamaCppContextService>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton(sp => CodexSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));

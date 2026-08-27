@@ -41,6 +41,26 @@ public sealed class CodexAuthEndpointTests
     }
 
     [Fact]
+    public async Task Account_AuthenticatedReconcilesTheCurrentOwner()
+    {
+        var service = new StubAccountService
+        {
+            ReadAccount = _ => Task.FromResult(new CodexAccountStatus(
+                "chatgpt", "owner@example.test", "plus", true, RequiresOpenaiAuth: false))
+        };
+        var reconciler = new StubProviderReconciler();
+        await using var factory = new CodexAuthFactory(service, reconciler);
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync("/api/codex/account");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, reconciler.CallCount);
+        Assert.Equal(CodexAuthFactory.User.Id, reconciler.OwnerUserId);
+        Assert.Same(service, reconciler.AccountService);
+    }
+
+    [Fact]
     public async Task Start_ReturnsOnlyOpaqueBrowserContractAndBoundedPollingMetadata()
     {
         var service = new StubAccountService
@@ -84,6 +104,10 @@ public sealed class CodexAuthEndpointTests
         var state = Enum.Parse<CodexLoginCompletionState>(stateName);
         var service = new StubAccountService
         {
+            ReadAccount = _ => Task.FromResult(state == CodexLoginCompletionState.Succeeded
+                ? new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false)
+                : new CodexAccountStatus(null, null, null, null, true)),
+            ListModels = (_, _, _, _) => Task.FromResult(new CodexAppServerProtocol.ModelListResponse([], null)),
             PollLogin = (_, _, _) => Task.FromResult(new CodexLoginCompletion(state, ExpiresAt))
         };
         await using var factory = new CodexAuthFactory(service);
@@ -100,6 +124,26 @@ public sealed class CodexAuthEndpointTests
         Assert.DoesNotContain("stderr", text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("/var/lib", text, StringComparison.Ordinal);
         Assert.DoesNotContain("raw protocol", text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Poll_SucceededRechecksAuthenticationAndReconcilesBeforeReturningSuccess()
+    {
+        var service = new StubAccountService
+        {
+            ReadAccount = _ => Task.FromResult(new CodexAccountStatus(
+                "chatgpt", "owner@example.test", "plus", true, false)),
+            PollLogin = (_, _, _) => Task.FromResult(new CodexLoginCompletion(
+                CodexLoginCompletionState.Succeeded, ExpiresAt))
+        };
+        var reconciler = new StubProviderReconciler();
+        await using var factory = new CodexAuthFactory(service, reconciler);
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync("/api/codex/device-login/opaque-login-id");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, reconciler.CallCount);
     }
 
     [Fact]
@@ -200,9 +244,14 @@ public sealed class CodexAuthEndpointTests
         await cancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
-    private sealed class CodexAuthFactory(ICodexAccountService accountService)
+    private sealed class CodexAuthFactory(
+        ICodexAccountService accountService,
+        ICodexProviderReconciler? providerReconciler = null)
         : WebApplicationFactory<Program>
     {
+        internal static CurrentUser User { get; } =
+            new(Guid.Parse("19fe4d41-1788-4dbb-b988-f15130c36ac1"), "Codex auth owner");
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.ConfigureServices(services =>
@@ -210,9 +259,33 @@ public sealed class CodexAuthEndpointTests
                 services.RemoveAll<IHostedService>();
                 services.RemoveAll<ICodexStartupAdmission>();
                 services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
+                services.RemoveAll<CurrentIdentity>();
+                services.AddSingleton(new CurrentIdentity(User));
                 services.RemoveAll<ICodexAccountService>();
                 services.AddSingleton(accountService);
+                services.RemoveAll<ICodexProviderReconciler>();
+                services.AddSingleton(providerReconciler ?? new StubProviderReconciler());
             });
+        }
+    }
+
+    private sealed class StubProviderReconciler : ICodexProviderReconciler
+    {
+        internal int CallCount { get; private set; }
+        internal Guid? OwnerUserId { get; private set; }
+        internal ICodexAccountService? AccountService { get; private set; }
+        internal Exception? Failure { get; init; }
+
+        public Task ReconcileAsync(
+            Guid ownerUserId,
+            ICodexAccountService accountService,
+            CancellationToken cancellationToken = default)
+        {
+            if (Failure is not null) throw Failure;
+            CallCount++;
+            OwnerUserId = ownerUserId;
+            AccountService = accountService;
+            return Task.CompletedTask;
         }
     }
 
@@ -220,6 +293,8 @@ public sealed class CodexAuthEndpointTests
     {
         internal Func<CancellationToken, Task<CodexAccountStatus>> ReadAccount { get; init; } =
             _ => Task.FromResult(new CodexAccountStatus(null, null, null, null, true));
+        internal Func<string?, uint?, bool?, CancellationToken, Task<CodexAppServerProtocol.ModelListResponse>> ListModels { get; init; } =
+            (_, _, _, _) => Task.FromResult(new CodexAppServerProtocol.ModelListResponse([], null));
         internal Func<CancellationToken, Task<CodexDeviceCodeLogin>> StartLogin { get; init; } =
             _ => Task.FromResult(new CodexDeviceCodeLogin(
                 "opaque-login-id", "https://auth.example.test/device", "ABCD-EFGH", ExpiresAt));
@@ -235,7 +310,7 @@ public sealed class CodexAuthEndpointTests
             uint? limit = null,
             bool? includeHidden = null,
             CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            ListModels(cursor, limit, includeHidden, cancellationToken);
 
         public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(CancellationToken cancellationToken = default) =>
             StartLogin(cancellationToken);

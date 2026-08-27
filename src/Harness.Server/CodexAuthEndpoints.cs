@@ -16,12 +16,19 @@ internal static class CodexAuthEndpoints
     private static async Task<IResult> ReadAccountAsync(
         HttpContext httpContext,
         ICodexAccountService accountService,
+        ICodexProviderReconciler providerReconciler,
+        CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         PreventCaching(httpContext);
         try
         {
             var status = await accountService.ReadAccountAsync(cancellationToken);
+            if (status.Type is not null)
+            {
+                await providerReconciler.ReconcileAsync(
+                    currentIdentity.User.Id, accountService, cancellationToken);
+            }
             return Results.Ok(new
             {
                 authenticated = status.Type is not null,
@@ -74,6 +81,8 @@ internal static class CodexAuthEndpoints
         int? waitSeconds,
         HttpContext httpContext,
         ICodexAccountService accountService,
+        ICodexProviderReconciler providerReconciler,
+        CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         PreventCaching(httpContext);
@@ -104,6 +113,21 @@ internal static class CodexAuthEndpoints
         catch (Exception exception) when (IsUnavailable(exception))
         {
             return Unavailable();
+        }
+
+        if (completion.State == CodexLoginCompletionState.Succeeded)
+        {
+            try
+            {
+                var status = await accountService.ReadAccountAsync(cancellationToken);
+                if (status.Type is null) return Unavailable();
+                await providerReconciler.ReconcileAsync(
+                    currentIdentity.User.Id, accountService, cancellationToken);
+            }
+            catch (Exception exception) when (IsUnavailable(exception))
+            {
+                return Unavailable();
+            }
         }
 
         return completion.State switch
@@ -147,5 +171,6 @@ internal static class CodexAuthEndpoints
         or IOException
         or TimeoutException
         or InvalidOperationException
+        or Npgsql.NpgsqlException
         or Win32Exception;
 }

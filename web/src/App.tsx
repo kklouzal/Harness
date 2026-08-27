@@ -1069,7 +1069,9 @@ export function App() {
     void api<unknown>('/api/codex/account', { signal: controller.signal })
       .then((response) => {
         if (!controller.signal.aborted && codexRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
-          setCodexAccount(decodeCodexAccount(response))
+          const account = decodeCodexAccount(response)
+          setCodexAccount(account)
+          if (account.authenticated) void loadProviders(controller.signal)
         }
       })
       .catch(() => {
@@ -2517,7 +2519,7 @@ export function App() {
               />
               <button className="rail-action" onClick={() => openProviderForm()} type="button">
                 <span className="rail-action-icon" aria-hidden="true">+</span>
-                <span><strong>Add provider</strong><small>Register llama.cpp, vLLM, or Codex</small></span>
+                <span><strong>Add provider</strong><small>Register an HTTP provider or advanced Codex override</small></span>
                 <span className="row-arrow" aria-hidden="true">›</span>
               </button>
               <div className="provider-rail-list" aria-busy={providersLoading}>
@@ -2594,7 +2596,7 @@ export function App() {
               {providerFormMode !== 'closed' && (
                 <form className={`${workspaceClasses.surface} ${workspaceClasses.form} provider-form`} onSubmit={saveProvider}>
                   <div className="surface-header">
-                    <div><strong>{providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}</strong><small>Configure an HTTP endpoint or the local Codex app-server.</small></div>
+                    <div><strong>{providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}</strong><small>Configure an HTTP endpoint or an advanced local Codex override.</small></div>
                     <button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>
                   </div>
                   <div className="provider-form-grid">
@@ -2610,7 +2612,7 @@ export function App() {
                     }}><option value="llama.cpp">llama.cpp</option><option value="vllm">vLLM</option><option value="codex">Codex</option></select></label>
                     {providerForm.type !== 'codex' && <label className="provider-wide-field">Base URL<input aria-invalid={Boolean(providerFormErrors.baseUrl)} inputMode="url" required value={providerForm.baseUrl} onChange={(event) => setProviderForm({ ...providerForm, baseUrl: event.target.value })} />{providerFormErrors.baseUrl && <small className="field-error">{providerFormErrors.baseUrl}</small>}</label>}
                     {providerForm.type === 'codex' && <div className="provider-wide-field"><strong>Local Codex app-server</strong><small>No base URL is used. Codex providers are available for chat only.</small></div>}
-                    <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerForm.type === 'codex' && <small>No browser model-list endpoint is exposed; enter the Codex model ID manually.</small>}{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
+                    <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerForm.type === 'codex' && <small>Connecting Codex creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
                     <label>Timeout (seconds)<input aria-invalid={Boolean(providerFormErrors.requestTimeoutSeconds)} min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{providerFormErrors.requestTimeoutSeconds && <small className="field-error">{providerFormErrors.requestTimeoutSeconds}</small>}</label>
                     {providerForm.type !== 'codex' && <label>Embedding dimensions<input aria-invalid={Boolean(providerFormErrors.embeddingDimensions)} min="1" max="4096" placeholder="Not an embedding provider" type="number" value={providerForm.embeddingDimensions} onChange={(event) => setProviderForm({ ...providerForm, embeddingDimensions: event.target.value })} />{providerFormErrors.embeddingDimensions && <small className="field-error">{providerFormErrors.embeddingDimensions}</small>}</label>}
                   </div>
