@@ -43,11 +43,11 @@ public sealed class HealthEndpointTests : IClassFixture<TestApplicationFactory>
     }
 
     [Fact]
-    public void NamedLlamaCppClientHasNoIndependentDeadline()
+    public void OpenAiCompatibleContextClientHasNoIndependentDeadline()
     {
         using var providerClient = _factory.Services
             .GetRequiredService<IHttpClientFactory>()
-            .CreateClient("llama.cpp");
+            .CreateClient(OpenAiCompatibleContextService.HttpClientName);
 
         Assert.Equal(Timeout.InfiniteTimeSpan, providerClient.Timeout);
     }

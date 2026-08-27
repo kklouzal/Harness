@@ -118,7 +118,6 @@ public sealed class CodexProviderAdapterTests
         var httpFactory = new UnexpectedHttpClientFactory();
         var contextService = new OpenAiCompatibleContextService(
             httpFactory,
-            new LlamaCppSettings(new Uri("http://legacy.invalid/"), "legacy-model", TimeSpan.FromSeconds(30)),
             new StaticRuntimeSettingsAccessor(4096));
         var llamaCpp = new LlamaCppProviderAdapter(
             contextService, new ProviderStatusProbe(httpFactory), new OpenAiChatTransport(httpFactory));
@@ -237,7 +236,7 @@ public sealed class CodexProviderAdapterTests
         Assert.False(runtime.ToolResponse.Success);
         Assert.Equal("{\"error\":\"not found\"}",
             Assert.Single(runtime.ToolResponse.ContentItems).Text);
-        Assert.Equal("completed", result.FinishReason);
+        Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
     }
 
     private sealed class RecordingRuntime(JsonElement? arguments = null) : ICodexAppServerRuntime

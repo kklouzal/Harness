@@ -206,7 +206,14 @@ internal static class OpenAiNonStreamingCompletionParser
             throw Invalid(providerLabel);
         }
 
-        return new(content.GetString()!, finishReason.GetString()!, usage);
+        var normalizedFinishReason = finishReason.GetString() switch
+        {
+            "stop" => HarnessFinishReason.Completed,
+            "length" => HarnessFinishReason.OutputLimit,
+            "tool_calls" => HarnessFinishReason.ToolCalls,
+            _ => throw Invalid(providerLabel)
+        };
+        return new(content.GetString()!, normalizedFinishReason, usage);
     }
 
     private static bool HasInvalidOrNonemptyToolCalls(JsonElement message)

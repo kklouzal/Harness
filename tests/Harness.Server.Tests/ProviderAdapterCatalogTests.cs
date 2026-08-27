@@ -13,10 +13,6 @@ public sealed class ProviderAdapterCatalogTests
     {
         var contextService = new OpenAiCompatibleContextService(
             new StubHttpClientFactory(),
-            new LlamaCppSettings(
-                new Uri("http://legacy.invalid/"),
-                "legacy-model",
-                TimeSpan.FromSeconds(30)),
             new StaticRuntimeSettingsAccessor(4096));
         var adapter = new LlamaCppProviderAdapter(
             contextService,
@@ -36,10 +32,6 @@ public sealed class ProviderAdapterCatalogTests
     {
         var contextService = new OpenAiCompatibleContextService(
             new StubHttpClientFactory(),
-            new LlamaCppSettings(
-                new Uri("http://legacy.invalid/"),
-                "legacy-model",
-                TimeSpan.FromSeconds(30)),
             new StaticRuntimeSettingsAccessor(4096));
         var catalog = new ProviderAdapterCatalog(new LlamaCppProviderAdapter(
             contextService,
@@ -189,7 +181,6 @@ public sealed class ProviderAdapterCatalogTests
         });
         var contextService = new OpenAiCompatibleContextService(
             factory,
-            new LlamaCppSettings(new Uri("http://fallback.invalid/"), "fallback", TimeSpan.FromSeconds(30)),
             new StaticRuntimeSettingsAccessor(4096));
         var adapter = new VllmProviderAdapter(
             contextService, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory));
@@ -257,10 +248,6 @@ public sealed class ProviderAdapterCatalogTests
 
     private static OpenAiCompatibleContextService CreateContextService() => new(
         new StubHttpClientFactory(),
-        new LlamaCppSettings(
-            new Uri("http://legacy.invalid/"),
-            "legacy-model",
-            TimeSpan.FromSeconds(30)),
         new StaticRuntimeSettingsAccessor(4096));
 
     private static VllmProviderAdapter CreateVllmAdapter() => new(

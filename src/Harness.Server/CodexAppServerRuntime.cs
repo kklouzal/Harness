@@ -272,13 +272,14 @@ internal sealed class CodexAppServerRuntime(
         var reasoning = new StringBuilder();
         var events = new List<CodexAppServerEvent>();
         var pendingOutput = new List<CodexAppServerOutputItem>();
-        var emittedOutput = new List<CodexAppServerOutputItem>();
         var assistantBytes = 0;
         var reasoningBytes = 0;
         var seenToolCallIds = new HashSet<string>(StringComparer.Ordinal);
+        var hasAssistantItem = false;
         string? activeAssistantItemId = null;
         var activeAssistantStartLength = 0;
         var activeAssistantStartBytes = 0;
+        string? activeReasoningItemId = null;
         var terminal = false;
         long terminalSequence = 0;
 
@@ -299,7 +300,6 @@ internal sealed class CodexAppServerRuntime(
                 if (notificationWait.IsCompleted)
                 {
                     var sequencedNotification = await notificationWait;
-                    notificationWait = notifications.ReadAsync(pendingWaits.Token).AsTask();
                     do
                     {
                         var notification = sequencedNotification.Value;
@@ -319,6 +319,11 @@ internal sealed class CodexAppServerRuntime(
                                         if (activeAssistantItemId is null)
                                         {
                                             activeAssistantItemId = itemId;
+                                            assistantBytes = BeginBoundedItem(
+                                                assistant, hasAssistantItem, assistantBytes,
+                                                HarnessProviderLimits.MaxAssistantContentBytes,
+                                                "assistant");
+                                            hasAssistantItem = true;
                                             activeAssistantStartLength = assistant.Length;
                                             activeAssistantStartBytes = assistantBytes;
                                         }
@@ -333,6 +338,18 @@ internal sealed class CodexAppServerRuntime(
                                     }
                                     else
                                     {
+                                        if (!string.Equals(
+                                                activeReasoningItemId, itemId,
+                                                StringComparison.Ordinal))
+                                        {
+                                            reasoningBytes = BeginBoundedItem(
+                                                reasoning,
+                                                activeReasoningItemId is not null,
+                                                reasoningBytes,
+                                                HarnessProviderLimits.MaxReasoningContentBytes,
+                                                "reasoning");
+                                            activeReasoningItemId = itemId;
+                                        }
                                         reasoningBytes = AppendBoundedContent(
                                             reasoning, delta.Delta, reasoningBytes,
                                             HarnessProviderLimits.MaxReasoningContentBytes, "reasoning");
@@ -357,6 +374,11 @@ internal sealed class CodexAppServerRuntime(
                                         var completedText = text.GetString();
                                         if (activeAssistantItemId is null)
                                         {
+                                            assistantBytes = BeginBoundedItem(
+                                                assistant, hasAssistantItem, assistantBytes,
+                                                HarnessProviderLimits.MaxAssistantContentBytes,
+                                                "assistant");
+                                            hasAssistantItem = true;
                                             assistantBytes = AppendBoundedContent(
                                                 assistant, completedText, assistantBytes,
                                                 HarnessProviderLimits.MaxAssistantContentBytes, "assistant");
@@ -393,7 +415,10 @@ internal sealed class CodexAppServerRuntime(
                                     break;
                                 }
                         }
+                        notifications.AcknowledgeNotification(
+                            sequencedNotification.Sequence);
                     } while (notifications.TryRead(out sequencedNotification));
+                    notificationWait = notifications.ReadAsync(pendingWaits.Token).AsTask();
 
                     if (terminal && requestWait.IsCompleted)
                     {
@@ -417,19 +442,25 @@ internal sealed class CodexAppServerRuntime(
                         await Task.WhenAny(notificationWait, requestWait);
                         continue;
                     }
-                    var allOutput = emittedOutput.Concat(pendingOutput).ToArray();
                     return new(
                         threadId,
                         turnId,
                         "completed",
-                        JoinOutput(allOutput, reasoning: false),
-                        JoinOutput(allOutput, reasoning: true),
+                        assistant.ToString(),
+                        reasoning.ToString(),
                         events,
                         pendingOutput.ToArray());
                 }
                 if (requestWait.IsCompleted)
                 {
-                    var request = (await requestWait).Value;
+                    var sequencedRequest = await requestWait;
+                    if (notifications.HasUnprocessedNotificationBefore(
+                            sequencedRequest.Sequence))
+                    {
+                        await notificationWait;
+                        continue;
+                    }
+                    var request = sequencedRequest.Value;
                     requestWait = notifications.ReadServerRequestAsync(pendingWaits.Token).AsTask();
                     if (!string.Equals(request.Method, CodexAppServerProtocol.DynamicToolCallMethod, StringComparison.Ordinal))
                     {
@@ -467,7 +498,6 @@ internal sealed class CodexAppServerRuntime(
                         throw new CodexAppServerProtocolException(
                             "Codex app-server requested a dynamic tool before completing its active assistant item.");
                     var precedingOutput = pendingOutput.ToArray();
-                    emittedOutput.AddRange(precedingOutput);
                     pendingOutput.Clear();
                     var handlerTask = orderedDynamicToolHandler is not null
                         ? orderedDynamicToolHandler(toolCall, precedingOutput, cancellationToken)
@@ -564,6 +594,15 @@ internal sealed class CodexAppServerRuntime(
         bool reasoning) => string.Join("\n", output
             .Where(item => item.Reasoning == reasoning)
             .Select(item => item.Text));
+
+    private static int BeginBoundedItem(
+        StringBuilder content,
+        bool hasPreviousItem,
+        int accumulatedBytes,
+        int maxBytes,
+        string label) => hasPreviousItem
+        ? AppendBoundedContent(content, "\n", accumulatedBytes, maxBytes, label)
+        : accumulatedBytes;
 
     internal static int AppendBoundedContent(
         StringBuilder content, string? delta, int accumulatedBytes, int maxBytes, string label)

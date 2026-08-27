@@ -344,10 +344,20 @@ public sealed class MemoryStorePostgreSqlTests
             {
                 ["ConnectionStrings:Postgres"] = _connectionString
             }).Build();
+            var factory = new Factory(handler);
+            var context = new OpenAiCompatibleContextService(
+                factory,
+                new StaticRuntimeSettingsAccessor(4096));
+            var status = new ProviderStatusProbe(factory);
+            var transport = new OpenAiChatTransport(factory);
+            var embeddings = new OpenAiEmbeddingTransport(factory);
+            var catalog = new ProviderAdapterCatalog(
+                new LlamaCppProviderAdapter(context, status, transport, embeddings),
+                new VllmProviderAdapter(context, status, transport, embeddings));
             return new MemoryStore(
                 configuration,
                 new ProviderRegistryStore(configuration),
-                new Factory(handler));
+                catalog);
         }
 
         internal async Task<Guid> ReplaceDefaultEmbeddingProviderAsync()

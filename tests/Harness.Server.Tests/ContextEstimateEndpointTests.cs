@@ -310,7 +310,8 @@ public sealed class ContextEstimateEndpointTests
                 services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
                 services.RemoveAll<CurrentIdentity>();
                 services.AddSingleton(new CurrentIdentity(user));
-                services.AddHttpClient("llama.cpp").ConfigurePrimaryHttpMessageHandler(() => handler);
+                services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
+                    .ConfigurePrimaryHttpMessageHandler(() => handler);
             });
         }
     }

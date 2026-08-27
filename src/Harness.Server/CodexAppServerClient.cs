@@ -908,6 +908,7 @@ internal sealed class CodexAppServerNotificationCollector : IDisposable
                 FullMode = BoundedChannelFullMode.Wait,
                 AllowSynchronousContinuations = false
             });
+    private readonly ConcurrentQueue<long> _unprocessedNotificationSequences = new();
     private int _disposed;
     private long _lastSequence;
 
@@ -954,10 +955,25 @@ internal sealed class CodexAppServerNotificationCollector : IDisposable
     internal bool HasReceivedAfter(long sequence) =>
         Volatile.Read(ref _lastSequence) > sequence;
 
+    internal bool HasUnprocessedNotificationBefore(long sequence) =>
+        _unprocessedNotificationSequences.TryPeek(out var pending)
+        && pending < sequence;
+
+    internal void AcknowledgeNotification(long sequence)
+    {
+        if (!_unprocessedNotificationSequences.TryDequeue(out var pending)
+            || pending != sequence)
+            throw new InvalidOperationException(
+                $"Codex app-server notification sequence accounting became inconsistent " +
+                $"(expected {sequence}, observed {pending}).");
+    }
+
     internal bool TryWrite(SequencedNotification notification)
     {
         Volatile.Write(ref _lastSequence, notification.Sequence);
-        return _notifications.Writer.TryWrite(notification);
+        _unprocessedNotificationSequences.Enqueue(notification.Sequence);
+        if (_notifications.Writer.TryWrite(notification)) return true;
+        return false;
     }
 
     internal bool TryWrite(SequencedServerRequest request)

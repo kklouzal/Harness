@@ -60,7 +60,9 @@ internal sealed class CodexProviderAdapter(
     IProviderStreamingChatCapability,
     IProviderReasoningCapability,
     IProviderNativeContinuationCapability,
-    IProviderAuthenticationCapability
+    IProviderInlineToolExecutionCapability,
+    IProviderAuthenticationCapability,
+    IProviderInteractiveAuthenticationCapability
 {
     private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
         new("harness", "1", "Harness");
@@ -80,7 +82,64 @@ internal sealed class CodexProviderAdapter(
         return new(
             account.IsAuthenticated(),
             account.Type,
-            account.Email);
+            account.Email,
+            account.PlanType,
+            account.UsesCodexManagedCredentials,
+            account.RequiresOpenaiAuth);
+    }
+
+    public async Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
+        CancellationToken cancellationToken)
+    {
+        if (accountService is null)
+            throw new InvalidOperationException("Codex account capability is unavailable.");
+        var account = await accountService.ReadAccountAsync(cancellationToken);
+        return new(account.IsAuthenticated(), account.Type, account.Email,
+            account.PlanType, account.UsesCodexManagedCredentials,
+            account.RequiresOpenaiAuth);
+    }
+
+    public async Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(
+        CancellationToken cancellationToken)
+    {
+        if (accountService is null)
+            throw new InvalidOperationException("Codex account capability is unavailable.");
+        try
+        {
+            var login = await accountService.StartDeviceCodeLoginAsync(cancellationToken);
+            return new(login.LoginId, login.VerificationUrl, login.UserCode, login.ExpiresAt);
+        }
+        catch (CodexLoginCapacityException exception)
+        {
+            throw new ProviderAuthenticationCapacityException(exception);
+        }
+    }
+
+    public async Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(
+        string loginId,
+        TimeSpan wait,
+        CancellationToken cancellationToken)
+    {
+        if (accountService is null)
+            throw new InvalidOperationException("Codex account capability is unavailable.");
+        try
+        {
+            var completion = await accountService.PollLoginCompletionAsync(
+                loginId, wait, cancellationToken);
+            return new(completion.State switch
+            {
+                CodexLoginCompletionState.Pending => ProviderAuthenticationCompletionState.Pending,
+                CodexLoginCompletionState.Succeeded => ProviderAuthenticationCompletionState.Succeeded,
+                CodexLoginCompletionState.Failed => ProviderAuthenticationCompletionState.Failed,
+                CodexLoginCompletionState.Unavailable => ProviderAuthenticationCompletionState.Unavailable,
+                CodexLoginCompletionState.Expired => ProviderAuthenticationCompletionState.Expired,
+                _ => throw new InvalidOperationException("Unknown provider authentication state.")
+            }, completion.ExpiresAt);
+        }
+        catch (CodexLoginNotFoundException exception)
+        {
+            throw new ProviderAuthenticationSessionNotFoundException(exception);
+        }
     }
 
     public async Task<(string Status, ProviderMetadata Metadata)> GetHealthAsync(
@@ -229,7 +288,7 @@ internal sealed class CodexProviderAdapter(
             [],
             new HarnessTurnUsage(null, null, null),
             result.Status == "completed"
-                ? result.Status
+                ? HarnessFinishReason.Completed
                 : throw new CodexAppServerProtocolException(
                     $"Codex returned unsupported terminal status '{result.Status}'."),
             result.OrderedOutput?.Select(item =>

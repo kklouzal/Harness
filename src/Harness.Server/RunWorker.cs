@@ -6,7 +6,6 @@ using NpgsqlTypes;
 
 internal sealed class RunWorker(
     IConfiguration configuration,
-    OpenAiCompatibleContextService providerContextService,
     ProviderAdapterCatalog providerAdapters,
     WorkspaceSettings workspaceSettings,
     AssistantDeltaBroadcaster deltaBroadcaster,
@@ -108,6 +107,9 @@ internal sealed class RunWorker(
             {
                 using var cancellation = cancellationCoordinator.Register(claim.Id, stoppingToken);
                 var providerPlugin = providerAdapters.ResolvePlugin(claim.ProviderType);
+                if (!providerPlugin.Descriptor.Supports(ProviderPurpose.Chat))
+                    throw new UnsupportedProviderCapabilityException(
+                        claim.ProviderType, nameof(ProviderPurpose.Chat));
                 var providerTurnExecutor = providerAdapters
                     .ResolveCapability<IProviderChatCapability>(claim.ProviderType)
                     .TurnExecutor;
@@ -117,12 +119,12 @@ internal sealed class RunWorker(
                         "Assistant delta stream could not start for the active run.");
 
                 await ExecuteClaimedRunAsync(
-                    _connectionString, legacyTestSettings: null, workspaceSettings, client: null, claim,
-                    deltaBroadcaster, providerContextService, cancellation.Token,
+                    _connectionString, workspaceSettings, claim, providerTurnExecutor,
+                    providerPromptMetrics, providerPlugin.Descriptor.Capabilities,
+                    deltaBroadcaster, cancellation.Token,
                     memoryStore, memoryWikiStore, memoryWriteQueue,
                     toolPairCompactionMaintenance, timeProvider.GetUtcNow().UtcDateTime,
-                    execJobStore, logger, runtimeSettingsAccessor, providerTurnExecutor,
-                    providerPromptMetrics, providerPlugin.Descriptor.Capabilities);
+                    execJobStore, logger, runtimeSettingsAccessor);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -257,14 +259,12 @@ internal sealed class RunWorker(
 
     internal static async Task ExecuteClaimedRunAsync(
         string connectionString,
-        // Retained only for source compatibility with direct legacy HTTP tests. Production
-        // orchestration resolves every provider through the capability catalog.
-        LlamaCppSettings? legacyTestSettings,
         WorkspaceSettings workspaceSettings,
-        HttpClient? client,
         RunClaim claim,
+        IProviderTurnExecutor providerTurnExecutor,
+        IProviderPromptMetricsCapability? providerPromptMetrics,
+        ProviderCapabilities providerCapabilities,
         AssistantDeltaBroadcaster? deltaBroadcaster = null,
-        OpenAiCompatibleContextService? providerContextService = null,
         CancellationToken cancellationToken = default,
         MemoryStore? memoryStore = null,
         MemoryWikiStore? memoryWikiStore = null,
@@ -273,10 +273,7 @@ internal sealed class RunWorker(
         DateTime? maintenanceAsOf = null,
         ExecJobStore? execJobStore = null,
         ILogger<RunWorker>? logger = null,
-        IRuntimeSettingsAccessor? runtimeSettingsAccessor = null,
-        IProviderTurnExecutor? providerTurnExecutor = null,
-        IProviderPromptMetricsCapability? providerPromptMetrics = null,
-        ProviderCapabilities providerCapabilities = ProviderCapabilities.None)
+        IRuntimeSettingsAccessor? runtimeSettingsAccessor = null)
     {
         if (toolPairCompactionMaintenance is not null)
         {
@@ -299,27 +296,19 @@ internal sealed class RunWorker(
             DisplayOrder: 0);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
         var messages = context.Messages;
-        if (providerTurnExecutor is not null
-            && (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0)
+        if ((providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0)
         {
-            await ExecuteNativeContinuationRunAsync(
+            await ExecuteInlineToolRunAsync(
                 connectionString, claim, provider, providerTurnExecutor, context,
                 workspace, deltaBroadcaster, cancellationToken, logger,
                 execJobStore, runtimeSettingsAccessor, memoryStore, memoryWikiStore,
-                memoryWriteQueue);
+                memoryWriteQueue,
+                (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0);
             return;
         }
-        Func<ProviderConfig, IReadOnlyList<HarnessMessage>, string, CancellationToken,
-            Task<ProviderAdmission>>? legacyAdmission = null;
-        if (providerTurnExecutor is null)
-        {
-            var legacyAdapter = CreateLegacyTestProviderAdapter(
-                client ?? throw new InvalidOperationException(
-                    "A legacy HTTP client is required when no provider executor is supplied."),
-                providerContextService);
-            providerTurnExecutor = legacyAdapter.TurnExecutor;
-            legacyAdmission = legacyAdapter.GetAdmissionAsync;
-        }
+        if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
+            throw new UnsupportedProviderCapabilityException(
+                provider.Type, nameof(ProviderCapabilities.DeferredToolExecution));
         var providerLabel = ProviderLabel(claim.ProviderType);
         var seenProviderCallIds = new HashSet<string>(StringComparer.Ordinal);
         var toolSequence = 0;
@@ -352,12 +341,6 @@ internal sealed class RunWorker(
                     .GetAsync(cancellationToken)).ReservedCompletionTokens;
                 maxCompletionTokens = CalculateCompletionAdmission(
                     contextMaximum, promptTokenCount, reservedHeadroom);
-            }
-            else if (legacyAdmission is not null)
-            {
-                // Compatibility for direct legacy HTTP tests; production uses Core prompt metrics.
-                maxCompletionTokens = (await legacyAdmission(
-                    provider, messages, toolChoice.ToWireValue(), cancellationToken)).CompletionTokens;
             }
             else
             {
@@ -621,7 +604,7 @@ internal sealed class RunWorker(
         }
     }
 
-    private static async Task ExecuteNativeContinuationRunAsync(
+    private static async Task ExecuteInlineToolRunAsync(
         string connectionString,
         RunClaim claim,
         ProviderConfig provider,
@@ -635,15 +618,20 @@ internal sealed class RunWorker(
         IRuntimeSettingsAccessor? runtimeSettingsAccessor,
         MemoryStore? memoryStore,
         MemoryWikiStore? memoryWikiStore,
-        MemoryWriteQueue? memoryWriteQueue)
+        MemoryWriteQueue? memoryWriteQueue,
+        bool supportsNativeContinuation)
     {
-        var providerThreadId = context.ProviderContinuationId;
+        var providerThreadId = supportsNativeContinuation
+            ? context.ProviderContinuationId
+            : null;
         var systemPrompt = context.Messages.FirstOrDefault(message =>
                 message.Kind == HarnessMessageKind.Instruction)?.Content
             ?? throw new InvalidOperationException(
-                "Native provider transcript did not begin with a system instruction.");
-        var continuationFingerprint = HarnessToolCatalog.ContinuationFingerprint(
-            provider.Type, provider.Model, systemPrompt);
+                "Inline-tool provider transcript did not begin with a system instruction.");
+        var continuationFingerprint = supportsNativeContinuation
+            ? HarnessToolCatalog.ContinuationFingerprint(
+                provider.Type, provider.Model, systemPrompt)
+            : null;
         if (providerThreadId is not null
             && !string.Equals(
                 context.ProviderContinuationFingerprint,
@@ -654,10 +642,10 @@ internal sealed class RunWorker(
                 connectionString, claim, providerThreadId, cancellationToken);
             providerThreadId = null;
         }
-        var messages = SelectNativeTurnMessages(
-            context.Messages,
-            context.CurrentRunMessages,
-            providerThreadId);
+        var messages = supportsNativeContinuation
+            ? SelectNativeTurnMessages(
+                context.Messages, context.CurrentRunMessages, providerThreadId)
+            : context.Messages.ToList();
         var terminalPreambleRetries = 0;
         var toolSequence = 0;
         var runSequence = 1;
@@ -679,10 +667,11 @@ internal sealed class RunWorker(
                 HarnessToolInvocation invocation,
                 CancellationToken callbackCancellationToken)
             {
+                ParsedToolCall parsedCall;
                 await callbackGate.WaitAsync(callbackCancellationToken);
                 try
                 {
-                    var parsedCall = ParseProviderToolCall(
+                    parsedCall = ParseProviderToolCall(
                         invocation.Call, ProviderLabel(claim.ProviderType)) with
                     {
                         ExecutionId = Guid.NewGuid()
@@ -708,7 +697,6 @@ internal sealed class RunWorker(
                             MalformedToolResultContent(parsedCall.ArgumentError),
                             Success: false);
                     }
-
                     var toolResult = await ExecuteAcceptedToolAsync(
                         toolContext, parsedCall, callbackCancellationToken);
                     return new HarnessToolResult(
@@ -762,11 +750,15 @@ internal sealed class RunWorker(
                 throw;
             }
 
-            providerThreadId = RequireNativeProviderId(result.ProviderThreadId, "thread");
-            var providerTurnId = RequireNativeProviderId(result.ProviderTurnId, "turn");
+            string? providerTurnId = null;
+            if (supportsNativeContinuation)
+            {
+                providerThreadId = RequireNativeProviderId(result.ProviderThreadId, "thread");
+                providerTurnId = RequireNativeProviderId(result.ProviderTurnId, "turn");
+            }
             if (result.ToolCalls.Count != 0)
                 throw new InvalidOperationException(
-                    "Native-continuation provider returned deferred tool calls instead of executing configured dynamic tools.");
+                    "Inline-tool provider returned deferred tool calls instead of executing configured callbacks.");
             var terminalAssistantContent = result.OrderedOutput is null
                 ? result.AssistantContent
                 : string.Join('\n', result.OrderedOutput
@@ -791,9 +783,13 @@ internal sealed class RunWorker(
                         $"Provider repeatedly returned a tool-free action preamble after {MaxTerminalPreambleRetries} corrective retry.");
                 terminalPreambleRetries++;
                 logger?.LogWarning(
-                    "Run {RunId} retrying native provider terminal turn ({Retry}/{MaxRetries}) after a tool-free action preamble",
+                    "Run {RunId} retrying inline-tool provider terminal turn ({Retry}/{MaxRetries}) after a tool-free action preamble",
                     claim.Id, terminalPreambleRetries, MaxTerminalPreambleRetries);
-                messages = NativeCorrectiveRetryMessages();
+                messages = supportsNativeContinuation
+                    ? NativeCorrectiveRetryMessages()
+                    : [.. messages,
+                        HarnessMessage.Assistant(terminalAssistantContent),
+                        HarnessMessage.User(TerminalPreambleCorrection)];
                 context.Messages.Add(HarnessMessage.Assistant(terminalAssistantContent));
                 context.Messages.Add(HarnessMessage.User(TerminalPreambleCorrection));
                 deltaBroadcaster?.ResetProviderTurn(
@@ -801,7 +797,7 @@ internal sealed class RunWorker(
                 continue;
             }
 
-            await PersistNativeSuccessAsync(
+            await PersistInlineSuccessAsync(
                 connectionString, claim, providerThreadId, providerTurnId,
                 runSequence, result.ReasoningContent, terminalAssistantContent,
                 result.OrderedOutput, continuationFingerprint, systemPrompt,
@@ -1279,23 +1275,25 @@ internal sealed class RunWorker(
                 "Stale provider continuation could not be cleared for the active run.");
     }
 
-    private static async Task PersistNativeSuccessAsync(
+    private static async Task PersistInlineSuccessAsync(
         string connectionString,
         RunClaim claim,
-        string continuationId,
-        string nativeTurnId,
+        string? continuationId,
+        string? nativeTurnId,
         int firstOutputRunSequence,
         string? reasoningContent,
         string assistantContent,
         IReadOnlyList<HarnessOutputItem>? orderedOutput,
-        string continuationFingerprint,
+        string? continuationFingerprint,
         string expectedSystemPrompt,
         CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using (var command = new NpgsqlCommand("""
+        if (continuationId is not null)
+        {
+            await using var command = new NpgsqlCommand("""
             SELECT c.provider_continuation_id, a.system_prompt
             FROM runs r
             INNER JOIN conversations c
@@ -1305,8 +1303,7 @@ internal sealed class RunWorker(
             WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
               AND r.conversation_id = @conversation_id AND r.status = 'running'
             FOR UPDATE OF r, c, a;
-            """, connection, transaction))
-        {
+            """, connection, transaction);
             AddActiveRunParameters(command, claim);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
@@ -1322,7 +1319,9 @@ internal sealed class RunWorker(
                     "Agent system prompt changed while the native provider turn was running.");
         }
 
-        await using (var command = new NpgsqlCommand("""
+        if (continuationId is not null && nativeTurnId is not null)
+        {
+            await using var command = new NpgsqlCommand("""
             UPDATE conversations c
             SET provider_continuation_id = @thread_id,
                 provider_continuation_fingerprint = @continuation_fingerprint
@@ -1338,12 +1337,13 @@ internal sealed class RunWorker(
             WHERE id = @run_id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running'
               ;
-            """, connection, transaction))
-        {
+            """, connection, transaction);
             AddActiveRunParameters(command, claim);
             command.Parameters.AddWithValue("thread_id", continuationId);
             command.Parameters.AddWithValue("turn_id", nativeTurnId);
-            command.Parameters.AddWithValue("continuation_fingerprint", continuationFingerprint);
+            command.Parameters.AddWithValue("continuation_fingerprint",
+                continuationFingerprint ?? throw new InvalidOperationException(
+                    "Native continuation fingerprint was unavailable."));
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 2)
                 throw new InvalidOperationException(
                     "Provider native IDs could not be saved for the active run.");
@@ -1442,23 +1442,6 @@ internal sealed class RunWorker(
                 $"Provider prompt requires {promptTokens} tokens in a {contextMaximum}-token context; " +
                 $"{reservedHeadroomTokens} context tokens are reserved as headroom.");
         return checked((int)available);
-    }
-
-    private static LlamaCppProviderAdapter CreateLegacyTestProviderAdapter(
-        HttpClient client,
-        OpenAiCompatibleContextService? providerContextService)
-    {
-        if (providerContextService is null)
-        {
-            throw new InvalidOperationException(
-                "Provider context admission is required before chat generation.");
-        }
-
-        var factory = new FixedHttpClientFactory(client);
-        return new LlamaCppProviderAdapter(
-            providerContextService,
-            new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory));
     }
 
     internal static bool IsToolFreeActionPreamble(
@@ -2197,7 +2180,7 @@ internal sealed class RunWorker(
             throw new InvalidOperationException("Run was no longer active while saving token usage.");
     }
 
-    internal static string FailureText(Exception exception, string providerType = ProviderTypes.LlamaCpp)
+    internal static string FailureText(Exception exception, string? providerType = null)
     {
         var providerLabel = ProviderLabel(providerType);
         return exception switch
@@ -2225,8 +2208,9 @@ internal sealed class RunWorker(
         };
     }
 
-    internal static string ProviderLabel(string providerType) =>
-        ProviderPluginDescriptors.TryGet(providerType, out var descriptor)
+    internal static string ProviderLabel(string? providerType) =>
+        providerType is not null
+        && ProviderPluginDescriptors.TryGet(providerType, out var descriptor)
             ? descriptor.DisplayName
             : "Provider";
 
@@ -2251,10 +2235,6 @@ internal sealed class RunWorker(
         string ProviderModel, string? ProviderReasoningEffort, TimeSpan ProviderRequestTimeout);
     internal sealed class ProviderCallTimeoutException(Exception innerException) : OperationCanceledException(
         "The provider call timed out before its stream completed.", innerException);
-    private sealed class FixedHttpClientFactory(HttpClient client) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => client;
-    }
     internal static List<HarnessMessage> SelectNativeTurnMessages(
         IReadOnlyList<HarnessMessage> durableTranscript,
         IReadOnlyList<HarnessMessage> currentRunMessages,

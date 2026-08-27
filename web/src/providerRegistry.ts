@@ -42,12 +42,16 @@ export const providerCapabilities = {
   textCompletion: 1 << 7,
   embeddings: 1 << 8,
   health: 1 << 10,
+  authentication: 1 << 11,
+  deferredToolExecution: 1 << 12,
+  inlineToolExecution: 1 << 13,
+  interactiveAuthentication: 1 << 14,
 } as const
 
 const builtInPlugins: ProviderPluginDescriptor[] = [
-  { type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 1999, requiresBaseUrl: true, supportsEmbeddingDimensions: true },
-  { type: 'vllm', displayName: 'vLLM', capabilities: 1999, requiresBaseUrl: true, supportsEmbeddingDimensions: true },
-  { type: 'codex', displayName: 'Codex', capabilities: 1 | 2 | 4 | 16 | 32 | 512 | 1024 | 2048, requiresBaseUrl: false, supportsEmbeddingDimensions: false },
+  { type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 1999 | providerCapabilities.deferredToolExecution, requiresBaseUrl: true, supportsEmbeddingDimensions: true },
+  { type: 'vllm', displayName: 'vLLM', capabilities: 1999 | providerCapabilities.deferredToolExecution, requiresBaseUrl: true, supportsEmbeddingDimensions: true },
+  { type: 'codex', displayName: 'Codex', capabilities: 1 | 2 | 4 | 16 | 32 | 512 | 1024 | 2048 | providerCapabilities.inlineToolExecution | providerCapabilities.interactiveAuthentication, requiresBaseUrl: false, supportsEmbeddingDimensions: false },
 ]
 
 export function decodeProviderPlugins(value: unknown): ProviderPluginDescriptor[] {
@@ -86,8 +90,9 @@ export function providerSupportsPurpose(
   switch (purpose) {
     case 'chat':
       return providerSupports(plugin, providerCapabilities.chat | providerCapabilities.tools)
-        && (providerSupports(plugin, providerCapabilities.nativeContinuation)
-          || providerSupports(plugin, providerCapabilities.promptMetrics))
+        && (providerSupports(plugin, providerCapabilities.inlineToolExecution)
+          || providerSupports(plugin, providerCapabilities.deferredToolExecution)
+          && providerSupports(plugin, providerCapabilities.promptMetrics))
     case 'compaction':
       return providerSupports(
         plugin,

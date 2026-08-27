@@ -16,8 +16,18 @@ public sealed class ProviderCapabilityTests
         Assert.False(ProviderPluginDescriptors.Codex.Supports(ProviderPurpose.Embedding));
         Assert.True(ProviderPluginDescriptors.Codex.Supports(
             ProviderCapabilities.NativeContinuation));
+        Assert.True(ProviderPluginDescriptors.Codex.Supports(
+            ProviderCapabilities.InlineToolExecution));
+        Assert.False(ProviderPluginDescriptors.Codex.Supports(
+            ProviderCapabilities.DeferredToolExecution));
         Assert.False(ProviderPluginDescriptors.Codex.Supports(
             ProviderCapabilities.RequiredToolChoice));
+        Assert.True(ProviderPluginDescriptors.Codex.Supports(
+            ProviderCapabilities.InteractiveAuthentication));
+        Assert.True(ProviderPluginDescriptors.LlamaCpp.Supports(
+            ProviderCapabilities.DeferredToolExecution));
+        Assert.False(ProviderPluginDescriptors.LlamaCpp.Supports(
+            ProviderCapabilities.InlineToolExecution));
 
         var incompleteChat = new ProviderPluginDescriptor(
             "incomplete-chat", "Incomplete chat", ProviderCapabilities.Chat,
@@ -29,6 +39,15 @@ public sealed class ProviderCapabilityTests
         };
         Assert.True(textOnly.Supports(ProviderPurpose.MemoryCurator));
         Assert.False(textOnly.Supports(ProviderPurpose.Compaction));
+
+        var inlineWithoutContinuation = incompleteChat with
+        {
+            Type = "inline-chat",
+            DisplayName = "Inline chat",
+            Capabilities = ProviderCapabilities.Chat | ProviderCapabilities.Tools |
+                ProviderCapabilities.InlineToolExecution
+        };
+        Assert.True(inlineWithoutContinuation.Supports(ProviderPurpose.Chat));
     }
 
     [Fact]
@@ -95,6 +114,28 @@ public sealed class ProviderCapabilityTests
         var error = Assert.Throws<InvalidOperationException>(() =>
             new ProviderPluginDescriptorCatalog([descriptor]));
         Assert.Contains("requires Tools", error.Message, StringComparison.Ordinal);
+
+        var missingExecutionMode = descriptor with
+        {
+            Type = "missing-tool-mode",
+            DisplayName = "Missing tool mode",
+            Capabilities = ProviderCapabilities.Chat | ProviderCapabilities.Tools
+        };
+        Assert.Contains("exactly one tool execution mode", Assert.Throws<InvalidOperationException>(() =>
+            new ProviderPluginDescriptorCatalog([missingExecutionMode])).Message,
+            StringComparison.Ordinal);
+
+        var conflictingExecutionModes = missingExecutionMode with
+        {
+            Type = "conflicting-tool-mode",
+            DisplayName = "Conflicting tool mode",
+            Capabilities = missingExecutionMode.Capabilities
+                | ProviderCapabilities.DeferredToolExecution
+                | ProviderCapabilities.InlineToolExecution
+        };
+        Assert.Contains("exactly one tool execution mode", Assert.Throws<InvalidOperationException>(() =>
+            new ProviderPluginDescriptorCatalog([conflictingExecutionModes])).Message,
+            StringComparison.Ordinal);
     }
 
     [Fact]

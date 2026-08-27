@@ -32,7 +32,6 @@ public sealed class MemoryCuratorWorkerTests
         });
         var contextService = new OpenAiCompatibleContextService(
             factory,
-            new LlamaCppSettings(new Uri("http://fallback.invalid/"), "fallback", TimeSpan.FromSeconds(30)),
             new StaticRuntimeSettingsAccessor(4096));
         var statusProbe = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory);

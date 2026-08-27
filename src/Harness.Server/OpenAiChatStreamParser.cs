@@ -88,8 +88,14 @@ internal static class OpenAiChatStreamParser
                 throw Protocol(providerLabel, "returned a finish reason inconsistent with terminal content.");
 
             var reasoningContent = reasoning.Length == 0 ? null : reasoning.ToString();
+            var finishReason = state.FinishReason switch
+            {
+                "stop" => HarnessFinishReason.Completed,
+                "tool_calls" => HarnessFinishReason.ToolCalls,
+                _ => throw Protocol(providerLabel, "returned an unsupported finish reason.")
+            };
             if (!hasCalls) return new ProviderTurn(
-                content.ToString(), reasoningContent, [], state.FinishReason!, state.Usage);
+                content.ToString(), reasoningContent, [], finishReason, state.Usage);
 
             var result = new List<ProviderToolCall>(calls.Count);
             var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -101,7 +107,7 @@ internal static class OpenAiChatStreamParser
                 result.Add(new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
             }
             return new ProviderTurn(
-                hasContent ? content.ToString() : null, reasoningContent, result, state.FinishReason!, state.Usage);
+                hasContent ? content.ToString() : null, reasoningContent, result, finishReason, state.Usage);
         }
         catch (OperationCanceledException exception)
         {
@@ -385,7 +391,7 @@ internal static class OpenAiChatStreamParser
         string? Content,
         string? ReasoningContent,
         IReadOnlyList<ProviderToolCall> ToolCalls,
-        string FinishReason,
+        HarnessFinishReason FinishReason,
         ProviderUsage? Usage);
     internal sealed record PartialProviderTurn(string? Content, string? ReasoningContent);
     internal interface IProviderStreamFailure

@@ -122,12 +122,8 @@ internal sealed record HarnessTextUsage(
 
 internal sealed record HarnessTextCompletion(
     string Content,
-    string FinishReason,
-    HarnessTextUsage? Usage)
-{
-    internal HarnessFinishReason CompletionReason =>
-        HarnessFinishReasonExtensions.Normalize(FinishReason);
-}
+    HarnessFinishReason FinishReason,
+    HarnessTextUsage? Usage);
 
 internal sealed record HarnessTurnResult(
     string? ContinuationId,
@@ -136,13 +132,11 @@ internal sealed record HarnessTurnResult(
     string? ReasoningContent,
     IReadOnlyList<HarnessToolCall> ToolCalls,
     HarnessTurnUsage Usage,
-    string FinishReason,
+    HarnessFinishReason FinishReason,
     IReadOnlyList<HarnessOutputItem>? OrderedOutput = null)
 {
     internal string? ProviderThreadId => ContinuationId;
     internal string? ProviderTurnId => NativeTurnId;
-    internal HarnessFinishReason CompletionReason =>
-        HarnessFinishReasonExtensions.Normalize(FinishReason);
 }
 
 internal sealed record HarnessPartialTurn(string? Content, string? ReasoningContent);

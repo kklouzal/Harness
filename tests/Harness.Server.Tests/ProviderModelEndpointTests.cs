@@ -231,7 +231,6 @@ public sealed class ProviderModelEndpointTests
         var provider = Provider(ProviderTypes.LlamaCpp) with { RequestTimeout = TimeSpan.FromMinutes(1) };
         var service = new OpenAiCompatibleContextService(
             new StubHttpClientFactory(handler),
-            new LlamaCppSettings(provider.BaseUrl!, provider.Model, provider.RequestTimeout),
             new StaticRuntimeSettingsAccessor(4096));
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
@@ -311,7 +310,8 @@ public sealed class ProviderModelEndpointTests
                 services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader(provider));
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
                 services.AddSingleton(accountService);
-                services.AddHttpClient("llama.cpp").ConfigurePrimaryHttpMessageHandler(() => handler);
+                services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
+                    .ConfigurePrimaryHttpMessageHandler(() => handler);
             });
         }
     }

@@ -7,7 +7,8 @@ internal sealed class CodexAuthenticationRequiredException : InvalidOperationExc
 }
 
 internal sealed class CodexAppServerConnectionHost(
-    CodexAppServerClient client) : IAsyncDisposable
+    CodexAppServerClient client,
+    ICodexStartupAdmission? startupAdmission = null) : IAsyncDisposable
 {
     private static readonly CodexAppServerProtocol.InitializeCapabilities Capabilities =
         new(ExperimentalApi: true);
@@ -17,6 +18,8 @@ internal sealed class CodexAppServerConnectionHost(
     private CodexAppServerConnection? _connection;
     private CodexAppServerLaunchOptions? _launchOptions;
     private CodexAppServerProtocol.ClientInfo? _clientInfo;
+    private int _activeLeases;
+    private bool _retireRequested;
     private volatile bool _authenticationKnown;
     private volatile bool _authenticated;
     private Task? _disposeTask;
@@ -50,20 +53,37 @@ internal sealed class CodexAppServerConnectionHost(
                 && (_connection.HasExited
                     || !LaunchOptionsEqual(_launchOptions!, launchOptions)
                     || _clientInfo != clientInfo))
+            {
+                if (_activeLeases > 0 && !_connection.HasExited)
+                    throw new InvalidOperationException(
+                        "The shared Codex app-server connection cannot be reconfigured while turns are active.");
                 await CloseConnectionAsync();
+            }
+
+            if (_retireRequested && _connection is not null)
+            {
+                if (_activeLeases > 0)
+                    throw new InvalidOperationException(
+                        "The shared Codex app-server connection is retiring; retry after active turns finish.");
+                await CloseConnectionAsync();
+            }
 
             if (_connection is null)
             {
+                if (startupAdmission is not null)
+                    await startupAdmission.AdmitAsync(linked.Token);
                 _connection = await client.ConnectAsync(
                     launchOptions, clientInfo, initializeTimeout, linked.Token, Capabilities);
                 _launchOptions = launchOptions;
                 _clientInfo = clientInfo;
                 _authenticationKnown = false;
                 _authenticated = false;
+                _retireRequested = false;
                 _connection.NotificationReceived += OnNotificationReceived;
             }
 
             var lease = new CodexAppServerConnectionLease(this, _connection);
+            _activeLeases++;
             if (requireAuthentication && (!_authenticationKnown || !_authenticated))
             {
                 try
@@ -80,15 +100,12 @@ internal sealed class CodexAppServerConnectionHost(
                 catch
                 {
                     lease.Invalidate();
+                    await ReleaseLockedAsync(_connection, retain: false);
+                    lease.MarkReleased();
                     throw;
                 }
             }
             return lease;
-        }
-        catch
-        {
-            await CloseConnectionAsync();
-            throw;
         }
         finally
         {
@@ -106,10 +123,22 @@ internal sealed class CodexAppServerConnectionHost(
         CodexAppServerConnection connection,
         bool retain)
     {
-        if (retain && !_disposed && !connection.HasExited) return;
         await _connectionGate.WaitAsync();
-        try { await CloseConnectionAsync(connection); }
+        try { await ReleaseLockedAsync(connection, retain); }
         finally { _connectionGate.Release(); }
+    }
+
+    private async Task ReleaseLockedAsync(
+        CodexAppServerConnection connection,
+        bool retain)
+    {
+        if (!ReferenceEquals(_connection, connection)) return;
+        if (_activeLeases <= 0)
+            throw new InvalidOperationException("Codex app-server lease accounting underflowed.");
+        _activeLeases--;
+        if (!retain || connection.HasExited) _retireRequested = true;
+        if (_activeLeases == 0 && (_retireRequested || _disposed || connection.HasExited))
+            await CloseConnectionAsync(connection);
     }
 
     public ValueTask DisposeAsync()
@@ -186,6 +215,8 @@ internal sealed class CodexAppServerConnectionHost(
         _clientInfo = null;
         _authenticationKnown = false;
         _authenticated = false;
+        _activeLeases = 0;
+        _retireRequested = false;
         await connection.DisposeAsync();
     }
 
@@ -237,6 +268,8 @@ internal sealed class CodexAppServerConnectionLease : IAsyncDisposable
 
     internal void Invalidate() => _retain = false;
 
+    internal void MarkReleased() => Interlocked.Exchange(ref _disposed, 1);
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
@@ -246,16 +279,19 @@ internal sealed class CodexAppServerConnectionLease : IAsyncDisposable
 
 internal sealed class CodexAppServerWarmupService(
     ICodexAccountService accountService,
-    ILogger<CodexAppServerWarmupService> logger) : IHostedService
+    ILogger<CodexAppServerWarmupService> logger) : BackgroundService
 {
-    public async Task StartAsync(CancellationToken cancellationToken)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
         {
-            await accountService.ReadAccountAsync(cancellationToken);
+            await accountService.ReadAccountAsync(stoppingToken);
         }
         catch (Exception exception) when (exception is
-            CodexAppServerProtocolException
+            CodexStartupAdmissionException
+            or CodexAuthenticationRequiredException
+            or ObjectDisposedException
+            or CodexAppServerProtocolException
             or IOException
             or TimeoutException
             or InvalidOperationException
@@ -265,6 +301,4 @@ internal sealed class CodexAppServerWarmupService(
                 "Codex app-server was not retained during startup because authenticated Codex access is unavailable");
         }
     }
-
-    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }

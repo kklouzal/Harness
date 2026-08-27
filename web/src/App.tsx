@@ -119,16 +119,16 @@ import {
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
 import {
-  codexAccountDetails,
-  codexLoginIsExpired,
-  codexRequestIsCurrent,
-  decodeCodexAccount,
-  decodeCodexDeviceLogin,
-  decodeCodexLoginPoll,
-  formatCodexExpiry,
-  type CodexAccount,
-  type CodexDeviceLogin,
-} from './codexAuth.ts'
+  decodeProviderAccount,
+  decodeProviderAuthenticationChallenge,
+  decodeProviderAuthenticationPoll,
+  formatProviderAuthenticationExpiry,
+  providerAccountDetails,
+  providerAuthenticationIsExpired,
+  providerAuthenticationRequestIsCurrent,
+  type ProviderAccount,
+  type ProviderAuthenticationChallenge,
+} from './providerAuth.ts'
 import {
   renderWorkspaceView,
   workspaceClasses,
@@ -336,22 +336,26 @@ const jsonRequest = (body: unknown, method = 'POST'): RequestInit => ({
   body: JSON.stringify(body),
 })
 
-function codexLoginFailureMessage(error: unknown, action: 'start' | 'poll'): string {
+function providerAuthenticationFailureMessage(
+  providerName: string,
+  error: unknown,
+  action: 'start' | 'poll',
+): string {
   if (error instanceof ApiError) {
     if (action === 'start' && error.status === 429) {
-      return 'Codex sign-in is busy. Please try again shortly.'
+      return `${providerName} sign-in is busy. Please try again shortly.`
     }
     if (action === 'poll' && error.status === 404) {
-      return 'This Codex sign-in session is no longer available. Start again.'
+      return `This ${providerName} sign-in session is no longer available. Start again.`
     }
     if (action === 'poll' && error.status === 410) {
-      return 'This Codex sign-in code expired. Start again.'
+      return `This ${providerName} sign-in code expired. Start again.`
     }
-    if (error.status === 503) return 'Codex authentication is temporarily unavailable. Please retry.'
+    if (error.status === 503) return `${providerName} authentication is temporarily unavailable. Please retry.`
   }
   return action === 'start'
-    ? 'Codex sign-in could not be started. Please retry.'
-    : 'Codex sign-in status could not be checked. Start again.'
+    ? `${providerName} sign-in could not be started. Please retry.`
+    : `${providerName} sign-in status could not be checked. Start again.`
 }
 
 function mergeOrdered<T extends { id: string; createdAt: string }>(current: T[], updates: T[]): T[] {
@@ -398,11 +402,11 @@ export function App() {
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
-  const [codexAccount, setCodexAccount] = useState<CodexAccount | null>(null)
+  const [codexAccount, setCodexAccount] = useState<ProviderAccount | null>(null)
   const [codexAccountLoading, setCodexAccountLoading] = useState(false)
   const [codexAccountError, setCodexAccountError] = useState<string | null>(null)
   const [codexAccountRevision, setCodexAccountRevision] = useState(0)
-  const [codexLogin, setCodexLogin] = useState<CodexDeviceLogin | null>(null)
+  const [codexLogin, setCodexLogin] = useState<ProviderAuthenticationChallenge | null>(null)
   const [codexLoginStarting, setCodexLoginStarting] = useState(false)
   const [codexLoginError, setCodexLoginError] = useState<string | null>(null)
   const codexAccountGenerationRef = useRef(0)
@@ -555,6 +559,8 @@ export function App() {
   const selectedRegistryPlugin = providerPlugins.find(
     (plugin) => plugin.type === selectedRegistryProvider?.type,
   )
+  const authenticationPlugin = providerPlugins.find((plugin) =>
+    providerSupports(plugin, providerCapabilities.interactiveAuthentication))
   const providerFormPlugin = providerPlugins.find((plugin) => plugin.type === providerForm.type)
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
@@ -1092,27 +1098,32 @@ export function App() {
     const controller = new AbortController()
     setCodexAccountLoading(true)
     setCodexAccountError(null)
-    void api<unknown>('/api/codex/account', { signal: controller.signal })
+    if (!authenticationPlugin) {
+      setCodexAccountLoading(false)
+      setCodexAccount(null)
+      return
+    }
+    void api<unknown>(`/api/provider-plugins/${encodeURIComponent(authenticationPlugin.type)}/authentication`, { signal: controller.signal })
       .then((response) => {
-        if (!controller.signal.aborted && codexRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
-          const account = decodeCodexAccount(response)
+        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
+          const account = decodeProviderAccount(response)
           setCodexAccount(account)
           if (account.authenticated) void loadProviders(controller.signal)
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted && codexRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
+        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
           setCodexAccount(null)
-          setCodexAccountError('Codex account status is temporarily unavailable. Please retry.')
+          setCodexAccountError(`${authenticationPlugin.displayName} account status is temporarily unavailable. Please retry.`)
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted && codexRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
+        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, codexAccountGenerationRef.current)) {
           setCodexAccountLoading(false)
         }
       })
     return () => controller.abort()
-  }, [activeView, codexAccountRevision])
+  }, [activeView, codexAccountRevision, authenticationPlugin?.type])
 
   useEffect(() => {
     const generation = ++codexLoginGenerationRef.current
@@ -1122,24 +1133,24 @@ export function App() {
     let timer: number | null = null
     let polling = false
     const stopWithError = (message: string) => {
-      if (!codexRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
+      if (!providerAuthenticationRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
       setCodexLogin(null)
       setCodexLoginError(message)
     }
     const poll = async () => {
-      if (controller.signal.aborted || polling || !codexRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
-      if (codexLoginIsExpired(codexLogin.expiresAt, Date.now())) {
-        stopWithError('This Codex sign-in code expired. Start again.')
+      if (controller.signal.aborted || polling || !providerAuthenticationRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
+      if (providerAuthenticationIsExpired(codexLogin.expiresAt, Date.now())) {
+        stopWithError(`This ${authenticationPlugin?.displayName ?? 'provider'} sign-in code expired. Start again.`)
         return
       }
       polling = true
       try {
         const response = await api<unknown>(
-          `/api/codex/device-login/${encodeURIComponent(codexLogin.loginId)}?waitSeconds=${codexLogin.maxWaitSeconds}`,
+          `/api/provider-plugins/${encodeURIComponent(authenticationPlugin?.type ?? '')}/authentication/login/${encodeURIComponent(codexLogin.loginId)}?waitSeconds=${codexLogin.maxWaitSeconds}`,
           { signal: controller.signal },
         )
-        if (controller.signal.aborted || !codexRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
-        const completion = decodeCodexLoginPoll(response)
+        if (controller.signal.aborted || !providerAuthenticationRequestIsCurrent(generation, codexLoginGenerationRef.current)) return
+        const completion = decodeProviderAuthenticationPoll(response)
         if (completion.status === 'succeeded') {
           setCodexLogin(null)
           setCodexLoginError(null)
@@ -1147,18 +1158,19 @@ export function App() {
           return
         }
         if (completion.status === 'failed') {
-          stopWithError(completion.error ?? 'Codex sign-in was not completed. Start again.')
+          stopWithError(completion.error ?? `${authenticationPlugin?.displayName ?? 'Provider'} sign-in was not completed. Start again.`)
           return
         }
-        if (codexLoginIsExpired(completion.expiresAt, Date.now())) {
-          stopWithError('This Codex sign-in code expired. Start again.')
+        if (providerAuthenticationIsExpired(completion.expiresAt, Date.now())) {
+          stopWithError(`This ${authenticationPlugin?.displayName ?? 'provider'} sign-in code expired. Start again.`)
           return
         }
         timer = window.setTimeout(poll, codexLogin.pollIntervalSeconds * 1000)
         codexPollTimerRef.current = timer
       } catch (error) {
-        if (!controller.signal.aborted && codexRequestIsCurrent(generation, codexLoginGenerationRef.current)) {
-          stopWithError(codexLoginFailureMessage(error, 'poll'))
+        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, codexLoginGenerationRef.current)) {
+          stopWithError(providerAuthenticationFailureMessage(
+            authenticationPlugin?.displayName ?? 'Provider', error, 'poll'))
         }
       } finally {
         polling = false
@@ -1171,7 +1183,7 @@ export function App() {
       if (codexPollTimerRef.current === timer) codexPollTimerRef.current = null
       if (codexPollAbortRef.current === controller) codexPollAbortRef.current = null
     }
-  }, [activeView, codexLogin])
+  }, [activeView, codexLogin, authenticationPlugin?.type])
 
   useEffect(() => {
     const loadGeneration = ++conversationListGenerationRef.current
@@ -1981,7 +1993,8 @@ export function App() {
     setCodexLoginStarting(true)
     setCodexLoginError(null)
     try {
-      const login = decodeCodexDeviceLogin(await api<unknown>('/api/codex/device-login', {
+      if (!authenticationPlugin) return
+      const login = decodeProviderAuthenticationChallenge(await api<unknown>(`/api/provider-plugins/${encodeURIComponent(authenticationPlugin.type)}/authentication/login`, {
         method: 'POST',
         signal: controller.signal,
       }))
@@ -1989,7 +2002,8 @@ export function App() {
       setCodexLogin(login)
     } catch (error) {
       if (!controller.signal.aborted && generation === codexStartGenerationRef.current && activeViewRef.current === 'settings') {
-        setCodexLoginError(codexLoginFailureMessage(error, 'start'))
+        setCodexLoginError(providerAuthenticationFailureMessage(
+          authenticationPlugin?.displayName ?? 'Provider', error, 'start'))
       }
     } finally {
       if (generation === codexStartGenerationRef.current) {
@@ -2547,7 +2561,7 @@ export function App() {
               />
               <button className="rail-action" onClick={() => openProviderForm()} type="button">
                 <span className="rail-action-icon" aria-hidden="true">+</span>
-                <span><strong>Add provider</strong><small>Register an HTTP provider or advanced Codex override</small></span>
+                <span><strong>Add provider</strong><small>Register a provider or an advanced plugin override</small></span>
                 <span className="row-arrow" aria-hidden="true">›</span>
               </button>
               <div className="provider-rail-list" aria-busy={providersLoading}>
@@ -2580,35 +2594,35 @@ export function App() {
           <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-labelledby="provider-management-title">
             <WorkspaceHeader
               eyebrow="Provider registry"
-              meta="Manage ordered HTTP and native Codex providers and defaults."
+              meta="Manage ordered provider plugins, instances, and defaults."
               title="Providers"
               titleId="provider-management-title"
             />
             <div className="workspace-body provider-settings-body">
-              <section className={`${workspaceClasses.surface} codex-account-card`} aria-labelledby="codex-account-title">
+              {authenticationPlugin && <section className={`${workspaceClasses.surface} codex-account-card`} aria-labelledby="codex-account-title">
                 <div className="surface-header">
-                  <div><strong id="codex-account-title">Codex account</strong><small>Connect this Harness workspace to your Codex subscription.</small></div>
+                  <div><strong id="codex-account-title">{authenticationPlugin.displayName} account</strong><small>Connect this Harness workspace to the provider.</small></div>
                   <button className="secondary-button" disabled={codexAccountLoading || codexLoginStarting} onClick={() => setCodexAccountRevision((current) => current + 1)} type="button">Refresh</button>
                 </div>
                 <div aria-live="polite">
-                  {codexAccountLoading && <p className="muted" role="status">Checking Codex account…</p>}
+                  {codexAccountLoading && <p className="muted" role="status">Checking {authenticationPlugin.displayName} account…</p>}
                   {!codexAccountLoading && codexAccountError && <div className="codex-account-error" role="alert"><p>{codexAccountError}</p><button onClick={() => setCodexAccountRevision((current) => current + 1)} type="button">Retry</button></div>}
                   {!codexAccountLoading && !codexAccountError && codexAccount?.authenticated && <>
-                    <p className="codex-account-connected"><strong>Connected</strong><span>Codex authentication is active for this workspace.</span></p>
-                    {codexAccountDetails(codexAccount).length > 0 && <dl className="provider-detail-grid codex-account-details">
-                      {codexAccountDetails(codexAccount).map((detail) => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.value}</dd></div>)}
+                    <p className="codex-account-connected"><strong>Connected</strong><span>{authenticationPlugin.displayName} authentication is active for this workspace.</span></p>
+                    {providerAccountDetails(codexAccount).length > 0 && <dl className="provider-detail-grid codex-account-details">
+                      {providerAccountDetails(codexAccount).map((detail) => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.value}</dd></div>)}
                     </dl>}
                   </>}
                   {!codexAccountLoading && !codexAccountError && codexAccount && !codexAccount.authenticated && <>
                     {!codexLogin && <>
-                      <p className="muted">No Codex account is connected. Connect here without shell or pod access.</p>
+                      <p className="muted">No {authenticationPlugin.displayName} account is connected. Connect it here.</p>
                       {codexLoginError && <p className="codex-login-error" role="alert">{codexLoginError}</p>}
-                      <button className="codex-connect-button" disabled={codexLoginStarting} onClick={() => void startCodexLogin()} type="button">{codexLoginStarting ? 'Starting Codex sign-in…' : 'Connect Codex'}</button>
+                      <button className="codex-connect-button" disabled={codexLoginStarting} onClick={() => void startCodexLogin()} type="button">{codexLoginStarting ? `Starting ${authenticationPlugin.displayName} sign-in…` : `Connect ${authenticationPlugin.displayName}`}</button>
                     </>}
                     {codexLogin && <div className="codex-login-flow">
-                      <p className="codex-login-status" role="status"><strong>Waiting for sign-in</strong><span>Complete the device sign-in before {formatCodexExpiry(codexLogin.expiresAt)}.</span></p>
-                      <p className="codex-user-code" aria-label={`Codex sign-in code: ${codexLogin.userCode}`}>{codexLogin.userCode}</p>
-                      <a className="codex-verification-link" href={codexLogin.verificationUrl} rel="noopener noreferrer" target="_blank">Open Codex verification page</a>
+                      <p className="codex-login-status" role="status"><strong>Waiting for sign-in</strong><span>Complete the device sign-in before {formatProviderAuthenticationExpiry(codexLogin.expiresAt)}.</span></p>
+                      <p className="codex-user-code" aria-label={`${authenticationPlugin.displayName} sign-in code: ${codexLogin.userCode}`}>{codexLogin.userCode}</p>
+                      <a className="codex-verification-link" href={codexLogin.verificationUrl} rel="noopener noreferrer" target="_blank">Open {authenticationPlugin.displayName} verification page</a>
                       <ol>
                         <li>Open the verification page in a new tab.</li>
                         <li>Enter the code shown above.</li>
@@ -2618,7 +2632,7 @@ export function App() {
                     </div>}
                   </>}
                 </div>
-              </section>
+              </section>}
               {providerError && <p className="error" role="alert">{providerError}</p>}
               {providerNotice && <p className="settings-success" role="status">{providerNotice}</p>}
               {providerFormMode !== 'closed' && (
@@ -2641,7 +2655,7 @@ export function App() {
                     }}>{providerPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>
                     {providerFormPlugin?.requiresBaseUrl && <label className="provider-wide-field">Base URL<input aria-invalid={Boolean(providerFormErrors.baseUrl)} inputMode="url" maxLength={2000} required value={providerForm.baseUrl} onChange={(event) => setProviderForm({ ...providerForm, baseUrl: event.target.value })} />{providerFormErrors.baseUrl && <small className="field-error">{providerFormErrors.baseUrl}</small>}</label>}
                     {providerFormPlugin && !providerFormPlugin.requiresBaseUrl && <div className="provider-wide-field"><strong>Provider-managed transport</strong><small>This plugin does not use a configurable base URL.</small></div>}
-                    <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerForm.type === 'codex' && <small>Connecting Codex creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
+                    <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormPlugin && providerSupports(providerFormPlugin, providerCapabilities.interactiveAuthentication) && <small>Connecting {providerFormPlugin.displayName} creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
                     <label>Timeout (seconds)<input aria-invalid={Boolean(providerFormErrors.requestTimeoutSeconds)} min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{providerFormErrors.requestTimeoutSeconds && <small className="field-error">{providerFormErrors.requestTimeoutSeconds}</small>}</label>
                     {providerFormPlugin?.supportsEmbeddingDimensions && <label>Embedding dimensions<input aria-invalid={Boolean(providerFormErrors.embeddingDimensions)} min="1" max="4096" placeholder="Not an embedding provider" type="number" value={providerForm.embeddingDimensions} onChange={(event) => setProviderForm({ ...providerForm, embeddingDimensions: event.target.value })} />{providerFormErrors.embeddingDimensions && <small className="field-error">{providerFormErrors.embeddingDimensions}</small>}</label>}
                   </div>

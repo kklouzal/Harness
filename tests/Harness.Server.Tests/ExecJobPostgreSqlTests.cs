@@ -70,11 +70,15 @@ public sealed class ExecJobPostgreSqlTests
                     "{\"command\":\"test -w \\\"$HOME\\\"; printf persistent > \\\"$HOME/background-state\\\"; printf '%s' \\\"$HOME\\\"; printf exact-err >&2; exit 7\",\"background\":true}"))
                 : Sse(TextStream("done")))));
 
+            var factory = new FixedClientFactory(client);
+            var adapter = new LlamaCppProviderAdapter(
+                CreateProviderContextService(), new ProviderStatusProbe(factory),
+                new OpenAiChatTransport(factory));
             await RunWorker.ExecuteClaimedRunAsync(
-                fixture.ConnectionString,
-                new LlamaCppSettings(new Uri("http://stub/prefix/"), "test-model", TimeSpan.FromSeconds(10)),
-                workspace, client, claim,
-                providerContextService: CreateProviderContextService(), execJobStore: store);
+                fixture.ConnectionString, workspace, claim, adapter.TurnExecutor,
+                adapter, ProviderCapabilities.DeferredToolExecution,
+                execJobStore: store,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(4096));
 
             var job = await ReadOnlyJob(fixture.ConnectionString);
             Assert.Equal(fixture.UserId, job.OwnerId);
@@ -438,7 +442,6 @@ public sealed class ExecJobPostgreSqlTests
                 "/prefix/tokenize" => Json("{\"tokens\":[1,2,3]}"),
                 _ => throw new InvalidOperationException(request.RequestUri.AbsolutePath)
             }))),
-        new LlamaCppSettings(new Uri("http://stub/prefix/"), "test-model", TimeSpan.FromSeconds(10)),
         new StaticRuntimeSettingsAccessor(4096));
 
     private static HttpResponseMessage Json(string content) =>
@@ -475,6 +478,11 @@ public sealed class ExecJobPostgreSqlTests
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
+    }
+
+    private sealed class FixedClientFactory(HttpClient client) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => client;
     }
 
     private sealed record Fixture(string ConnectionString, Guid UserId, Guid AgentId, Guid ConversationId, Guid RunId);

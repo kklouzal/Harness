@@ -163,7 +163,8 @@ public sealed class RuntimeSettingsEndpointTests
                 services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader(provider));
                 services.AddSingleton<IRuntimeSettingsStore>(store);
                 services.AddSingleton<IRuntimeSettingsAccessor>(store);
-                services.AddHttpClient("llama.cpp").ConfigurePrimaryHttpMessageHandler(() => handler ?? new MetadataHandler());
+                services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
+                    .ConfigurePrimaryHttpMessageHandler(() => handler ?? new MetadataHandler());
             });
         }
     }

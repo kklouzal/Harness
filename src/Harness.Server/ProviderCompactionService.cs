@@ -3,33 +3,18 @@ using System.Text.Json;
 
 internal sealed class ProviderCompactionService
 {
-    private readonly CompactionSettings _settings;
-    private readonly IProviderRegistryReader? _providerRegistry;
-    private readonly CurrentIdentity? _currentIdentity;
+    private readonly CompactionPolicySettings _settings;
+    private readonly IProviderRegistryReader _providerRegistry;
+    private readonly CurrentIdentity _currentIdentity;
     private readonly ProviderAdapterCatalog _providerAdapters;
 
-    // Retained for isolated primitive tests; production DI uses the owner-aware constructor below.
-    internal ProviderCompactionService(IHttpClientFactory httpClientFactory, CompactionSettings settings)
-    {
-        _settings = settings;
-        var contextService = new OpenAiCompatibleContextService(
-            httpClientFactory,
-            new LlamaCppSettings(settings.BaseUrl, settings.Model, settings.RequestTimeout),
-            new CompactionRuntimeSettingsAccessor(settings.ReservedCompletionTokens));
-        var statusProbe = new ProviderStatusProbe(httpClientFactory);
-        var transport = new OpenAiChatTransport(httpClientFactory);
-        _providerAdapters = new ProviderAdapterCatalog(
-            new LlamaCppProviderAdapter(contextService, statusProbe, transport),
-            new VllmProviderAdapter(contextService, statusProbe, transport));
-    }
-
     public ProviderCompactionService(
-        IHttpClientFactory httpClientFactory,
-        CompactionSettings settings,
+        CompactionPolicySettings settings,
         IProviderRegistryReader providerRegistry,
         CurrentIdentity currentIdentity,
-        ProviderAdapterCatalog providerAdapters) : this(httpClientFactory, settings)
+        ProviderAdapterCatalog providerAdapters)
     {
+        _settings = settings;
         _providerRegistry = providerRegistry;
         _currentIdentity = currentIdentity;
         _providerAdapters = providerAdapters;
@@ -49,20 +34,6 @@ internal sealed class ProviderCompactionService
 
     private async Task<ProviderConfig> ResolveProviderAsync(CancellationToken cancellationToken)
     {
-        if (_providerRegistry is null || _currentIdentity is null)
-        {
-            return new ProviderConfig(
-                Guid.Empty,
-                Guid.Empty,
-                "Legacy compaction provider",
-                ProviderTypes.LlamaCpp,
-                _settings.BaseUrl,
-                _settings.Model,
-                _settings.RequestTimeout,
-                true,
-                0);
-        }
-
         var provider = await _providerRegistry.GetDefaultCompactionAsync(
             _currentIdentity.User.Id,
             cancellationToken);
@@ -193,7 +164,7 @@ internal sealed class ProviderCompactionService
 
     private Completion ParseCompletion(HarnessTextCompletion response, int exactPromptTokens)
     {
-        if (response.CompletionReason != HarnessFinishReason.Completed)
+        if (response.FinishReason != HarnessFinishReason.Completed)
             throw Unavailable("Compaction provider returned an invalid completion.");
 
         var summary = response.Content;
@@ -233,16 +204,6 @@ internal sealed class ProviderCompactionService
 
     private sealed record Completion(string Content, int CompletionTokens, int TotalTokens);
 
-    private sealed class CompactionRuntimeSettingsAccessor(int reservedCompletionTokens)
-        : IRuntimeSettingsAccessor
-    {
-        public Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default) =>
-            Task.FromResult(new RuntimeSettings(
-                reservedCompletionTokens,
-                RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
-                RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
-                0));
-    }
 }
 
 internal sealed class CompactionProviderUnavailableException(string message, Exception? inner = null)

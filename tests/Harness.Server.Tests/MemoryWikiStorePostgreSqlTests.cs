@@ -720,7 +720,6 @@ public sealed class MemoryWikiStorePostgreSqlTests
         var factory = new HttpClientFactory(handler);
         var contextService = new OpenAiCompatibleContextService(
             factory,
-            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             new StaticRuntimeSettingsAccessor(4096));
         var statusProbe = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory);

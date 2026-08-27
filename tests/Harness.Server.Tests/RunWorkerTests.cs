@@ -329,18 +329,18 @@ public sealed class RunWorkerPostgreSqlTests
                     turns == 1 ? "Codex reasoning" : null,
                     [],
                     new HarnessTurnUsage(null, null, null),
-                    "completed"));
+                    HarnessFinishReason.Completed));
             });
             using var client = new HttpClient(new StubHandler(_ =>
                 throw new InvalidOperationException("Codex run used the legacy HTTP transport.")));
 
             var firstClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
                 Workspace(fixture), client, firstClaim,
                 providerTurnExecutor: executor,
-                providerCapabilities: ProviderCapabilities.NativeContinuation);
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
 
             var secondRunId = Guid.NewGuid();
             await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
@@ -360,12 +360,12 @@ public sealed class RunWorkerPostgreSqlTests
             }
 
             var secondClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
                 Workspace(fixture), client, secondClaim,
                 providerTurnExecutor: executor,
-                providerCapabilities: ProviderCapabilities.NativeContinuation);
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
 
             Assert.Equal(2, requests.Count);
             Assert.Null(requests[0].ProviderThreadId);
@@ -377,8 +377,8 @@ public sealed class RunWorkerPostgreSqlTests
             await using var verify = new NpgsqlConnection(fixture.ConnectionString);
             await verify.OpenAsync();
             await using var query = new NpgsqlCommand("""
-                SELECT codex_thread_id FROM conversations WHERE id = @conversation;
-                SELECT status, codex_thread_id, codex_turn_id,
+                SELECT provider_continuation_id FROM conversations WHERE id = @conversation;
+                SELECT status, provider_continuation_id, provider_native_turn_id,
                        prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
                 FROM runs WHERE id IN (@first_run, @second_run) ORDER BY id = @second_run;
                 SELECT content FROM reasoning_messages WHERE run_id = @first_run;
@@ -456,13 +456,13 @@ public sealed class RunWorkerPostgreSqlTests
                     null,
                     [],
                     new HarnessTurnUsage(null, null, null),
-                    "completed");
+                    HarnessFinishReason.Completed);
             });
             using var client = new HttpClient(new StubHandler(_ =>
                 throw new InvalidOperationException("Codex run used the legacy HTTP transport.")));
 
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(
                     new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
@@ -470,7 +470,7 @@ public sealed class RunWorkerPostgreSqlTests
                 client,
                 claim,
                 providerTurnExecutor: executor,
-                providerCapabilities: ProviderCapabilities.NativeContinuation);
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
 
             Assert.Equal(5, callbackResults.Count);
             Assert.True(callbackResults[0].Result.Success);
@@ -493,7 +493,7 @@ public sealed class RunWorkerPostgreSqlTests
                 FROM tool_executions
                 WHERE run_id = @run_id
                 ORDER BY sequence;
-                SELECT status, codex_thread_id, codex_turn_id
+                SELECT status, provider_continuation_id, provider_native_turn_id
                 FROM runs WHERE id = @run_id;
                 SELECT run_sequence, content
                 FROM messages WHERE run_id = @run_id AND role = 'assistant';
@@ -580,7 +580,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(
                         new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
@@ -588,7 +588,7 @@ public sealed class RunWorkerPostgreSqlTests
                     client,
                     claim,
                     providerTurnExecutor: executor,
-                    providerCapabilities: ProviderCapabilities.NativeContinuation));
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution));
 
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
@@ -635,18 +635,18 @@ public sealed class RunWorkerPostgreSqlTests
                 await release.Task.WaitAsync(cancellationToken);
                 return new HarnessTurnResult(
                     "thread-stale-prompt", "turn-stale-prompt", "answer", null, [],
-                    new HarnessTurnUsage(null, null, null), "completed");
+                    new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
             });
             using var client = new HttpClient(new StubHandler(_ =>
                 throw new InvalidOperationException("Native run used the legacy HTTP transport.")));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            var execution = RunWorker.ExecuteClaimedRunAsync(
+            var execution = ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(
                     new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
                 Workspace(fixture), client, claim,
                 providerTurnExecutor: executor,
-                providerCapabilities: ProviderCapabilities.NativeContinuation);
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
@@ -717,7 +717,7 @@ public sealed class RunWorkerPostgreSqlTests
 
             var started = DateTime.UtcNow;
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromMilliseconds(100)),
                     Workspace(fixture),
@@ -758,7 +758,7 @@ public sealed class RunWorkerPostgreSqlTests
             { Timeout = Timeout.InfiniteTimeSpan };
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromMilliseconds(500)),
                 Workspace(fixture), client, claim,
@@ -795,7 +795,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamCanceledException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromMilliseconds(100)),
                     Workspace(fixture), client, claim,
@@ -867,7 +867,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(
                         new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10), maxCompletionTokens),
@@ -915,7 +915,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture), client, claim,
@@ -989,7 +989,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture), client, claim,
@@ -1027,7 +1027,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture), client, claim,
@@ -1079,7 +1079,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
@@ -1111,7 +1111,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = await RunWorker.ClaimAsync(fixture.ConnectionString);
             Assert.NotNull(claim);
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/prefix/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -1198,7 +1198,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture), client, claim,
@@ -1242,7 +1242,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture), client, claim,
@@ -1282,7 +1282,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var workspaceSettings = Workspace(fixture);
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings,
@@ -1348,7 +1348,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -1412,7 +1412,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture), client, claim, broadcaster,
@@ -1472,7 +1472,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -1519,7 +1519,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var workspaceSettings = Workspace(fixture);
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings,
@@ -1596,7 +1596,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -1680,7 +1680,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings,
@@ -1782,7 +1782,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings,
@@ -1877,7 +1877,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings,
@@ -1989,7 +1989,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings,
@@ -2065,7 +2065,7 @@ public sealed class RunWorkerPostgreSqlTests
             var initialReset = await subscription.Reader.ReadAsync();
             Assert.True(initialReset.Reset);
 
-            var execution = RunWorker.ExecuteClaimedRunAsync(
+            var execution = ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -2136,7 +2136,7 @@ public sealed class RunWorkerPostgreSqlTests
                 }
             });
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -2180,7 +2180,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -2248,7 +2248,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -2300,7 +2300,7 @@ public sealed class RunWorkerPostgreSqlTests
                 : Sse(HttpStatusCode.OK, TextStream("done")))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString,
+            await ExecuteClaimedRunAsync(fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture), client, claim,
                 providerContextService: CreateProviderContextService());
@@ -2326,7 +2326,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString,
+                ExecuteClaimedRunAsync(fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture), client, claim,
                     providerContextService: CreateProviderContextService()));
@@ -2354,7 +2354,7 @@ public sealed class RunWorkerPostgreSqlTests
                     : Sse(HttpStatusCode.OK, TextStream("Malformed call handled"));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -2392,7 +2392,7 @@ public sealed class RunWorkerPostgreSqlTests
                     ToolStream("bad_memory", MemoryTools.SearchName, "{\"query\":\"   \",\"limit\":5}"))
                 : Sse(HttpStatusCode.OK, TextStream("Malformed memory call handled")))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -2465,7 +2465,7 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
             using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
             _ = await subscription.Reader.ReadAsync();
-            var execution = RunWorker.ExecuteClaimedRunAsync(
+            var execution = ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings, client, claim, broadcaster,
@@ -2541,7 +2541,7 @@ public sealed class RunWorkerPostgreSqlTests
             })));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -2590,7 +2590,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture), client, claim,
@@ -2638,12 +2638,12 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 var restartedClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
                 Assert.Equal(restartedRunId, restartedClaim.Id);
-                await RunWorker.ExecuteClaimedRunAsync(
-                    fixture.ConnectionString,
-                    new LlamaCppSettings(
-                        new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
-                    Workspace(fixture), restartedClient, restartedClaim,
-                    providerContextService: CreateProviderContextService());
+                await ExecuteClaimedRunAsync(
+                        fixture.ConnectionString,
+                        new LlamaCppSettings(
+                            new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                        Workspace(fixture), restartedClient, restartedClaim,
+                        providerContextService: CreateProviderContextService());
             }
 
             Assert.NotNull(restartedRequest);
@@ -2677,7 +2677,7 @@ public sealed class RunWorkerPostgreSqlTests
                 : Sse(HttpStatusCode.OK, TextStream("done")))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture), client, claim,
@@ -2742,7 +2742,7 @@ public sealed class RunWorkerPostgreSqlTests
                     : Sse(HttpStatusCode.OK, TextStream("finished after nine provider calls")));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture),
@@ -2811,7 +2811,7 @@ public sealed class RunWorkerPostgreSqlTests
                     : Sse(HttpStatusCode.OK, TextStream("Serial complete"));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            var execution = RunWorker.ExecuteClaimedRunAsync(
+            var execution = ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings, client, claim,
@@ -2895,7 +2895,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings, client, claim,
@@ -2974,7 +2974,7 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
             using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
             _ = await subscription.Reader.ReadAsync();
-            var execution = RunWorker.ExecuteClaimedRunAsync(
+            var execution = ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings, client, claim, broadcaster,
@@ -3044,7 +3044,7 @@ public sealed class RunWorkerPostgreSqlTests
                 : Sse(HttpStatusCode.OK, TextStream("Failure isolated")))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            await RunWorker.ExecuteClaimedRunAsync(
+            await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture), client, claim,
@@ -3102,7 +3102,7 @@ public sealed class RunWorkerPostgreSqlTests
                     : Sse(HttpStatusCode.OK, TextStream("Mixed complete"));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            var execution = RunWorker.ExecuteClaimedRunAsync(
+            var execution = ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspaceSettings, client, claim, broadcaster,
@@ -3200,7 +3200,7 @@ public sealed class RunWorkerPostgreSqlTests
                 : Sse(HttpStatusCode.OK, TextStream("finished")))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
-            var execution = RunWorker.ExecuteClaimedRunAsync(
+            var execution = ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 workspace,
@@ -3244,7 +3244,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
@@ -3304,10 +3304,10 @@ public sealed class RunWorkerPostgreSqlTests
             var adapter = new StaticRunProviderAdapter(
                 providerType,
                 new OpenAiChatStreamParser.ProviderTurn(
-                    null, null, [], "stop", new OpenAiChatStreamParser.ProviderUsage(3, 1, 4)));
+                    null, null, [], HarnessFinishReason.Completed, new OpenAiChatStreamParser.ProviderUsage(3, 1, 4)));
 
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
@@ -3343,10 +3343,10 @@ public sealed class RunWorkerPostgreSqlTests
             var adapter = new StaticRunProviderAdapter(
                 providerType,
                 new OpenAiChatStreamParser.ProviderTurn(
-                    null, null, [duplicateCall, duplicateCall], "tool_calls", null));
+                    null, null, [duplicateCall, duplicateCall], HarnessFinishReason.ToolCalls, null));
 
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
@@ -3380,7 +3380,7 @@ public sealed class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                RunWorker.ExecuteClaimedRunAsync(
+                ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture),
@@ -3621,11 +3621,6 @@ public sealed class RunWorkerPostgreSqlTests
                 await connection.OpenAsync();
                 await using var corrupt = new NpgsqlCommand("""
                     ALTER TABLE conversations
-                        DROP CONSTRAINT conversations_codex_thread_id_check;
-                    ALTER TABLE conversations
-                        ADD CONSTRAINT conversations_codex_thread_id_check
-                        CHECK (codex_thread_id IS NULL) NOT VALID;
-                    ALTER TABLE conversations
                         DROP CONSTRAINT conversations_provider_continuation_id_check;
                     ALTER TABLE conversations
                         ADD CONSTRAINT conversations_provider_continuation_id_check
@@ -3642,9 +3637,6 @@ public sealed class RunWorkerPostgreSqlTests
                     ALTER TABLE runs ADD CONSTRAINT runs_provider_native_ids_check
                         CHECK (provider_continuation_id IS NULL AND provider_native_turn_id IS NULL)
                         NOT VALID;
-                    ALTER TABLE runs DROP CONSTRAINT runs_codex_native_ids_check;
-                    ALTER TABLE runs ADD CONSTRAINT runs_codex_native_ids_check
-                        CHECK (codex_thread_id IS NULL AND codex_turn_id IS NULL) NOT VALID;
                     """, connection);
                 await corrupt.ExecuteNonQueryAsync();
             }
@@ -3658,12 +3650,10 @@ public sealed class RunWorkerPostgreSqlTests
                 SELECT conname, convalidated, pg_get_constraintdef(oid)
                 FROM pg_constraint
                 WHERE (conrelid = 'conversations'::regclass
-                       AND conname IN ('conversations_codex_thread_id_check',
-                                      'conversations_provider_continuation_id_check'))
+                       AND conname = 'conversations_provider_continuation_id_check')
                    OR (conrelid = 'runs'::regclass
                        AND conname IN ('runs_provider_snapshot_check',
-                                       'runs_provider_native_ids_check',
-                                       'runs_codex_native_ids_check'))
+                                       'runs_provider_native_ids_check'))
                    OR (conrelid = 'conversation_compactions'::regclass
                        AND conname = 'conversation_compactions_provider_snapshot_check')
                 ORDER BY conname;
@@ -3673,11 +3663,8 @@ public sealed class RunWorkerPostgreSqlTests
             while (await reader.ReadAsync())
                 constraints.Add(reader.GetString(0), (reader.GetBoolean(1), reader.GetString(2)));
 
-            Assert.Equal(6, constraints.Count);
+            Assert.Equal(4, constraints.Count);
             Assert.All(constraints.Values, constraint => Assert.True(constraint.Validated));
-            Assert.Contains("btrim(codex_thread_id)",
-                constraints["conversations_codex_thread_id_check"].Definition,
-                StringComparison.Ordinal);
             Assert.Contains("provider_base_url IS NULL",
                 constraints["runs_provider_snapshot_check"].Definition,
                 StringComparison.Ordinal);
@@ -3695,9 +3682,6 @@ public sealed class RunWorkerPostgreSqlTests
                 StringComparison.Ordinal);
             Assert.Contains("provider_native_turn_id",
                 constraints["runs_provider_native_ids_check"].Definition,
-                StringComparison.Ordinal);
-            Assert.Contains("codex_turn_id",
-                constraints["runs_codex_native_ids_check"].Definition,
                 StringComparison.Ordinal);
         }
         finally
@@ -3800,9 +3784,56 @@ public sealed class RunWorkerPostgreSqlTests
                     JsonSerializer.Serialize(new { tokens = Enumerable.Range(1, promptTokenCount) })),
                 _ => new HttpResponseMessage(HttpStatusCode.NotFound)
             }))),
-        new LlamaCppSettings(
-            new Uri("http://stub/prefix/"), "test-model", TimeSpan.FromSeconds(10)),
         new StaticRuntimeSettingsAccessor(reservedHeadroomTokens));
+
+    private static async Task ExecuteClaimedRunAsync(
+        string connectionString,
+        LlamaCppSettings? _,
+        WorkspaceSettings workspaceSettings,
+        HttpClient? client,
+        RunWorker.RunClaim claim,
+        AssistantDeltaBroadcaster? deltaBroadcaster = null,
+        OpenAiCompatibleContextService? providerContextService = null,
+        CancellationToken cancellationToken = default,
+        MemoryStore? memoryStore = null,
+        MemoryWikiStore? memoryWikiStore = null,
+        MemoryWriteQueue? memoryWriteQueue = null,
+        ToolPairCompactionMaintenance? toolPairCompactionMaintenance = null,
+        DateTime? maintenanceAsOf = null,
+        ExecJobStore? execJobStore = null,
+        Microsoft.Extensions.Logging.ILogger<RunWorker>? logger = null,
+        IRuntimeSettingsAccessor? runtimeSettingsAccessor = null,
+        IProviderTurnExecutor? providerTurnExecutor = null,
+        IProviderPromptMetricsCapability? providerPromptMetrics = null,
+        ProviderCapabilities providerCapabilities = ProviderCapabilities.None)
+    {
+        if (providerTurnExecutor is null)
+        {
+            if (client is null || providerContextService is null)
+                throw new InvalidOperationException(
+                    "The test provider transport and context service are required.");
+            var factory = new FixedClientFactory(client);
+            OpenAiCompatibleProviderAdapter adapter = claim.ProviderType == ProviderTypes.Vllm
+                ? new VllmProviderAdapter(
+                    providerContextService, new ProviderStatusProbe(factory),
+                    new OpenAiChatTransport(factory))
+                : new LlamaCppProviderAdapter(
+                    providerContextService, new ProviderStatusProbe(factory),
+                    new OpenAiChatTransport(factory));
+            providerTurnExecutor = adapter.TurnExecutor;
+            providerPromptMetrics = adapter;
+        }
+        if (providerCapabilities == ProviderCapabilities.None)
+            providerCapabilities = ProviderCapabilities.DeferredToolExecution;
+        runtimeSettingsAccessor ??= new StaticRuntimeSettingsAccessor(4096);
+
+        await RunWorker.ExecuteClaimedRunAsync(
+            connectionString, workspaceSettings, claim, providerTurnExecutor,
+            providerPromptMetrics, providerCapabilities, deltaBroadcaster,
+            cancellationToken, memoryStore, memoryWikiStore, memoryWriteQueue,
+            toolPairCompactionMaintenance, maintenanceAsOf, execJobStore, logger,
+            runtimeSettingsAccessor);
+    }
 
     private static MemoryStore CreateMemoryStore(Fixture fixture)
     {
@@ -3811,15 +3842,23 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 ["ConnectionStrings:Postgres"] = fixture.ConnectionString
             }).Build();
+        var factory = new StubHttpClientFactory(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}",
+                    Encoding.UTF8, "application/json")
+        })));
+        var context = new OpenAiCompatibleContextService(
+            factory,
+            new StaticRuntimeSettingsAccessor(4096));
+        var status = new ProviderStatusProbe(factory);
+        var transport = new OpenAiChatTransport(factory);
+        var embeddings = new OpenAiEmbeddingTransport(factory);
         return new MemoryStore(
             configuration,
-            new EmbeddingSettings(new Uri("http://embedding.invalid/"), "test-embedding", 3,
-                TimeSpan.FromSeconds(10)),
-            new StubHttpClientFactory(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}",
-                    Encoding.UTF8, "application/json")
-            }))));
+            new ProviderRegistryStore(configuration),
+            new ProviderAdapterCatalog(
+                new LlamaCppProviderAdapter(context, status, transport, embeddings),
+                new VllmProviderAdapter(context, status, transport, embeddings)));
     }
 
     private static string ToolCallsStream(IEnumerable<object> calls) =>
@@ -4030,6 +4069,11 @@ public sealed class RunWorkerPostgreSqlTests
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
+    }
+
+    private sealed class FixedClientFactory(HttpClient client) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => client;
     }
 
     private sealed class UnknownLengthStreamContent(Stream stream) : HttpContent

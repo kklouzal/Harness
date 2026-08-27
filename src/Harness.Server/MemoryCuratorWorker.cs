@@ -207,7 +207,7 @@ internal sealed class MemoryCuratorWorker(
 
     private static string ReadCompletionContent(HarnessTextCompletion completion)
     {
-        if (completion.CompletionReason != HarnessFinishReason.Completed
+        if (completion.FinishReason != HarnessFinishReason.Completed
             || string.IsNullOrWhiteSpace(completion.Content)
             || Encoding.UTF8.GetByteCount(completion.Content) > MaxResponseBytes)
             throw new InvalidOperationException("Memory curator provider returned an invalid completion.");

@@ -498,36 +498,31 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS provider_id uuid;
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS selected_model text;
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS reasoning_effort text;
-        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS codex_thread_id text;
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS provider_continuation_id text;
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS provider_continuation_fingerprint text;
+        DO $migration$
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'conversations'
+                  AND column_name = 'codex_thread_id') THEN
+                EXECUTE 'UPDATE conversations
+                    SET provider_continuation_id = codex_thread_id
+                    WHERE provider_continuation_id IS NULL
+                      AND codex_thread_id IS NOT NULL';
+            END IF;
+        END
+        $migration$;
         UPDATE conversations
-        SET provider_continuation_id = codex_thread_id
-        WHERE provider_continuation_id IS NULL AND codex_thread_id IS NOT NULL;
-        UPDATE conversations
-        SET provider_continuation_id = NULL,
-            codex_thread_id = NULL
+        SET provider_continuation_fingerprint = repeat('0', 64)
         WHERE provider_continuation_id IS NOT NULL
           AND provider_continuation_fingerprint IS NULL;
-        CREATE OR REPLACE FUNCTION sync_legacy_conversation_continuation()
-        RETURNS trigger AS $function$
-        BEGIN
-            IF TG_OP = 'INSERT' THEN
-                NEW.provider_continuation_id := COALESCE(
-                    NEW.provider_continuation_id, NEW.codex_thread_id);
-                NEW.codex_thread_id := NEW.provider_continuation_id;
-            ELSIF NEW.provider_continuation_id IS DISTINCT FROM OLD.provider_continuation_id THEN
-                NEW.codex_thread_id := NEW.provider_continuation_id;
-            ELSIF NEW.codex_thread_id IS DISTINCT FROM OLD.codex_thread_id THEN
-                NEW.provider_continuation_id := NEW.codex_thread_id;
-            END IF;
-            RETURN NEW;
-        END
-        $function$ LANGUAGE plpgsql;
         DROP TRIGGER IF EXISTS sync_legacy_conversation_continuation_trigger ON conversations;
-        CREATE TRIGGER sync_legacy_conversation_continuation_trigger
-            BEFORE INSERT OR UPDATE OF provider_continuation_id, codex_thread_id ON conversations
-            FOR EACH ROW EXECUTE FUNCTION sync_legacy_conversation_continuation();
+        DROP FUNCTION IF EXISTS sync_legacy_conversation_continuation();
+        ALTER TABLE conversations DROP CONSTRAINT IF EXISTS conversations_codex_thread_id_check;
+        ALTER TABLE conversations DROP CONSTRAINT IF EXISTS __harness_expected_conversations_codex_thread_id_check;
+        ALTER TABLE conversations DROP COLUMN IF EXISTS codex_thread_id;
         DO $migration$
         DECLARE
             actual record;
@@ -604,61 +599,6 @@ internal sealed class DatabaseInitializer(
                         (selected_model = btrim(selected_model) AND char_length(selected_model) BETWEEN 1 AND 500)) AND
                     (reasoning_effort IS NULL OR
                         (reasoning_effort = btrim(reasoning_effort) AND char_length(reasoning_effort) BETWEEN 1 AND 100)));
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'conversations'::regclass
-                  AND conname = '__harness_expected_conversations_codex_thread_id_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on conversations';
-            END IF;
-
-            ALTER TABLE conversations
-                ADD CONSTRAINT __harness_expected_conversations_codex_thread_id_check CHECK (
-                    codex_thread_id IS NULL OR
-                    (codex_thread_id = btrim(codex_thread_id)
-                     AND char_length(codex_thread_id) BETWEEN 1 AND 500)) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'conversations'::regclass
-              AND conname = 'conversations_codex_thread_id_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'conversations'::regclass
-              AND conname = '__harness_expected_conversations_codex_thread_id_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE conversations
-                    DROP CONSTRAINT __harness_expected_conversations_codex_thread_id_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE conversations
-                        VALIDATE CONSTRAINT conversations_codex_thread_id_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE conversations
-                        DROP CONSTRAINT conversations_codex_thread_id_check;
-                END IF;
-                ALTER TABLE conversations
-                    RENAME CONSTRAINT __harness_expected_conversations_codex_thread_id_check
-                    TO conversations_codex_thread_id_check;
-                ALTER TABLE conversations
-                    VALIDATE CONSTRAINT conversations_codex_thread_id_check;
             END IF;
         END
         $migration$;
@@ -873,50 +813,49 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_model text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_reasoning_effort text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
-        ALTER TABLE runs ADD COLUMN IF NOT EXISTS codex_thread_id text;
-        ALTER TABLE runs ADD COLUMN IF NOT EXISTS codex_turn_id text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_continuation_id text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_native_turn_id text;
-        UPDATE runs
-        SET provider_continuation_id = codex_thread_id,
-            provider_native_turn_id = codex_turn_id
-        WHERE (provider_continuation_id IS NULL AND codex_thread_id IS NOT NULL)
-           OR (provider_native_turn_id IS NULL AND codex_turn_id IS NOT NULL);
-        CREATE OR REPLACE FUNCTION sync_legacy_run_native_ids()
-        RETURNS trigger AS $function$
+        DO $migration$
+        DECLARE
+            has_thread_id boolean;
+            has_turn_id boolean;
         BEGIN
-            IF NEW.provider_type <> 'codex' THEN
-                NEW.codex_thread_id := NULL;
-                NEW.codex_turn_id := NULL;
-                RETURN NEW;
+            SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'runs'
+                  AND column_name = 'codex_thread_id')
+            INTO has_thread_id;
+            SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'runs'
+                  AND column_name = 'codex_turn_id')
+            INTO has_turn_id;
+
+            IF has_thread_id AND has_turn_id THEN
+                EXECUTE 'UPDATE runs
+                    SET provider_continuation_id = COALESCE(
+                            provider_continuation_id, codex_thread_id),
+                        provider_native_turn_id = COALESCE(
+                            provider_native_turn_id, codex_turn_id)';
+            ELSIF has_thread_id THEN
+                EXECUTE 'UPDATE runs
+                    SET provider_continuation_id = COALESCE(
+                        provider_continuation_id, codex_thread_id)';
+            ELSIF has_turn_id THEN
+                EXECUTE 'UPDATE runs
+                    SET provider_native_turn_id = COALESCE(
+                        provider_native_turn_id, codex_turn_id)';
             END IF;
-            IF TG_OP = 'INSERT' THEN
-                NEW.provider_continuation_id := COALESCE(
-                    NEW.provider_continuation_id, NEW.codex_thread_id);
-                NEW.provider_native_turn_id := COALESCE(
-                    NEW.provider_native_turn_id, NEW.codex_turn_id);
-                NEW.codex_thread_id := NEW.provider_continuation_id;
-                NEW.codex_turn_id := NEW.provider_native_turn_id;
-            ELSE
-                IF NEW.provider_continuation_id IS DISTINCT FROM OLD.provider_continuation_id THEN
-                    NEW.codex_thread_id := NEW.provider_continuation_id;
-                ELSIF NEW.codex_thread_id IS DISTINCT FROM OLD.codex_thread_id THEN
-                    NEW.provider_continuation_id := NEW.codex_thread_id;
-                END IF;
-                IF NEW.provider_native_turn_id IS DISTINCT FROM OLD.provider_native_turn_id THEN
-                    NEW.codex_turn_id := NEW.provider_native_turn_id;
-                ELSIF NEW.codex_turn_id IS DISTINCT FROM OLD.codex_turn_id THEN
-                    NEW.provider_native_turn_id := NEW.codex_turn_id;
-                END IF;
-            END IF;
-            RETURN NEW;
         END
-        $function$ LANGUAGE plpgsql;
+        $migration$;
         DROP TRIGGER IF EXISTS sync_legacy_run_native_ids_trigger ON runs;
-        CREATE TRIGGER sync_legacy_run_native_ids_trigger
-            BEFORE INSERT OR UPDATE OF provider_continuation_id, provider_native_turn_id,
-                codex_thread_id, codex_turn_id ON runs
-            FOR EACH ROW EXECUTE FUNCTION sync_legacy_run_native_ids();
+        DROP FUNCTION IF EXISTS sync_legacy_run_native_ids();
+        ALTER TABLE runs DROP CONSTRAINT IF EXISTS runs_codex_native_ids_check;
+        ALTER TABLE runs DROP CONSTRAINT IF EXISTS __harness_expected_runs_codex_native_ids_check;
+        ALTER TABLE runs DROP COLUMN IF EXISTS codex_thread_id;
+        ALTER TABLE runs DROP COLUMN IF EXISTS codex_turn_id;
         DO $migration$
         DECLARE
             actual record;
@@ -1042,64 +981,6 @@ internal sealed class DatabaseInitializer(
                     RENAME CONSTRAINT __harness_expected_runs_provider_snapshot_check
                     TO runs_provider_snapshot_check;
                 ALTER TABLE runs VALIDATE CONSTRAINT runs_provider_snapshot_check;
-            END IF;
-        END
-        $migration$;
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'runs'::regclass
-                  AND conname = '__harness_expected_runs_codex_native_ids_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on runs';
-            END IF;
-
-            ALTER TABLE runs
-                ADD CONSTRAINT __harness_expected_runs_codex_native_ids_check CHECK (
-                    (provider_type = 'codex'
-                     AND (codex_thread_id IS NULL OR
-                          (codex_thread_id = btrim(codex_thread_id)
-                           AND char_length(codex_thread_id) BETWEEN 1 AND 500))
-                     AND (codex_turn_id IS NULL OR
-                          (codex_turn_id = btrim(codex_turn_id)
-                           AND char_length(codex_turn_id) BETWEEN 1 AND 500)))
-                    OR (provider_type <> 'codex'
-                        AND codex_thread_id IS NULL AND codex_turn_id IS NULL)
-                ) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'runs'::regclass
-              AND conname = 'runs_codex_native_ids_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'runs'::regclass
-              AND conname = '__harness_expected_runs_codex_native_ids_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE runs
-                    DROP CONSTRAINT __harness_expected_runs_codex_native_ids_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE runs VALIDATE CONSTRAINT runs_codex_native_ids_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE runs DROP CONSTRAINT runs_codex_native_ids_check;
-                END IF;
-                ALTER TABLE runs
-                    RENAME CONSTRAINT __harness_expected_runs_codex_native_ids_check
-                    TO runs_codex_native_ids_check;
-                ALTER TABLE runs VALIDATE CONSTRAINT runs_codex_native_ids_check;
             END IF;
         END
         $migration$;

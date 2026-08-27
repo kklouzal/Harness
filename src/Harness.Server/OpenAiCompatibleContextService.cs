@@ -1,20 +1,28 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 
-internal sealed class OpenAiCompatibleContextService(
-    IHttpClientFactory httpClientFactory,
-    LlamaCppSettings settings,
-    IRuntimeSettingsAccessor runtimeSettingsStore)
+internal sealed class OpenAiCompatibleContextService
 {
+    private readonly IHttpClientFactory httpClientFactory;
+    private readonly IRuntimeSettingsAccessor runtimeSettingsStore;
+
+    public OpenAiCompatibleContextService(
+        IHttpClientFactory httpClientFactory,
+        IRuntimeSettingsAccessor runtimeSettingsStore)
+    {
+        this.httpClientFactory = httpClientFactory;
+        this.runtimeSettingsStore = runtimeSettingsStore;
+    }
+
+    internal const string HttpClientName = "openai-compatible.context";
     internal const int MaxMetadataResponseBytes = 262_144;
     internal const int MaxTemplateResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
     private static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
 
-    internal async Task<ProviderContextCapability> GetCapabilityAsync(CancellationToken cancellationToken)
-        => (await GetMetadataAsync(cancellationToken)).Capability;
-
-    internal Task<ProviderMetadata> GetMetadataAsync(CancellationToken cancellationToken) =>
-        GetMetadataAsync(settings, cancellationToken);
+    internal async Task<ProviderContextCapability> GetCapabilityAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken) =>
+        (await GetMetadataAsync(provider, cancellationToken)).Capability;
 
     internal Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
         GetMetadataAsync(new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), cancellationToken);
@@ -256,13 +264,6 @@ internal sealed class OpenAiCompatibleContextService(
         }
     }
 
-    internal async Task<ProviderCompatibility> GetCompatibilityAsync(CancellationToken cancellationToken)
-        => (await GetMetadataAsync(cancellationToken)).Compatibility;
-
-    internal async Task<ProviderAdmission> GetAdmissionAsync(
-        IReadOnlyList<HarnessMessage> messages,
-        CancellationToken cancellationToken) => await GetAdmissionAsync(settings, messages, cancellationToken);
-
     internal async Task<ProviderAdmission> GetAdmissionAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
@@ -279,13 +280,13 @@ internal sealed class OpenAiCompatibleContextService(
             toolChoice,
             cancellationToken);
 
-    internal async Task<ProviderAdmission> GetAdmissionAsync(
+    private async Task<ProviderAdmission> GetAdmissionAsync(
         LlamaCppSettings provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken)
         => await GetAdmissionAsync(provider, messages, "auto", cancellationToken);
 
-    internal async Task<ProviderAdmission> GetAdmissionAsync(
+    private async Task<ProviderAdmission> GetAdmissionAsync(
         LlamaCppSettings provider,
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
@@ -318,10 +319,6 @@ internal sealed class OpenAiCompatibleContextService(
 
         return new(contextMaximum, promptTokens, checked((int)availableCompletionTokens));
     }
-
-    internal async Task<int> CountPromptTokensAsync(
-        IReadOnlyList<HarnessMessage> messages,
-        CancellationToken cancellationToken) => await CountPromptTokensAsync(settings, messages, cancellationToken);
 
     internal async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
@@ -617,7 +614,7 @@ internal sealed class OpenAiCompatibleContextService(
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         }
 
-        using var client = httpClientFactory.CreateClient("llama.cpp");
+        using var client = httpClientFactory.CreateClient(HttpClientName);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {

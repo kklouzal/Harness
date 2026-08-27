@@ -17,9 +17,10 @@ public sealed class OpenAiCompatibleContextServiceTests
             "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"/models/gemma.gguf\",\"n_ctx\":8192,\"n_ctx_train\":131072}]}"),
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
-        var service = CreateService(handler, "/models/gemma.gguf");
+        var service = CreateService(handler);
 
-        var capability = await service.GetCapabilityAsync(CancellationToken.None);
+        var capability = await service.GetCapabilityAsync(
+            Provider("/models/gemma.gguf"), CancellationToken.None);
 
         Assert.Equal("available", capability.Status);
         Assert.Equal(8192, capability.ContextMaximum);
@@ -42,7 +43,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
 
-        var capability = await CreateService(handler).GetCapabilityAsync(CancellationToken.None);
+        var capability = await CreateService(handler).GetCapabilityAsync(
+            Provider(), CancellationToken.None);
 
         Assert.Equal("available", capability.Status);
         Assert.Equal(4096, capability.ContextMaximum);
@@ -57,7 +59,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":8192}]}"),
         });
 
-        var capability = await CreateService(handler).GetCapabilityAsync(CancellationToken.None);
+        var capability = await CreateService(handler).GetCapabilityAsync(
+            Provider(), CancellationToken.None);
 
         Assert.Equal("inconsistent", capability.Status);
         Assert.Null(capability.ContextMaximum);
@@ -76,7 +79,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
 
-        var metadata = await CreateService(handler).GetMetadataAsync(CancellationToken.None);
+        var metadata = await CreateService(handler).GetMetadataAsync(
+            Provider(), CancellationToken.None);
 
         Assert.Equal("available", metadata.Capability.Status);
         Assert.Equal(8192, metadata.Capability.ContextMaximum);
@@ -97,7 +101,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
 
-        var metadata = await CreateService(handler).GetMetadataAsync(CancellationToken.None);
+        var metadata = await CreateService(handler).GetMetadataAsync(
+            Provider(), CancellationToken.None);
 
         Assert.Equal("incompatible", metadata.Compatibility.Status);
     }
@@ -118,6 +123,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         });
 
         var admission = await CreateService(handler).GetAdmissionAsync(
+            Provider(),
             HarnessTranscript.Create("system", []),
             CancellationToken.None);
 
@@ -144,6 +150,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         });
 
         var admission = await CreateService(handler, reservedCompletionTokens: 1024).GetAdmissionAsync(
+            Provider(),
             HarnessTranscript.Create("system", []),
             CancellationToken.None);
 
@@ -166,6 +173,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         });
 
         var admission = await CreateService(handler).GetAdmissionAsync(
+            Provider(),
             HarnessTranscript.Create("system", []),
             CancellationToken.None);
 
@@ -190,6 +198,7 @@ public sealed class OpenAiCompatibleContextServiceTests
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             CreateService(handler).GetAdmissionAsync(
+                Provider(),
                 HarnessTranscript.Create("system", []),
                 CancellationToken.None));
 
@@ -212,8 +221,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
 
-        var capability = await CreateService(handler, "/models/gemma.gguf")
-            .GetCapabilityAsync(CancellationToken.None);
+        var capability = await CreateService(handler)
+            .GetCapabilityAsync(Provider("/models/gemma.gguf"), CancellationToken.None);
 
         Assert.Equal("available", capability.Status);
         Assert.Equal(8192, capability.ContextMaximum);
@@ -229,8 +238,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
 
-        var capability = await CreateService(handler, "/models/gemma.gguf")
-            .GetCapabilityAsync(CancellationToken.None);
+        var capability = await CreateService(handler)
+            .GetCapabilityAsync(Provider("/models/gemma.gguf"), CancellationToken.None);
 
         Assert.Equal("unavailable", capability.Status);
         Assert.Null(capability.ContextMaximum);
@@ -246,7 +255,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => Json($"{{\"padding\":\"{oversized}\"}}")
         });
 
-        var capability = await CreateService(handler).GetCapabilityAsync(CancellationToken.None);
+        var capability = await CreateService(handler).GetCapabilityAsync(
+            Provider(), CancellationToken.None);
 
         Assert.Equal("unavailable", capability.Status);
         Assert.Null(capability.ContextMaximum);
@@ -262,7 +272,8 @@ public sealed class OpenAiCompatibleContextServiceTests
         });
         var started = DateTime.UtcNow;
 
-        var capability = await CreateService(handler).GetCapabilityAsync(CancellationToken.None);
+        var capability = await CreateService(handler).GetCapabilityAsync(
+            Provider(), CancellationToken.None);
 
         Assert.Equal("unavailable", capability.Status);
         Assert.InRange(DateTime.UtcNow - started, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5));
@@ -316,7 +327,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             new[] { ("user", "durable") },
             "candidate");
 
-        var count = await CreateService(handler).CountPromptTokensAsync(messages, CancellationToken.None);
+        var count = await CreateService(handler).CountPromptTokensAsync(
+            Provider(), messages, CancellationToken.None);
 
         Assert.Equal(4, count);
         Assert.Equal(["/prefix/apply-template", "/prefix/tokenize"], handler.Requests.Select(x => x.Path));
@@ -490,6 +502,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         });
 
         var count = await CreateService(handler).CountPromptTokensAsync(
+            Provider(),
             HarnessTranscript.Create("system", []),
             CancellationToken.None);
 
@@ -546,9 +559,10 @@ public sealed class OpenAiCompatibleContextServiceTests
         cancellation.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            service.GetCapabilityAsync(cancellation.Token));
+            service.GetCapabilityAsync(Provider(), cancellation.Token));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             service.CountPromptTokensAsync(
+                Provider(),
                 HarnessTranscript.Create("system", []),
                 cancellation.Token));
     }
@@ -574,14 +588,20 @@ public sealed class OpenAiCompatibleContextServiceTests
 
     private static OpenAiCompatibleContextService CreateService(
         HttpMessageHandler handler,
-        string model = "selected",
         int reservedCompletionTokens = 4096) => new(
         new StubHttpClientFactory(handler),
-        new LlamaCppSettings(
-            new Uri("http://provider.invalid/prefix/"),
-            model,
-            TimeSpan.FromSeconds(120)),
         new StaticRuntimeSettingsAccessor(reservedCompletionTokens));
+
+    private static ProviderConfig Provider(string model = "selected") => new(
+        Guid.NewGuid(),
+        Guid.NewGuid(),
+        "Test provider",
+        ProviderTypes.LlamaCpp,
+        new Uri("http://provider.invalid/prefix/"),
+        model,
+        TimeSpan.FromSeconds(120),
+        true,
+        0);
 
     private static HttpResponseMessage Json(
         string content,

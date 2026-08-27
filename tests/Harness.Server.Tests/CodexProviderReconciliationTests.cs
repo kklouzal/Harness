@@ -25,7 +25,8 @@ public sealed class CodexProviderReconciliationTests
             using var client = factory.CreateClient();
 
             var responses = await Task.WhenAll(Enumerable.Range(0, 8)
-                .Select(_ => client.GetAsync("/api/codex/account")));
+                .Select(_ => client.GetAsync(
+                    "/api/provider-plugins/codex/authentication")));
             foreach (var response in responses)
             {
                 using (response) Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -79,7 +80,7 @@ public sealed class CodexProviderReconciliationTests
             {
                 await connection.OpenAsync();
                 await using var disable = new NpgsqlCommand(
-                    "UPDATE providers SET enabled=FALSE WHERE id=@id; UPDATE conversations SET codex_thread_id=@thread WHERE id=@conversation;",
+                    "UPDATE providers SET enabled=FALSE WHERE id=@id; UPDATE conversations SET provider_continuation_id=@thread, provider_continuation_fingerprint=repeat('a', 64) WHERE id=@conversation;",
                     connection);
                 disable.Parameters.AddWithValue("id", adopted.Id);
                 disable.Parameters.AddWithValue("thread", threadId);
@@ -87,7 +88,8 @@ public sealed class CodexProviderReconciliationTests
                 await disable.ExecuteNonQueryAsync();
             }
 
-            using var response = await client.GetAsync("/api/codex/account");
+            using var response = await client.GetAsync(
+                "/api/provider-plugins/codex/authentication");
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
             var codexProviders = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!
@@ -107,7 +109,7 @@ public sealed class CodexProviderReconciliationTests
             await using var check = new NpgsqlConnection(connectionString);
             await check.OpenAsync();
             await using var thread = new NpgsqlCommand(
-                "SELECT codex_thread_id FROM conversations WHERE id=@id AND owner_user_id=@owner", check);
+                "SELECT provider_continuation_id FROM conversations WHERE id=@id AND owner_user_id=@owner", check);
             thread.Parameters.AddWithValue("id", conversation.Id);
             thread.Parameters.AddWithValue("owner", owner.Id);
             Assert.Equal(threadId, await thread.ExecuteScalarAsync());
@@ -130,7 +132,8 @@ public sealed class CodexProviderReconciliationTests
             await using (var factory = Factory(connectionString, unauthenticatedOwner, new StubAccountService()))
             using (var client = factory.CreateClient())
             {
-                using var response = await client.GetAsync("/api/codex/account");
+                using var response = await client.GetAsync(
+                    "/api/provider-plugins/codex/authentication");
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
                 Assert.DoesNotContain(
                     (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
@@ -161,7 +164,8 @@ public sealed class CodexProviderReconciliationTests
     {
         await using var factory = Factory(connectionString, owner, accountService);
         using var client = factory.CreateClient();
-        using var response = await client.GetAsync("/api/codex/account");
+        using var response = await client.GetAsync(
+            "/api/provider-plugins/codex/authentication");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.DoesNotContain(
             (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,

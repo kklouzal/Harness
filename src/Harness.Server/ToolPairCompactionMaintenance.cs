@@ -4,7 +4,7 @@ using Npgsql;
 
 internal sealed class ToolPairCompactionMaintenance(
     IConfiguration configuration,
-    CompactionSettings settings,
+    CompactionPolicySettings settings,
     ProviderAdapterCatalog providerAdapters,
     ProviderCompactionService compactionService,
     ILogger<ToolPairCompactionMaintenance> logger)

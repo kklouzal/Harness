@@ -21,7 +21,10 @@ internal enum ProviderCapabilities
     Embeddings = 1 << 8,
     ModelCatalog = 1 << 9,
     Health = 1 << 10,
-    Authentication = 1 << 11
+    Authentication = 1 << 11,
+    DeferredToolExecution = 1 << 12,
+    InlineToolExecution = 1 << 13,
+    InteractiveAuthentication = 1 << 14
 }
 
 internal sealed record ProviderPluginDescriptor(
@@ -38,8 +41,9 @@ internal sealed record ProviderPluginDescriptor(
     {
         ProviderPurpose.Chat =>
             Supports(ProviderCapabilities.Chat | ProviderCapabilities.Tools)
-            && (Supports(ProviderCapabilities.NativeContinuation)
-                || Supports(ProviderCapabilities.PromptMetrics)),
+            && (Supports(ProviderCapabilities.InlineToolExecution)
+                || Supports(ProviderCapabilities.DeferredToolExecution)
+                && Supports(ProviderCapabilities.PromptMetrics)),
         ProviderPurpose.Compaction =>
             Supports(ProviderCapabilities.PromptMetrics |
                      ProviderCapabilities.TextCompletion),
@@ -63,11 +67,16 @@ internal interface IProviderStreamingChatCapability;
 internal interface IProviderRequiredToolChoiceCapability;
 internal interface IProviderReasoningCapability;
 internal interface IProviderNativeContinuationCapability;
+internal interface IProviderDeferredToolExecutionCapability;
+internal interface IProviderInlineToolExecutionCapability;
 
 internal sealed record ProviderAuthenticationStatus(
     bool Authenticated,
     string? AccountType,
-    string? DisplayIdentifier = null);
+    string? DisplayIdentifier = null,
+    string? PlanType = null,
+    bool? UsesManagedCredentials = null,
+    bool? RequiresProviderAuthentication = null);
 
 internal interface IProviderAuthenticationCapability
 {
@@ -75,6 +84,48 @@ internal interface IProviderAuthenticationCapability
         ProviderConfig provider,
         CancellationToken cancellationToken);
 }
+
+internal sealed record ProviderAuthenticationChallenge(
+    string LoginId,
+    string VerificationUrl,
+    string UserCode,
+    DateTimeOffset ExpiresAt);
+
+internal enum ProviderAuthenticationCompletionState
+{
+    Pending,
+    Succeeded,
+    Failed,
+    Unavailable,
+    Expired
+}
+
+internal sealed record ProviderAuthenticationCompletion(
+    ProviderAuthenticationCompletionState State,
+    DateTimeOffset ExpiresAt);
+
+internal interface IProviderInteractiveAuthenticationCapability
+{
+    Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
+        CancellationToken cancellationToken);
+    Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(
+        CancellationToken cancellationToken);
+    Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(
+        string loginId,
+        TimeSpan wait,
+        CancellationToken cancellationToken);
+}
+
+internal interface IProviderAuthenticationReconciler
+{
+    string ProviderType { get; }
+    Task ReconcileAsync(Guid ownerUserId, CancellationToken cancellationToken);
+}
+
+internal sealed class ProviderAuthenticationCapacityException(Exception innerException)
+    : Exception("Too many provider authentication sessions are active.", innerException);
+internal sealed class ProviderAuthenticationSessionNotFoundException(Exception innerException)
+    : Exception("Provider authentication session was not found.", innerException);
 
 internal interface IProviderHealthCapability
 {
@@ -173,24 +224,14 @@ internal static class HarnessToolChoiceExtensions
     };
 }
 
-internal static class HarnessFinishReasonExtensions
-{
-    internal static HarnessFinishReason Normalize(string value) => value switch
-    {
-        "stop" or "completed" => HarnessFinishReason.Completed,
-        "tool_calls" => HarnessFinishReason.ToolCalls,
-        "length" => HarnessFinishReason.OutputLimit,
-        _ => throw new InvalidOperationException($"Unsupported provider finish reason '{value}'.")
-    };
-}
-
 internal static class ProviderPluginDescriptors
 {
     internal static readonly ProviderPluginDescriptor LlamaCpp = new(
         ProviderTypes.LlamaCpp,
         "llama.cpp",
         ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
-        ProviderCapabilities.Tools | ProviderCapabilities.RequiredToolChoice |
+        ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution |
+        ProviderCapabilities.RequiredToolChoice |
         ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
         ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
         ProviderCapabilities.Health,
@@ -201,7 +242,8 @@ internal static class ProviderPluginDescriptors
         ProviderTypes.Vllm,
         "vLLM",
         ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
-        ProviderCapabilities.Tools | ProviderCapabilities.RequiredToolChoice |
+        ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution |
+        ProviderCapabilities.RequiredToolChoice |
         ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
         ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
         ProviderCapabilities.Health,
@@ -212,10 +254,11 @@ internal static class ProviderPluginDescriptors
         ProviderTypes.Codex,
         "Codex",
         ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
-        ProviderCapabilities.Tools |
+        ProviderCapabilities.Tools | ProviderCapabilities.InlineToolExecution |
         ProviderCapabilities.Reasoning | ProviderCapabilities.NativeContinuation |
         ProviderCapabilities.ModelCatalog | ProviderCapabilities.Health |
-        ProviderCapabilities.Authentication,
+        ProviderCapabilities.Authentication |
+        ProviderCapabilities.InteractiveAuthentication,
         RequiresBaseUrl: false,
         SupportsEmbeddingDimensions: false);
 
@@ -281,6 +324,11 @@ internal sealed class ProviderPluginDescriptorCatalog
             && !descriptor.Supports(ProviderCapabilities.Tools))
             throw new InvalidOperationException(
                 $"Provider plugin '{descriptor.Type}' requires Tools when RequiredToolChoice is advertised.");
+        var toolExecutionModes = (descriptor.Supports(ProviderCapabilities.DeferredToolExecution) ? 1 : 0)
+            + (descriptor.Supports(ProviderCapabilities.InlineToolExecution) ? 1 : 0);
+        if (descriptor.Supports(ProviderCapabilities.Tools) != (toolExecutionModes == 1))
+            throw new InvalidOperationException(
+                $"Provider plugin '{descriptor.Type}' must advertise exactly one tool execution mode when Tools is advertised.");
         if (descriptor.Supports(ProviderCapabilities.NativeContinuation)
             && !descriptor.Supports(ProviderCapabilities.Chat))
             throw new InvalidOperationException(

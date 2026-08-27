@@ -9,7 +9,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     IProviderHealthCapability, IProviderCompactionCapability,
     IProviderToolAwareChatCapability,
     IProviderModelCatalogCapability, IProviderEmbeddingCapability,
-    IProviderStreamingChatCapability, IProviderRequiredToolChoiceCapability
+    IProviderStreamingChatCapability, IProviderRequiredToolChoiceCapability,
+    IProviderDeferredToolExecutionCapability
 {
     public abstract ProviderPluginDescriptor Descriptor { get; }
     public string ProviderType => Descriptor.Type;
@@ -252,13 +253,16 @@ internal sealed class ProviderAdapterCatalog
         ValidateCapability<IProviderRequiredToolChoiceCapability>(plugin, ProviderCapabilities.RequiredToolChoice);
         ValidateCapability<IProviderReasoningCapability>(plugin, ProviderCapabilities.Reasoning);
         ValidateCapability<IProviderNativeContinuationCapability>(plugin, ProviderCapabilities.NativeContinuation);
+        ValidateCapability<IProviderDeferredToolExecutionCapability>(plugin, ProviderCapabilities.DeferredToolExecution);
+        ValidateCapability<IProviderInlineToolExecutionCapability>(plugin, ProviderCapabilities.InlineToolExecution);
         ValidateCapability<IProviderAuthenticationCapability>(plugin, ProviderCapabilities.Authentication);
+        ValidateCapability<IProviderInteractiveAuthenticationCapability>(
+            plugin, ProviderCapabilities.InteractiveAuthentication);
 
-        if (descriptor.Supports(ProviderCapabilities.Tools)
-            && plugin is not IProviderToolAwareChatCapability
-            && plugin is not IProviderNativeContinuationCapability)
+        if (plugin is IProviderDeferredToolExecutionCapability
+            && plugin is not IProviderToolAwareChatCapability)
             throw new InvalidOperationException(
-                $"Provider plugin '{descriptor.Type}' advertises tools without a deferred or native tool execution contract.");
+                $"Provider plugin '{descriptor.Type}' advertises deferred tools without a deferred tool contract.");
 
         if (plugin is IProviderChatCapability chat)
         {

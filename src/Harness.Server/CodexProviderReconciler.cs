@@ -175,3 +175,12 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
         throw new CodexAppServerProtocolException("Codex app-server model catalog exceeded its page limit.");
     }
 }
+internal sealed class CodexAuthenticationReconciler(
+    ICodexProviderReconciler reconciler,
+    ICodexAccountService accountService) : IProviderAuthenticationReconciler
+{
+    public string ProviderType => ProviderTypes.Codex;
+
+    public Task ReconcileAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+        reconciler.ReconcileAsync(ownerUserId, accountService, cancellationToken);
+}

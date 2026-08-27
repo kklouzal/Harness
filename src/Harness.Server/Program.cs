@@ -6,15 +6,13 @@ builder.Services.AddSingleton<CurrentIdentity>();
 builder.Services.AddSingleton<DatabaseInitializationReadiness>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddSingleton(sp => LlamaCppSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddSingleton(sp => CompactionSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddSingleton(sp => EmbeddingSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddHttpClient("llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
+builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
+    sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName,
+    client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddHttpClient(OpenAiChatTransport.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
-builder.Services.AddHttpClient("compaction.llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddHttpClient(OpenAiEmbeddingTransport.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
-builder.Services.AddHttpClient("embeddings.llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddSingleton<RuntimeSettingsStore>();
 builder.Services.AddSingleton<IRuntimeSettingsStore>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
 builder.Services.AddSingleton<IRuntimeSettingsAccessor>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
@@ -27,6 +25,7 @@ builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
 builder.Services.AddSingleton<ICodexProviderReconciler, CodexProviderReconciler>();
+builder.Services.AddSingleton<IProviderAuthenticationReconciler, CodexAuthenticationReconciler>();
 builder.Services.AddSingleton<OpenAiCompatibleContextService>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
@@ -70,7 +69,6 @@ builder.Services.AddSingleton<ExecJobStore>();
 builder.Services.AddHostedService<ExecJobWorker>();
 
 var app = builder.Build();
-await app.Services.GetRequiredService<ICodexStartupAdmission>().AdmitAsync();
 app.UseApiErrors();
 
 app.MapGet("/api/health/live", () => Results.Ok(new { status = "live" }));
@@ -217,7 +215,7 @@ app.MapPut("/api/settings", async (
 
 app.MapHarnessFeatures();
 app.MapMemoryWiki();
-app.MapCodexAuth();
+app.MapProviderAuthentication();
 
 app.Run();
 

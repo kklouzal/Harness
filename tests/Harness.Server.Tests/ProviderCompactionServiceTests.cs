@@ -30,8 +30,7 @@ public sealed class ProviderCompactionServiceTests
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
         var service = new ProviderCompactionService(
-            factory,
-            Settings(),
+            Settings().Policy,
             new StaticProviderRegistryReader(provider),
             new CurrentIdentity(new CurrentUser(owner, "Owner")),
             CreateCatalog(factory));
@@ -58,7 +57,9 @@ public sealed class ProviderCompactionServiceTests
         var capability = await CreateService(factory).ProbeAsync(CancellationToken.None);
 
         Assert.Equal(new CompactionProviderCapability("summary-model", 8192), capability);
-        Assert.Equal(Enumerable.Repeat("llama.cpp", 4), factory.ClientNames);
+        Assert.Equal(
+            Enumerable.Repeat(OpenAiCompatibleContextService.HttpClientName, 4),
+            factory.ClientNames);
         Assert.Equal(
             ["/compact/health", "/compact/props", "/compact/v1/models", "/compact/v1/models"],
             factory.Requests.Select(request => request.Path));
@@ -159,8 +160,7 @@ public sealed class ProviderCompactionServiceTests
             };
         });
         var service = new ProviderCompactionService(
-            factory,
-            Settings(),
+            Settings().Policy,
             new StaticProviderRegistryReader(provider),
             new CurrentIdentity(new CurrentUser(owner, "Owner")),
             CreateCatalog(factory));
@@ -323,14 +323,25 @@ public sealed class ProviderCompactionServiceTests
 
     private static ProviderCompactionService CreateService(
         RecordingFactory factory,
-        TimeSpan? timeout = null) => new(factory, Settings(timeout));
+        TimeSpan? timeout = null)
+    {
+        var owner = Guid.NewGuid();
+        var settings = Settings(timeout);
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), owner, "Test compactor", ProviderTypes.LlamaCpp,
+            settings.BaseUrl, settings.Model, settings.RequestTimeout, true, 0);
+        return new ProviderCompactionService(
+            settings.Policy,
+            new StaticProviderRegistryReader(provider),
+            new CurrentIdentity(new CurrentUser(owner, "Test owner")),
+            CreateCatalog(factory));
+    }
 
     private static ProviderAdapterCatalog CreateCatalog(RecordingFactory factory)
     {
         var settings = Settings();
         var contextService = new OpenAiCompatibleContextService(
             factory,
-            new LlamaCppSettings(settings.BaseUrl, settings.Model, settings.RequestTimeout),
             new StaticRuntimeSettingsAccessor(settings.ReservedCompletionTokens));
         var statusProbe = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory);

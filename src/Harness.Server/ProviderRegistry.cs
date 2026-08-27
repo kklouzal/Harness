@@ -31,27 +31,6 @@ internal sealed record ProviderConfig(
         bool enabled,
         int displayOrder,
         int? embeddingDimensions,
-        out ProviderConfigInput? input,
-        out string? error)
-    {
-        if (!ProviderPluginDescriptors.TryGet(type, out var descriptor))
-        {
-            input = null; error = "Type must be 'llama.cpp', 'vllm', or 'codex'."; return false;
-        }
-        return TryNormalize(
-            name, type, baseUrlValue, model, requestTimeoutSeconds, enabled,
-            displayOrder, embeddingDimensions, descriptor, out input, out error);
-    }
-
-    internal static bool TryNormalize(
-        string? name,
-        string? type,
-        string? baseUrlValue,
-        string? model,
-        int requestTimeoutSeconds,
-        bool enabled,
-        int displayOrder,
-        int? embeddingDimensions,
         ProviderPluginDescriptor descriptor,
         out ProviderConfigInput? input,
         out string? error)
@@ -100,18 +79,6 @@ internal sealed record ProviderConfig(
         return true;
     }
 
-    internal static bool TryNormalize(
-        string? name,
-        string? type,
-        string? baseUrlValue,
-        string? model,
-        int requestTimeoutSeconds,
-        bool enabled,
-        int displayOrder,
-        out ProviderConfigInput? input,
-        out string? error) =>
-        TryNormalize(name, type, baseUrlValue, model, requestTimeoutSeconds, enabled, displayOrder, null, out input, out error);
-
     internal static bool TryNormalizeBaseUrl(string? value, out Uri? normalized)
     {
         normalized = null;
@@ -146,8 +113,6 @@ internal sealed record ProviderConfig(
 internal sealed record ProviderConfigInput(
     string Name, string Type, string? BaseUrl, string Model,
     int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions);
-
-internal sealed record ProviderDefaults(Guid DefaultChatProviderId, Guid? DefaultCompactionProviderId, Guid? DefaultEmbeddingProviderId = null);
 
 internal interface IProviderRegistryReader
 {

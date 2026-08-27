@@ -47,6 +47,47 @@ public sealed class ProviderStatusEndpointTests
     }
 
     [Fact]
+    public async Task CapabilitiesSeparateDeclaredVerifiedUnavailableAndUnverifiedTruth()
+    {
+        var handler = new StubHandler(_ =>
+            throw new InvalidOperationException("HTTP transport must not be used for Codex."));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(),
+            TestApplicationFactory.User.Id,
+            "Codex subscription",
+            ProviderTypes.Codex,
+            null,
+            "gpt-codex",
+            TimeSpan.FromSeconds(30),
+            true,
+            0);
+        await using var factory = new ProviderFactory(
+            handler,
+            provider,
+            new StaticCodexAccountService(new CodexAccountStatus(
+                "chatgpt", "owner@example.invalid", "pro", true, true)));
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync(
+            $"/api/providers/{provider.Id}/capabilities");
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var verified = (ProviderCapabilities)body.RootElement
+            .GetProperty("verifiedCapabilities").GetInt32();
+        var unavailable = (ProviderCapabilities)body.RootElement
+            .GetProperty("unavailableCapabilities").GetInt32();
+        var unverified = (ProviderCapabilities)body.RootElement
+            .GetProperty("unverifiedCapabilities").GetInt32();
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(verified.HasFlag(ProviderCapabilities.Health));
+        Assert.True(verified.HasFlag(ProviderCapabilities.Authentication));
+        Assert.True(unavailable.HasFlag(ProviderCapabilities.ModelCatalog));
+        Assert.True(unverified.HasFlag(ProviderCapabilities.Chat));
+        Assert.True(unverified.HasFlag(ProviderCapabilities.InlineToolExecution));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public async Task Status_UsesExactHealthGet_AndReturnsCompactReachableShape()
     {
         var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.NoContent));
@@ -143,17 +184,16 @@ public sealed class ProviderStatusEndpointTests
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             return new HttpResponseMessage(HttpStatusCode.OK);
         });
-        var probe = new ProviderStatusProbe(
-            new StubHttpClientFactory(handler),
-            new LlamaCppSettings(
-                new Uri("http://provider.invalid/prefix/"),
-                "test-model",
-                TimeSpan.FromSeconds(120)));
+        var probe = new ProviderStatusProbe(new StubHttpClientFactory(handler));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "Test", ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/prefix/"), "test-model",
+            TimeSpan.FromSeconds(120), true, 0);
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            probe.GetStatusAsync(cancellation.Token));
+            probe.GetStatusAsync(provider, cancellation.Token));
     }
 
     [Fact]
@@ -223,7 +263,8 @@ public sealed class ProviderStatusEndpointTests
                     services.AddSingleton(codexAccountService);
                 }
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
-                services.AddHttpClient("llama.cpp").ConfigurePrimaryHttpMessageHandler(() => handler);
+                services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
+                    .ConfigurePrimaryHttpMessageHandler(() => handler);
             });
         }
     }

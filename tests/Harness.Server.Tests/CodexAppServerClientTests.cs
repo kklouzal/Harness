@@ -590,9 +590,28 @@ public sealed class CodexAppServerClientTests
 
         await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.ReadAccountAsync());
 
-        Assert.False(factory.Process!.Disposed);
-        await service.DisposeAsync();
-        Assert.True(factory.Process.Disposed);
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
+    public async Task UnauthenticatedAccountReadDoesNotRetainSharedProcess()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                account = (object?)null,
+                requiresOpenaiAuth = true
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+
+        var status = await service.ReadAccountAsync();
+
+        Assert.False(status.IsAuthenticated());
+        Assert.True(factory.Process!.Disposed);
     }
 
     [Fact]
@@ -1150,6 +1169,32 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
+    public async Task InvalidatedLeaseRetiresSharedProcessOnlyAfterSiblingLeasesFinish()
+    {
+        var factory = InitializedFactory(process => process.ServerLifetime);
+        await using var host = new CodexAppServerConnectionHost(
+            new CodexAppServerClient(factory));
+
+        var first = await host.AcquireAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo);
+        var second = await host.AcquireAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo);
+        var process = factory.Process!;
+
+        first.Invalidate();
+        await first.DisposeAsync();
+        Assert.False(process.Disposed);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.AcquireAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo));
+
+        await second.DisposeAsync();
+        Assert.True(process.Disposed);
+        await using var replacement = await host.AcquireAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo);
+        Assert.NotSame(process, factory.Process);
+    }
+
+    [Fact]
     public async Task RuntimeDoesNotRetainOrStartTurnsOnUnauthenticatedConnection()
     {
         var factory = InitializedFactory(async process =>
@@ -1322,8 +1367,10 @@ public sealed class CodexAppServerClientTests
                 method = "item/agentMessage/delta",
                 @params = new
                 {
-                    threadId = "thread-ordered", turnId = "turn-ordered",
-                    itemId = "message-before", delta = "be"
+                    threadId = "thread-ordered",
+                    turnId = "turn-ordered",
+                    itemId = "message-before",
+                    delta = "be"
                 }
             });
             await process.WriteServerMessageAsync(new
@@ -1331,8 +1378,10 @@ public sealed class CodexAppServerClientTests
                 method = "item/reasoning/textDelta",
                 @params = new
                 {
-                    threadId = "thread-ordered", turnId = "turn-ordered",
-                    itemId = "reasoning-before", delta = "think"
+                    threadId = "thread-ordered",
+                    turnId = "turn-ordered",
+                    itemId = "reasoning-before",
+                    delta = "think"
                 }
             });
             await process.WriteServerMessageAsync(new
@@ -1340,8 +1389,10 @@ public sealed class CodexAppServerClientTests
                 method = "item/agentMessage/delta",
                 @params = new
                 {
-                    threadId = "thread-ordered", turnId = "turn-ordered",
-                    itemId = "message-before", delta = "fore"
+                    threadId = "thread-ordered",
+                    turnId = "turn-ordered",
+                    itemId = "message-before",
+                    delta = "fore"
                 }
             });
             await process.WriteServerMessageAsync(new
@@ -1349,7 +1400,8 @@ public sealed class CodexAppServerClientTests
                 method = "item/completed",
                 @params = new
                 {
-                    threadId = "thread-ordered", turnId = "turn-ordered",
+                    threadId = "thread-ordered",
+                    turnId = "turn-ordered",
                     item = new { id = "message-before", type = "agentMessage", text = "before" }
                 }
             });
@@ -1359,8 +1411,11 @@ public sealed class CodexAppServerClientTests
                 method = "item/tool/call",
                 @params = new
                 {
-                    threadId = "thread-ordered", turnId = "turn-ordered",
-                    callId = "call-ordered", tool = "lookup", arguments = new { q = "x" }
+                    threadId = "thread-ordered",
+                    turnId = "turn-ordered",
+                    callId = "call-ordered",
+                    tool = "lookup",
+                    arguments = new { q = "x" }
                 }
             });
             using var response = await process.ReadClientMessageAsync();
@@ -1370,7 +1425,8 @@ public sealed class CodexAppServerClientTests
                 method = "item/completed",
                 @params = new
                 {
-                    threadId = "thread-ordered", turnId = "turn-ordered",
+                    threadId = "thread-ordered",
+                    turnId = "turn-ordered",
                     item = new { id = "message-after", type = "agentMessage", text = "after" }
                 }
             });

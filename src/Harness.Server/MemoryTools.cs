@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -304,29 +303,18 @@ internal sealed class MemoryStore
     private const int MaxIndexErrorLength = 1_000;
     private readonly string _connectionString;
     private readonly IProviderRegistryReader _providerRegistry;
-    private readonly IHttpClientFactory httpClientFactory;
-    private readonly ProviderAdapterCatalog? _providerAdapters;
+    private readonly ProviderAdapterCatalog _providerAdapters;
 
     [ActivatorUtilitiesConstructor]
     public MemoryStore(
         IConfiguration configuration,
         IProviderRegistryReader providerRegistry,
-        IHttpClientFactory httpClientFactory,
-        ProviderAdapterCatalog? providerAdapters = null)
+        ProviderAdapterCatalog providerAdapters)
     {
         _connectionString = configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
         _providerRegistry = providerRegistry;
-        this.httpClientFactory = httpClientFactory;
         _providerAdapters = providerAdapters;
-    }
-
-    internal MemoryStore(
-        IConfiguration configuration,
-        EmbeddingSettings _,
-        IHttpClientFactory httpClientFactory)
-        : this(configuration, new ProviderRegistryStore(configuration), httpClientFactory, null)
-    {
     }
     private sealed record EmbeddingProviderSnapshot(
         ProviderConfig Provider,
@@ -742,8 +730,7 @@ internal sealed class MemoryStore
         var provider = await _providerRegistry.GetDefaultEmbeddingAsync(ownerUserId, cancellationToken);
         if (provider is null || !provider.Enabled || provider.EmbeddingDimensions is null)
             throw new InvalidOperationException("No enabled default embedding provider is configured for this owner.");
-        if (_providerAdapters is not null
-            && !_providerAdapters.TryResolveCapability<IProviderEmbeddingCapability>(
+        if (!_providerAdapters.TryResolveCapability<IProviderEmbeddingCapability>(
                 provider.Type, out _))
             throw new InvalidOperationException(
                 "The default embedding provider does not expose embedding capability.");
@@ -755,47 +742,9 @@ internal sealed class MemoryStore
         string input,
         CancellationToken cancellationToken)
     {
-        if (_providerAdapters is not null)
-        {
-            return await _providerAdapters
-                .ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
-                .EmbedAsync(provider.Provider, input, provider.Dimensions, cancellationToken);
-        }
-
-        // Compatibility path for isolated tests and older embedders constructed without a plugin catalog.
-        var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            model = provider.Model,
-            input
-        });
-        if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
-            throw new InvalidOperationException("Embedding request exceeded the 4 MiB limit.");
-
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(provider.Provider.RequestTimeout);
-        using var request = new HttpRequestMessage(
-            HttpMethod.Post,
-            new Uri(provider.Provider.RequireBaseUrl(), "v1/embeddings"))
-        {
-            Content = new ByteArrayContent(requestBytes)
-        };
-        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-        using var client = httpClientFactory.CreateClient("embeddings.llama.cpp");
-        using var response = await client.SendAsync(
-            request,
-            HttpCompletionOption.ResponseHeadersRead,
-            timeout.Token);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(
-                $"Embedding provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
-        }
-        if (response.Content.Headers.ContentLength > MemoryTools.MaxProviderResponseBytes)
-            throw new InvalidOperationException("Embedding provider response exceeded the 1 MiB limit.");
-
-        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-        using var document = await ReadBoundedJsonAsync(stream, timeout.Token);
-        return ParseEmbeddingResponse(document.RootElement, provider.Dimensions);
+        return await _providerAdapters
+            .ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
+            .EmbedAsync(provider.Provider, input, provider.Dimensions, cancellationToken);
     }
 
     internal static float[] ParseEmbeddingResponse(JsonElement root, int expectedDimensions)
@@ -833,36 +782,6 @@ internal sealed class MemoryStore
             embedding[offset++] = component;
         }
         return embedding;
-    }
-
-    private static async Task<JsonDocument> ReadBoundedJsonAsync(
-        Stream stream,
-        CancellationToken cancellationToken)
-    {
-        await using var buffer = new MemoryStream();
-        var chunk = new byte[8_192];
-        while (true)
-        {
-            var read = await stream.ReadAsync(chunk, cancellationToken);
-            if (read == 0) break;
-            if (buffer.Length + read > MemoryTools.MaxProviderResponseBytes)
-                throw new InvalidOperationException("Embedding provider response exceeded the 1 MiB limit.");
-            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken);
-        }
-
-        try
-        {
-            return JsonDocument.Parse(buffer.ToArray(), new JsonDocumentOptions
-            {
-                AllowTrailingCommas = false,
-                CommentHandling = JsonCommentHandling.Disallow,
-                MaxDepth = 16
-            });
-        }
-        catch (JsonException exception)
-        {
-            throw new InvalidOperationException("Embedding provider returned invalid JSON.", exception);
-        }
     }
 
     internal static string ToVectorLiteral(IReadOnlyList<float> values)

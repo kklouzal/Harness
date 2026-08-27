@@ -7,6 +7,17 @@ namespace Harness.Server.Tests;
 public sealed class CompactionSettingsTests
 {
     [Fact]
+    public void PolicyConfigurationDoesNotRequireALegacyProviderEndpoint()
+    {
+        var settings = CompactionPolicySettings.FromConfiguration(
+            new ConfigurationBuilder().Build());
+
+        Assert.Equal(80, settings.TriggerPercentage);
+        Assert.Equal(32_768, settings.ProtectedSuffixTokens);
+        Assert.Equal(8_192, settings.ReservedCompletionTokens);
+    }
+
+    [Fact]
     public void FromConfiguration_UsesIndependentLlamaCppEndpointAndDefaults()
     {
         var settings = CompactionSettings.FromConfiguration(Configuration(

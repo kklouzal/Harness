@@ -47,6 +47,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
         app.MapGet("/api/providers/{providerId:guid}/authentication", GetProviderAuthenticationAsync);
+        app.MapGet("/api/providers/{providerId:guid}/capabilities", GetProviderCapabilitiesAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider-selection", SelectConversationProviderAsync);
     }
@@ -390,11 +391,125 @@ internal static class FeatureEndpoints
         }
     }
 
+    private static async Task<IResult> GetProviderCapabilitiesAsync(
+        Guid providerId,
+        IProviderRegistryReader store,
+        ProviderAdapterCatalog providerAdapters,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var provider = await store.GetAsync(
+            currentIdentity.User.Id, providerId, cancellationToken);
+        if (provider is null) return Results.NotFound();
+
+        var plugin = providerAdapters.ResolvePlugin(provider.Type);
+        var declared = plugin.Descriptor.Capabilities;
+        var verified = ProviderCapabilities.None;
+        var unavailable = provider.Enabled ? ProviderCapabilities.None : declared;
+        var notes = new List<string>();
+        if (provider.Enabled)
+        {
+            if (plugin is IProviderHealthCapability health)
+            {
+                try
+                {
+                    var status = await health.GetHealthAsync(provider, cancellationToken);
+                    if (string.Equals(status.Status, "reachable", StringComparison.Ordinal)
+                        || string.Equals(status.Status, "authenticated", StringComparison.Ordinal))
+                        verified |= ProviderCapabilities.Health;
+                    else
+                    {
+                        unavailable |= ProviderCapabilities.Health;
+                        notes.Add($"Health: {status.Status}.");
+                    }
+                }
+                catch (Exception exception) when (IsProviderModelDiscoveryFailure(
+                           exception, cancellationToken))
+                {
+                    unavailable |= ProviderCapabilities.Health;
+                    notes.Add("Health probe was unavailable.");
+                }
+            }
+
+            if (plugin is IProviderModelCatalogCapability models)
+            {
+                try
+                {
+                    _ = await models.ListModelsAsync(provider, cancellationToken);
+                    verified |= ProviderCapabilities.ModelCatalog;
+                }
+                catch (Exception exception) when (IsProviderModelDiscoveryFailure(
+                           exception, cancellationToken))
+                {
+                    unavailable |= ProviderCapabilities.ModelCatalog;
+                    notes.Add("Model catalog was unavailable.");
+                }
+            }
+
+            if (plugin is IProviderPromptMetricsCapability promptMetrics)
+            {
+                try
+                {
+                    var metadata = await promptMetrics.GetOrchestrationMetadataAsync(
+                        provider, cancellationToken);
+                    if (metadata.Capability.Status == "available"
+                        && metadata.Compatibility.Status == "compatible")
+                        verified |= ProviderCapabilities.PromptMetrics;
+                    else
+                    {
+                        unavailable |= ProviderCapabilities.PromptMetrics;
+                        notes.Add(metadata.Compatibility.Detail
+                            ?? "Prompt metrics were unavailable or incompatible.");
+                    }
+                }
+                catch (Exception exception) when (IsProviderModelDiscoveryFailure(
+                           exception, cancellationToken))
+                {
+                    unavailable |= ProviderCapabilities.PromptMetrics;
+                    notes.Add("Prompt metrics were unavailable.");
+                }
+            }
+
+            if (plugin is IProviderAuthenticationCapability authentication)
+            {
+                try
+                {
+                    var status = await authentication.GetAuthenticationStatusAsync(
+                        provider, cancellationToken);
+                    if (status.Authenticated)
+                        verified |= ProviderCapabilities.Authentication;
+                    else
+                    {
+                        unavailable |= ProviderCapabilities.Authentication;
+                        notes.Add("Provider authentication is required.");
+                    }
+                }
+                catch (Exception exception) when (IsProviderModelDiscoveryFailure(
+                           exception, cancellationToken))
+                {
+                    unavailable |= ProviderCapabilities.Authentication;
+                    notes.Add("Authentication status was unavailable.");
+                }
+            }
+        }
+
+        return Results.Ok(new ProviderCapabilityResponse(
+            provider.Id,
+            provider.Type,
+            declared,
+            verified,
+            unavailable,
+            declared & ~(verified | unavailable),
+            notes));
+    }
+
     private static bool IsProviderModelDiscoveryFailure(
         Exception exception,
         CancellationToken callerToken) =>
         exception is ProviderContextUnavailableException
+            or CodexStartupAdmissionException
             or CodexAppServerProtocolException
+            or System.ComponentModel.Win32Exception
             or TimeoutException
             or HttpRequestException
             or IOException
@@ -407,7 +522,7 @@ internal static class FeatureEndpoints
         Results.Ok(new ProviderModelsResponse(
             provider.Id, provider.Type, "unavailable", error, []));
 
-    private static async Task<IResult> SwitchConversationProviderAsync(Guid conversationId, Guid providerId, IConfiguration configuration, CurrentIdentity currentIdentity, AssistantDeltaBroadcaster deltaBroadcaster, CancellationToken cancellationToken)
+    private static async Task<IResult> SwitchConversationProviderAsync(Guid conversationId, Guid providerId, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, CurrentIdentity currentIdentity, AssistantDeltaBroadcaster deltaBroadcaster, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -426,13 +541,16 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "Conversation has queued or running work." });
         }
         string providerModel;
-        await using (var provider = new NpgsqlCommand("SELECT enabled, model FROM providers WHERE id=@provider AND owner_user_id=@owner FOR SHARE", connection, transaction))
+        await using (var provider = new NpgsqlCommand("SELECT enabled, model, type FROM providers WHERE id=@provider AND owner_user_id=@owner FOR SHARE", connection, transaction))
         {
             provider.Parameters.AddWithValue("provider", providerId);
             provider.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await provider.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
+            if (!providerPlugins.TryGet(reader.GetString(2), out var descriptor)
+                || !descriptor.Supports(ProviderPurpose.Chat))
+                return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
             providerModel = reader.GetString(1);
         }
         await using (var command = new NpgsqlCommand("""
@@ -474,6 +592,7 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         IProviderRegistryReader providerStore,
         ProviderAdapterCatalog providerAdapters,
+        ProviderPluginDescriptorCatalog providerPlugins,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
         CancellationToken cancellationToken)
@@ -494,6 +613,12 @@ internal static class FeatureEndpoints
         if (discoveredProvider is null) return Results.NotFound();
         if (!discoveredProvider.Enabled)
             return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
+        if (!providerPlugins.TryGet(discoveredProvider.Type, out var descriptor)
+            || !descriptor.Supports(ProviderPurpose.Chat))
+            return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+        if (request.ReasoningEffort is not null
+            && !descriptor.Supports(ProviderCapabilities.Reasoning))
+            return Invalid("This provider does not support reasoning-effort selection.");
 
         IReadOnlyList<ProviderModelResponse> models;
         try
@@ -1232,6 +1357,7 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
         RunWorkerWakeSignal runWorkerWakeSignal,
+        ProviderPluginDescriptorCatalog providerPlugins,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > MaxMessageLength)
@@ -1247,7 +1373,7 @@ internal static class FeatureEndpoints
         }
 
         const string lockSql = """
-            SELECT p.enabled
+            SELECT p.enabled, p.type
             FROM conversations c
             INNER JOIN providers p
                 ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
@@ -1289,8 +1415,11 @@ internal static class FeatureEndpoints
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-            var enabled = await command.ExecuteScalarAsync(cancellationToken);
-            if (enabled is null) return Results.NotFound();
+            await using var providerReader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await providerReader.ReadAsync(cancellationToken)) return Results.NotFound();
+            var enabled = providerReader.GetBoolean(0);
+            var providerType = providerReader.GetString(1);
+            await providerReader.DisposeAsync();
             if (request.RequestId is not null)
             {
                 await using var replayCommand = new NpgsqlCommand(replaySql, connection, transaction);
@@ -1313,8 +1442,11 @@ internal static class FeatureEndpoints
                         statusCode: StatusCodes.Status202Accepted);
                 }
             }
-            if (!(bool)enabled)
+            if (!enabled)
                 return Results.Conflict(new { error = "The selected provider is disabled." });
+            if (!providerPlugins.TryGet(providerType, out var descriptor)
+                || !descriptor.Supports(ProviderPurpose.Chat))
+                return Results.Conflict(new { error = "The selected provider does not support Harness chat orchestration." });
         }
         await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
         {
@@ -1739,6 +1871,14 @@ internal static class FeatureEndpoints
         string Availability,
         string? Error,
         IReadOnlyList<ProviderModelResponse> Models);
+    private sealed record ProviderCapabilityResponse(
+        Guid ProviderId,
+        string ProviderType,
+        ProviderCapabilities DeclaredCapabilities,
+        ProviderCapabilities VerifiedCapabilities,
+        ProviderCapabilities UnavailableCapabilities,
+        ProviderCapabilities UnverifiedCapabilities,
+        IReadOnlyList<string> Notes);
     private sealed record ProviderModelResponse(
         string Id,
         string? Name,

@@ -38,7 +38,12 @@ test('provider workflow eligibility mirrors the server capability contract', () 
     requiresBaseUrl: false, supportsEmbeddingDimensions: false,
   })
   assert.equal(providerSupportsPurpose(descriptor(
-    providerCapabilities.chat | providerCapabilities.tools | providerCapabilities.promptMetrics,
+    providerCapabilities.chat | providerCapabilities.tools |
+      providerCapabilities.deferredToolExecution | providerCapabilities.promptMetrics,
+  ), 'chat'), true)
+  assert.equal(providerSupportsPurpose(descriptor(
+    providerCapabilities.chat | providerCapabilities.tools |
+      providerCapabilities.inlineToolExecution,
   ), 'chat'), true)
   assert.equal(providerSupportsPurpose(descriptor(providerCapabilities.textCompletion), 'compaction'), false)
   assert.equal(providerSupportsPurpose(descriptor(

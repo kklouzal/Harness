@@ -83,7 +83,9 @@ internal static class CodexProviderHealthProbe
             return Unavailable();
         }
         catch (Exception exception) when (exception is
-            CodexAppServerProtocolException
+            CodexStartupAdmissionException
+            or CodexAuthenticationRequiredException
+            or CodexAppServerProtocolException
             or IOException
             or TimeoutException
             or InvalidOperationException
@@ -182,10 +184,20 @@ internal sealed class CodexAccountService(
         ThrowIfDisposed();
         await using var lease = await connectionHost.AcquireAsync(
             settings.LaunchOptions(), ClientInfo, cancellationToken: cancellationToken);
-        var status = await CodexAccountAuthentication.ReadAsync(
-            lease.Connection, cancellationToken);
-        lease.SetAuthenticationState(status.IsAuthenticated());
-        return status;
+        try
+        {
+            var status = await CodexAccountAuthentication.ReadAsync(
+                lease.Connection, cancellationToken);
+            var authenticated = status.IsAuthenticated();
+            lease.SetAuthenticationState(authenticated);
+            if (!authenticated) lease.Invalidate();
+            return status;
+        }
+        catch
+        {
+            lease.Invalidate();
+            throw;
+        }
     }
 
     public async Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(

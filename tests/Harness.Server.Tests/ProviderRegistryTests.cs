@@ -15,28 +15,30 @@ public sealed class ProviderRegistryTests
     {
         Assert.True(ProviderConfig.TryNormalize(
             " Codex subscription ", "codex", null, " gpt-5.6-codex ", 120,
-            true, 0, null, out var codex, out var codexError), codexError);
+            true, 0, null, ProviderPluginDescriptors.Codex,
+            out var codex, out var codexError), codexError);
         Assert.Equal("Codex subscription", codex!.Name);
         Assert.Equal("gpt-5.6-codex", codex.Model);
         Assert.Null(codex.BaseUrl);
 
         Assert.False(ProviderConfig.TryNormalize(
             "Codex", "codex", "https://sentinel.invalid", "model", 120,
-            true, 0, null, out _, out _));
+            true, 0, null, ProviderPluginDescriptors.Codex, out _, out _));
         Assert.False(ProviderConfig.TryNormalize(
             "Codex", "codex", null, "model", 120,
-            true, 0, 1, out _, out _));
+            true, 0, 1, ProviderPluginDescriptors.Codex, out _, out _));
 
         Assert.True(ProviderConfig.TryNormalize(
             "HTTP", "llama.cpp", "https://example.invalid/root", "model", 120,
-            true, 0, null, out var http, out var httpError), httpError);
+            true, 0, null, ProviderPluginDescriptors.LlamaCpp,
+            out var http, out var httpError), httpError);
         Assert.Equal("https://example.invalid/root/", http!.BaseUrl);
         Assert.False(ProviderConfig.TryNormalize(
             "HTTP", "vllm", null, "model", 120,
-            true, 0, null, out _, out _));
+            true, 0, null, ProviderPluginDescriptors.Vllm, out _, out _));
         Assert.False(ProviderConfig.TryNormalize(
             "HTTP", "vllm", "https://example.invalid/" + new string('x', 2_000), "model", 120,
-            true, 0, null, out _, out _));
+            true, 0, null, ProviderPluginDescriptors.Vllm, out _, out _));
     }
 
     [PostgreSqlFact]
@@ -638,7 +640,7 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
-    public async Task ProviderDefaults_AcceptCodexForChat_ButRejectUnsupportedBackgroundPurposesWithoutMutation()
+    public async Task ProviderPurposeValidation_AcceptsCodexForChat_ButRejectsUnsupportedBackgroundPurposesWithoutMutation()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "codex-default-capability-owner");
@@ -838,7 +840,7 @@ public sealed class ProviderRegistryTests
             async Task SetThreadAsync(string threadId)
             {
                 await using var command = new NpgsqlCommand(
-                    "UPDATE conversations SET codex_thread_id=@thread WHERE id=@conversation AND owner_user_id=@owner",
+                    "UPDATE conversations SET provider_continuation_id=@thread, provider_continuation_fingerprint=repeat('a', 64) WHERE id=@conversation AND owner_user_id=@owner",
                     connection);
                 command.Parameters.AddWithValue("thread", threadId);
                 command.Parameters.AddWithValue("conversation", conversation.Id);
@@ -849,7 +851,7 @@ public sealed class ProviderRegistryTests
             async Task<string?> ReadThreadAsync()
             {
                 await using var command = new NpgsqlCommand(
-                    "SELECT codex_thread_id FROM conversations WHERE id=@conversation AND owner_user_id=@owner",
+                    "SELECT provider_continuation_id FROM conversations WHERE id=@conversation AND owner_user_id=@owner",
                     connection);
                 command.Parameters.AddWithValue("conversation", conversation.Id);
                 command.Parameters.AddWithValue("owner", owner.Id);
@@ -945,7 +947,7 @@ public sealed class ProviderRegistryTests
 
             await using var connection = await OpenAsync(connectionString);
             await using (var setThread = new NpgsqlCommand(
-                "UPDATE conversations SET codex_thread_id='thread-a' WHERE id=@conversation", connection))
+                "UPDATE conversations SET provider_continuation_id='thread-a', provider_continuation_fingerprint=repeat('a', 64) WHERE id=@conversation", connection))
             {
                 setThread.Parameters.AddWithValue("conversation", conversation.Id);
                 Assert.Equal(1, await setThread.ExecuteNonQueryAsync());
@@ -954,13 +956,13 @@ public sealed class ProviderRegistryTests
                 $"/api/conversations/{conversation.Id}/provider-selection",
                 new { providerId = codex.Id, model = "codex-a", reasoningEffort = "high" }));
             Assert.Equal("thread-a", await ScalarStringAsync(connection,
-                "SELECT codex_thread_id FROM conversations WHERE id=@id", conversation.Id));
+                "SELECT provider_continuation_id FROM conversations WHERE id=@id", conversation.Id));
 
             await AssertStatusAsync(HttpStatusCode.OK, client.PutAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/provider-selection",
                 new { providerId = codex.Id, model = "codex-b", reasoningEffort = "low" }));
             Assert.Null(await ScalarStringAsync(connection,
-                "SELECT codex_thread_id FROM conversations WHERE id=@id", conversation.Id));
+                "SELECT provider_continuation_id FROM conversations WHERE id=@id", conversation.Id));
 
             var listed = Assert.Single((await client.GetFromJsonAsync<ProviderConversationResponse[]>(
                 $"/api/agents/{agent.Id}/conversations"))!);
