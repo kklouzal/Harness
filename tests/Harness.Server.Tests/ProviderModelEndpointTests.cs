@@ -83,6 +83,38 @@ public sealed class ProviderModelEndpointTests
     }
 
     [Fact]
+    public async Task Codex_FiltersUntrustedHiddenAndNonTextModelsAcrossPages()
+    {
+        var provider = Provider(ProviderTypes.Codex);
+        var account = new StubCodexAccountService
+        {
+            ListModels = (cursor, limit, includeHidden, _) =>
+            {
+                Assert.False(includeHidden);
+                return Task.FromResult(cursor switch
+                {
+                    null => new CodexAppServerProtocol.ModelListResponse(
+                        [CodexModel("visible-text"), CodexModel("hidden-text", hidden: true)], "page-2"),
+                    "page-2" => new CodexAppServerProtocol.ModelListResponse(
+                        [CodexModel("visible-image", inputModalities: ["image"]),
+                         CodexModel("visible-mixed", inputModalities: ["image", "text"])], null),
+                    _ => throw new InvalidOperationException("unexpected cursor")
+                });
+            }
+        };
+        await using var factory = new CatalogFactory(provider, new StubHandler(_ => Json("{}")), account);
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal("available", body.RootElement.GetProperty("availability").GetString());
+        Assert.Equal(["visible-text", "visible-mixed"], body.RootElement.GetProperty("models")
+            .EnumerateArray().Select(model => model.GetProperty("id").GetString()));
+        Assert.Equal([(null, 1000u, false), ("page-2", 998u, false)], account.Requests);
+    }
+
+    [Fact]
     public async Task OwnershipMiss_ReturnsNotFoundWithoutProviderDiscovery()
     {
         var foreignProvider = Provider(ProviderTypes.Codex) with { OwnerUserId = Guid.NewGuid() };
@@ -219,8 +251,11 @@ public sealed class ProviderModelEndpointTests
         true,
         0);
 
-    private static CodexAppServerProtocol.Model CodexModel() => new(
-        "codex-id",
+    private static CodexAppServerProtocol.Model CodexModel(
+        string id = "codex-id",
+        bool hidden = false,
+        IReadOnlyList<string>? inputModalities = null) => new(
+        id,
         "gpt-5-codex",
         null,
         null,
@@ -228,10 +263,10 @@ public sealed class ProviderModelEndpointTests
         "GPT-5 Codex",
         "Coding model",
         null,
-        false,
+        hidden,
         [new("low", "Low"), new("high", "High")],
         "high",
-        ["text", "image"],
+        inputModalities ?? ["text", "image"],
         true,
         null,
         [],

@@ -922,6 +922,12 @@ public sealed class ProviderRegistryTests
                 new { providerId = codex.Id, model = "unknown", reasoningEffort = "high" }));
             await AssertStatusAsync(HttpStatusCode.BadRequest, client.PutAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = codex.Id, model = "codex-hidden", reasoningEffort = "high" }));
+            await AssertStatusAsync(HttpStatusCode.BadRequest, client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = codex.Id, model = "codex-image", reasoningEffort = "high" }));
+            await AssertStatusAsync(HttpStatusCode.BadRequest, client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/provider-selection",
                 new { providerId = codex.Id, model = "codex-a", reasoningEffort = "unsupported" }));
             await AssertStatusAsync(HttpStatusCode.NotFound, otherClient.PutAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/provider-selection",
@@ -1311,13 +1317,17 @@ public sealed class ProviderRegistryTests
             bool? includeHidden = null,
             CancellationToken cancellationToken = default) => Task.FromResult(
                 new CodexAppServerProtocol.ModelListResponse(
-                    [Model("codex-a"), Model("codex-b")], null));
+                    [Model("codex-a"), Model("codex-b"), Model("codex-hidden", hidden: true),
+                     Model("codex-image", inputModalities: ["image"])], null));
 
-        private static CodexAppServerProtocol.Model Model(string id) => new(
-            id, id, null, null, null, id, "Selectable test model", null, false,
+        private static CodexAppServerProtocol.Model Model(
+            string id,
+            bool hidden = false,
+            IReadOnlyList<string>? inputModalities = null) => new(
+            id, id, null, null, null, id, "Selectable test model", null, hidden,
             [new CodexAppServerProtocol.ReasoningEffortOption("low", "Low"),
              new CodexAppServerProtocol.ReasoningEffortOption("high", "High")],
-            "high", ["text"], false, null, [], [], null, id == "codex-a");
+            "high", inputModalities ?? ["text"], false, null, [], [], null, id == "codex-a");
 
         public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();

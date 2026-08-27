@@ -340,18 +340,23 @@ internal static class FeatureEndpoints
         for (var page = 0; page < maxPages; page++)
         {
             var response = await accountService.ListModelsAsync(
-                cursor, (uint)(maxModels - models.Count), false, timeout.Token);
+                cursor, (uint)(maxModels - modelIds.Count), false, timeout.Token);
             if (response.Data is null)
                 throw new CodexAppServerProtocolException("Codex app-server returned invalid model metadata.");
             foreach (var model in response.Data)
             {
-                if (models.Count >= maxModels || model is null || !modelIds.Add(model.Id))
-                    throw new CodexAppServerProtocolException("Codex app-server model catalog exceeded its limit or contained duplicate models.");
-                models.Add(ProviderModelResponse.ForCodex(model));
+                if (modelIds.Count >= maxModels
+                    || model is null
+                    || string.IsNullOrWhiteSpace(model.Id)
+                    || model.InputModalities is null
+                    || !modelIds.Add(model.Id))
+                    throw new CodexAppServerProtocolException("Codex app-server model catalog exceeded its limit or contained invalid or duplicate models.");
+                if (!model.Hidden && model.InputModalities.Contains("text", StringComparer.Ordinal))
+                    models.Add(ProviderModelResponse.ForCodex(model));
             }
             if (response.NextCursor is null) return models;
             if (string.IsNullOrWhiteSpace(response.NextCursor)
-                || models.Count >= maxModels
+                || modelIds.Count >= maxModels
                 || !cursors.Add(response.NextCursor))
                 throw new CodexAppServerProtocolException("Codex app-server returned invalid model pagination.");
             cursor = response.NextCursor;
