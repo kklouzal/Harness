@@ -8,10 +8,9 @@ public sealed class ExecCancelToolTests
     [Fact]
     public void DefinitionIsStrictAndRequiresOnlyJobId()
     {
-        using var document = JsonDocument.Parse(JsonSerializer.Serialize(ExecCancelTool.Definition));
-        var function = document.RootElement.GetProperty("function");
-        Assert.Equal("exec_cancel", function.GetProperty("name").GetString());
-        var parameters = function.GetProperty("parameters");
+        var definition = ExecCancelTool.ToolDefinition;
+        Assert.Equal("exec_cancel", definition.Name);
+        var parameters = definition.InputSchema;
         Assert.False(parameters.GetProperty("additionalProperties").GetBoolean());
         Assert.Equal(new[] { "job_id" }, parameters.GetProperty("required").EnumerateArray()
             .Select(value => value.GetString()!).ToArray());

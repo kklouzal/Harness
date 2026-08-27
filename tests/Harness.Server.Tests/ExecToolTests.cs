@@ -202,8 +202,7 @@ public sealed class ExecToolTests : IDisposable
     [Fact]
     public void DefinitionNeverAdvertisesTimeoutsAboveTheBackgroundMaximum()
     {
-        using var document = JsonDocument.Parse(JsonSerializer.Serialize(ExecTool.Definition));
-        var timeout = document.RootElement.GetProperty("function").GetProperty("parameters")
+        var timeout = ExecTool.ToolDefinition.InputSchema
             .GetProperty("properties").GetProperty("timeout_seconds");
         var alternatives = timeout.GetProperty("anyOf").EnumerateArray().ToArray();
         Assert.Equal(-1, alternatives[0].GetProperty("const").GetInt32());

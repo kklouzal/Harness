@@ -127,17 +127,22 @@ internal sealed class ExecJobStore(
         var stderrTail = ReadTail(agentWorkspace, conversationId, jobId, stderrPath, "stderr.log");
         return new
         {
-            job_id = reader.GetGuid(0), command = reader.GetString(1), status = reader.GetString(2),
-            created_at = reader.GetDateTime(3), started_at = reader.IsDBNull(4) ? (DateTime?)null : reader.GetDateTime(4),
+            job_id = reader.GetGuid(0),
+            command = reader.GetString(1),
+            status = reader.GetString(2),
+            created_at = reader.GetDateTime(3),
+            started_at = reader.IsDBNull(4) ? (DateTime?)null : reader.GetDateTime(4),
             completed_at = reader.IsDBNull(5) ? (DateTime?)null : reader.GetDateTime(5),
             exit_code = reader.IsDBNull(6) ? (int?)null : reader.GetInt32(6),
             error = reader.IsDBNull(7) ? null : reader.GetString(7),
-            stdout_bytes = reader.GetInt64(8), stderr_bytes = reader.GetInt64(9),
+            stdout_bytes = reader.GetInt64(8),
+            stderr_bytes = reader.GetInt64(9),
             stdout_tail = stdoutTail.Text,
             stderr_tail = stderrTail.Text,
             stdout_truncated = reader.GetInt64(8) > TailBytes,
             stderr_truncated = reader.GetInt64(9) > TailBytes,
-            stdout_path = stdoutPath, stderr_path = stderrPath
+            stdout_path = stdoutPath,
+            stderr_path = stderrPath
         };
     }
 

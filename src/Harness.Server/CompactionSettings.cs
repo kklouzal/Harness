@@ -9,26 +9,16 @@ internal sealed record CompactionSettings(
     internal static CompactionSettings FromConfiguration(IConfiguration configuration)
     {
         var baseUrlValue = Required(configuration["Compaction:BaseUrl"], "Compaction:BaseUrl");
-        if (!Uri.TryCreate(baseUrlValue, UriKind.Absolute, out var baseUrl)
-            || (baseUrl.Scheme != Uri.UriSchemeHttp && baseUrl.Scheme != Uri.UriSchemeHttps))
+        if (!ProviderConfig.TryNormalizeBaseUrl(baseUrlValue, out var baseUrl))
         {
             throw new InvalidOperationException(
-                "Required configuration 'Compaction:BaseUrl' must be an absolute HTTP or HTTPS URL.");
-        }
-
-        if (!string.IsNullOrEmpty(baseUrl.Query) || !string.IsNullOrEmpty(baseUrl.Fragment))
-        {
-            throw new InvalidOperationException(
-                "Required configuration 'Compaction:BaseUrl' must not contain a query or fragment.");
-        }
-
-        if (!baseUrl.AbsolutePath.EndsWith('/'))
-        {
-            var builder = new UriBuilder(baseUrl) { Path = $"{baseUrl.AbsolutePath}/" };
-            baseUrl = builder.Uri;
+                "Required configuration 'Compaction:BaseUrl' must be an absolute HTTP or HTTPS URL of at most 2000 characters and must not contain a query or fragment or user information.");
         }
 
         var model = Required(configuration["Compaction:Model"], "Compaction:Model");
+        if (model.Length > ProviderConfig.MaxModelLength)
+            throw new InvalidOperationException(
+                "Required configuration 'Compaction:Model' must contain at most 500 characters.");
         var timeoutSeconds = Integer(
             Required(configuration["Compaction:RequestTimeoutSeconds"], "Compaction:RequestTimeoutSeconds"),
             "Compaction:RequestTimeoutSeconds",
@@ -57,7 +47,7 @@ internal sealed record CompactionSettings(
         }
 
         return new CompactionSettings(
-            baseUrl,
+            baseUrl!,
             model,
             TimeSpan.FromSeconds(timeoutSeconds),
             triggerPercentage,

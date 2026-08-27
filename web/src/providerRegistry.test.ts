@@ -2,13 +2,50 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   defaultMemoryCuratorProviderPath,
+  decodeProviderPlugins,
   decodeProviders,
+  providerCapabilities,
   providerDraft,
   providerRequest,
+  providerSupports,
+  providerSupportsPurpose,
   providerStatusRequestIsCurrent,
   reorderedProviderIds,
   validateProviderDraft,
 } from './providerRegistry.ts'
+
+test('provider plugin descriptors drive dynamic provider validation and capabilities', () => {
+  const plugins = decodeProviderPlugins([{
+    type: 'custom',
+    displayName: 'Custom',
+    capabilities: providerCapabilities.chat | providerCapabilities.health,
+    requiresBaseUrl: false,
+    supportsEmbeddingDimensions: false,
+  }])
+  assert.equal(providerSupports(plugins[0], providerCapabilities.health), true)
+  assert.equal(providerSupports(plugins[0], providerCapabilities.embeddings), false)
+  assert.equal(providerSupportsPurpose(plugins[0], 'chat'), false)
+  assert.equal(decodeProviders([rawProvider({
+    type: 'custom',
+    baseUrl: null,
+    embeddingDimensions: null,
+  })], plugins)[0].type, 'custom')
+})
+
+test('provider workflow eligibility mirrors the server capability contract', () => {
+  const descriptor = (capabilities: number) => ({
+    type: 'custom', displayName: 'Custom', capabilities,
+    requiresBaseUrl: false, supportsEmbeddingDimensions: false,
+  })
+  assert.equal(providerSupportsPurpose(descriptor(
+    providerCapabilities.chat | providerCapabilities.tools | providerCapabilities.promptMetrics,
+  ), 'chat'), true)
+  assert.equal(providerSupportsPurpose(descriptor(providerCapabilities.textCompletion), 'compaction'), false)
+  assert.equal(providerSupportsPurpose(descriptor(
+    providerCapabilities.textCompletion | providerCapabilities.promptMetrics,
+  ), 'compaction'), true)
+  assert.equal(providerSupportsPurpose(descriptor(providerCapabilities.textCompletion), 'memoryCurator'), true)
+})
 
 const rawProvider = (overrides: Record<string, unknown> = {}) => ({
   id: 'provider-1',
@@ -62,6 +99,10 @@ test('provider decoding rejects unsupported and malformed records', () => {
   assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: 'https://invalid.example/' })]), /base URL is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: null, embeddingDimensions: 3 })]), /embedding dimensions are invalid/)
   assert.throws(() => decodeProviders([rawProvider({ type: 'vllm', baseUrl: null })]), /base URL is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ name: ` ${'x'.repeat(2)}` })]), /name is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ model: 'x'.repeat(501) })]), /model is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ baseUrl: 'https://user@host/' })]), /base URL is invalid/)
+  assert.throws(() => decodeProviders([rawProvider(), rawProvider()]), /duplicate IDs/)
 })
 
 test('provider decoding retains the memory-curator default flag', () => {
@@ -96,6 +137,7 @@ test('provider validation mirrors registry input bounds', () => {
   assert.ok(validateProviderDraft({ ...valid, name: ' ', model: '', baseUrl: 'ftp://host', requestTimeoutSeconds: '0' }).name)
   assert.ok(validateProviderDraft({ ...valid, baseUrl: 'https://user@host/path' }).baseUrl)
   assert.ok(validateProviderDraft({ ...valid, baseUrl: 'https://host/path?secret=yes' }).baseUrl)
+  assert.ok(validateProviderDraft({ ...valid, baseUrl: `https://host/${'x'.repeat(2000)}` }).baseUrl)
 })
 
 test('provider validation and requests preserve a selected vLLM type', () => {

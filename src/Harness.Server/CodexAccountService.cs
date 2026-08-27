@@ -10,6 +10,98 @@ internal sealed record CodexAccountStatus(
     bool? UsesCodexManagedCredentials,
     bool RequiresOpenaiAuth);
 
+internal static class CodexAccountAuthentication
+{
+    private const int MaxAccountFieldLength = 1_024;
+
+    internal static async Task<CodexAccountStatus> ReadAsync(
+        CodexAppServerConnection connection,
+        CancellationToken cancellationToken = default)
+    {
+        var response = await connection.RequestAsync<CodexAppServerProtocol.GetAccountResponse>(
+            CodexAppServerProtocol.AccountReadMethod,
+            new CodexAppServerProtocol.GetAccountParams(false),
+            cancellationToken: cancellationToken);
+        Validate(response.Account);
+        return new(
+            response.Account?.Type,
+            response.Account?.Email,
+            response.Account?.PlanType,
+            response.Account?.UsesCodexManagedCredentials,
+            response.RequiresOpenaiAuth);
+    }
+
+    internal static bool IsAuthenticated(this CodexAccountStatus status) =>
+        status.Type is not null || !status.RequiresOpenaiAuth;
+
+    private static void Validate(CodexAppServerProtocol.Account? account)
+    {
+        if (account is null) return;
+        if (account.Email?.Length > MaxAccountFieldLength
+            || account.PlanType?.Length > MaxAccountFieldLength)
+            throw new CodexAppServerProtocolException(
+                "Codex app-server returned oversized account metadata.");
+        var valid = account.Type switch
+        {
+            "apiKey" => account.Email is null && account.PlanType is null,
+            "chatgpt" => account.PlanType is not null,
+            "chatgptAuthTokens" => account.PlanType is not null,
+            "agentIdentity" => true,
+            "personalAccessToken" => true,
+            "amazonBedrock" => account.Email is null && account.PlanType is null,
+            _ => false
+        };
+        if (!valid)
+            throw new CodexAppServerProtocolException(
+                "Codex app-server returned an invalid non-secret account response.");
+    }
+}
+
+internal sealed record CodexProviderHealth(string Status, ProviderMetadata Metadata);
+
+internal static class CodexProviderHealthProbe
+{
+    internal static async Task<CodexProviderHealth> ProbeAsync(
+        ProviderConfig provider,
+        ICodexAccountService accountService,
+        CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(provider.RequestTimeout);
+        try
+        {
+            var account = await accountService.ReadAccountAsync(timeout.Token);
+            var authenticated = account.Type is not null || !account.RequiresOpenaiAuth;
+            return new(
+                authenticated ? "reachable" : "unavailable",
+                Metadata(
+                    authenticated ? "compatible" : "incompatible",
+                    authenticated ? null : "Codex authentication is unavailable."));
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return Unavailable();
+        }
+        catch (Exception exception) when (exception is
+            CodexAppServerProtocolException
+            or IOException
+            or TimeoutException
+            or InvalidOperationException
+            or System.ComponentModel.Win32Exception)
+        {
+            return Unavailable();
+        }
+    }
+
+    private static CodexProviderHealth Unavailable() =>
+        new("unavailable", Metadata("unavailable", "Codex app-server was unavailable."));
+
+    private static ProviderMetadata Metadata(string compatibilityStatus, string? detail) =>
+        new(
+            new ProviderContextCapability("unavailable", null),
+            new ProviderCompatibility(compatibilityStatus, detail));
+}
+
 internal sealed record CodexDeviceCodeLogin(
     string LoginId,
     string VerificationUrl,
@@ -53,19 +145,19 @@ internal sealed class CodexLoginCapacityException : Exception
 internal sealed class CodexLoginNotFoundException : Exception;
 
 internal sealed class CodexAccountService(
-    CodexAppServerClient client,
+    CodexAppServerConnectionHost connectionHost,
     CodexSettings settings,
     TimeProvider timeProvider) : ICodexAccountService, IAsyncDisposable
 {
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
         new("harness", "1", "Harness");
     private static readonly TimeSpan LoginSessionLifetime = TimeSpan.FromMinutes(15);
-    private const int MaxActiveLoginSessions = 4;
+    private const int MaxActiveLoginSessions = 1;
     private const int MaxRetainedLoginSessions = 32;
     private const int MaxExpiredLoginIds = 64;
     private const int PublicLoginIdBytes = 32;
     private const int MaxLoginIdLength = 256;
-    private const int MaxAccountFieldLength = 1_024;
     private const int MaxVerificationUrlLength = 4_096;
     private const int MaxUserCodeLength = 256;
     private const int MaxCompletionFieldLength = 4_096;
@@ -88,14 +180,12 @@ internal sealed class CodexAccountService(
     public async Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        await using var connection = await ConnectAsync(cancellationToken);
-        var response = await connection.RequestAsync<CodexAppServerProtocol.GetAccountResponse>(
-            CodexAppServerProtocol.AccountReadMethod,
-            new CodexAppServerProtocol.GetAccountParams(false),
-            cancellationToken: cancellationToken);
-        ValidateAccount(response.Account);
-        return new(response.Account?.Type, response.Account?.Email, response.Account?.PlanType,
-            response.Account?.UsesCodexManagedCredentials, response.RequiresOpenaiAuth);
+        await using var lease = await connectionHost.AcquireAsync(
+            settings.LaunchOptions(), ClientInfo, cancellationToken: cancellationToken);
+        var status = await CodexAccountAuthentication.ReadAsync(
+            lease.Connection, cancellationToken);
+        lease.SetAuthenticationState(status.IsAuthenticated());
+        return status;
     }
 
     public async Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(
@@ -104,8 +194,8 @@ internal sealed class CodexAccountService(
         lock (_loginAdmissionGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_activeLoginSlots.Wait(0)) throw new CodexLoginCapacityException();
-            if (!_retainedLoginSlots.Wait(0))
+            if (!_activeLoginSlots.Wait(0, cancellationToken)) throw new CodexLoginCapacityException();
+            if (!_retainedLoginSlots.Wait(0, cancellationToken))
             {
                 _activeLoginSlots.Release();
                 throw new CodexLoginCapacityException();
@@ -113,11 +203,13 @@ internal sealed class CodexAccountService(
             _activeLoginAdmissions++;
         }
 
-        CodexAppServerConnection? connection = null;
+        CodexAppServerConnectionLease? lease = null;
         CodexAppServerNotificationCollector? notifications = null;
         try
         {
-            connection = await ConnectAsync(cancellationToken);
+            lease = await connectionHost.AcquireAsync(
+                settings.LaunchOptions(), ClientInfo, cancellationToken: cancellationToken);
+            var connection = lease.Connection;
             notifications = connection.CollectProtocolNotifications();
             var response = await connection.RequestAsync<CodexAppServerProtocol.ChatgptDeviceCodeLoginResponse>(
                 CodexAppServerProtocol.AccountLoginStartMethod,
@@ -130,7 +222,7 @@ internal sealed class CodexAccountService(
             var session = new LoginSession(
                 response.LoginId,
                 expiresAt,
-                connection,
+                lease,
                 notifications,
                 lifetime);
             string publicLoginId;
@@ -144,7 +236,7 @@ internal sealed class CodexAccountService(
             }
 
             session.ObserverTask = ObserveLoginSessionAsync(publicLoginId, session);
-            connection = null;
+            lease = null;
             notifications = null;
             return new(publicLoginId, response.VerificationUrl, response.UserCode, expiresAt);
         }
@@ -158,7 +250,11 @@ internal sealed class CodexAccountService(
             {
                 try
                 {
-                    if (connection is not null) await connection.DisposeAsync();
+                    if (lease is not null)
+                    {
+                        lease.Invalidate();
+                        await lease.DisposeAsync();
+                    }
                 }
                 finally
                 {
@@ -177,7 +273,7 @@ internal sealed class CodexAccountService(
         ThrowIfDisposed();
         ArgumentException.ThrowIfNullOrWhiteSpace(loginId);
         if (loginId.Length > MaxLoginIdLength) throw new CodexLoginNotFoundException();
-        if (wait < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(wait));
+        ArgumentOutOfRangeException.ThrowIfLessThan(wait, TimeSpan.Zero);
         if (!_loginSessions.TryGetValue(loginId, out var session))
         {
             if (_expiredLoginIds.ContainsKey(loginId))
@@ -209,8 +305,11 @@ internal sealed class CodexAccountService(
         ThrowIfDisposed();
         if (cursor?.Length > MaxCursorLength) throw new ArgumentOutOfRangeException(nameof(cursor));
         if (limit is 0 or > 1_000) throw new ArgumentOutOfRangeException(nameof(limit));
-        await using var connection = await ConnectAsync(cancellationToken);
-        var response = await connection.RequestAsync<CodexAppServerProtocol.ModelListResponse>(
+        await using var lease = await connectionHost.AcquireAsync(
+            settings.LaunchOptions(), ClientInfo,
+            requireAuthentication: true,
+            cancellationToken: cancellationToken);
+        var response = await lease.Connection.RequestAsync<CodexAppServerProtocol.ModelListResponse>(
             CodexAppServerProtocol.ModelListMethod,
             new CodexAppServerProtocol.ModelListParams(cursor, limit, includeHidden),
             cancellationToken: cancellationToken);
@@ -218,7 +317,9 @@ internal sealed class CodexAccountService(
             || response.Data.Count > MaxModelCount
             || response.NextCursor?.Length > MaxCursorLength
             || response.Data.Any(ModelIsInvalidOrExceedsBounds))
+        {
             throw new CodexAppServerProtocolException("Codex app-server returned invalid or oversized model metadata.");
+        }
         return response;
     }
 
@@ -232,11 +333,15 @@ internal sealed class CodexAccountService(
             var admissionsDrained = _activeLoginAdmissions == 0
                 ? Task.CompletedTask
                 : (_loginAdmissionsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
-            return new(_disposeTask = DisposeCoreAsync(sessions, admissionsDrained));
+            return new(_disposeTask = DisposeCoreAsync(
+                sessions, admissionsDrained, connectionHost));
         }
     }
 
-    private static async Task DisposeCoreAsync(LoginSession[] sessions, Task admissionsDrained)
+    private static async Task DisposeCoreAsync(
+        LoginSession[] sessions,
+        Task admissionsDrained,
+        CodexAppServerConnectionHost connectionHost)
     {
         foreach (var session in sessions) session.Lifetime.Cancel();
         try
@@ -246,12 +351,14 @@ internal sealed class CodexAccountService(
         }
         finally
         {
-            await admissionsDrained;
+            try { await admissionsDrained; }
+            finally { await connectionHost.DisposeAsync(); }
         }
     }
 
     private async Task ObserveLoginSessionAsync(string publicLoginId, LoginSession session)
     {
+        var completionState = CodexLoginCompletionState.Unavailable;
         try
         {
             while (true)
@@ -262,20 +369,24 @@ internal sealed class CodexAccountService(
                     continue;
                 var completed = DeserializeCompletion(notification.Params);
                 if (!string.Equals(completed.LoginId, session.ProtocolLoginId, StringComparison.Ordinal)) continue;
-                session.Completion.TrySetResult(new(
-                    completed.Success ? CodexLoginCompletionState.Succeeded : CodexLoginCompletionState.Failed,
-                    session.ExpiresAt));
+                if (!completed.Success)
+                {
+                    completionState = CodexLoginCompletionState.Failed;
+                    break;
+                }
+                var account = await CodexAccountAuthentication.ReadAsync(
+                    session.Connection, session.Lifetime.Token);
+                completionState = account.IsAuthenticated()
+                    ? CodexLoginCompletionState.Succeeded
+                    : CodexLoginCompletionState.Failed;
                 break;
             }
         }
         catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
         {
-            session.Completion.TrySetResult(new(CodexLoginCompletionState.Expired, session.ExpiresAt));
+            completionState = CodexLoginCompletionState.Expired;
         }
-        catch (Exception)
-        {
-            session.Completion.TrySetResult(new(CodexLoginCompletionState.Unavailable, session.ExpiresAt));
-        }
+        catch (Exception) { completionState = CodexLoginCompletionState.Unavailable; }
         Exception? cleanupFailure = null;
         try
         {
@@ -285,17 +396,26 @@ internal sealed class CodexAccountService(
             }
             finally
             {
-                await session.Connection.DisposeAsync();
+                if (completionState == CodexLoginCompletionState.Succeeded)
+                    session.Lease.SetAuthenticationState(authenticated: true);
+                else
+                    session.Lease.Invalidate();
+                await session.Lease.DisposeAsync();
             }
         }
         catch (Exception exception)
         {
             cleanupFailure = exception;
+            completionState = CodexLoginCompletionState.Unavailable;
+            session.Lease.Invalidate();
+            try { await session.Lease.DisposeAsync(); }
+            catch { }
         }
         finally
         {
             ReleaseLoginAdmission(releaseRetainedSlot: false);
         }
+        session.Completion.TrySetResult(new(completionState, session.ExpiresAt));
 
         var remaining = session.ExpiresAt - timeProvider.GetUtcNow();
         if (remaining > TimeSpan.Zero)
@@ -338,9 +458,6 @@ internal sealed class CodexAccountService(
         admissionsDrained?.TrySetResult();
     }
 
-    private Task<CodexAppServerConnection> ConnectAsync(CancellationToken cancellationToken) =>
-        client.ConnectAsync(settings.LaunchOptions(), ClientInfo, cancellationToken: cancellationToken);
-
     private static string CreatePublicLoginId() =>
         Convert.ToBase64String(RandomNumberGenerator.GetBytes(PublicLoginIdBytes))
             .TrimEnd('=')
@@ -360,23 +477,6 @@ internal sealed class CodexAccountService(
             || !Uri.TryCreate(response.VerificationUrl, UriKind.Absolute, out var verificationUri)
             || verificationUri.Scheme != Uri.UriSchemeHttps)
             throw new CodexAppServerProtocolException("Codex app-server returned an invalid device-code login response.");
-    }
-
-    private static void ValidateAccount(CodexAppServerProtocol.Account? account)
-    {
-        if (account is null) return;
-        if (account.Email?.Length > MaxAccountFieldLength
-            || account.PlanType?.Length > MaxAccountFieldLength)
-            throw new CodexAppServerProtocolException("Codex app-server returned oversized account metadata.");
-        var valid = account.Type switch
-        {
-            "apiKey" => account.Email is null && account.PlanType is null,
-            "chatgpt" => account.PlanType is not null,
-            "amazonBedrock" => account.Email is null && account.PlanType is null,
-            _ => false
-        };
-        if (!valid)
-            throw new CodexAppServerProtocolException("Codex app-server returned an invalid non-secret account response.");
     }
 
     private static bool ModelIsInvalidOrExceedsBounds(CodexAppServerProtocol.Model model) =>
@@ -427,7 +527,7 @@ internal sealed class CodexAccountService(
         try
         {
             var result = value.Deserialize<CodexAppServerProtocol.AccountLoginCompletedNotification>(
-                             new JsonSerializerOptions(JsonSerializerDefaults.Web))
+                             JsonOptions)
                          ?? throw new JsonException("Notification was null.");
             if (string.IsNullOrWhiteSpace(result.LoginId)
                 || result.LoginId.Length > MaxLoginIdLength
@@ -449,13 +549,14 @@ internal sealed class CodexAccountService(
     private sealed class LoginSession(
         string protocolLoginId,
         DateTimeOffset expiresAt,
-        CodexAppServerConnection connection,
+        CodexAppServerConnectionLease lease,
         CodexAppServerNotificationCollector notifications,
         CancellationTokenSource lifetime)
     {
         internal string ProtocolLoginId { get; } = protocolLoginId;
         internal DateTimeOffset ExpiresAt { get; } = expiresAt;
-        internal CodexAppServerConnection Connection { get; } = connection;
+        internal CodexAppServerConnectionLease Lease { get; } = lease;
+        internal CodexAppServerConnection Connection => Lease.Connection;
         internal CodexAppServerNotificationCollector Notifications { get; } = notifications;
         internal CancellationTokenSource Lifetime { get; } = lifetime;
         internal TaskCompletionSource<CodexLoginCompletion> Completion { get; } =

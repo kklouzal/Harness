@@ -114,7 +114,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private int _activeWriteCalls;
     private int _activeWriteIo;
     private Task? _cleanupTask;
-    private CodexAppServerNotificationCollector? _notificationCollector;
+    private readonly HashSet<CodexAppServerNotificationCollector> _notificationCollectors = [];
     private long _inboundSequence;
     private int _disposed;
 
@@ -144,14 +144,19 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         CancellationToken cancellationToken = default) =>
         _serverRequests.Reader.ReadAsync(cancellationToken);
 
-    internal CodexAppServerNotificationCollector CollectProtocolNotifications()
+    internal CodexAppServerNotificationCollector CollectProtocolNotifications(
+        string? threadId = null)
     {
         lock (_stateLock)
         {
             ThrowIfTerminalLocked();
-            if (_notificationCollector is not null)
-                throw new InvalidOperationException("Codex app-server notification collection is already active.");
-            return _notificationCollector = new CodexAppServerNotificationCollector(this);
+            if (_notificationCollectors.Any(collector =>
+                    string.Equals(collector.ThreadId, threadId, StringComparison.Ordinal)))
+                throw new InvalidOperationException(
+                    "Codex app-server collection is already active for this thread scope.");
+            var collector = new CodexAppServerNotificationCollector(this, threadId);
+            _notificationCollectors.Add(collector);
+            return collector;
         }
     }
 
@@ -230,7 +235,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
-        if (timeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
         using var timeoutSource = new CancellationTokenSource(timeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken, timeoutSource.Token);
@@ -510,11 +515,42 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                         ValidateAndCloneServerRequestId(idElement), method, parameters);
                     var sequenced = new SequencedServerRequest(
                         Interlocked.Increment(ref _inboundSequence), request);
-                    if (!_serverRequests.Writer.TryWrite(sequenced))
+                    CodexAppServerNotificationCollector[] collectors;
+                    var ambiguousUnscopedRequest = false;
+                    lock (_stateLock)
+                    {
+                        collectors = _notificationCollectors
+                            .Where(collector => collector.AcceptsRequest(parameters)).ToArray();
+                        if (collectors.Length == 0 && !HasThreadScope(parameters))
+                        {
+                            var activeTurns = _notificationCollectors
+                                .Where(collector => collector.ThreadId is not null).ToArray();
+                            if (activeTurns.Length == 1)
+                                collectors = activeTurns;
+                            else if (activeTurns.Length > 1)
+                                ambiguousUnscopedRequest = true;
+                        }
+                    }
+                    if (ambiguousUnscopedRequest)
+                    {
+                        FailConnection(ConnectionFailure(
+                            "Codex app-server sent an unscoped server request while multiple turns were active."));
+                        return;
+                    }
+                    if (collectors.Length == 0 && !_serverRequests.Writer.TryWrite(sequenced))
                     {
                         FailConnection(ConnectionFailure(
                             $"Codex app-server server-request queue exceeded its {ServerRequestQueueCapacity}-message capacity."));
                         return;
+                    }
+                    foreach (var collector in collectors)
+                    {
+                        if (!collector.TryWrite(sequenced))
+                        {
+                            FailConnection(ConnectionFailure(
+                                $"Codex app-server scoped request queue exceeded its {CodexAppServerNotificationCollector.Capacity}-message capacity."));
+                            return;
+                        }
                     }
                     inbound = new RequestMessage(request);
                 }
@@ -523,9 +559,10 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                     var notification = new CodexAppServerNotification(method, parameters);
                     var sequenced = new SequencedNotification(
                         Interlocked.Increment(ref _inboundSequence), notification);
-                    CodexAppServerNotificationCollector? collector;
-                    lock (_stateLock) collector = _notificationCollector;
-                    if (collector is not null && !collector.TryWrite(sequenced))
+                    CodexAppServerNotificationCollector[] collectors;
+                    lock (_stateLock) collectors = _notificationCollectors
+                        .Where(collector => collector.AcceptsNotification(parameters)).ToArray();
+                    if (collectors.Any(collector => !collector.TryWrite(sequenced)))
                     {
                         FailConnection(ConnectionFailure(
                             $"Codex app-server protocol-notification queue exceeded its {CodexAppServerNotificationCollector.Capacity}-message capacity."));
@@ -589,6 +626,12 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             return new CodexAppServerRemoteException(0, "Codex app-server returned an invalid error response.");
         return new CodexAppServerRemoteException(code, messageElement.GetString() ?? "");
     }
+
+    private static bool HasThreadScope(JsonElement parameters) =>
+        parameters.ValueKind == JsonValueKind.Object
+        && parameters.TryGetProperty("threadId", out var thread)
+        && thread.ValueKind == JsonValueKind.String
+        && !string.IsNullOrWhiteSpace(thread.GetString());
 
     private async Task ReadStderrAsync()
     {
@@ -669,9 +712,9 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         }
         _observerQueue.Writer.TryComplete(exception);
         _serverRequests.Writer.TryComplete(exception);
-        CodexAppServerNotificationCollector? collector;
-        lock (_stateLock) collector = _notificationCollector;
-        collector?.Complete(exception);
+        CodexAppServerNotificationCollector[] collectors;
+        lock (_stateLock) collectors = _notificationCollectors.ToArray();
+        foreach (var collector in collectors) collector.Complete(exception);
         try { _process.Kill(); } catch (Exception killException) when (killException is InvalidOperationException or NotSupportedException) { }
     }
 
@@ -733,8 +776,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
     private void ThrowIfTerminalLocked()
     {
-        if (_disposed != 0)
-            throw new ObjectDisposedException(nameof(CodexAppServerConnection));
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (_terminalFailure is not null)
             throw _terminalFailure;
     }
@@ -783,10 +825,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     internal void StopCollectingProtocolNotifications(CodexAppServerNotificationCollector collector)
     {
         lock (_stateLock)
-        {
-            if (ReferenceEquals(_notificationCollector, collector))
-                _notificationCollector = null;
-        }
+            _notificationCollectors.Remove(collector);
         collector.Complete();
     }
 
@@ -860,10 +899,47 @@ internal sealed class CodexAppServerNotificationCollector : IDisposable
                 FullMode = BoundedChannelFullMode.Wait,
                 AllowSynchronousContinuations = false
             });
+    private readonly Channel<SequencedServerRequest> _requests =
+        Channel.CreateBounded<SequencedServerRequest>(
+            new BoundedChannelOptions(Capacity)
+            {
+                SingleReader = true,
+                SingleWriter = true,
+                FullMode = BoundedChannelFullMode.Wait,
+                AllowSynchronousContinuations = false
+            });
     private int _disposed;
+    private long _lastSequence;
 
-    internal CodexAppServerNotificationCollector(CodexAppServerConnection connection) =>
+    internal CodexAppServerNotificationCollector(
+        CodexAppServerConnection connection,
+        string? threadId = null)
+    {
         _connection = connection;
+        ThreadId = threadId;
+    }
+
+    internal string? ThreadId { get; }
+
+    internal bool AcceptsNotification(JsonElement parameters) =>
+        ThreadId is null
+            ? !HasThreadScope(parameters)
+            : HasMatchingThreadScope(parameters);
+
+    internal bool AcceptsRequest(JsonElement parameters) =>
+        ThreadId is not null && HasMatchingThreadScope(parameters);
+
+    private bool HasMatchingThreadScope(JsonElement parameters) =>
+        parameters.ValueKind == JsonValueKind.Object
+        && parameters.TryGetProperty("threadId", out var thread)
+        && thread.ValueKind == JsonValueKind.String
+        && string.Equals(thread.GetString(), ThreadId, StringComparison.Ordinal);
+
+    private static bool HasThreadScope(JsonElement parameters) =>
+        parameters.ValueKind == JsonValueKind.Object
+        && parameters.TryGetProperty("threadId", out var thread)
+        && thread.ValueKind == JsonValueKind.String
+        && !string.IsNullOrWhiteSpace(thread.GetString());
 
     internal ValueTask<SequencedNotification> ReadAsync(CancellationToken cancellationToken) =>
         _notifications.Reader.ReadAsync(cancellationToken);
@@ -871,11 +947,30 @@ internal sealed class CodexAppServerNotificationCollector : IDisposable
     internal bool TryRead(out SequencedNotification notification) =>
         _notifications.Reader.TryRead(out notification!);
 
-    internal bool TryWrite(SequencedNotification notification) =>
-        _notifications.Writer.TryWrite(notification);
+    internal ValueTask<SequencedServerRequest> ReadServerRequestAsync(
+        CancellationToken cancellationToken) =>
+        _requests.Reader.ReadAsync(cancellationToken);
 
-    internal void Complete(Exception? exception = null) =>
+    internal bool HasReceivedAfter(long sequence) =>
+        Volatile.Read(ref _lastSequence) > sequence;
+
+    internal bool TryWrite(SequencedNotification notification)
+    {
+        Volatile.Write(ref _lastSequence, notification.Sequence);
+        return _notifications.Writer.TryWrite(notification);
+    }
+
+    internal bool TryWrite(SequencedServerRequest request)
+    {
+        Volatile.Write(ref _lastSequence, request.Sequence);
+        return _requests.Writer.TryWrite(request);
+    }
+
+    internal void Complete(Exception? exception = null)
+    {
         _notifications.Writer.TryComplete(exception);
+        _requests.Writer.TryComplete(exception);
+    }
 
     public void Dispose()
     {
@@ -889,8 +984,19 @@ internal sealed record SequencedServerRequest(long Sequence, CodexAppServerReque
 internal sealed record CodexAppServerNotification(string Method, JsonElement Params);
 internal sealed record CodexAppServerRequest(JsonElement Id, string Method, JsonElement Params);
 
-internal class CodexAppServerProtocolException(string message, Exception? innerException = null)
-    : Exception(message, innerException);
+internal class CodexAppServerProtocolException : Exception, IHarnessProviderStreamFailure
+{
+    internal CodexAppServerProtocolException(
+        string message,
+        Exception? innerException = null,
+        HarnessPartialTurn? partialTurn = null)
+        : base(message, innerException)
+    {
+        PartialTurn = partialTurn ?? new(null, null);
+    }
+
+    public HarnessPartialTurn PartialTurn { get; }
+}
 
 internal sealed class CodexAppServerRemoteException : CodexAppServerProtocolException
 {

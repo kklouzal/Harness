@@ -18,6 +18,7 @@ services:
       TrustedLan__IdentityKey: ${HARNESS_TRUSTED_LAN_IDENTITY_KEY:-local-user}
       TrustedLan__DisplayName: ${HARNESS_TRUSTED_LAN_DISPLAY_NAME:-Local User}
       ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=harness;Username=harness;Password=harness;Timeout=3
+      RunWorker__MaxConcurrency: ${HARNESS_RUN_WORKER_MAX_CONCURRENCY:-4}
       LlamaCpp__BaseUrl: ${HARNESS_LLAMACPP_BASE_URL:-http://host.docker.internal:8081/}
       LlamaCpp__Model: ${HARNESS_LLAMACPP_MODEL:-local-model}
       LlamaCpp__RequestTimeoutSeconds: ${HARNESS_LLAMACPP_TIMEOUT_SECONDS:-120}

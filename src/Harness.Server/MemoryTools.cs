@@ -17,91 +17,70 @@ internal static class MemoryTools
     internal const int MaxContentLength = 32_768;
     internal const int MaxProviderResponseBytes = 1_048_576;
 
-    internal static readonly object SearchDefinition = new
-    {
-        type = "function",
-        function = new
+    internal static readonly HarnessToolDefinition SearchToolDefinition = new(
+        SearchName,
+        "Search this agent's durable memory. Curated Memory Wiki results are authoritative and are returned before embedded conversation memory.",
+        JsonSerializer.SerializeToElement(new
         {
-            name = SearchName,
-            description = "Search this agent's durable memory. Curated Memory Wiki results are authoritative and are returned before embedded conversation memory.",
-            strict = true,
-            parameters = new
+            type = "object",
+            properties = new
             {
-                type = "object",
-                properties = new
+                query = new
                 {
-                    query = new
-                    {
-                        type = "string",
-                        minLength = 1,
-                        maxLength = MaxQueryLength,
-                        description = "Natural-language memory query."
-                    },
-                    limit = new
-                    {
-                        type = "integer",
-                        minimum = 1,
-                        maximum = MaxLimit,
-                        description = "Maximum results to return."
-                    }
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxQueryLength,
+                    description = "Natural-language memory query."
                 },
-                required = new[] { "query" },
-                additionalProperties = false
-            }
-        }
-    };
+                limit = new
+                {
+                    type = "integer",
+                    minimum = 1,
+                    maximum = MaxLimit,
+                    description = "Maximum results to return."
+                }
+            },
+            required = new[] { "query" },
+            additionalProperties = false
+        }));
 
-    internal static readonly object GetDefinition = new
-    {
-        type = "function",
-        function = new
+    internal static readonly HarnessToolDefinition GetToolDefinition = new(
+        GetName,
+        "Read one durable Memory Wiki page or embedded conversation memory previously returned by memory_search. Access is restricted to this agent.",
+        JsonSerializer.SerializeToElement(new
         {
-            name = GetName,
-            description = "Read one durable Memory Wiki page or embedded conversation memory previously returned by memory_search. Access is restricted to this agent.",
-            strict = true,
-            parameters = new
+            type = "object",
+            properties = new
             {
-                type = "object",
-                properties = new
+                id = new
                 {
-                    id = new
-                    {
-                        type = "string",
-                        description = "Typed memory identifier returned by memory_search."
-                    }
-                },
-                required = new[] { "id" },
-                additionalProperties = false
-            }
-        }
-    };
+                    type = "string",
+                    description = "Typed memory identifier returned by memory_search."
+                }
+            },
+            required = new[] { "id" },
+            additionalProperties = false
+        }));
 
-    internal static readonly object WriteDefinition = new
-    {
-        type = "function",
-        function = new
+    internal static readonly HarnessToolDefinition WriteToolDefinition = new(
+        WriteName,
+        "Queue candidate information for asynchronous reconciliation into this agent's curated Memory Wiki. This does not edit the Wiki synchronously.",
+        JsonSerializer.SerializeToElement(new
         {
-            name = WriteName,
-            description = "Queue candidate information for asynchronous reconciliation into this agent's curated Memory Wiki. This does not edit the Wiki synchronously.",
-            strict = true,
-            parameters = new
+            type = "object",
+            properties = new
             {
-                type = "object",
-                properties = new
+                content = new
                 {
-                    content = new
-                    {
-                        type = "string",
-                        minLength = 1,
-                        maxLength = MaxContentLength,
-                        description = "Nonblank candidate information for the memory curator."
-                    }
-                },
-                required = new[] { "content" },
-                additionalProperties = false
-            }
-        }
-    };
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxContentLength,
+                    description = "Nonblank candidate information for the memory curator."
+                }
+            },
+            required = new[] { "content" },
+            additionalProperties = false
+        }));
 
     internal static bool IsKnown(string name) => name is SearchName or GetName or WriteName;
 
@@ -326,34 +305,36 @@ internal sealed class MemoryStore
     private readonly string _connectionString;
     private readonly IProviderRegistryReader _providerRegistry;
     private readonly IHttpClientFactory httpClientFactory;
+    private readonly ProviderAdapterCatalog? _providerAdapters;
 
     [ActivatorUtilitiesConstructor]
     public MemoryStore(
         IConfiguration configuration,
         IProviderRegistryReader providerRegistry,
-        IHttpClientFactory httpClientFactory)
+        IHttpClientFactory httpClientFactory,
+        ProviderAdapterCatalog? providerAdapters = null)
     {
         _connectionString = configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
         _providerRegistry = providerRegistry;
         this.httpClientFactory = httpClientFactory;
+        _providerAdapters = providerAdapters;
     }
 
     internal MemoryStore(
         IConfiguration configuration,
         EmbeddingSettings _,
         IHttpClientFactory httpClientFactory)
-        : this(configuration, new ProviderRegistryStore(configuration), httpClientFactory)
+        : this(configuration, new ProviderRegistryStore(configuration), httpClientFactory, null)
     {
     }
     private sealed record EmbeddingProviderSnapshot(
-        Guid ProviderId,
-        Uri BaseUrl,
-        string Model,
-        int Dimensions,
-        TimeSpan RequestTimeout)
+        ProviderConfig Provider,
+        int Dimensions)
     {
-        internal string Identity => ProviderId.ToString("D");
+        internal Guid ProviderId => Provider.Id;
+        internal string Model => Provider.Model;
+        internal string Identity => Provider.Id.ToString("D");
     }
 
     internal async Task<IReadOnlyList<MemorySearchResult>> SearchAsync(
@@ -761,9 +742,12 @@ internal sealed class MemoryStore
         var provider = await _providerRegistry.GetDefaultEmbeddingAsync(ownerUserId, cancellationToken);
         if (provider is null || !provider.Enabled || provider.EmbeddingDimensions is null)
             throw new InvalidOperationException("No enabled default embedding provider is configured for this owner.");
-        return new EmbeddingProviderSnapshot(
-            provider.Id, provider.RequireHttpBaseUrl(), provider.Model,
-            provider.EmbeddingDimensions.Value, provider.RequestTimeout);
+        if (_providerAdapters is not null
+            && !_providerAdapters.TryResolveCapability<IProviderEmbeddingCapability>(
+                provider.Type, out _))
+            throw new InvalidOperationException(
+                "The default embedding provider does not expose embedding capability.");
+        return new EmbeddingProviderSnapshot(provider, provider.EmbeddingDimensions.Value);
     }
 
     private async Task<float[]> EmbedAsync(
@@ -771,17 +755,27 @@ internal sealed class MemoryStore
         string input,
         CancellationToken cancellationToken)
     {
+        if (_providerAdapters is not null)
+        {
+            return await _providerAdapters
+                .ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
+                .EmbedAsync(provider.Provider, input, provider.Dimensions, cancellationToken);
+        }
+
+        // Compatibility path for isolated tests and older embedders constructed without a plugin catalog.
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
             model = provider.Model,
             input
         });
-        if (requestBytes.Length > RunWorker.MaxProviderRequestBytes)
+        if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
             throw new InvalidOperationException("Embedding request exceeded the 4 MiB limit.");
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(provider.RequestTimeout);
-        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(provider.BaseUrl, "v1/embeddings"))
+        timeout.CancelAfter(provider.Provider.RequestTimeout);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            new Uri(provider.Provider.RequireBaseUrl(), "v1/embeddings"))
         {
             Content = new ByteArrayContent(requestBytes)
         };

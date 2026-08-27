@@ -1,4 +1,4 @@
-internal sealed class RunWorkerWakeSignal
+internal sealed class RunWorkerWakeSignal : IDisposable
 {
     private readonly SemaphoreSlim _pending = new(0, 1);
 
@@ -16,4 +16,6 @@ internal sealed class RunWorkerWakeSignal
 
     internal Task<bool> WaitAsync(TimeSpan fallbackInterval, CancellationToken cancellationToken) =>
         _pending.WaitAsync(fallbackInterval, cancellationToken);
+
+    public void Dispose() => _pending.Dispose();
 }

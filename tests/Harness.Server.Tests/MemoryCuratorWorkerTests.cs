@@ -30,7 +30,7 @@ public sealed class MemoryCuratorWorkerTests
                 }
             };
         });
-        var contextService = new LlamaCppContextService(
+        var contextService = new OpenAiCompatibleContextService(
             factory,
             new LlamaCppSettings(new Uri("http://fallback.invalid/"), "fallback", TimeSpan.FromSeconds(30)),
             new StaticRuntimeSettingsAccessor(4096));
@@ -119,7 +119,8 @@ public sealed class MemoryCuratorWorkerTests
             "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\"}}]}",
             "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"role\":\"assistant\",\"content\":\"{}\"}}]}",
             "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\",\"content\":\"{}\"}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\",\"tool_calls\":null,\"tool_calls\":[]}}]}"
+            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\",\"tool_calls\":null,\"tool_calls\":[]}}]}",
+            "{\"choices\":[" + validChoice + "],\"usage\":{\"prompt_tokens\":1,\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}"
         };
     }
 

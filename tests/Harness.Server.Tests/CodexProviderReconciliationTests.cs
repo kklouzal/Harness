@@ -183,10 +183,10 @@ public sealed class CodexProviderReconciliationTests
 
     private static StubAccountService AuthenticatedAccount(
         IReadOnlyList<CodexAppServerProtocol.Model> models) => new()
-    {
-        Status = new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false),
-        Models = models
-    };
+        {
+            Status = new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false),
+            Models = models
+        };
 
     private static CodexAppServerProtocol.Model Model(string id, bool isDefault) => new(
         id, id, null, null, null, id, "Supported model", null, false,

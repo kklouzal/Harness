@@ -123,7 +123,9 @@ internal sealed class MemoryCuratorWorker(
         var first = candidates[0];
         var provider = await providerRegistry.GetDefaultMemoryCuratorAsync(
             first.OwnerUserId, cancellationToken);
-        if (provider is null || !provider.Enabled || !ProviderTypes.IsSupported(provider.Type))
+        if (provider is null || !provider.Enabled
+            || !providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(
+                provider.Type, out _))
             throw new InvalidOperationException("Configured memory curator provider was unavailable.");
 
         var pages = await wikiStore.ListRecentAsync(
@@ -147,14 +149,16 @@ internal sealed class MemoryCuratorWorker(
         string source,
         CancellationToken cancellationToken)
     {
-        var messages = new object[]
+        HarnessMessage[] messages =
         {
-            new { role = "system", content = SystemPrompt },
-            new { role = "user", content = source }
+            HarnessMessage.Instruction(SystemPrompt),
+            HarnessMessage.User(source)
         };
-        using var responseJson = await providerAdapters.Resolve(provider.Type).CompleteNonStreamingAsync(
+        var completion = await providerAdapters
+            .ResolveCapability<IProviderTextCompletionCapability>(provider.Type)
+            .CompleteNonStreamingAsync(
             provider, messages, 4096, 0, MaxResponseBytes, cancellationToken);
-        return ReadCompletionContent(responseJson.RootElement);
+        return ReadCompletionContent(completion);
     }
 
     internal static IReadOnlyList<SelectedContextPage> SelectContextPages(
@@ -182,51 +186,32 @@ internal sealed class MemoryCuratorWorker(
     {
         OperationCanceledException => "provider_timeout",
         HttpRequestException => "provider_unavailable",
-        JsonException => "invalid_provider_response",
+        JsonException or ProviderProtocolException => "invalid_provider_response",
         InvalidOperationException => "curation_failed",
         _ => "unexpected_failure"
     };
 
     internal static string ReadCompletionContent(JsonElement root)
     {
-        if (root.ValueKind != JsonValueKind.Object
-            || !TryGetUniqueProperty(root, "choices", out var choices)
-            || choices.ValueKind != JsonValueKind.Array
-            || choices.GetArrayLength() != 1
-            || choices[0].ValueKind != JsonValueKind.Object
-            || !TryGetUniqueProperty(choices[0], "index", out var index)
-            || !index.TryGetInt32(out var choiceIndex)
-            || choiceIndex != 0
-            || !TryGetUniqueProperty(choices[0], "finish_reason", out var finishReason)
-            || finishReason.ValueKind != JsonValueKind.String
-            || finishReason.GetString() != "stop"
-            || !TryGetUniqueProperty(choices[0], "message", out var message)
-            || message.ValueKind != JsonValueKind.Object
-            || !TryGetUniqueProperty(message, "role", out var role)
-            || role.ValueKind != JsonValueKind.String
-            || role.GetString() != "assistant"
-            || !TryGetUniqueProperty(message, "content", out var content)
-            || content.ValueKind != JsonValueKind.String
-            || string.IsNullOrWhiteSpace(content.GetString())
-            || Encoding.UTF8.GetByteCount(content.GetString()!) > MaxResponseBytes
-            || !HasNoToolCalls(message))
-            throw new InvalidOperationException("Memory curator provider returned an invalid completion.");
-        return content.GetString()!;
+        try
+        {
+            return ReadCompletionContent(
+                OpenAiNonStreamingCompletionParser.Parse(root, "Memory curator provider"));
+        }
+        catch (ProviderProtocolException exception)
+        {
+            throw new InvalidOperationException(
+                "Memory curator provider returned an invalid completion.", exception);
+        }
     }
 
-    private static bool HasNoToolCalls(JsonElement message)
+    private static string ReadCompletionContent(HarnessTextCompletion completion)
     {
-        var count = 0;
-        JsonElement toolCalls = default;
-        foreach (var property in message.EnumerateObject())
-        {
-            if (property.Name != "tool_calls") continue;
-            count++;
-            toolCalls = property.Value;
-        }
-        return count == 0
-            || count == 1 && (toolCalls.ValueKind == JsonValueKind.Null
-                || toolCalls.ValueKind == JsonValueKind.Array && toolCalls.GetArrayLength() == 0);
+        if (completion.CompletionReason != HarnessFinishReason.Completed
+            || string.IsNullOrWhiteSpace(completion.Content)
+            || Encoding.UTF8.GetByteCount(completion.Content) > MaxResponseBytes)
+            throw new InvalidOperationException("Memory curator provider returned an invalid completion.");
+        return completion.Content;
     }
 
     private static bool TryGetUniqueProperty(JsonElement element, string name, out JsonElement value)

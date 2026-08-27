@@ -1,0 +1,522 @@
+using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
+
+internal enum HarnessMessageKind
+{
+    Instruction,
+    User,
+    Assistant,
+    ToolResult
+}
+
+internal enum HarnessToolChoice
+{
+    Auto,
+    Required
+}
+
+internal enum HarnessFinishReason
+{
+    Completed,
+    ToolCalls,
+    OutputLimit
+}
+
+internal sealed record HarnessToolCall(
+    string CallId,
+    string Name,
+    string ArgumentsJson);
+
+internal static class HarnessProviderLimits
+{
+    internal const int MaxToolCallIdLength = 200;
+    internal const int MaxToolNameLength = 100;
+    internal const int MaxToolArgumentsBytes = 65_536;
+    internal const int MaxAssistantContentBytes = 1_048_576;
+    internal const int MaxReasoningContentBytes = 1_048_576;
+    internal const int MaxAggregateContextContentBytes = 1_048_576;
+    internal const int MaxProviderResponseBytes = 1_048_576;
+    internal const int MaxProviderRequestBytes = 4_194_304;
+    internal const int MaxProviderStreamBytes = 67_108_864;
+}
+
+internal sealed record HarnessToolDefinition(
+    string Name,
+    string Description,
+    JsonElement InputSchema);
+
+internal static class HarnessToolCatalog
+{
+    internal static readonly IReadOnlyList<HarnessToolDefinition> All =
+    [
+        ExecTool.ToolDefinition,
+        ExecStatusTool.ToolDefinition,
+        ExecCancelTool.ToolDefinition,
+        FileTools.ReadToolDefinition,
+        FileTools.EditToolDefinition,
+        FileTools.CreateToolDefinition,
+        MemoryTools.SearchToolDefinition,
+        MemoryTools.GetToolDefinition,
+        MemoryTools.WriteToolDefinition
+    ];
+
+    internal static string ContinuationFingerprint(
+        string providerType,
+        string model,
+        string systemPrompt)
+    {
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            contractVersion = 1,
+            providerType,
+            model,
+            systemPrompt,
+            tools = All.Select(tool => new
+            {
+                tool.Name,
+                tool.Description,
+                schema = tool.InputSchema
+            })
+        });
+        return Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+    }
+}
+
+internal sealed record HarnessToolResult(string Content, bool Success);
+
+internal sealed record HarnessOutputItem(bool Reasoning, string Content);
+
+internal sealed record HarnessToolInvocation(
+    HarnessToolCall Call,
+    IReadOnlyList<HarnessOutputItem> PrecedingOutput);
+
+internal sealed record HarnessTurnRequest(
+    IReadOnlyList<HarnessMessage> Messages,
+    string SelectedModel,
+    string? ContinuationId = null,
+    IReadOnlyList<HarnessToolDefinition>? Tools = null,
+    Func<HarnessToolCall, CancellationToken, Task<HarnessToolResult>>? ToolCallback = null,
+    Func<string, ValueTask>? ContentDeltaCallback = null,
+    Func<string, ValueTask>? ReasoningDeltaCallback = null,
+    string? WorkingDirectory = null,
+    int? MaxCompletionTokens = null,
+    HarnessToolChoice ToolChoice = HarnessToolChoice.Auto,
+    Action<int>? ResponseProgress = null,
+    string? ReasoningEffort = null,
+    Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? OrderedToolCallback = null)
+{
+    // Compatibility alias for callers compiled against the initial neutral transcript.
+    internal string? ProviderThreadId => ContinuationId;
+}
+
+internal sealed record HarnessTurnUsage(
+    long? PromptTokens,
+    long? CompletionTokens,
+    long? CachedPromptTokens);
+
+internal sealed record HarnessTextUsage(
+    int PromptTokens,
+    int CompletionTokens,
+    int TotalTokens);
+
+internal sealed record HarnessTextCompletion(
+    string Content,
+    string FinishReason,
+    HarnessTextUsage? Usage)
+{
+    internal HarnessFinishReason CompletionReason =>
+        HarnessFinishReasonExtensions.Normalize(FinishReason);
+}
+
+internal sealed record HarnessTurnResult(
+    string? ContinuationId,
+    string? NativeTurnId,
+    string? AssistantContent,
+    string? ReasoningContent,
+    IReadOnlyList<HarnessToolCall> ToolCalls,
+    HarnessTurnUsage Usage,
+    string FinishReason,
+    IReadOnlyList<HarnessOutputItem>? OrderedOutput = null)
+{
+    internal string? ProviderThreadId => ContinuationId;
+    internal string? ProviderTurnId => NativeTurnId;
+    internal HarnessFinishReason CompletionReason =>
+        HarnessFinishReasonExtensions.Normalize(FinishReason);
+}
+
+internal sealed record HarnessPartialTurn(string? Content, string? ReasoningContent);
+
+internal interface IHarnessProviderStreamFailure
+{
+    HarnessPartialTurn PartialTurn { get; }
+}
+
+internal interface IHarnessCompletionLimitFailure : IHarnessProviderStreamFailure
+{
+    HarnessTurnUsage? Usage { get; }
+}
+
+internal interface IHarnessProviderStreamCancellation;
+
+internal sealed record HarnessMessage
+{
+    private HarnessMessage(
+        HarnessMessageKind kind,
+        string? content,
+        string? toolCallId,
+        IReadOnlyList<HarnessToolCall> toolCalls)
+    {
+        Kind = kind;
+        Content = content;
+        ToolCallId = toolCallId;
+        ToolCalls = toolCalls;
+    }
+
+    internal HarnessMessageKind Kind { get; }
+    internal string? Content { get; }
+    internal string? ToolCallId { get; }
+    internal IReadOnlyList<HarnessToolCall> ToolCalls { get; }
+
+    internal static HarnessMessage Instruction(string content) =>
+        new(HarnessMessageKind.Instruction, RequireContent(content), null, []);
+
+    internal static HarnessMessage User(string content) =>
+        new(HarnessMessageKind.User, RequireContent(content), null, []);
+
+    internal static HarnessMessage Assistant(
+        string? content,
+        IReadOnlyList<HarnessToolCall>? toolCalls = null)
+    {
+        var calls = toolCalls?.ToArray() ?? [];
+        if (content is null && calls.Length == 0)
+            throw new ArgumentException(
+                "An assistant message requires content or at least one tool call.", nameof(content));
+        ValidateToolCalls(calls);
+        return new(HarnessMessageKind.Assistant, content, null, calls);
+    }
+
+    internal static HarnessMessage ToolResult(string toolCallId, string content)
+    {
+        if (string.IsNullOrWhiteSpace(toolCallId))
+            throw new ArgumentException("A tool result requires a call ID.", nameof(toolCallId));
+        return new(
+            HarnessMessageKind.ToolResult,
+            RequireContent(content),
+            toolCallId,
+            []);
+    }
+
+    internal static HarnessMessage FromStoredText(string role, string content) => role switch
+    {
+        "system" => Instruction(content),
+        "user" => User(content),
+        "assistant" => Assistant(content),
+        _ => throw new InvalidOperationException($"Unsupported durable message role '{role}'.")
+    };
+
+    private static string RequireContent(string content)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        return content;
+    }
+
+    private static void ValidateToolCalls(IReadOnlyList<HarnessToolCall> calls)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var call in calls)
+        {
+            if (string.IsNullOrWhiteSpace(call.CallId)
+                || string.IsNullOrWhiteSpace(call.Name)
+                || call.ArgumentsJson is null)
+                throw new ArgumentException("An assistant tool call is incomplete.", nameof(calls));
+            if (!ids.Add(call.CallId))
+                throw new ArgumentException(
+                    $"An assistant message repeated tool-call ID '{call.CallId}'.", nameof(calls));
+        }
+    }
+}
+
+internal sealed record HarnessDurableMessage(
+    Guid Id,
+    Guid? RunId,
+    int? RunSequence,
+    string Role,
+    string Content,
+    DateTime CreatedAt);
+
+internal sealed record HarnessDurableToolExecution(
+    Guid Id,
+    Guid RunId,
+    int RunSequence,
+    string CallId,
+    string ToolName,
+    string ArgumentsJson,
+    string ResultContent,
+    bool IsSummary,
+    Guid ProviderTurnId,
+    Guid? AssistantMessageId,
+    DateTime CreatedAt);
+
+internal static class HarnessTranscript
+{
+    internal static List<HarnessMessage> Create(
+        string instruction,
+        IEnumerable<(string Role, string Content)> durableMessages,
+        string? candidateUserMessage = null)
+    {
+        var aggregateContentBytes = 0;
+        AddContextContentBytes(ref aggregateContentBytes, instruction);
+        var messages = new List<HarnessMessage>
+        {
+            HarnessMessage.Instruction(instruction)
+        };
+
+        foreach (var (role, content) in durableMessages)
+        {
+            AddContextContentBytes(ref aggregateContentBytes, content);
+            messages.Add(HarnessMessage.FromStoredText(role, content));
+        }
+
+        if (candidateUserMessage is not null)
+        {
+            AddContextContentBytes(ref aggregateContentBytes, candidateUserMessage);
+            messages.Add(HarnessMessage.User(candidateUserMessage));
+        }
+
+        return messages;
+    }
+
+    internal static List<HarnessMessage> Create(
+        string instruction,
+        IReadOnlyList<HarnessDurableMessage> durableMessages,
+        IReadOnlyList<HarnessDurableToolExecution> durableTools,
+        string? candidateUserMessage = null)
+    {
+        ArgumentNullException.ThrowIfNull(durableMessages);
+        ArgumentNullException.ThrowIfNull(durableTools);
+
+        var aggregateContentBytes = 0;
+        AddContextContentBytes(ref aggregateContentBytes, instruction);
+        var result = new List<HarnessMessage> { HarnessMessage.Instruction(instruction) };
+        ValidateDurableIdentity(durableMessages, durableTools);
+        var linkedAssistantIds = durableTools
+            .Where(tool => tool.AssistantMessageId.HasValue)
+            .Select(tool => tool.AssistantMessageId!.Value)
+            .ToHashSet();
+
+        var ordinary = durableMessages.Where(message => message.RunId is null)
+            .Select(message => new DurableEnvelope(
+                message.CreatedAt, 0, message.Id,
+                [new DurableEntry(message.RunSequence ?? 0, 0, message.Id, message, null)]));
+        var runMessages = durableMessages.Where(message => message.RunId.HasValue)
+            .GroupBy(message => message.RunId!.Value)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+        var runTools = durableTools.GroupBy(tool => tool.RunId)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+        var envelopes = ordinary.ToList();
+
+        foreach (var runId in runMessages.Keys.Concat(runTools.Keys).Distinct().Order())
+        {
+            var messages = runMessages.GetValueOrDefault(runId) ?? [];
+            var tools = runTools.GetValueOrDefault(runId) ?? [];
+            if (messages.Length == 0 || messages.Count(message => message.RunSequence == 0) != 1)
+            {
+                throw new InvalidOperationException(
+                    $"Durable run '{runId}' must contain exactly one run-sequence-zero message.");
+            }
+            var runStart = messages.Single(message => message.RunSequence == 0);
+            if (!string.Equals(runStart.Role, "user", StringComparison.Ordinal))
+                throw new InvalidOperationException(
+                    $"Durable run '{runId}' must begin with a user message.");
+            if (messages.Any(message => message.RunSequence is not >= 0)
+                || messages.GroupBy(message => message.RunSequence).Any(group => group.Count() > 1)
+                || tools.Any(tool => tool.RunSequence < 0)
+                || tools.GroupBy(tool => tool.RunSequence).Any(group => group.Count() > 1))
+                throw new InvalidOperationException(
+                    $"Durable run '{runId}' contains an invalid or repeated run sequence.");
+            var createdAt = messages.First(message => message.RunSequence == 0).CreatedAt;
+            foreach (var group in tools.GroupBy(tool => tool.ProviderTurnId))
+            {
+                var orderedToolSequences = group.Select(tool => tool.RunSequence).Order().ToArray();
+                if ((long)orderedToolSequences[^1] - orderedToolSequences[0] + 1
+                    != orderedToolSequences.Length)
+                {
+                    throw new InvalidOperationException(
+                        $"Durable provider turn '{group.Key}' has noncontiguous tool sequences.");
+                }
+                var assistantIds = group.Select(tool => tool.AssistantMessageId).Distinct().ToArray();
+                if (assistantIds.Length != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Durable provider turn '{group.Key}' has inconsistent assistant linkage.");
+                }
+                if (assistantIds[0] is Guid assistantId
+                    && durableMessages.Single(message => message.Id == assistantId) is { } assistant
+                    && (!string.Equals(assistant.Role, "assistant", StringComparison.Ordinal)
+                        || assistant.RunId != runId
+                        || assistant.RunSequence is not int assistantSequence
+                        || assistantSequence > orderedToolSequences[0]
+                        || messages.Any(message => message.Id != assistantId
+                                                   && message.RunSequence > assistantSequence
+                                                   && message.RunSequence <= orderedToolSequences[^1])))
+                {
+                    throw new InvalidOperationException(
+                        $"Durable provider turn '{group.Key}' has invalid assistant linkage.");
+                }
+            }
+
+            var entries = messages
+                .Where(message => !linkedAssistantIds.Contains(message.Id))
+                .Select(message => new DurableEntry(
+                    message.RunSequence ?? throw new InvalidOperationException(
+                        $"Durable run message '{message.Id}' has no run sequence."),
+                    0, message.Id, message, null))
+                .Concat(tools.GroupBy(tool => tool.ProviderTurnId)
+                    .Select(group =>
+                    {
+                        var ordered = group.OrderBy(tool => tool.RunSequence).ThenBy(tool => tool.Id).ToArray();
+                        var linkedAssistantSequence = ordered[0].AssistantMessageId is Guid assistantId
+                            ? durableMessages.Single(message => message.Id == assistantId).RunSequence
+                            : null;
+                        return new DurableEntry(
+                            linkedAssistantSequence ?? ordered[0].RunSequence,
+                            1,
+                            ordered[0].Id,
+                            null,
+                            ordered);
+                    }))
+                .OrderBy(entry => entry.RunSequence)
+                .ThenBy(entry => entry.TieBreak)
+                .ThenBy(entry => entry.Id)
+                .ToArray();
+            envelopes.Add(new DurableEnvelope(createdAt, 1, runId, entries));
+        }
+
+        foreach (var entry in envelopes.OrderBy(envelope => envelope.CreatedAt)
+                     .ThenBy(envelope => envelope.TieBreak)
+                     .ThenBy(envelope => envelope.Id)
+                     .SelectMany(envelope => envelope.Entries))
+        {
+            if (entry.Message is { } message)
+            {
+                AddContextContentBytes(ref aggregateContentBytes, message.Content);
+                result.Add(HarnessMessage.FromStoredText(message.Role, message.Content));
+                continue;
+            }
+
+            var tools = entry.Tools!;
+            var assistantId = tools[0].AssistantMessageId;
+            var assistantContent = assistantId.HasValue
+                ? durableMessages.Single(message => message.Id == assistantId.Value).Content
+                : null;
+            if (assistantContent is not null)
+                AddContextContentBytes(ref aggregateContentBytes, assistantContent);
+            result.Add(HarnessMessage.Assistant(
+                assistantContent,
+                tools.Select(tool => new HarnessToolCall(
+                    tool.CallId,
+                    tool.ToolName,
+                    tool.ArgumentsJson)).ToArray()));
+            foreach (var tool in tools)
+            {
+                var resultContent = tool.IsSummary
+                    ? SummaryResultContent(tool.ResultContent)
+                    : tool.ResultContent;
+                AddContextContentBytes(ref aggregateContentBytes, resultContent);
+                result.Add(HarnessMessage.ToolResult(tool.CallId, resultContent));
+            }
+        }
+
+        if (candidateUserMessage is not null)
+        {
+            AddContextContentBytes(ref aggregateContentBytes, candidateUserMessage);
+            result.Add(HarnessMessage.User(candidateUserMessage));
+        }
+
+        Validate(result);
+        return result;
+    }
+
+    internal static void Validate(IReadOnlyList<HarnessMessage> messages)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        var pendingCallIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var message in messages)
+        {
+            if (message.Kind == HarnessMessageKind.ToolResult)
+            {
+                if (!pendingCallIds.Remove(message.ToolCallId!))
+                    throw new InvalidOperationException(
+                        $"Harness transcript contains an orphan or repeated tool result '{message.ToolCallId}'.");
+                continue;
+            }
+
+            if (pendingCallIds.Count > 0)
+                throw new InvalidOperationException(
+                    "Harness transcript did not provide every tool result before the next message.");
+            if (message.Kind == HarnessMessageKind.Assistant)
+                pendingCallIds.UnionWith(message.ToolCalls.Select(call => call.CallId));
+        }
+
+        if (pendingCallIds.Count > 0)
+            throw new InvalidOperationException(
+                "Harness transcript ended before every tool call received a result.");
+    }
+
+    internal static void AddContextContentBytes(ref int aggregateBytes, string content)
+    {
+        var contentBytes = System.Text.Encoding.UTF8.GetByteCount(content);
+        if (contentBytes > HarnessProviderLimits.MaxAggregateContextContentBytes - aggregateBytes)
+        {
+            throw new InvalidOperationException(
+                "Provider context exceeded the 1 MiB aggregate UTF-8 content limit.");
+        }
+
+        aggregateBytes += contentBytes;
+    }
+
+    internal static string SummaryResultContent(string summary) =>
+        "Durable summary of the earlier tool call/result pair: " + summary;
+
+    private static void ValidateDurableIdentity(
+        IReadOnlyList<HarnessDurableMessage> durableMessages,
+        IReadOnlyList<HarnessDurableToolExecution> durableTools)
+    {
+        if (durableMessages.Select(message => message.Id).Distinct().Count() != durableMessages.Count)
+            throw new InvalidOperationException("Durable transcript contains duplicate message IDs.");
+        if (durableTools.Select(tool => tool.Id).Distinct().Count() != durableTools.Count)
+            throw new InvalidOperationException("Durable transcript contains duplicate tool-execution IDs.");
+        if (durableMessages.Any(message => message.RunId is null && message.RunSequence is not null))
+            throw new InvalidOperationException(
+                "A durable message without a run cannot have a run sequence.");
+
+        var messagesById = durableMessages.ToDictionary(message => message.Id);
+        var assistantTurns = new Dictionary<Guid, Guid>();
+        foreach (var tool in durableTools.Where(tool => tool.AssistantMessageId.HasValue))
+        {
+            var assistantId = tool.AssistantMessageId!.Value;
+            if (!messagesById.ContainsKey(assistantId))
+                throw new InvalidOperationException(
+                    $"Durable provider turn '{tool.ProviderTurnId}' references a missing assistant message.");
+            if (assistantTurns.TryGetValue(assistantId, out var existingTurn)
+                && existingTurn != tool.ProviderTurnId)
+                throw new InvalidOperationException(
+                    $"Durable assistant message '{assistantId}' is linked to multiple provider turns.");
+            assistantTurns[assistantId] = tool.ProviderTurnId;
+        }
+    }
+
+    private sealed record DurableEnvelope(
+        DateTime CreatedAt,
+        int TieBreak,
+        Guid Id,
+        IReadOnlyList<DurableEntry> Entries);
+
+    private sealed record DurableEntry(
+        int RunSequence,
+        int TieBreak,
+        Guid Id,
+        HarnessDurableMessage? Message,
+        IReadOnlyList<HarnessDurableToolExecution>? Tools);
+}

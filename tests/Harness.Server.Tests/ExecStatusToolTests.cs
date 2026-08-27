@@ -8,8 +8,7 @@ public sealed class ExecStatusToolTests
     [Fact]
     public void DefinitionIsStrictAndRequiresOnlyJobId()
     {
-        using var document = JsonDocument.Parse(JsonSerializer.Serialize(ExecStatusTool.Definition));
-        var parameters = document.RootElement.GetProperty("function").GetProperty("parameters");
+        var parameters = ExecStatusTool.ToolDefinition.InputSchema;
         Assert.False(parameters.GetProperty("additionalProperties").GetBoolean());
         Assert.Equal(new[] { "job_id" }, parameters.GetProperty("required").EnumerateArray()
             .Select(value => value.GetString()!).ToArray());

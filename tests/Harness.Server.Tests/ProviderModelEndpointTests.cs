@@ -155,7 +155,7 @@ public sealed class ProviderModelEndpointTests
     public async Task HttpProvider_OversizedCatalogIsUnavailableWithoutRawBody()
     {
         var provider = Provider(ProviderTypes.LlamaCpp);
-        var secret = new string('s', LlamaCppContextService.MaxMetadataResponseBytes + 1);
+        var secret = new string('s', OpenAiCompatibleContextService.MaxMetadataResponseBytes + 1);
         await using var factory = new CatalogFactory(
             provider, new StubHandler(_ => Json($"{{\"padding\":\"{secret}\"}}")),
             new StubCodexAccountService());
@@ -229,7 +229,7 @@ public sealed class ProviderModelEndpointTests
             return Json("{}");
         });
         var provider = Provider(ProviderTypes.LlamaCpp) with { RequestTimeout = TimeSpan.FromMinutes(1) };
-        var service = new LlamaCppContextService(
+        var service = new OpenAiCompatibleContextService(
             new StubHttpClientFactory(handler),
             new LlamaCppSettings(provider.BaseUrl!, provider.Model, provider.RequestTimeout),
             new StaticRuntimeSettingsAccessor(4096));
@@ -245,7 +245,9 @@ public sealed class ProviderModelEndpointTests
         TestApplicationFactory.User.Id,
         "Catalog provider",
         type,
-        ProviderTypes.UsesHttpTransport(type) ? new Uri("http://provider.invalid/prefix/") : null,
+        type is ProviderTypes.LlamaCpp or ProviderTypes.Vllm
+            ? new Uri("http://provider.invalid/prefix/")
+            : null,
         "configured-model",
         TimeSpan.FromSeconds(2),
         true,
@@ -332,7 +334,8 @@ public sealed class ProviderModelEndpointTests
     private sealed class StubCodexAccountService : ICodexAccountService
     {
         internal Func<string?, uint?, bool?, CancellationToken,
-            Task<CodexAppServerProtocol.ModelListResponse>> ListModels { get; init; } =
+            Task<CodexAppServerProtocol.ModelListResponse>> ListModels
+        { get; init; } =
             (_, _, _, _) => Task.FromResult(new CodexAppServerProtocol.ModelListResponse([], null));
         internal List<(string? Cursor, uint? Limit, bool? IncludeHidden)> Requests { get; } = [];
 

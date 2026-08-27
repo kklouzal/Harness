@@ -1,7 +1,7 @@
 export type ProviderRecord = {
   id: string
   name: string
-  type: 'llama.cpp' | 'vllm' | 'codex'
+  type: string
   baseUrl: string | null
   model: string
   requestTimeoutSeconds: number
@@ -16,7 +16,7 @@ export type ProviderRecord = {
 
 export type ProviderDraft = {
   name: string
-  type: 'llama.cpp' | 'vllm' | 'codex'
+  type: string
   baseUrl: string
   model: string
   requestTimeoutSeconds: string
@@ -25,6 +25,80 @@ export type ProviderDraft = {
 }
 
 export type ProviderDraftErrors = Partial<Record<keyof ProviderDraft, string>>
+
+export type ProviderPluginDescriptor = {
+  type: string
+  displayName: string
+  capabilities: number
+  requiresBaseUrl: boolean
+  supportsEmbeddingDimensions: boolean
+}
+
+export const providerCapabilities = {
+  chat: 1,
+  tools: 1 << 2,
+  nativeContinuation: 1 << 5,
+  promptMetrics: 1 << 6,
+  textCompletion: 1 << 7,
+  embeddings: 1 << 8,
+  health: 1 << 10,
+} as const
+
+const builtInPlugins: ProviderPluginDescriptor[] = [
+  { type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 1999, requiresBaseUrl: true, supportsEmbeddingDimensions: true },
+  { type: 'vllm', displayName: 'vLLM', capabilities: 1999, requiresBaseUrl: true, supportsEmbeddingDimensions: true },
+  { type: 'codex', displayName: 'Codex', capabilities: 1 | 2 | 4 | 16 | 32 | 512 | 1024 | 2048, requiresBaseUrl: false, supportsEmbeddingDimensions: false },
+]
+
+export function decodeProviderPlugins(value: unknown): ProviderPluginDescriptor[] {
+  if (!Array.isArray(value)) throw new Error('Provider plugin catalog returned an invalid response.')
+  const plugins = value.map((item): ProviderPluginDescriptor => {
+    if (!item || typeof item !== 'object') throw new Error('Provider plugin catalog returned an invalid descriptor.')
+    const record = item as Record<string, unknown>
+    if (!Number.isInteger(record.capabilities) || (record.capabilities as number) < 0
+        || typeof record.requiresBaseUrl !== 'boolean'
+        || typeof record.supportsEmbeddingDimensions !== 'boolean') {
+      throw new Error('Provider plugin catalog returned an invalid descriptor.')
+    }
+    return {
+      type: requireBoundedString(record.type, 'plugin type', 100),
+      displayName: requireBoundedString(record.displayName, 'plugin display name', 100),
+      capabilities: record.capabilities as number,
+      requiresBaseUrl: record.requiresBaseUrl,
+      supportsEmbeddingDimensions: record.supportsEmbeddingDimensions,
+    }
+  })
+  if (new Set(plugins.map((plugin) => plugin.type)).size !== plugins.length) {
+    throw new Error('Provider plugin catalog returned duplicate types.')
+  }
+  return plugins
+}
+
+export function providerSupports(plugin: ProviderPluginDescriptor | undefined, capability: number): boolean {
+  return plugin !== undefined && (plugin.capabilities & capability) === capability
+}
+
+export function providerSupportsPurpose(
+  plugin: ProviderPluginDescriptor | undefined,
+  purpose: 'chat' | 'compaction' | 'memoryCurator' | 'embedding',
+): boolean {
+  if (!plugin) return false
+  switch (purpose) {
+    case 'chat':
+      return providerSupports(plugin, providerCapabilities.chat | providerCapabilities.tools)
+        && (providerSupports(plugin, providerCapabilities.nativeContinuation)
+          || providerSupports(plugin, providerCapabilities.promptMetrics))
+    case 'compaction':
+      return providerSupports(
+        plugin,
+        providerCapabilities.promptMetrics | providerCapabilities.textCompletion,
+      )
+    case 'memoryCurator':
+      return providerSupports(plugin, providerCapabilities.textCompletion)
+    case 'embedding':
+      return providerSupports(plugin, providerCapabilities.embeddings)
+  }
+}
 
 export type ProviderStatusRequestIdentity = {
   generation: number
@@ -53,13 +127,35 @@ const requireString = (value: unknown, field: string) => {
   return value
 }
 
-export function decodeProviders(value: unknown): ProviderRecord[] {
+const requireBoundedString = (value: unknown, field: string, maximum: number) => {
+  const text = requireString(value, field)
+  if (text !== text.trim() || text.length > maximum) throw new Error(`Provider ${field} is invalid.`)
+  return text
+}
+
+const requireHttpBaseUrl = (value: unknown) => {
+  const text = requireBoundedString(value, 'base URL', 2000)
+  try {
+    const url = new URL(text)
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
+        || url.search || url.hash) throw new Error()
+  } catch {
+    throw new Error('Provider base URL is invalid.')
+  }
+  return text
+}
+
+export function decodeProviders(
+  value: unknown,
+  plugins: ProviderPluginDescriptor[] = builtInPlugins,
+): ProviderRecord[] {
   if (!Array.isArray(value)) throw new Error('Provider registry returned an invalid response.')
   const providers = value.map((item): ProviderRecord => {
     if (!item || typeof item !== 'object') throw new Error('Provider registry returned an invalid record.')
     const record = item as Record<string, unknown>
     const type = requireString(record.type, 'type')
-    if (type !== 'llama.cpp' && type !== 'vllm' && type !== 'codex') {
+    const plugin = plugins.find((item) => item.type === type)
+    if (!plugin) {
       throw new Error('Provider registry returned an unsupported type.')
     }
     const requestTimeoutSeconds = record.requestTimeoutSeconds
@@ -78,10 +174,11 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
         || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
       throw new Error('Provider embedding dimensions are invalid.')
     }
-    if (type === 'codex' && record.baseUrl !== null) {
+    if (plugin.requiresBaseUrl && record.baseUrl === null
+        || !plugin.requiresBaseUrl && record.baseUrl !== null) {
       throw new Error('Provider base URL is invalid.')
     }
-    if (type === 'codex' && embeddingDimensions !== null) {
+    if (!plugin.supportsEmbeddingDimensions && embeddingDimensions !== null) {
       throw new Error('Provider embedding dimensions are invalid.')
     }
     if (typeof record.enabled !== 'boolean' || typeof record.isDefaultChat !== 'boolean'
@@ -91,10 +188,10 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
     }
     return {
       id: requireString(record.id, 'id'),
-      name: requireString(record.name, 'name'),
+      name: requireBoundedString(record.name, 'name', 100),
       type,
-      baseUrl: type === 'codex' ? null : requireString(record.baseUrl, 'base URL'),
-      model: requireString(record.model, 'model'),
+      baseUrl: record.baseUrl === null ? null : requireHttpBaseUrl(record.baseUrl),
+      model: requireBoundedString(record.model, 'model', 500),
       requestTimeoutSeconds: requestTimeoutSeconds as number,
       enabled: record.enabled,
       displayOrder: displayOrder as number,
@@ -105,6 +202,9 @@ export function decodeProviders(value: unknown): ProviderRecord[] {
       isDefaultEmbedding,
     }
   })
+  if (new Set(providers.map((provider) => provider.id)).size !== providers.length) {
+    throw new Error('Provider registry returned duplicate IDs.')
+  }
   return providers.sort((left, right) => left.displayOrder - right.displayOrder || left.id.localeCompare(right.id))
 }
 
@@ -128,13 +228,15 @@ export function providerDraft(provider?: ProviderRecord): ProviderDraft {
   }
 }
 
-export function validateProviderDraft(draft: ProviderDraft): ProviderDraftErrors {
+export function validateProviderDraft(
+  draft: ProviderDraft,
+  plugins: ProviderPluginDescriptor[] = builtInPlugins,
+): ProviderDraftErrors {
   const errors: ProviderDraftErrors = {}
   const name = draft.name.trim()
   if (name.length < 1 || name.length > 100) errors.name = 'Enter 1–100 characters.'
-  if (draft.type !== 'llama.cpp' && draft.type !== 'vllm' && draft.type !== 'codex') {
-    errors.type = 'Choose llama.cpp, vLLM, or Codex.'
-  }
+  const plugin = plugins.find((item) => item.type === draft.type)
+  if (!plugin) errors.type = 'Choose an available provider plugin.'
   const model = draft.model.trim()
   if (model.length < 1 || model.length > 500) errors.model = 'Enter 1–500 characters.'
   const timeout = Number(draft.requestTimeoutSeconds)
@@ -142,36 +244,45 @@ export function validateProviderDraft(draft: ProviderDraft): ProviderDraftErrors
     errors.requestTimeoutSeconds = 'Enter a whole number from 1 to 600.'
   }
   const dimensions = draft.embeddingDimensions.trim()
-  if (draft.type === 'codex' && dimensions) {
-    errors.embeddingDimensions = 'Codex does not support embedding dimensions.'
+  if (plugin && !plugin.supportsEmbeddingDimensions && dimensions) {
+    errors.embeddingDimensions = `${plugin.displayName} does not support embedding dimensions.`
   } else if (dimensions && (!Number.isInteger(Number(dimensions)) || Number(dimensions) < 1 || Number(dimensions) > 4096)) {
     errors.embeddingDimensions = 'Leave empty or enter a whole number from 1 to 4096.'
   }
-  if (draft.type === 'codex') {
-    if (draft.baseUrl.trim()) errors.baseUrl = 'Codex uses the local app-server and cannot have a base URL.'
-  } else {
+  if (plugin && !plugin.requiresBaseUrl) {
+    if (draft.baseUrl.trim()) errors.baseUrl = plugin.type === 'codex'
+      ? 'Codex uses the local app-server and cannot have a base URL.'
+      : `${plugin.displayName} uses a provider-managed transport and cannot have a base URL.`
+  } else if (plugin) {
     try {
-      const url = new URL(draft.baseUrl.trim())
+      const baseUrl = draft.baseUrl.trim()
+      if (baseUrl.length < 1 || baseUrl.length > 2000) throw new Error()
+      const url = new URL(baseUrl)
       if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
           || url.search || url.hash) throw new Error()
     } catch {
-      errors.baseUrl = 'Enter an absolute HTTP(S) URL without credentials, query, or fragment.'
+      errors.baseUrl = 'Enter an absolute HTTP(S) URL of at most 2,000 characters without credentials, query, or fragment.'
     }
   }
   return errors
 }
 
-export function providerRequest(draft: ProviderDraft, displayOrder: number) {
+export function providerRequest(
+  draft: ProviderDraft,
+  displayOrder: number,
+  plugins: ProviderPluginDescriptor[] = builtInPlugins,
+) {
+  const plugin = plugins.find((item) => item.type === draft.type)
   const request: Record<string, unknown> = {
     name: draft.name.trim(),
     type: draft.type,
-    baseUrl: draft.type === 'codex' ? null : draft.baseUrl.trim(),
+    baseUrl: plugin?.requiresBaseUrl === false ? null : draft.baseUrl.trim(),
     model: draft.model.trim(),
     requestTimeoutSeconds: Number(draft.requestTimeoutSeconds),
     enabled: draft.enabled,
     displayOrder,
   }
-  if (draft.type !== 'codex' && draft.embeddingDimensions.trim()) {
+  if (plugin?.supportsEmbeddingDimensions !== false && draft.embeddingDimensions.trim()) {
     request.embeddingDimensions = Number(draft.embeddingDimensions)
   }
   return request

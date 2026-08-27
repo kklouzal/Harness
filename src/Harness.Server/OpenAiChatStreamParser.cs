@@ -6,8 +6,8 @@ internal static class OpenAiChatStreamParser
     internal const int DefaultMaxStreamBytes = 1_048_576;
     internal const int MaxLineBytes = 262_144;
     internal const int MaxFrameBytes = 262_144;
-    internal const int MaxToolCallFieldLength = 200;
-    internal const int MaxToolArgumentsBytes = 65_536;
+    internal const int MaxToolCallFieldLength = HarnessProviderLimits.MaxToolCallIdLength;
+    internal const int MaxToolArgumentsBytes = HarnessProviderLimits.MaxToolArgumentsBytes;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     internal static async Task<ProviderTurn> ParseAsync(
@@ -226,8 +226,8 @@ internal static class OpenAiChatStreamParser
                     throw Protocol(providerLabel, "returned invalid streaming assistant content.");
                 var value = contentValue.GetString()!;
                 var valueBytes = Encoding.UTF8.GetByteCount(value);
-                if (valueBytes > RunWorker.MaxAssistantContentBytes - state.ContentBytes)
-                    throw Protocol(providerLabel, $"assistant content exceeded the {RunWorker.MaxAssistantContentBytes}-byte UTF-8 limit.");
+                if (valueBytes > HarnessProviderLimits.MaxAssistantContentBytes - state.ContentBytes)
+                    throw Protocol(providerLabel, $"assistant content exceeded the {HarnessProviderLimits.MaxAssistantContentBytes}-byte UTF-8 limit.");
                 content.Append(value);
                 state.ContentBytes += valueBytes;
                 if (value.Length != 0 && onContentDelta is not null)
@@ -245,8 +245,8 @@ internal static class OpenAiChatStreamParser
                     throw Protocol(providerLabel, "returned invalid streaming reasoning content.");
                 var value = reasoningValue.GetString()!;
                 var valueBytes = Encoding.UTF8.GetByteCount(value);
-                if (valueBytes > RunWorker.MaxReasoningContentBytes - state.ReasoningBytes)
-                    throw Protocol(providerLabel, $"reasoning content exceeded the {RunWorker.MaxReasoningContentBytes}-byte UTF-8 limit.");
+                if (valueBytes > HarnessProviderLimits.MaxReasoningContentBytes - state.ReasoningBytes)
+                    throw Protocol(providerLabel, $"reasoning content exceeded the {HarnessProviderLimits.MaxReasoningContentBytes}-byte UTF-8 limit.");
                 reasoning.Append(value);
                 state.ReasoningBytes += valueBytes;
                 if (value.Length != 0 && onReasoningDelta is not null)
@@ -309,15 +309,21 @@ internal static class OpenAiChatStreamParser
         var call = calls[index];
 
         if (item.TryGetProperty("id", out var id))
-            SetStable(ref call.Id, ReadBoundedString(id, "tool-call ID", providerLabel), "tool-call ID", providerLabel);
+            SetStable(ref call.Id, ReadBoundedString(
+                id, "tool-call ID", HarnessProviderLimits.MaxToolCallIdLength, providerLabel),
+                "tool-call ID", providerLabel);
         if (item.TryGetProperty("type", out var type))
-            SetStable(ref call.Type, ReadBoundedString(type, "tool-call type", providerLabel), "tool-call type", providerLabel);
+            SetStable(ref call.Type, ReadBoundedString(
+                type, "tool-call type", MaxToolCallFieldLength, providerLabel),
+                "tool-call type", providerLabel);
         if (call.Type is not null && call.Type != "function") throw Protocol(providerLabel, "returned an invalid tool-call type.");
         if (item.TryGetProperty("function", out var function))
         {
             if (function.ValueKind != JsonValueKind.Object) throw Protocol(providerLabel, "returned an invalid function tool-call delta.");
             if (function.TryGetProperty("name", out var name))
-                SetStable(ref call.Name, ReadBoundedString(name, "tool name", providerLabel), "tool name", providerLabel);
+                SetStable(ref call.Name, ReadBoundedString(
+                    name, "tool name", HarnessProviderLimits.MaxToolNameLength, providerLabel),
+                    "tool name", providerLabel);
             if (function.TryGetProperty("arguments", out var arguments))
             {
                 if (arguments.ValueKind != JsonValueKind.String) throw Protocol(providerLabel, "returned invalid tool arguments.");
@@ -329,12 +335,18 @@ internal static class OpenAiChatStreamParser
         }
     }
 
-    private static string ReadBoundedString(JsonElement value, string field, string providerLabel)
+    private static string ReadBoundedString(
+        JsonElement value,
+        string field,
+        int maxLength,
+        string providerLabel)
     {
-        if (value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(value.GetString())
-            || value.GetString()!.Length > MaxToolCallFieldLength)
+        if (value.ValueKind != JsonValueKind.String)
             throw Protocol(providerLabel, $"returned a missing or invalid {field}.");
-        return value.GetString()!;
+        var text = value.GetString()!;
+        if (string.IsNullOrWhiteSpace(text) || text != text.Trim() || text.Length > maxLength)
+            throw Protocol(providerLabel, $"returned a missing or invalid {field}.");
+        return text;
     }
 
     private static void SetStable(ref string? current, string value, string field, string providerLabel)
@@ -383,19 +395,26 @@ internal static class OpenAiChatStreamParser
     internal sealed class ProviderStreamProtocolException(
         string message,
         PartialProviderTurn partialTurn,
-        Exception innerException) : InvalidOperationException(message, innerException), IProviderStreamFailure
+        Exception innerException) : InvalidOperationException(message, innerException),
+        IProviderStreamFailure, IHarnessProviderStreamFailure
     {
         public PartialProviderTurn PartialTurn { get; } = partialTurn;
+        HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
+            new(PartialTurn.Content, PartialTurn.ReasoningContent);
     }
     internal sealed class ProviderStreamCanceledException(
-        PartialProviderTurn partialTurn,
-        Exception innerException,
-        CancellationToken cancellationToken) : OperationCanceledException(
-            "The provider stream was cancelled before it completed.", innerException, cancellationToken), IProviderStreamFailure
+            PartialProviderTurn partialTurn,
+            Exception innerException,
+            CancellationToken cancellationToken) : OperationCanceledException(
+            "The provider stream was cancelled before it completed.", innerException, cancellationToken),
+        IProviderStreamFailure, IHarnessProviderStreamFailure, IHarnessProviderStreamCancellation
     {
         public PartialProviderTurn PartialTurn { get; } = partialTurn;
+        HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
+            new(PartialTurn.Content, PartialTurn.ReasoningContent);
     }
-    internal sealed class ProviderCompletionLimitException : InvalidOperationException, IProviderStreamFailure
+    internal sealed class ProviderCompletionLimitException : InvalidOperationException,
+        IProviderStreamFailure, IHarnessCompletionLimitFailure
     {
         internal ProviderCompletionLimitException(PartialProviderTurn partialTurn, ProviderUsage? usage)
             : this("llama.cpp", partialTurn, usage) { }
@@ -413,6 +432,11 @@ internal static class OpenAiChatStreamParser
         public string FinishReason => "length";
         public PartialProviderTurn PartialTurn { get; }
         public ProviderUsage? Usage { get; }
+        HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
+            new(PartialTurn.Content, PartialTurn.ReasoningContent);
+        HarnessTurnUsage? IHarnessCompletionLimitFailure.Usage => Usage is null
+            ? null
+            : new(Usage.PromptTokens, Usage.CompletionTokens, Usage.CachedPromptTokens);
     }
     internal sealed record ProviderUsage(
         long PromptTokens,

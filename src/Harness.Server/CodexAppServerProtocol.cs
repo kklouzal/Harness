@@ -7,6 +7,7 @@ internal static class CodexAppServerProtocol
     internal const string InitializedMethod = "initialized";
     internal const string ThreadStartMethod = "thread/start";
     internal const string ThreadResumeMethod = "thread/resume";
+    internal const string ThreadInjectItemsMethod = "thread/inject_items";
     internal const string TurnStartMethod = "turn/start";
     internal const string TurnInterruptMethod = "turn/interrupt";
     internal const string TurnCompletedMethod = "turn/completed";
@@ -16,6 +17,7 @@ internal static class CodexAppServerProtocol
     internal const string ItemCompletedMethod = "item/completed";
     internal const string DynamicToolCallMethod = "item/tool/call";
     internal const string AccountReadMethod = "account/read";
+    internal const string AccountUpdatedMethod = "account/updated";
     internal const string AccountLoginStartMethod = "account/login/start";
     internal const string AccountLoginCompletedMethod = "account/login/completed";
     internal const string ModelListMethod = "model/list";
@@ -130,16 +132,24 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("model"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
         [property: JsonPropertyName("modelProvider"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ModelProvider = null,
         [property: JsonPropertyName("dynamicTools"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<DynamicToolSpec>? DynamicTools = null,
+        [property: JsonPropertyName("developerInstructions"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DeveloperInstructions = null,
+        [property: JsonPropertyName("config"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, JsonElement>? Config = null,
+        [property: JsonPropertyName("environments"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<JsonElement>? Environments = null,
         [property: JsonPropertyName("ephemeral"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Ephemeral = null);
 
     internal sealed record ThreadResumeParams(
         [property: JsonPropertyName("threadId")] string ThreadId,
         [property: JsonPropertyName("cwd"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Cwd = null,
         [property: JsonPropertyName("model"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
-        [property: JsonPropertyName("modelProvider"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ModelProvider = null);
+        [property: JsonPropertyName("modelProvider"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ModelProvider = null,
+        [property: JsonPropertyName("config"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, JsonElement>? Config = null);
 
     internal sealed record ThreadStartResponse([property: JsonPropertyName("thread")] Thread Thread);
     internal sealed record ThreadResumeResponse([property: JsonPropertyName("thread")] Thread Thread);
+    internal sealed record ThreadInjectItemsParams(
+        [property: JsonPropertyName("threadId")] string ThreadId,
+        [property: JsonPropertyName("items")] IReadOnlyList<JsonElement> Items);
+    internal sealed record ThreadInjectItemsResponse;
     internal sealed record Thread([property: JsonPropertyName("id")] string Id);
 
     internal sealed record TextUserInput(
@@ -154,7 +164,8 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("input")] IReadOnlyList<TextUserInput> Input,
         [property: JsonPropertyName("cwd"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Cwd = null,
         [property: JsonPropertyName("model"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
-        [property: JsonPropertyName("effort"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Effort = null);
+        [property: JsonPropertyName("effort"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Effort = null,
+        [property: JsonPropertyName("environments"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<JsonElement>? Environments = null);
 
     internal sealed record TurnStartResponse([property: JsonPropertyName("turn")] Turn Turn);
     internal sealed record TurnInterruptParams(

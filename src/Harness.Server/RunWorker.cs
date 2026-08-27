@@ -6,11 +6,9 @@ using NpgsqlTypes;
 
 internal sealed class RunWorker(
     IConfiguration configuration,
-    LlamaCppSettings settings,
-    LlamaCppContextService providerContextService,
+    OpenAiCompatibleContextService providerContextService,
     ProviderAdapterCatalog providerAdapters,
     WorkspaceSettings workspaceSettings,
-    IHttpClientFactory httpClientFactory,
     AssistantDeltaBroadcaster deltaBroadcaster,
     RunWorkerWakeSignal wakeSignal,
     RunCancellationCoordinator cancellationCoordinator,
@@ -24,12 +22,12 @@ internal sealed class RunWorker(
     TimeProvider timeProvider,
     ILogger<RunWorker> logger) : BackgroundService
 {
-    internal const int MaxAssistantContentBytes = 1_048_576;
-    internal const int MaxReasoningContentBytes = 1_048_576;
-    internal const int MaxAggregateContextContentBytes = 1_048_576;
-    internal const int MaxProviderResponseBytes = 1_048_576;
-    internal const int MaxProviderRequestBytes = 4_194_304;
-    internal const int MaxProviderStreamBytes = 67_108_864;
+    internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
+    internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
+    internal const int MaxAggregateContextContentBytes = HarnessProviderLimits.MaxAggregateContextContentBytes;
+    internal const int MaxProviderResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
+    internal const int MaxProviderRequestBytes = HarnessProviderLimits.MaxProviderRequestBytes;
+    internal const int MaxProviderStreamBytes = HarnessProviderLimits.MaxProviderStreamBytes;
     internal const int ProviderStreamBytesPerCompletionToken = 512;
     private const int MaxErrorLength = 1_000;
     internal const int MaxTerminalPreambleRetries = 1;
@@ -56,6 +54,7 @@ internal sealed class RunWorker(
     private static readonly TimeSpan IdlePollInterval = TimeSpan.FromSeconds(2);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly int _maxConcurrency = ReadMaxConcurrency(configuration);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -64,87 +63,101 @@ internal sealed class RunWorker(
             await readiness.WaitAsync(stoppingToken);
             await FailInterruptedRunsAsync(
                 _connectionString, stoppingToken, deltaBroadcaster);
-
-            while (!stoppingToken.IsCancellationRequested)
+            using var workersLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            var workers = Enumerable.Range(0, _maxConcurrency)
+                .Select(_ => RunLoopAsync(workersLifetime.Token)).ToArray();
+            try
             {
-                var claim = await ClaimAsync(_connectionString, stoppingToken);
-                if (claim is null)
+                var completed = await Task.WhenAny(workers);
+                if (!stoppingToken.IsCancellationRequested)
                 {
-                    await wakeSignal.WaitAsync(IdlePollInterval, stoppingToken);
-                    continue;
+                    await completed;
+                    throw new InvalidOperationException(
+                        "A run worker exited before Harness shutdown was requested.");
                 }
-
-                deltaBroadcaster.NotifyDurableStateChanged(
-                    claim.OwnerUserId, claim.ConversationId);
-
-                try
-                {
-                    using var cancellation = cancellationCoordinator.Register(claim.Id, stoppingToken);
-                    var providerTurnExecutor = string.Equals(
-                        claim.ProviderType, ProviderTypes.Codex, StringComparison.Ordinal)
-                        ? providerAdapters.ResolveTurnExecutor(claim.ProviderType)
-                        : null;
-                    var providerAdapter = providerTurnExecutor is null
-                        ? providerAdapters.Resolve(claim.ProviderType)
-                        : null;
-                    using var client = httpClientFactory.CreateClient(OpenAiChatTransport.HttpClientName);
-                    if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
-                    {
-                        throw new InvalidOperationException("Assistant delta stream could not start for the active run.");
-                    }
-
-                    await ExecuteClaimedRunAsync(
-                        _connectionString,
-                        settings,
-                        workspaceSettings,
-                        client,
-                        claim,
-                        deltaBroadcaster,
-                        providerContextService,
-                        cancellation.Token,
-                        memoryStore,
-                        memoryWikiStore,
-                        memoryWriteQueue,
-                        toolPairCompactionMaintenance,
-                        timeProvider.GetUtcNow().UtcDateTime,
-                        execJobStore,
-                        logger,
-                        runtimeSettingsAccessor,
-                        providerAdapter,
-                        providerTurnExecutor);
-                    deltaBroadcaster.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
-                    deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
-                }
-                catch (OperationCanceledException exception) when (!stoppingToken.IsCancellationRequested)
-                {
-                    // This is either owner cancellation (already terminal, so the guarded update is a no-op)
-                    // or a provider timeout, which must still become failed.
-                    await MarkFailedAsync(
-                        _connectionString, claim.Id, FailureText(exception, claim.ProviderType), stoppingToken,
-                        deltaBroadcaster);
-                    deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
-                }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                {
-                    await MarkInterruptedDuringShutdownAsync(
-                        _connectionString, claim.Id, deltaBroadcaster);
-                    return;
-                }
-                catch (Exception exception)
-                {
-                    logger.LogWarning(exception, "Run {RunId} failed", claim.Id);
-                    await MarkFailedAsync(
-                        _connectionString, claim.Id, FailureText(exception, claim.ProviderType), stoppingToken,
-                        deltaBroadcaster);
-                    deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
-                }
+            }
+            finally
+            {
+                await workersLifetime.CancelAsync();
+                await Task.WhenAll(workers);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             // Normal host shutdown while waiting for work or accessing PostgreSQL.
         }
+    }
+
+    private async Task RunLoopAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            var claim = await ClaimAsync(_connectionString, stoppingToken);
+            if (claim is null)
+            {
+                await wakeSignal.WaitAsync(IdlePollInterval, stoppingToken);
+                continue;
+            }
+
+            // A single admission signal may represent several queued conversations.
+            wakeSignal.Signal();
+            deltaBroadcaster.NotifyDurableStateChanged(
+                claim.OwnerUserId, claim.ConversationId);
+
+            try
+            {
+                using var cancellation = cancellationCoordinator.Register(claim.Id, stoppingToken);
+                var providerPlugin = providerAdapters.ResolvePlugin(claim.ProviderType);
+                var providerTurnExecutor = providerAdapters
+                    .ResolveCapability<IProviderChatCapability>(claim.ProviderType)
+                    .TurnExecutor;
+                var providerPromptMetrics = providerPlugin as IProviderPromptMetricsCapability;
+                if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
+                    throw new InvalidOperationException(
+                        "Assistant delta stream could not start for the active run.");
+
+                await ExecuteClaimedRunAsync(
+                    _connectionString, legacyTestSettings: null, workspaceSettings, client: null, claim,
+                    deltaBroadcaster, providerContextService, cancellation.Token,
+                    memoryStore, memoryWikiStore, memoryWriteQueue,
+                    toolPairCompactionMaintenance, timeProvider.GetUtcNow().UtcDateTime,
+                    execJobStore, logger, runtimeSettingsAccessor, providerTurnExecutor,
+                    providerPromptMetrics, providerPlugin.Descriptor.Capabilities);
+                deltaBroadcaster.NotifyDurableStateChanged(
+                    claim.OwnerUserId, claim.ConversationId);
+                deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
+            }
+            catch (OperationCanceledException exception) when (!stoppingToken.IsCancellationRequested)
+            {
+                await MarkFailedAsync(
+                    _connectionString, claim.Id, FailureText(exception, claim.ProviderType),
+                    stoppingToken, deltaBroadcaster);
+                deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                await MarkInterruptedDuringShutdownAsync(
+                    _connectionString, claim.Id, deltaBroadcaster);
+                return;
+            }
+            catch (Exception exception)
+            {
+                logger.LogWarning(exception, "Run {RunId} failed", claim.Id);
+                await MarkFailedAsync(
+                    _connectionString, claim.Id, FailureText(exception, claim.ProviderType),
+                    stoppingToken, deltaBroadcaster);
+                deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
+            }
+        }
+    }
+
+    private static int ReadMaxConcurrency(IConfiguration configuration)
+    {
+        var value = configuration["RunWorker:MaxConcurrency"] ?? "4";
+        if (!int.TryParse(value, out var parsed) || parsed is < 1 or > 64)
+            throw new InvalidOperationException(
+                "Configuration 'RunWorker:MaxConcurrency' must be an integer from 1 to 64.");
+        return parsed;
     }
 
     internal static async Task FailInterruptedRunsAsync(
@@ -172,12 +185,21 @@ internal sealed class RunWorker(
                   SELECT 1 FROM runs
                   WHERE runs.id = tool_executions.run_id AND runs.status = 'running');
 
-            UPDATE runs
-            SET status = 'failed',
-                completed_at = GREATEST(clock_timestamp(), started_at),
-                error = 'Server restarted while this run was executing.'
-            WHERE status = 'running'
-            RETURNING owner_user_id, conversation_id;
+            WITH interrupted AS (
+                UPDATE runs
+                SET status = 'failed',
+                    completed_at = GREATEST(clock_timestamp(), started_at),
+                    error = 'Server restarted while this run was executing.'
+                WHERE status = 'running'
+                RETURNING owner_user_id, conversation_id
+            )
+            UPDATE conversations c
+            SET provider_continuation_id = NULL,
+                provider_continuation_fingerprint = NULL
+            FROM interrupted
+            WHERE c.id = interrupted.conversation_id
+              AND c.owner_user_id = interrupted.owner_user_id
+            RETURNING interrupted.owner_user_id, interrupted.conversation_id;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -235,12 +257,14 @@ internal sealed class RunWorker(
 
     internal static async Task ExecuteClaimedRunAsync(
         string connectionString,
-        LlamaCppSettings settings,
+        // Retained only for source compatibility with direct legacy HTTP tests. Production
+        // orchestration resolves every provider through the capability catalog.
+        LlamaCppSettings? legacyTestSettings,
         WorkspaceSettings workspaceSettings,
-        HttpClient client,
+        HttpClient? client,
         RunClaim claim,
         AssistantDeltaBroadcaster? deltaBroadcaster = null,
-        LlamaCppContextService? providerContextService = null,
+        OpenAiCompatibleContextService? providerContextService = null,
         CancellationToken cancellationToken = default,
         MemoryStore? memoryStore = null,
         MemoryWikiStore? memoryWikiStore = null,
@@ -250,8 +274,9 @@ internal sealed class RunWorker(
         ExecJobStore? execJobStore = null,
         ILogger<RunWorker>? logger = null,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor = null,
-        IProviderAdapter? providerAdapter = null,
-        IProviderTurnExecutor? providerTurnExecutor = null)
+        IProviderTurnExecutor? providerTurnExecutor = null,
+        IProviderPromptMetricsCapability? providerPromptMetrics = null,
+        ProviderCapabilities providerCapabilities = ProviderCapabilities.None)
     {
         if (toolPairCompactionMaintenance is not null)
         {
@@ -274,18 +299,27 @@ internal sealed class RunWorker(
             DisplayOrder: 0);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
         var messages = context.Messages;
-        if (string.Equals(claim.ProviderType, ProviderTypes.Codex, StringComparison.Ordinal))
+        if (providerTurnExecutor is not null
+            && (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0)
         {
-            if (providerTurnExecutor is null)
-                throw new InvalidOperationException("Codex turn execution is unavailable.");
-            await ExecuteCodexTextRunAsync(
+            await ExecuteNativeContinuationRunAsync(
                 connectionString, claim, provider, providerTurnExecutor, context,
                 workspace, deltaBroadcaster, cancellationToken, logger,
                 execJobStore, runtimeSettingsAccessor, memoryStore, memoryWikiStore,
                 memoryWriteQueue);
             return;
         }
-        providerAdapter ??= CreateLegacyTestProviderAdapter(client, providerContextService);
+        Func<ProviderConfig, IReadOnlyList<HarnessMessage>, string, CancellationToken,
+            Task<ProviderAdmission>>? legacyAdmission = null;
+        if (providerTurnExecutor is null)
+        {
+            var legacyAdapter = CreateLegacyTestProviderAdapter(
+                client ?? throw new InvalidOperationException(
+                    "A legacy HTTP client is required when no provider executor is supplied."),
+                providerContextService);
+            providerTurnExecutor = legacyAdapter.TurnExecutor;
+            legacyAdmission = legacyAdapter.GetAdmissionAsync;
+        }
         var providerLabel = ProviderLabel(claim.ProviderType);
         var seenProviderCallIds = new HashSet<string>(StringComparer.Ordinal);
         var toolSequence = 0;
@@ -300,49 +334,87 @@ internal sealed class RunWorker(
 
         while (true)
         {
-            var toolChoice = requireToolOnNextTurn ? "required" : "auto";
-            var maxCompletionTokens = (await providerAdapter.GetAdmissionAsync(
-                provider, messages, toolChoice, cancellationToken)).CompletionTokens;
+            var toolChoice = requireToolOnNextTurn
+                ? HarnessToolChoice.Required
+                : HarnessToolChoice.Auto;
+            int maxCompletionTokens;
+            if (providerPromptMetrics is { } promptMetrics)
+            {
+                var metadata = await promptMetrics.GetOrchestrationMetadataAsync(
+                    provider, cancellationToken);
+                if (metadata.Capability.ContextMaximum is not int contextMaximum)
+                    throw new ProviderContextUnavailableException(
+                        "Provider context metadata was unavailable.");
+                var promptTokenCount = await promptMetrics.CountPromptTokensAsync(
+                    provider, messages, toolChoice, cancellationToken);
+                var reservedHeadroom = (await (runtimeSettingsAccessor
+                        ?? throw new InvalidOperationException("Runtime settings are unavailable."))
+                    .GetAsync(cancellationToken)).ReservedCompletionTokens;
+                maxCompletionTokens = CalculateCompletionAdmission(
+                    contextMaximum, promptTokenCount, reservedHeadroom);
+            }
+            else if (legacyAdmission is not null)
+            {
+                // Compatibility for direct legacy HTTP tests; production uses Core prompt metrics.
+                maxCompletionTokens = (await legacyAdmission(
+                    provider, messages, toolChoice.ToWireValue(), cancellationToken)).CompletionTokens;
+            }
+            else
+            {
+                throw new UnsupportedProviderCapabilityException(
+                    provider.Type, nameof(IProviderPromptMetricsCapability));
+            }
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(provider.RequestTimeout);
             void ResetProviderInactivityDeadline(int _) =>
                 providerTimeout.CancelAfter(provider.RequestTimeout);
-            OpenAiChatStreamParser.ProviderTurn turn;
+            HarnessTurnResult turn;
             try
             {
-                turn = await providerAdapter.CompleteChatAsync(
+                turn = await providerTurnExecutor.ExecuteTurnAsync(
                     provider,
-                    messages,
-                    maxCompletionTokens,
-                    toolChoice,
-                    delta =>
-                    {
-                        deltaBroadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
-                        return ValueTask.CompletedTask;
-                    },
-                    delta =>
-                    {
-                        deltaBroadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
-                        return ValueTask.CompletedTask;
-                    },
-                    providerTimeout.Token,
-                    ResetProviderInactivityDeadline);
+                    new HarnessTurnRequest(
+                        messages,
+                        provider.Model,
+                        Tools: HarnessToolCatalog.All,
+                        ContentDeltaCallback: delta =>
+                        {
+                            deltaBroadcaster?.Publish(
+                                claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
+                            return ValueTask.CompletedTask;
+                        },
+                        ReasoningDeltaCallback: delta =>
+                        {
+                            deltaBroadcaster?.PublishReasoning(
+                                claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
+                            return ValueTask.CompletedTask;
+                        },
+                        MaxCompletionTokens: maxCompletionTokens,
+                        ToolChoice: toolChoice,
+                        ResponseProgress: ResetProviderInactivityDeadline),
+                    providerTimeout.Token);
                 requireToolOnNextTurn = false;
             }
             catch (Exception exception) when (
-                exception is OpenAiChatStreamParser.IProviderStreamFailure failure
+                exception is IHarnessProviderStreamFailure failure
                 && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
             {
                 runSequence = await PersistPartialProviderTurnAsync(
                     connectionString, claim, runSequence, failure.PartialTurn, cancellationToken);
                 if (usageKnown
-                    && exception is OpenAiChatStreamParser.ProviderCompletionLimitException
-                    { Usage: { } exhaustedUsage })
+                    && exception is IHarnessCompletionLimitFailure
+                    {
+                        Usage:
+                        {
+                            PromptTokens: long exhaustedPromptTokens,
+                            CompletionTokens: long exhaustedCompletionTokens
+                        } exhaustedUsage
+                    })
                 {
                     try
                     {
-                        promptTokens = checked(promptTokens + exhaustedUsage.PromptTokens);
-                        completionTokens = checked(completionTokens + exhaustedUsage.CompletionTokens);
+                        promptTokens = checked(promptTokens + exhaustedPromptTokens);
+                        completionTokens = checked(completionTokens + exhaustedCompletionTokens);
                         if (cachedUsageKnown && exhaustedUsage.CachedPromptTokens is long cached)
                             cachedPromptTokens = checked(cachedPromptTokens + cached);
                         else
@@ -371,12 +443,14 @@ internal sealed class RunWorker(
             {
                 throw new ProviderCallTimeoutException(exception);
             }
-            if (usageKnown && turn.Usage is not null)
+            if (usageKnown
+                && turn.Usage.PromptTokens is long turnPromptTokens
+                && turn.Usage.CompletionTokens is long turnCompletionTokens)
             {
                 try
                 {
-                    promptTokens = checked(promptTokens + turn.Usage.PromptTokens);
-                    completionTokens = checked(completionTokens + turn.Usage.CompletionTokens);
+                    promptTokens = checked(promptTokens + turnPromptTokens);
+                    completionTokens = checked(completionTokens + turnCompletionTokens);
                     if (cachedUsageKnown && turn.Usage.CachedPromptTokens is long cached)
                         cachedPromptTokens = checked(cachedPromptTokens + cached);
                     else
@@ -406,19 +480,19 @@ internal sealed class RunWorker(
                 claim.Id, turn.FinishReason, turn.ToolCalls.Count);
             if (turn.ToolCalls.Count == 0)
             {
-                if (string.IsNullOrWhiteSpace(turn.Content))
+                if (string.IsNullOrWhiteSpace(turn.AssistantContent))
                 {
                     throw new InvalidOperationException(
                         $"{providerLabel} returned an empty terminal assistant response.");
                 }
 
-                if (Encoding.UTF8.GetByteCount(turn.Content) > MaxAssistantContentBytes)
+                if (Encoding.UTF8.GetByteCount(turn.AssistantContent) > MaxAssistantContentBytes)
                 {
                     throw new InvalidOperationException(
                         $"{providerLabel} assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
                 }
 
-                if (IsToolFreeActionPreamble(turn.Content, messages))
+                if (IsToolFreeActionPreamble(turn.AssistantContent, messages))
                 {
                     const string reason = "tool-free action preamble";
                     if (terminalPreambleRetries >= MaxTerminalPreambleRetries)
@@ -432,16 +506,8 @@ internal sealed class RunWorker(
                         "Run {RunId} retrying terminal provider turn ({Retry}/{MaxRetries}): {Reason}; finish reason {FinishReason}, tool count {ToolCallCount}",
                         claim.Id, terminalPreambleRetries, MaxTerminalPreambleRetries, reason,
                         turn.FinishReason, turn.ToolCalls.Count);
-                    messages.Add(new Dictionary<string, object?>
-                    {
-                        ["role"] = "assistant",
-                        ["content"] = turn.Content
-                    });
-                    messages.Add(new Dictionary<string, object?>
-                    {
-                        ["role"] = "user",
-                        ["content"] = TerminalPreambleCorrection
-                    });
+                    messages.Add(HarnessMessage.Assistant(turn.AssistantContent));
+                    messages.Add(HarnessMessage.User(TerminalPreambleCorrection));
                     requireToolOnNextTurn = true;
                     deltaBroadcaster?.ResetProviderTurn(
                         claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -454,16 +520,16 @@ internal sealed class RunWorker(
                         connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
                 }
                 await PersistSuccessAsync(
-                    connectionString, claim, runSequence, turn.Content, cancellationToken);
+                    connectionString, claim, runSequence, turn.AssistantContent, cancellationToken);
                 return;
             }
 
             foreach (var toolCall in turn.ToolCalls)
             {
-                if (!seenProviderCallIds.Add(toolCall.Id))
+                if (!seenProviderCallIds.Add(toolCall.CallId))
                 {
                     throw new InvalidOperationException(
-                        $"{providerLabel} reused duplicate tool-call ID '{Bound(toolCall.Id, 200)}'.");
+                        $"{providerLabel} reused duplicate tool-call ID '{Bound(toolCall.CallId, 200)}'.");
                 }
             }
 
@@ -475,7 +541,7 @@ internal sealed class RunWorker(
             var reasoningSequence = !string.IsNullOrWhiteSpace(turn.ReasoningContent)
                 ? runSequence++
                 : (int?)null;
-            var assistantSequence = !string.IsNullOrWhiteSpace(turn.Content)
+            var assistantSequence = !string.IsNullOrWhiteSpace(turn.AssistantContent)
                 ? runSequence++
                 : (int?)null;
             var firstToolSequence = toolSequence + 1;
@@ -483,7 +549,7 @@ internal sealed class RunWorker(
             await PersistAcceptedProviderTurnAsync(
                 connectionString, claim, context.AgentId,
                 reasoningSequence, turn.ReasoningContent,
-                assistantSequence, turn.Content,
+                assistantSequence, turn.AssistantContent,
                 firstToolSequence, firstToolRunSequence, acceptedCalls,
                 cancellationToken);
             toolSequence += acceptedCalls.Length;
@@ -491,17 +557,9 @@ internal sealed class RunWorker(
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
 
-            messages.Add(new Dictionary<string, object?>
-            {
-                ["role"] = "assistant",
-                ["content"] = turn.Content,
-                ["tool_calls"] = turn.ToolCalls.Select(call => new
-                {
-                    id = call.Id,
-                    type = "function",
-                    function = new { name = call.Name, arguments = call.ArgumentsJson }
-                }).ToArray()
-            });
+            messages.Add(HarnessMessage.Assistant(
+                turn.AssistantContent,
+                turn.ToolCalls));
 
             var toolContext = new ToolExecutionContext(
                 connectionString,
@@ -563,7 +621,7 @@ internal sealed class RunWorker(
         }
     }
 
-    private static async Task ExecuteCodexTextRunAsync(
+    private static async Task ExecuteNativeContinuationRunAsync(
         string connectionString,
         RunClaim claim,
         ProviderConfig provider,
@@ -579,9 +637,25 @@ internal sealed class RunWorker(
         MemoryWikiStore? memoryWikiStore,
         MemoryWriteQueue? memoryWriteQueue)
     {
-        var providerThreadId = context.CodexThreadId;
-        var messages = SelectCodexTurnMessages(
-            ToProviderTurnMessages(context.Messages),
+        var providerThreadId = context.ProviderContinuationId;
+        var systemPrompt = context.Messages.FirstOrDefault(message =>
+                message.Kind == HarnessMessageKind.Instruction)?.Content
+            ?? throw new InvalidOperationException(
+                "Native provider transcript did not begin with a system instruction.");
+        var continuationFingerprint = HarnessToolCatalog.ContinuationFingerprint(
+            provider.Type, provider.Model, systemPrompt);
+        if (providerThreadId is not null
+            && !string.Equals(
+                context.ProviderContinuationFingerprint,
+                continuationFingerprint,
+                StringComparison.Ordinal))
+        {
+            await ClearProviderContinuationAsync(
+                connectionString, claim, providerThreadId, cancellationToken);
+            providerThreadId = null;
+        }
+        var messages = SelectNativeTurnMessages(
+            context.Messages,
             context.CurrentRunMessages,
             providerThreadId);
         var terminalPreambleRetries = 0;
@@ -600,56 +674,66 @@ internal sealed class RunWorker(
             deltaBroadcaster);
         while (true)
         {
-            // This UUID groups durable Harness tool rows for one provider turn. It is
-            // intentionally distinct from Codex's native text turn ID, which the app-server
-            // does not return until after all dynamic callbacks have completed.
-            var internalProviderTurnId = Guid.NewGuid();
             using var callbackGate = new SemaphoreSlim(1, 1);
-            var result = await providerTurnExecutor.ExecuteTurnAsync(
-                provider,
-                new ProviderTurnRequest(
+            async Task<HarnessToolResult> HandleToolAsync(
+                HarnessToolInvocation invocation,
+                CancellationToken callbackCancellationToken)
+            {
+                await callbackGate.WaitAsync(callbackCancellationToken);
+                try
+                {
+                    var parsedCall = ParseProviderToolCall(
+                        invocation.Call, ProviderLabel(claim.ProviderType)) with
+                    {
+                        ExecutionId = Guid.NewGuid()
+                    };
+                    var precedingOutput = invocation.PrecedingOutput
+                        .Where(item => !string.IsNullOrWhiteSpace(item.Content))
+                        .ToArray();
+                    await PersistAcceptedProviderTurnAsync(
+                        connectionString, claim, context.AgentId,
+                        null, null, null, null,
+                        toolSequence + 1, runSequence + precedingOutput.Length, [parsedCall],
+                        callbackCancellationToken,
+                        Guid.NewGuid(),
+                        precedingOutput);
+                    toolSequence++;
+                    runSequence += precedingOutput.Length + 1;
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
+
+                    if (parsedCall.ArgumentError is not null)
+                    {
+                        return new HarnessToolResult(
+                            MalformedToolResultContent(parsedCall.ArgumentError),
+                            Success: false);
+                    }
+
+                    var toolResult = await ExecuteAcceptedToolAsync(
+                        toolContext, parsedCall, callbackCancellationToken);
+                    return new HarnessToolResult(
+                        toolResult.Content, toolResult.Success);
+                }
+                finally
+                {
+                    callbackGate.Release();
+                }
+            }
+
+            HarnessTurnResult result;
+            try
+            {
+                result = await providerTurnExecutor.ExecuteTurnAsync(
+                    provider,
+                    new HarnessTurnRequest(
                     messages,
                     provider.Model,
                     providerThreadId,
-                    Tools: LlamaCppRequestBuilder.ProviderTurnTools,
+                    Tools: HarnessToolCatalog.All,
                     ReasoningEffort: claim.ProviderReasoningEffort,
-                    ToolCallback: async (call, callbackCancellationToken) =>
-                    {
-                        await callbackGate.WaitAsync(callbackCancellationToken);
-                        try
-                        {
-                            var parsedCall = ParseProviderToolCall(call, "Codex") with
-                            {
-                                ExecutionId = Guid.NewGuid()
-                            };
-                            await PersistAcceptedProviderTurnAsync(
-                                connectionString, claim, context.AgentId,
-                                null, null, null, null,
-                                toolSequence + 1, runSequence, [parsedCall],
-                                callbackCancellationToken,
-                                internalProviderTurnId);
-                            toolSequence++;
-                            runSequence++;
-                            deltaBroadcaster?.NotifyDurableStateChanged(
-                                claim.OwnerUserId, claim.ConversationId);
-
-                            if (parsedCall.ArgumentError is not null)
-                            {
-                                return new ProviderTurnToolResult(
-                                    MalformedToolResultContent(parsedCall.ArgumentError),
-                                    Success: false);
-                            }
-
-                            var toolResult = await ExecuteAcceptedToolAsync(
-                                toolContext, parsedCall, callbackCancellationToken);
-                            return new ProviderTurnToolResult(
-                                toolResult.Content, toolResult.Success);
-                        }
-                        finally
-                        {
-                            callbackGate.Release();
-                        }
-                    },
+                    ToolCallback: (call, callbackCancellationToken) =>
+                        HandleToolAsync(new HarnessToolInvocation(call, []), callbackCancellationToken),
+                    OrderedToolCallback: HandleToolAsync,
                     ContentDeltaCallback: delta =>
                     {
                         deltaBroadcaster?.Publish(
@@ -662,68 +746,75 @@ internal sealed class RunWorker(
                             claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
                         return ValueTask.CompletedTask;
                     },
-                    WorkingDirectory: workspace),
-                cancellationToken);
+                        WorkingDirectory: workspace),
+                    cancellationToken);
+            }
+            catch (Exception exception) when (
+                exception is IHarnessProviderStreamFailure failure
+                && (exception is not OperationCanceledException
+                    || !cancellationToken.IsCancellationRequested))
+            {
+                await PersistPartialProviderTurnAsync(
+                    connectionString, claim, runSequence,
+                    failure.PartialTurn, cancellationToken);
+                deltaBroadcaster?.NotifyDurableStateChanged(
+                    claim.OwnerUserId, claim.ConversationId);
+                throw;
+            }
 
             providerThreadId = RequireNativeProviderId(result.ProviderThreadId, "thread");
             var providerTurnId = RequireNativeProviderId(result.ProviderTurnId, "turn");
             if (result.ToolCalls.Count != 0)
                 throw new InvalidOperationException(
-                    "Codex returned deferred tool calls instead of executing configured dynamic tools.");
-            if (string.IsNullOrWhiteSpace(result.AssistantContent))
-                throw new InvalidOperationException("Codex returned an empty terminal assistant response.");
-            if (Encoding.UTF8.GetByteCount(result.AssistantContent) > MaxAssistantContentBytes)
+                    "Native-continuation provider returned deferred tool calls instead of executing configured dynamic tools.");
+            var terminalAssistantContent = result.OrderedOutput is null
+                ? result.AssistantContent
+                : string.Join('\n', result.OrderedOutput
+                    .Where(item => !item.Reasoning && !string.IsNullOrWhiteSpace(item.Content))
+                    .Select(item => item.Content));
+            if (string.IsNullOrWhiteSpace(terminalAssistantContent))
+                throw new InvalidOperationException("Provider returned an empty terminal assistant response.");
+            if (Encoding.UTF8.GetByteCount(terminalAssistantContent) > MaxAssistantContentBytes)
                 throw new InvalidOperationException(
-                    $"Codex assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
+                    $"Provider assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
             if (result.ReasoningContent is { Length: > 0 } reasoning
                 && Encoding.UTF8.GetByteCount(reasoning) > MaxReasoningContentBytes)
                 throw new InvalidOperationException(
-                    $"Codex reasoning content exceeded the {MaxReasoningContentBytes}-byte UTF-8 limit.");
+                    $"Provider reasoning content exceeded the {MaxReasoningContentBytes}-byte UTF-8 limit.");
 
             if (IsToolFreeActionPreamble(
-                    result.AssistantContent,
+                    terminalAssistantContent,
                     context.Messages))
             {
                 if (terminalPreambleRetries >= MaxTerminalPreambleRetries)
                     throw new InvalidOperationException(
-                        $"Codex repeatedly returned a tool-free action preamble after {MaxTerminalPreambleRetries} corrective retry.");
+                        $"Provider repeatedly returned a tool-free action preamble after {MaxTerminalPreambleRetries} corrective retry.");
                 terminalPreambleRetries++;
                 logger?.LogWarning(
-                    "Run {RunId} retrying Codex terminal turn ({Retry}/{MaxRetries}) after a tool-free action preamble",
+                    "Run {RunId} retrying native provider terminal turn ({Retry}/{MaxRetries}) after a tool-free action preamble",
                     claim.Id, terminalPreambleRetries, MaxTerminalPreambleRetries);
-                messages = CodexCorrectiveRetryMessages();
-                context.Messages.Add(new Dictionary<string, object?>
-                {
-                    ["role"] = "assistant", ["content"] = result.AssistantContent
-                });
-                context.Messages.Add(new Dictionary<string, object?>
-                {
-                    ["role"] = "user", ["content"] = TerminalPreambleCorrection
-                });
+                messages = NativeCorrectiveRetryMessages();
+                context.Messages.Add(HarnessMessage.Assistant(terminalAssistantContent));
+                context.Messages.Add(HarnessMessage.User(TerminalPreambleCorrection));
                 deltaBroadcaster?.ResetProviderTurn(
                     claim.OwnerUserId, claim.ConversationId, claim.Id);
                 continue;
             }
 
-            await PersistCodexSuccessAsync(
+            await PersistNativeSuccessAsync(
                 connectionString, claim, providerThreadId, providerTurnId,
-                runSequence, result.ReasoningContent, result.AssistantContent,
+                runSequence, result.ReasoningContent, terminalAssistantContent,
+                result.OrderedOutput, continuationFingerprint, systemPrompt,
                 cancellationToken);
             return;
         }
     }
 
     private static ParsedToolCall ParseProviderToolCall(
-        OpenAiChatStreamParser.ProviderToolCall call,
+        HarnessToolCall call,
         string providerLabel) =>
         ParseProviderToolCall(
-            new ToolCall(call.Id, call.Name, call.ArgumentsJson), providerLabel);
-
-    private static ParsedToolCall ParseProviderToolCall(
-        ProviderTurnToolCall call,
-        string providerLabel) =>
-        ParseProviderToolCall(
-            new ToolCall(call.ProviderCallId, call.Name, call.Arguments.GetRawText()),
+            new ToolCall(call.CallId, call.Name, call.ArgumentsJson),
             providerLabel);
 
     private static ParsedToolCall ParseProviderToolCall(
@@ -847,7 +938,9 @@ internal sealed class RunWorker(
                     cancellationToken);
                 content = JsonSerializer.Serialize(new
                 {
-                    status = "queued", background = true, job_id = jobId
+                    status = "queued",
+                    background = true,
+                    job_id = jobId
                 });
                 context.ExecJobStore.NotifyQueued(
                     context.Claim.OwnerUserId, context.Claim.ConversationId);
@@ -907,10 +1000,18 @@ internal sealed class RunWorker(
                 var payload = cancellation.Cancelled
                     ? new { job_id = cancelJobId, status = cancellation.Status, error = (string?)null }
                     : cancellation.Found
-                        ? new { job_id = cancelJobId, status = cancellation.Status,
-                            error = (string?)"Background exec job is already terminal." }
-                        : new { job_id = cancelJobId, status = cancellation.Status,
-                            error = (string?)"Background exec job was not found in this conversation." };
+                        ? new
+                        {
+                            job_id = cancelJobId,
+                            status = cancellation.Status,
+                            error = (string?)"Background exec job is already terminal."
+                        }
+                        : new
+                        {
+                            job_id = cancelJobId,
+                            status = cancellation.Status,
+                            error = (string?)"Background exec job was not found in this conversation."
+                        };
                 content = JsonSerializer.Serialize(payload);
                 status = "succeeded";
                 error = null;
@@ -1127,15 +1228,10 @@ internal sealed class RunWorker(
         }
     }
 
-    private static Dictionary<string, object?> ToolResultMessage(
+    private static HarnessMessage ToolResultMessage(
         string providerCallId,
         string content) =>
-        new()
-        {
-            ["role"] = "tool",
-            ["tool_call_id"] = providerCallId,
-            ["content"] = content
-        };
+        HarnessMessage.ToolResult(providerCallId, content);
 
     private static string MalformedToolResultContent(string error) =>
         JsonSerializer.Serialize(new
@@ -1149,137 +1245,133 @@ internal sealed class RunWorker(
             throw new InvalidOperationException("Tool result exceeded the 1 MiB payload limit.");
     }
 
-    internal static List<ProviderTurnMessage> ToProviderTurnMessages(
-        IReadOnlyList<object> messages)
-    {
-        ArgumentNullException.ThrowIfNull(messages);
-        var result = new List<ProviderTurnMessage>(messages.Count);
-        foreach (var message in messages)
-        {
-            var element = JsonSerializer.SerializeToElement(message);
-            if (element.ValueKind != JsonValueKind.Object
-                || !element.TryGetProperty("role", out var roleElement)
-                || roleElement.ValueKind != JsonValueKind.String
-                || string.IsNullOrWhiteSpace(roleElement.GetString()))
-                throw new InvalidOperationException("Durable provider message omitted a valid role.");
-            var role = roleElement.GetString()!;
-            string? content = null;
-            if (element.TryGetProperty("content", out var contentElement)
-                && contentElement.ValueKind != JsonValueKind.Null)
-            {
-                if (contentElement.ValueKind != JsonValueKind.String)
-                    throw new InvalidOperationException("Durable provider message content was not text.");
-                content = contentElement.GetString();
-            }
-            string? providerToolCallId = null;
-            if (element.TryGetProperty("tool_call_id", out var callIdElement))
-            {
-                if (callIdElement.ValueKind != JsonValueKind.String
-                    || string.IsNullOrWhiteSpace(callIdElement.GetString()))
-                    throw new InvalidOperationException("Durable tool result omitted a valid provider call ID.");
-                providerToolCallId = callIdElement.GetString();
-            }
-            IReadOnlyList<ProviderTurnToolCall>? toolCalls = null;
-            if (element.TryGetProperty("tool_calls", out var callsElement))
-            {
-                if (callsElement.ValueKind != JsonValueKind.Array)
-                    throw new InvalidOperationException("Durable provider tool calls were not an array.");
-                toolCalls = callsElement.EnumerateArray().Select(call =>
-                {
-                    var id = call.GetProperty("id").GetString();
-                    var function = call.GetProperty("function");
-                    var name = function.GetProperty("name").GetString();
-                    var argumentsJson = function.GetProperty("arguments").GetString();
-                    if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name)
-                        || string.IsNullOrWhiteSpace(argumentsJson))
-                        throw new InvalidOperationException("Durable provider tool call was incomplete.");
-                    using var arguments = JsonDocument.Parse(argumentsJson);
-                    return new ProviderTurnToolCall(id, name, arguments.RootElement.Clone());
-                }).ToArray();
-            }
-            result.Add(new ProviderTurnMessage(role, content, providerToolCallId, toolCalls));
-        }
-        return result;
-    }
-
     private static string RequireNativeProviderId(string? value, string label)
     {
         if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Length > 500)
-            throw new InvalidOperationException($"Codex returned an invalid native {label} ID.");
+            throw new InvalidOperationException($"Provider returned an invalid native {label} ID.");
         return value;
     }
 
-    private static async Task PersistCodexSuccessAsync(
+    private static async Task ClearProviderContinuationAsync(
         string connectionString,
         RunClaim claim,
-        string codexThreadId,
-        string codexTurnId,
+        string expectedContinuationId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE conversations
+            SET provider_continuation_id = NULL,
+                provider_continuation_fingerprint = NULL
+            WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+              AND provider_continuation_id = @expected_continuation_id
+              AND EXISTS (
+                  SELECT 1 FROM runs
+                  WHERE id = @run_id AND owner_user_id = @owner_user_id
+                    AND conversation_id = @conversation_id AND status = 'running');
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        AddActiveRunParameters(command, claim);
+        command.Parameters.AddWithValue("expected_continuation_id", expectedContinuationId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException(
+                "Stale provider continuation could not be cleared for the active run.");
+    }
+
+    private static async Task PersistNativeSuccessAsync(
+        string connectionString,
+        RunClaim claim,
+        string continuationId,
+        string nativeTurnId,
         int firstOutputRunSequence,
         string? reasoningContent,
         string assistantContent,
+        IReadOnlyList<HarnessOutputItem>? orderedOutput,
+        string continuationFingerprint,
+        string expectedSystemPrompt,
         CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using (var command = new NpgsqlCommand("""
-            SELECT c.codex_thread_id
+            SELECT c.provider_continuation_id, a.system_prompt
             FROM runs r
             INNER JOIN conversations c
               ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
+            INNER JOIN agents a
+              ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
             WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
               AND r.conversation_id = @conversation_id AND r.status = 'running'
-              AND r.provider_type = 'codex'
-            FOR UPDATE OF r, c;
+            FOR UPDATE OF r, c, a;
             """, connection, transaction))
         {
             AddActiveRunParameters(command, claim);
-            var existing = await command.ExecuteScalarAsync(cancellationToken);
-            if (existing is null && !await ActiveCodexRunExistsAsync(
-                    connection, transaction, claim, cancellationToken))
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
                 throw new InvalidOperationException(
-                    "Codex run was no longer active while saving its native IDs.");
-            if (existing is string existingThreadId
-                && !string.Equals(existingThreadId, codexThreadId, StringComparison.Ordinal))
+                    "Provider run was no longer active while saving its native IDs.");
+            var existingThreadId = reader.IsDBNull(0) ? null : reader.GetString(0);
+            if (existingThreadId is not null
+                && !string.Equals(existingThreadId, continuationId, StringComparison.Ordinal))
                 throw new InvalidOperationException(
-                    "Codex native thread ID did not match the conversation's durable thread.");
+                    "Provider continuation ID did not match the conversation's durable state.");
+            if (!string.Equals(reader.GetString(1), expectedSystemPrompt, StringComparison.Ordinal))
+                throw new InvalidOperationException(
+                    "Agent system prompt changed while the native provider turn was running.");
         }
 
         await using (var command = new NpgsqlCommand("""
             UPDATE conversations c
-            SET codex_thread_id = @thread_id
+            SET provider_continuation_id = @thread_id,
+                provider_continuation_fingerprint = @continuation_fingerprint
             FROM runs r
             WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
               AND r.conversation_id = @conversation_id AND r.status = 'running'
-              AND r.provider_type = 'codex'
               AND c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
-              AND (c.codex_thread_id IS NULL OR c.codex_thread_id = @thread_id);
+              AND (c.provider_continuation_id IS NULL OR c.provider_continuation_id = @thread_id);
 
             UPDATE runs
-            SET codex_thread_id = @thread_id, codex_turn_id = @turn_id
+            SET provider_continuation_id = @thread_id,
+                provider_native_turn_id = @turn_id
             WHERE id = @run_id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running'
-              AND provider_type = 'codex';
+              ;
             """, connection, transaction))
         {
             AddActiveRunParameters(command, claim);
-            command.Parameters.AddWithValue("thread_id", codexThreadId);
-            command.Parameters.AddWithValue("turn_id", codexTurnId);
+            command.Parameters.AddWithValue("thread_id", continuationId);
+            command.Parameters.AddWithValue("turn_id", nativeTurnId);
+            command.Parameters.AddWithValue("continuation_fingerprint", continuationFingerprint);
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 2)
                 throw new InvalidOperationException(
-                    "Codex native IDs could not be saved for the active run.");
+                    "Provider native IDs could not be saved for the active run.");
         }
 
         var runSequence = firstOutputRunSequence;
-        if (!string.IsNullOrWhiteSpace(reasoningContent))
+        if (orderedOutput is not null)
         {
-            await InsertCodexOutputAsync(
+            foreach (var item in orderedOutput.Where(item =>
+                         !string.IsNullOrWhiteSpace(item.Content)))
+            {
+                await InsertNativeOutputAsync(
+                    connection, transaction, claim, runSequence++, item.Content,
+                    item.Reasoning, cancellationToken);
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(reasoningContent))
+        {
+            await InsertNativeOutputAsync(
                 connection, transaction, claim, runSequence++, reasoningContent,
                 reasoning: true, cancellationToken);
         }
-        await InsertCodexOutputAsync(
-            connection, transaction, claim, runSequence, assistantContent,
-            reasoning: false, cancellationToken);
+        if (orderedOutput is null)
+        {
+            await InsertNativeOutputAsync(
+                connection, transaction, claim, runSequence, assistantContent,
+                reasoning: false, cancellationToken);
+        }
 
         await using (var command = new NpgsqlCommand("""
             UPDATE runs SET status = 'succeeded',
@@ -1290,29 +1382,12 @@ internal sealed class RunWorker(
         {
             AddActiveRunParameters(command, claim);
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-                throw new InvalidOperationException("Codex run was no longer active while completing it.");
+                throw new InvalidOperationException("Provider run was no longer active while completing it.");
         }
         await transaction.CommitAsync(cancellationToken);
     }
 
-    private static async Task<bool> ActiveCodexRunExistsAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        RunClaim claim,
-        CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand("""
-            SELECT EXISTS (
-                SELECT 1 FROM runs
-                WHERE id = @run_id AND owner_user_id = @owner_user_id
-                  AND conversation_id = @conversation_id AND status = 'running'
-                  AND provider_type = 'codex');
-            """, connection, transaction);
-        AddActiveRunParameters(command, claim);
-        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
-    }
-
-    private static async Task InsertCodexOutputAsync(
+    private static async Task InsertNativeOutputAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         RunClaim claim,
@@ -1342,20 +1417,36 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("content", content);
         AddActiveRunParameters(command, claim);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException("Codex run was no longer active while saving output.");
+            throw new InvalidOperationException("Provider run was no longer active while saving output.");
     }
 
     internal static int CalculateProviderStreamByteLimit(int maxCompletionTokens)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxCompletionTokens);
-        var calculated = OpenAiChatStreamParser.DefaultMaxStreamBytes
+        var calculated = MaxProviderResponseBytes
             + (long)maxCompletionTokens * ProviderStreamBytesPerCompletionToken;
         return (int)Math.Min(calculated, MaxProviderStreamBytes);
     }
 
-    private static IProviderAdapter CreateLegacyTestProviderAdapter(
+    internal static int CalculateCompletionAdmission(
+        int contextMaximum,
+        int promptTokens,
+        int reservedHeadroomTokens)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximum);
+        ArgumentOutOfRangeException.ThrowIfNegative(promptTokens);
+        ArgumentOutOfRangeException.ThrowIfNegative(reservedHeadroomTokens);
+        var available = (long)contextMaximum - promptTokens - reservedHeadroomTokens;
+        if (available < 1)
+            throw new InvalidOperationException(
+                $"Provider prompt requires {promptTokens} tokens in a {contextMaximum}-token context; " +
+                $"{reservedHeadroomTokens} context tokens are reserved as headroom.");
+        return checked((int)available);
+    }
+
+    private static LlamaCppProviderAdapter CreateLegacyTestProviderAdapter(
         HttpClient client,
-        LlamaCppContextService? providerContextService)
+        OpenAiCompatibleContextService? providerContextService)
     {
         if (providerContextService is null)
         {
@@ -1372,16 +1463,15 @@ internal sealed class RunWorker(
 
     internal static bool IsToolFreeActionPreamble(
         string content,
-        IReadOnlyList<object> messages)
+        IReadOnlyList<HarnessMessage> messages)
     {
         var trimmed = content.Trim();
         if (trimmed.Length == 0 || trimmed.Length > 600)
             return false;
 
         var lastUserContent = messages
-            .OfType<IReadOnlyDictionary<string, object?>>()
-            .Where(message => string.Equals(message.GetValueOrDefault("role") as string, "user", StringComparison.Ordinal))
-            .Select(message => message.GetValueOrDefault("content") as string)
+            .Where(message => message.Kind == HarnessMessageKind.User)
+            .Select(message => message.Content)
             .LastOrDefault(value => value is not null);
         if (lastUserContent is not null && ExactOutputRequestPattern.IsMatch(lastUserContent))
             return false;
@@ -1394,7 +1484,7 @@ internal sealed class RunWorker(
             return false;
 
         var promisedAction = trimmed[match.Index..];
-        var wordCount = Regex.Matches(promisedAction, @"\b[\p{L}\p{N}_'-]+\b").Count;
+        var wordCount = Regex.Count(promisedAction, @"\b[\p{L}\p{N}_'-]+\b");
         return promisedAction.EndsWith(':')
             || promisedAction.EndsWith("...", StringComparison.Ordinal)
             || Regex.IsMatch(promisedAction, @"(?i)\b(?:now|next|first|shortly)\s*[.!:]?$")
@@ -1426,10 +1516,19 @@ internal sealed class RunWorker(
             WHERE run_id = @id AND status IN ('pending', 'running')
               AND EXISTS (SELECT 1 FROM runs WHERE runs.id = @id AND runs.status = 'running');
 
-            UPDATE runs
-            SET status = 'failed', completed_at = GREATEST(clock_timestamp(), started_at), error = @error
-            WHERE id = @id AND status = 'running'
-            RETURNING owner_user_id, conversation_id;
+            WITH failed AS (
+                UPDATE runs
+                SET status = 'failed', completed_at = GREATEST(clock_timestamp(), started_at), error = @error
+                WHERE id = @id AND status = 'running'
+                RETURNING owner_user_id, conversation_id
+            )
+            UPDATE conversations c
+            SET provider_continuation_id = NULL,
+                provider_continuation_fingerprint = NULL
+            FROM failed
+            WHERE c.id = failed.conversation_id
+              AND c.owner_user_id = failed.owner_user_id
+            RETURNING failed.owner_user_id, failed.conversation_id;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -1488,7 +1587,8 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT a.id, a.system_prompt, c.codex_thread_id
+            SELECT a.id, a.system_prompt, c.provider_continuation_id,
+                   c.provider_continuation_fingerprint
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -1539,12 +1639,13 @@ internal sealed class RunWorker(
 
         var agentId = reader.GetGuid(0);
         var systemPrompt = reader.GetString(1);
-        var codexThreadId = reader.IsDBNull(2) ? null : reader.GetString(2);
-        var durableMessages = new List<LlamaCppRequestBuilder.DurableMessage>();
+        var providerContinuationId = reader.IsDBNull(2) ? null : reader.GetString(2);
+        var providerContinuationFingerprint = reader.IsDBNull(3) ? null : reader.GetString(3);
+        var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            durableMessages.Add(new LlamaCppRequestBuilder.DurableMessage(
+            durableMessages.Add(new HarnessDurableMessage(
                 reader.GetGuid(0),
                 reader.IsDBNull(1) ? null : reader.GetGuid(1),
                 reader.IsDBNull(2) ? null : reader.GetInt32(2),
@@ -1553,12 +1654,12 @@ internal sealed class RunWorker(
                 reader.GetDateTime(5)));
         }
 
-        var durableTools = new List<LlamaCppRequestBuilder.DurableToolExecution>();
+        var durableTools = new List<HarnessDurableToolExecution>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             var pairSummary = reader.IsDBNull(7) ? null : reader.GetString(7);
-            durableTools.Add(new LlamaCppRequestBuilder.DurableToolExecution(
+            durableTools.Add(new HarnessDurableToolExecution(
                 reader.GetGuid(0),
                 reader.GetGuid(1),
                 reader.GetInt32(2),
@@ -1576,12 +1677,13 @@ internal sealed class RunWorker(
 
         return new RunContext(
             agentId,
-            LlamaCppRequestBuilder.CreateInitialMessages(systemPrompt, durableMessages, durableTools),
+            HarnessTranscript.Create(systemPrompt, durableMessages, durableTools),
             durableMessages
                 .Where(message => message.RunId == claim.Id)
-                .Select(message => new ProviderTurnMessage(message.Role, message.Content))
+                .Select(message => HarnessMessage.FromStoredText(message.Role, message.Content))
                 .ToList(),
-            codexThreadId);
+            providerContinuationId,
+            providerContinuationFingerprint);
     }
 
     private static async Task PersistToolStartedAsync(
@@ -1627,7 +1729,8 @@ internal sealed class RunWorker(
         int firstToolRunSequence,
         IReadOnlyList<ParsedToolCall> calls,
         CancellationToken cancellationToken,
-        Guid? internalProviderTurnId = null)
+        Guid? internalProviderTurnId = null,
+        IReadOnlyList<HarnessOutputItem>? orderedOutput = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -1649,6 +1752,25 @@ internal sealed class RunWorker(
             if (await lockRun.ExecuteScalarAsync(cancellationToken) is null)
                 throw new InvalidOperationException(
                     "Run was no longer active while saving its accepted provider turn.");
+        }
+
+        if (orderedOutput is not null
+            && (reasoningSequence is not null || assistantSequence is not null))
+            throw new ArgumentException(
+                "Ordered provider output cannot be combined with legacy output fields.",
+                nameof(orderedOutput));
+
+        if (orderedOutput is not null)
+        {
+            var outputSequence = firstToolRunSequence - orderedOutput.Count;
+            foreach (var item in orderedOutput)
+            {
+                if (string.IsNullOrWhiteSpace(item.Content))
+                    throw new ArgumentException("Ordered provider output must not be blank.", nameof(orderedOutput));
+                await InsertNativeOutputAsync(
+                    connection, transaction, claim, outputSequence++, item.Content,
+                    item.Reasoning, cancellationToken);
+            }
         }
 
         if (reasoningSequence is int reasoningAt)
@@ -1816,7 +1938,9 @@ internal sealed class RunWorker(
             connection, transaction, cancellationToken);
         var providerContent = JsonSerializer.Serialize(new
         {
-            status = "queued", background = true, job_id = jobId
+            status = "queued",
+            background = true,
+            job_id = jobId
         });
         await using var complete = new NpgsqlCommand("""
             UPDATE tool_executions
@@ -1939,7 +2063,7 @@ internal sealed class RunWorker(
         string connectionString,
         RunClaim claim,
         int runSequence,
-        OpenAiChatStreamParser.PartialProviderTurn partialTurn,
+        HarnessPartialTurn partialTurn,
         CancellationToken cancellationToken)
     {
         const string reasoningSql = """
@@ -2080,15 +2204,20 @@ internal sealed class RunWorker(
         {
             JsonException => $"{providerLabel} returned invalid JSON.",
             HttpRequestException => Bound($"{providerLabel} request failed: {exception.Message}", MaxErrorLength),
-            OpenAiChatStreamParser.ProviderCompletionLimitException limit
+            IHarnessCompletionLimitFailure limit
                 when HasPartialOutput(limit.PartialTurn) =>
-                $"{CompletionLimitPrefix(limit.Message)}; partial output was saved.",
-            OpenAiChatStreamParser.ProviderCompletionLimitException limit =>
-                $"{CompletionLimitPrefix(limit.Message)}; no partial output was available.",
-            OperationCanceledException when exception is OpenAiChatStreamParser.IProviderStreamFailure failure
+                $"{CompletionLimitPrefix(exception.Message)}; partial output was saved.",
+            IHarnessCompletionLimitFailure =>
+                $"{CompletionLimitPrefix(exception.Message)}; no partial output was available.",
+            OperationCanceledException when exception is IHarnessProviderStreamFailure failure
                 && HasPartialOutput(failure.PartialTurn) => "Provider call timed out; partial output was saved.",
-            OpenAiChatStreamParser.ProviderStreamCanceledException or ProviderCallTimeoutException =>
+            OperationCanceledException when exception is IHarnessProviderStreamCancellation =>
                 "Provider call timed out.",
+            ProviderCallTimeoutException =>
+                "Provider call timed out.",
+            TimeoutException when exception is IHarnessProviderStreamFailure timeoutFailure
+                && HasPartialOutput(timeoutFailure.PartialTurn) =>
+                "Provider call timed out; partial output was saved.",
             TimeoutException => "Provider call timed out.",
             OperationCanceledException => "Run was cancelled.",
             InvalidOperationException => Bound(exception.Message, MaxErrorLength),
@@ -2096,20 +2225,17 @@ internal sealed class RunWorker(
         };
     }
 
-    internal static string ProviderLabel(string providerType) => providerType switch
-    {
-        ProviderTypes.LlamaCpp => "llama.cpp",
-        ProviderTypes.Vllm => "vLLM",
-        ProviderTypes.Codex => "Codex",
-        _ => "Provider"
-    };
+    internal static string ProviderLabel(string providerType) =>
+        ProviderPluginDescriptors.TryGet(providerType, out var descriptor)
+            ? descriptor.DisplayName
+            : "Provider";
 
-    private static bool HasPartialOutput(OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
+    private static bool HasPartialOutput(HarnessPartialTurn partialTurn) =>
         !string.IsNullOrWhiteSpace(partialTurn.Content)
         || partialTurn.ReasoningContent is { Length: > 0 };
 
     private static string CompletionLimitPrefix(string message) =>
-        message.EndsWith(".", StringComparison.Ordinal) ? message[..^1] : message;
+        message.EndsWith('.') ? message[..^1] : message;
 
     private static bool IsParallelForegroundExec(ParsedToolCall call) =>
         call.ArgumentError is null && call.Command is not null && !call.Background && call.Parallel;
@@ -2118,7 +2244,7 @@ internal sealed class RunWorker(
         value.Length <= length ? value : value[..length];
 
     internal static void AddContextContentBytes(ref int aggregateBytes, string content) =>
-        LlamaCppRequestBuilder.AddContextContentBytes(ref aggregateBytes, content);
+        HarnessTranscript.AddContextContentBytes(ref aggregateBytes, content);
 
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId,
         Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,
@@ -2129,25 +2255,26 @@ internal sealed class RunWorker(
     {
         public HttpClient CreateClient(string name) => client;
     }
-    internal static List<ProviderTurnMessage> SelectCodexTurnMessages(
-        IReadOnlyList<ProviderTurnMessage> durableTranscript,
-        IReadOnlyList<ProviderTurnMessage> currentRunMessages,
+    internal static List<HarnessMessage> SelectNativeTurnMessages(
+        IReadOnlyList<HarnessMessage> durableTranscript,
+        IReadOnlyList<HarnessMessage> currentRunMessages,
         string? providerThreadId)
     {
         var selected = providerThreadId is null ? durableTranscript : currentRunMessages;
         if (selected.Count == 0)
-            throw new InvalidOperationException("Codex turn has no new input for its native thread.");
+            throw new InvalidOperationException("Provider turn has no new input for its native continuation.");
         return selected.ToList();
     }
 
-    internal static List<ProviderTurnMessage> CodexCorrectiveRetryMessages() =>
-        [new ProviderTurnMessage("user", TerminalPreambleCorrection)];
+    internal static List<HarnessMessage> NativeCorrectiveRetryMessages() =>
+        [HarnessMessage.User(TerminalPreambleCorrection)];
 
     private sealed record RunContext(
         Guid AgentId,
-        List<object> Messages,
-        List<ProviderTurnMessage> CurrentRunMessages,
-        string? CodexThreadId);
+        List<HarnessMessage> Messages,
+        List<HarnessMessage> CurrentRunMessages,
+        string? ProviderContinuationId,
+        string? ProviderContinuationFingerprint);
     private sealed record ToolCall(string ProviderCallId, string Name, string ArgumentsJson);
     private sealed record ParsedToolCall(
         ToolCall Call,

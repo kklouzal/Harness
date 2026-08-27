@@ -28,6 +28,15 @@ public sealed class LlamaCppSettingsTests
         var query = Assert.Throws<InvalidOperationException>(() =>
             LlamaCppSettings.FromConfiguration(Configuration("http://localhost:8081/?key=value", "model", "30")));
         Assert.Contains("query or fragment", query.Message, StringComparison.Ordinal);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            LlamaCppSettings.FromConfiguration(Configuration("https://user:secret@localhost/", "model", "30")));
+        Assert.Throws<InvalidOperationException>(() =>
+            LlamaCppSettings.FromConfiguration(Configuration(
+                "https://localhost/" + new string('x', 2_000), "model", "30")));
+        Assert.Throws<InvalidOperationException>(() =>
+            LlamaCppSettings.FromConfiguration(Configuration(
+                "https://localhost/", new string('m', ProviderConfig.MaxModelLength + 1), "30")));
     }
 
     [Fact]
@@ -252,10 +261,8 @@ public sealed class RunWorkerFailureTextTests
         OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
         new(partialTurn, new OperationCanceledException(), new CancellationToken(canceled: true));
 
-    private static IReadOnlyList<object> Messages(string userContent) =>
-    [
-        new Dictionary<string, object?> { ["role"] = "user", ["content"] = userContent }
-    ];
+    private static IReadOnlyList<HarnessMessage> Messages(string userContent) =>
+        [HarnessMessage.User(userContent)];
 }
 
 public sealed class RunWorkerWakeSignalTests
@@ -309,19 +316,19 @@ public sealed class RunWorkerPostgreSqlTests
         try
         {
             await ConfigureCodexProvider(fixture);
-            var requests = new List<ProviderTurnRequest>();
+            var requests = new List<HarnessTurnRequest>();
             var turns = 0;
             var executor = new DelegateTurnExecutor((_, request, _) =>
             {
                 requests.Add(request);
                 turns++;
-                return Task.FromResult(new ProviderTurnResult(
+                return Task.FromResult(new HarnessTurnResult(
                     request.ProviderThreadId ?? "thread-native-1",
                     $"turn-native-{turns}",
                     $"Codex answer {turns}",
                     turns == 1 ? "Codex reasoning" : null,
                     [],
-                    new ProviderTurnUsage(null, null, null),
+                    new HarnessTurnUsage(null, null, null),
                     "completed"));
             });
             using var client = new HttpClient(new StubHandler(_ =>
@@ -331,7 +338,9 @@ public sealed class RunWorkerPostgreSqlTests
             await RunWorker.ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
-                Workspace(fixture), client, firstClaim, providerTurnExecutor: executor);
+                Workspace(fixture), client, firstClaim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation);
 
             var secondRunId = Guid.NewGuid();
             await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
@@ -354,13 +363,15 @@ public sealed class RunWorkerPostgreSqlTests
             await RunWorker.ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
-                Workspace(fixture), client, secondClaim, providerTurnExecutor: executor);
+                Workspace(fixture), client, secondClaim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation);
 
             Assert.Equal(2, requests.Count);
             Assert.Null(requests[0].ProviderThreadId);
             Assert.Equal("thread-native-1", requests[1].ProviderThreadId);
-            Assert.Equal("system", requests[0].Messages[0].Role);
-            Assert.Equal("user", requests[0].Messages[^1].Role);
+            Assert.Equal(HarnessMessageKind.Instruction, requests[0].Messages[0].Kind);
+            Assert.Equal(HarnessMessageKind.User, requests[0].Messages[^1].Kind);
             Assert.Equal("Follow up", requests[1].Messages[^1].Content);
 
             await using var verify = new NpgsqlConnection(fixture.ConnectionString);
@@ -402,7 +413,7 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task CodexNativeToolsReuseLegacyExecutionAndPersistUiVisibleSuccessAndFailureRows()
+    public async Task CodexNativeToolsReuseCoreExecutionAndPersistSequentialTurnGroups()
     {
         var fixture = await CreateFixture();
         try
@@ -411,7 +422,7 @@ public sealed class RunWorkerPostgreSqlTests
             var workspaceSettings = Workspace(fixture);
             var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
             await File.WriteAllTextAsync(Path.Combine(workspace, "native.txt"), "native file\n");
-            var callbackResults = new List<(string Id, ProviderTurnToolResult Result)>();
+            var callbackResults = new List<(string Id, HarnessToolResult Result)>();
             var executor = new DelegateTurnExecutor(async (_, request, cancellationToken) =>
             {
                 Assert.Equal(
@@ -426,8 +437,8 @@ public sealed class RunWorkerPostgreSqlTests
                 async Task Invoke(string id, string name, object arguments)
                 {
                     var result = await request.ToolCallback!(
-                        new ProviderTurnToolCall(
-                            id, name, JsonSerializer.SerializeToElement(arguments)),
+                        new HarnessToolCall(
+                            id, name, JsonSerializer.Serialize(arguments)),
                         cancellationToken);
                     callbackResults.Add((id, result));
                 }
@@ -438,13 +449,13 @@ public sealed class RunWorkerPostgreSqlTests
                 await Invoke("native-unknown", "not_a_harness_tool", new { });
                 await Invoke("native-failed", ExecTool.Name, new { command = "exit 7" });
 
-                return new ProviderTurnResult(
+                return new HarnessTurnResult(
                     "thread-native-tools",
                     "turn-native-tools",
                     "Native tools completed.",
                     null,
                     [],
-                    new ProviderTurnUsage(null, null, null),
+                    new HarnessTurnUsage(null, null, null),
                     "completed");
             });
             using var client = new HttpClient(new StubHandler(_ =>
@@ -458,7 +469,8 @@ public sealed class RunWorkerPostgreSqlTests
                 workspaceSettings,
                 client,
                 claim,
-                providerTurnExecutor: executor);
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation);
 
             Assert.Equal(5, callbackResults.Count);
             Assert.True(callbackResults[0].Result.Success);
@@ -504,7 +516,7 @@ public sealed class RunWorkerPostgreSqlTests
             }
 
             Assert.Equal(5, rows.Count);
-            Assert.Single(rows.Select(row => row.Group).Distinct());
+            Assert.Equal(rows.Count, rows.Select(row => row.Group).Distinct().Count());
             Assert.Equal(
                 new[] { "native-exec", "native-read", "native-invalid", "native-unknown", "native-failed" },
                 rows.Select(row => row.Id));
@@ -556,10 +568,10 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
                 await request.ToolCallback!(
-                    new ProviderTurnToolCall(
+                    new HarnessToolCall(
                         "native-cancelled",
                         ExecTool.Name,
-                        JsonSerializer.SerializeToElement(new { command = "sleep 30" })),
+                        JsonSerializer.Serialize(new { command = "sleep 30" })),
                     timeout.Token);
                 throw new InvalidOperationException("Cancelled callback unexpectedly returned.");
             });
@@ -575,7 +587,8 @@ public sealed class RunWorkerPostgreSqlTests
                     Workspace(fixture),
                     client,
                     claim,
-                    providerTurnExecutor: executor));
+                    providerTurnExecutor: executor,
+                    providerCapabilities: ProviderCapabilities.NativeContinuation));
 
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
@@ -600,6 +613,67 @@ public sealed class RunWorkerPostgreSqlTests
             await reader.DisposeAsync();
             await RunWorker.MarkFailedAsync(
                 fixture.ConnectionString, fixture.RunId, "Provider call timed out.");
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task NativeContinuationCannotBeSavedAfterAgentPromptChangesMidTurn()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var executor = new DelegateTurnExecutor(async (_, _, cancellationToken) =>
+            {
+                started.SetResult();
+                await release.Task.WaitAsync(cancellationToken);
+                return new HarnessTurnResult(
+                    "thread-stale-prompt", "turn-stale-prompt", "answer", null, [],
+                    new HarnessTurnUsage(null, null, null), "completed");
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException("Native run used the legacy HTTP transport.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var execution = RunWorker.ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(
+                    new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
+                Workspace(fixture), client, claim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    UPDATE agents SET system_prompt = 'Changed while running'
+                    WHERE id = @agent AND owner_user_id = @owner;
+                    """, connection);
+                command.Parameters.AddWithValue("agent", fixture.AgentId);
+                command.Parameters.AddWithValue("owner", fixture.UserId);
+                await command.ExecuteNonQueryAsync();
+            }
+            release.SetResult();
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => execution);
+            Assert.Contains("system prompt changed", error.Message, StringComparison.OrdinalIgnoreCase);
+            await RunWorker.MarkFailedAsync(
+                fixture.ConnectionString, fixture.RunId, error.Message);
+
+            await using var verify = new NpgsqlConnection(fixture.ConnectionString);
+            await verify.OpenAsync();
+            await using var query = new NpgsqlCommand("""
+                SELECT provider_continuation_id FROM conversations WHERE id = @conversation;
+                """, verify);
+            query.Parameters.AddWithValue("conversation", fixture.ConversationId);
+            Assert.Equal(DBNull.Value, await query.ExecuteScalarAsync());
         }
         finally
         {
@@ -3239,7 +3313,9 @@ public sealed class RunWorkerPostgreSqlTests
                     Workspace(fixture),
                     client,
                     claim,
-                    providerAdapter: adapter));
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(4096),
+                    providerTurnExecutor: adapter,
+                    providerPromptMetrics: adapter));
 
             Assert.Equal($"{providerLabel} returned an empty terminal assistant response.", exception.Message);
         }
@@ -3276,7 +3352,9 @@ public sealed class RunWorkerPostgreSqlTests
                     Workspace(fixture),
                     client,
                     claim,
-                    providerAdapter: adapter));
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(4096),
+                    providerTurnExecutor: adapter,
+                    providerPromptMetrics: adapter));
 
             Assert.Equal($"{providerLabel} reused duplicate tool-call ID 'duplicate_1'.", exception.Message);
         }
@@ -3517,7 +3595,7 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task CodexNativeIdConstraintsReconcileWrongDefinitionsAndValidateUpgrades()
+    public async Task ProviderSnapshotAndNativeIdConstraintsReconcileWrongDefinitionsAndValidateUpgrades()
     {
         var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
         var schema = $"codex_native_upgrade_{Guid.NewGuid():N}";
@@ -3547,9 +3625,23 @@ public sealed class RunWorkerPostgreSqlTests
                     ALTER TABLE conversations
                         ADD CONSTRAINT conversations_codex_thread_id_check
                         CHECK (codex_thread_id IS NULL) NOT VALID;
+                    ALTER TABLE conversations
+                        DROP CONSTRAINT conversations_provider_continuation_id_check;
+                    ALTER TABLE conversations
+                        ADD CONSTRAINT conversations_provider_continuation_id_check
+                        CHECK (provider_continuation_id IS NULL) NOT VALID;
                     ALTER TABLE runs DROP CONSTRAINT runs_provider_snapshot_check;
                     ALTER TABLE runs ADD CONSTRAINT runs_provider_snapshot_check
                         CHECK (provider_type IS NULL OR provider_type = 'codex') NOT VALID;
+                    ALTER TABLE conversation_compactions
+                        DROP CONSTRAINT conversation_compactions_provider_snapshot_check;
+                    ALTER TABLE conversation_compactions
+                        ADD CONSTRAINT conversation_compactions_provider_snapshot_check
+                        CHECK (provider_type IS NULL OR provider_type = 'codex') NOT VALID;
+                    ALTER TABLE runs DROP CONSTRAINT runs_provider_native_ids_check;
+                    ALTER TABLE runs ADD CONSTRAINT runs_provider_native_ids_check
+                        CHECK (provider_continuation_id IS NULL AND provider_native_turn_id IS NULL)
+                        NOT VALID;
                     ALTER TABLE runs DROP CONSTRAINT runs_codex_native_ids_check;
                     ALTER TABLE runs ADD CONSTRAINT runs_codex_native_ids_check
                         CHECK (codex_thread_id IS NULL AND codex_turn_id IS NULL) NOT VALID;
@@ -3566,10 +3658,14 @@ public sealed class RunWorkerPostgreSqlTests
                 SELECT conname, convalidated, pg_get_constraintdef(oid)
                 FROM pg_constraint
                 WHERE (conrelid = 'conversations'::regclass
-                       AND conname = 'conversations_codex_thread_id_check')
+                       AND conname IN ('conversations_codex_thread_id_check',
+                                      'conversations_provider_continuation_id_check'))
                    OR (conrelid = 'runs'::regclass
                        AND conname IN ('runs_provider_snapshot_check',
+                                       'runs_provider_native_ids_check',
                                        'runs_codex_native_ids_check'))
+                   OR (conrelid = 'conversation_compactions'::regclass
+                       AND conname = 'conversation_compactions_provider_snapshot_check')
                 ORDER BY conname;
                 """, verify);
             await using var reader = await query.ExecuteReaderAsync();
@@ -3577,13 +3673,28 @@ public sealed class RunWorkerPostgreSqlTests
             while (await reader.ReadAsync())
                 constraints.Add(reader.GetString(0), (reader.GetBoolean(1), reader.GetString(2)));
 
-            Assert.Equal(3, constraints.Count);
+            Assert.Equal(6, constraints.Count);
             Assert.All(constraints.Values, constraint => Assert.True(constraint.Validated));
             Assert.Contains("btrim(codex_thread_id)",
                 constraints["conversations_codex_thread_id_check"].Definition,
                 StringComparison.Ordinal);
-            Assert.Contains("provider_base_url IS NOT NULL",
+            Assert.Contains("provider_base_url IS NULL",
                 constraints["runs_provider_snapshot_check"].Definition,
+                StringComparison.Ordinal);
+            Assert.Contains("btrim(provider_type)",
+                constraints["runs_provider_snapshot_check"].Definition,
+                StringComparison.Ordinal);
+            Assert.Contains("provider_base_url IS NULL",
+                constraints["conversation_compactions_provider_snapshot_check"].Definition,
+                StringComparison.Ordinal);
+            Assert.Contains("btrim(provider_type)",
+                constraints["conversation_compactions_provider_snapshot_check"].Definition,
+                StringComparison.Ordinal);
+            Assert.Contains("provider_continuation_id",
+                constraints["conversations_provider_continuation_id_check"].Definition,
+                StringComparison.Ordinal);
+            Assert.Contains("provider_native_turn_id",
+                constraints["runs_provider_native_ids_check"].Definition,
                 StringComparison.Ordinal);
             Assert.Contains("codex_turn_id",
                 constraints["runs_codex_native_ids_check"].Definition,
@@ -3647,7 +3758,8 @@ public sealed class RunWorkerPostgreSqlTests
                 request_timeout_seconds, enabled, display_order)
             VALUES (@provider, @owner, 'Codex test', 'codex', NULL,
                     'gpt-codex-test', 30, TRUE, 50);
-            UPDATE conversations SET provider_id = @provider
+            UPDATE conversations SET provider_id = @provider,
+                selected_model = 'gpt-codex-test', reasoning_effort = NULL
             WHERE id = @conversation AND owner_user_id = @owner;
             UPDATE runs SET provider_id = @provider, provider_name = 'Codex test',
                 provider_type = 'codex', provider_base_url = NULL,
@@ -3668,7 +3780,7 @@ public sealed class RunWorkerPostgreSqlTests
         return new WorkspaceSettings(root);
     }
 
-    private static LlamaCppContextService CreateProviderContextService(
+    private static OpenAiCompatibleContextService CreateProviderContextService(
         int contextMaximum = 8195,
         int promptTokenCount = 3,
         int reservedHeadroomTokens = 4096) => new(
@@ -3728,21 +3840,24 @@ public sealed class RunWorkerPostgreSqlTests
     private static object ExecCall(
         int index, string id, string command, bool background = false, bool parallel = false,
         int? timeoutSeconds = null) => new
-    {
-        index,
-        id,
-        type = "function",
-        function = new
         {
-            name = ExecTool.Name,
-            arguments = timeoutSeconds is null
+            index,
+            id,
+            type = "function",
+            function = new
+            {
+                name = ExecTool.Name,
+                arguments = timeoutSeconds is null
                 ? JsonSerializer.Serialize(new { command, background, parallel })
                 : JsonSerializer.Serialize(new
                 {
-                    command, background, parallel, timeout_seconds = timeoutSeconds.Value
+                    command,
+                    background,
+                    parallel,
+                    timeout_seconds = timeoutSeconds.Value
                 })
-        }
-    };
+            }
+        };
 
     private static async Task WaitForFileAsync(string path)
     {
@@ -3855,57 +3970,57 @@ public sealed class RunWorkerPostgreSqlTests
 
     private sealed class StaticRunProviderAdapter(
         string providerType,
-        OpenAiChatStreamParser.ProviderTurn turn) : IProviderAdapter
+        OpenAiChatStreamParser.ProviderTurn turn) :
+        IProviderTurnExecutor,
+        IProviderPromptMetricsCapability
     {
         public string ProviderType { get; } = providerType;
 
-        public Task<ProviderAdmission> GetAdmissionAsync(
+        public Task<HarnessTurnResult> ExecuteTurnAsync(
             ProviderConfig provider,
-            IReadOnlyList<object> messages,
-            string toolChoice,
-            CancellationToken cancellationToken) =>
-            Task.FromResult(new ProviderAdmission(8195, 3, 4096));
+            HarnessTurnRequest request,
+            CancellationToken cancellationToken) => Task.FromResult(new HarnessTurnResult(
+                null,
+                null,
+                turn.Content,
+                turn.ReasoningContent,
+                turn.ToolCalls.Select(call =>
+                    new HarnessToolCall(call.Id, call.Name, call.ArgumentsJson)).ToArray(),
+                turn.Usage is null
+                    ? new HarnessTurnUsage(null, null, null)
+                    : new HarnessTurnUsage(
+                        turn.Usage.PromptTokens,
+                        turn.Usage.CompletionTokens,
+                        turn.Usage.CachedPromptTokens),
+                turn.FinishReason));
 
-        public Task<OpenAiChatStreamParser.ProviderTurn> CompleteChatAsync(
-            ProviderConfig provider,
-            IReadOnlyList<object> messages,
-            int maxCompletionTokens,
-            string toolChoice,
-            Func<string, ValueTask> onContentDelta,
-            Func<string, ValueTask> onReasoningDelta,
-            CancellationToken cancellationToken,
-            Action<int> onResponseBytes) => Task.FromResult(turn);
-
-        public Task<ProviderMetadata> GetMetadataAsync(
-            ProviderConfig provider, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<ProviderMetadata> GetOrchestrationMetadataAsync(
-            ProviderConfig provider, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task<string> GetStatusAsync(
-            ProviderConfig provider, CancellationToken cancellationToken) => throw new NotSupportedException();
+            ProviderConfig provider, CancellationToken cancellationToken) => Task.FromResult(
+                new ProviderMetadata(
+                    new ProviderContextCapability("available", 8195),
+                    new ProviderCompatibility("compatible", null)));
+        public Task<ProviderMetadata> GetMetadataAsync(
+            ProviderConfig provider, CancellationToken cancellationToken) =>
+            GetOrchestrationMetadataAsync(provider, cancellationToken);
         public Task<int> CountPromptTokensAsync(
-            ProviderConfig provider, IReadOnlyList<object> messages, CancellationToken cancellationToken) =>
-            throw new NotSupportedException();
-        public Task<int> CountPlainPromptTokensAsync(
-            ProviderConfig provider, IReadOnlyList<object> messages, CancellationToken cancellationToken) =>
-            throw new NotSupportedException();
-        public Task<JsonDocument> CompleteNonStreamingAsync(
             ProviderConfig provider,
-            IReadOnlyList<object> messages,
-            int maxCompletionTokens,
-            double? temperature,
-            int maxResponseBytes,
-            CancellationToken cancellationToken) => throw new NotSupportedException();
+            IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice toolChoice,
+            CancellationToken cancellationToken) => Task.FromResult(3);
+        public Task<int> CountPlainPromptTokensAsync(
+            ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
     }
 
     private sealed class DelegateTurnExecutor(
-        Func<ProviderConfig, ProviderTurnRequest, CancellationToken, Task<ProviderTurnResult>> execute)
+        Func<ProviderConfig, HarnessTurnRequest, CancellationToken, Task<HarnessTurnResult>> execute)
         : IProviderTurnExecutor
     {
         public string ProviderType => ProviderTypes.Codex;
 
-        public Task<ProviderTurnResult> ExecuteTurnAsync(
+        public Task<HarnessTurnResult> ExecuteTurnAsync(
             ProviderConfig provider,
-            ProviderTurnRequest request,
+            HarnessTurnRequest request,
             CancellationToken cancellationToken) => execute(provider, request, cancellationToken);
     }
 

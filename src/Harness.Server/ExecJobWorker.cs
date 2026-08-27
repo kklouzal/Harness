@@ -116,8 +116,11 @@ internal sealed class ExecJobWorker(
             {
                 StartInfo = new ProcessStartInfo
                 {
-                    FileName = "/usr/bin/setsid", WorkingDirectory = workspace,
-                    RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                    FileName = "/usr/bin/setsid",
+                    WorkingDirectory = workspace,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
                     UseShellExecute = false
                 }
             };

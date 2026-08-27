@@ -91,15 +91,20 @@ import {
 } from './execJobs.ts'
 import {
   decodeProviders,
+  decodeProviderPlugins,
   defaultMemoryCuratorProviderPath,
   providerDraft,
   providerRequest,
+  providerCapabilities,
+  providerSupports,
+  providerSupportsPurpose,
   providerStatusRequestIsCurrent,
   reorderedProviderIds,
   validateProviderDraft,
   type ProviderDraft,
   type ProviderDraftErrors,
   type ProviderRecord,
+  type ProviderPluginDescriptor,
   type ProviderStatusRequestIdentity,
 } from './providerRegistry.ts'
 import {
@@ -409,6 +414,7 @@ export function App() {
   const activeViewRef = useRef(activeView)
   activeViewRef.current = activeView
   const [providers, setProviders] = useState<ProviderRecord[]>([])
+  const [providerPlugins, setProviderPlugins] = useState<ProviderPluginDescriptor[]>([])
   const [providersLoading, setProvidersLoading] = useState(false)
   const [providerMutation, setProviderMutation] = useState<string | null>(null)
   const [providerError, setProviderError] = useState<string | null>(null)
@@ -546,6 +552,10 @@ export function App() {
   const selectedExecJobRevision = execJobDetailRevision(selectedExecJob)
   const enabledProviders = providers.filter((provider) => provider.enabled)
   const selectedRegistryProvider = providers.find((provider) => provider.id === selectedStatusProviderId) ?? null
+  const selectedRegistryPlugin = providerPlugins.find(
+    (plugin) => plugin.type === selectedRegistryProvider?.type,
+  )
+  const providerFormPlugin = providerPlugins.find((plugin) => plugin.type === providerForm.type)
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
   const visiblePartialAssistant = reconcilePartialAssistant(partialAssistant, messages, runs)
@@ -927,11 +937,14 @@ export function App() {
     if (!conversationDeletionAllowed) setConversationDeletionConfirmation(null)
   }, [conversationDeletionAllowed])
 
-  async function loadProviders(signal?: AbortSignal) {
+  async function loadProviders(
+    signal?: AbortSignal,
+    plugins: ProviderPluginDescriptor[] = providerPlugins,
+  ) {
     setProvidersLoading(true)
     setProviderError(null)
     try {
-      const loaded = decodeProviders(await api<unknown>('/api/providers', { signal }))
+      const loaded = decodeProviders(await api<unknown>('/api/providers', { signal }), plugins)
       setProviders(loaded)
       setSelectedStatusProviderId((current) => loaded.some((provider) => provider.id === current)
         ? current
@@ -941,6 +954,12 @@ export function App() {
     } finally {
       if (!signal?.aborted) setProvidersLoading(false)
     }
+  }
+
+  async function loadProviderPlugins(signal?: AbortSignal) {
+    const loaded = decodeProviderPlugins(await api<unknown>('/api/provider-plugins', { signal }))
+    setProviderPlugins(loaded)
+    return loaded
   }
 
   useEffect(() => {
@@ -963,7 +982,7 @@ export function App() {
       .catch(() =>
         !controller.signal.aborted &&
         setProviderStatus({
-          provider: 'llama.cpp',
+          provider: 'unavailable',
           model: 'unavailable',
           status: 'unavailable',
           contextMaximum: null,
@@ -988,13 +1007,20 @@ export function App() {
         setChannelError('bootstrap', reason.message))
       .finally(() => !controller.signal.aborted && setLoadingAgents(false))
 
-    void loadProviders(controller.signal)
+    void loadProviderPlugins(controller.signal)
+      .then((plugins) => loadProviders(controller.signal, plugins))
+      .catch((error) => {
+        if (!controller.signal.aborted) {
+          setProviderError(error instanceof Error ? error.message : 'Provider plugins could not be loaded.')
+        }
+      })
 
     return () => controller.abort()
   }, [])
 
   useEffect(() => {
-    if (activeView !== 'settings' || !selectedStatusProviderId || selectedRegistryProvider?.type === 'codex') {
+    if (activeView !== 'settings' || !selectedStatusProviderId
+        || !providerSupports(selectedRegistryPlugin, providerCapabilities.health)) {
       registryStatusAbortRef.current?.abort()
       registryStatusAbortRef.current = null
       registryStatusRequestRef.current = null
@@ -1048,7 +1074,7 @@ export function App() {
       }
       if (registryStatusAbortRef.current === controller) registryStatusAbortRef.current = null
     }
-  }, [activeView, selectedStatusProviderId, selectedRegistryProvider?.type, registryStatusRefreshRevision])
+  }, [activeView, selectedStatusProviderId, selectedRegistryPlugin?.capabilities, registryStatusRefreshRevision])
 
   useEffect(() => {
     const generation = ++codexAccountGenerationRef.current
@@ -2044,7 +2070,7 @@ export function App() {
 
   async function saveProvider(event: FormEvent) {
     event.preventDefault()
-    const validation = validateProviderDraft(providerForm)
+    const validation = validateProviderDraft(providerForm, providerPlugins)
     setProviderFormErrors(validation)
     if (Object.keys(validation).length > 0) return
     const editing = providers.find((provider) => provider.id === editingProviderId)
@@ -2055,10 +2081,12 @@ export function App() {
     try {
       if (editing) {
         await api<void>(`/api/providers/${editing.id}`, jsonRequest(
-          providerRequest(providerForm, editing.displayOrder), 'PUT',
+          providerRequest(providerForm, editing.displayOrder, providerPlugins), 'PUT',
         ))
       } else {
-        await api<unknown>('/api/providers', jsonRequest(providerRequest(providerForm, providers.length)))
+        await api<unknown>('/api/providers', jsonRequest(
+          providerRequest(providerForm, providers.length, providerPlugins),
+        ))
       }
       await loadProviders()
       closeProviderForm()
@@ -2098,7 +2126,7 @@ export function App() {
     setProviderNotice(null)
     try {
       await api<void>(`/api/providers/${provider.id}`, jsonRequest(
-        { ...providerRequest(providerDraft(provider), provider.displayOrder), enabled: !provider.enabled },
+        { ...providerRequest(providerDraft(provider), provider.displayOrder, providerPlugins), enabled: !provider.enabled },
         'PUT',
       ))
       await loadProviders()
@@ -2596,41 +2624,49 @@ export function App() {
               {providerFormMode !== 'closed' && (
                 <form className={`${workspaceClasses.surface} ${workspaceClasses.form} provider-form`} onSubmit={saveProvider}>
                   <div className="surface-header">
-                    <div><strong>{providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}</strong><small>Configure an HTTP endpoint or an advanced local Codex override.</small></div>
+                    <div><strong>{providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}</strong><small>Configure an installed provider plugin.</small></div>
                     <button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>
                   </div>
                   <div className="provider-form-grid">
                     <label>Name<input aria-invalid={Boolean(providerFormErrors.name)} maxLength={100} required value={providerForm.name} onChange={(event) => setProviderForm({ ...providerForm, name: event.target.value })} />{providerFormErrors.name && <small className="field-error">{providerFormErrors.name}</small>}</label>
                     <label>Type<select value={providerForm.type} onChange={(event) => {
-                      const type = event.target.value as ProviderDraft['type']
+                      const type = event.target.value
+                      const plugin = providerPlugins.find((item) => item.type === type)
                       setProviderForm({
                         ...providerForm,
                         type,
-                        baseUrl: type === 'codex' ? '' : providerForm.baseUrl,
-                        embeddingDimensions: type === 'codex' ? '' : providerForm.embeddingDimensions,
+                        baseUrl: plugin?.requiresBaseUrl === false ? '' : providerForm.baseUrl,
+                        embeddingDimensions: plugin?.supportsEmbeddingDimensions === false ? '' : providerForm.embeddingDimensions,
                       })
-                    }}><option value="llama.cpp">llama.cpp</option><option value="vllm">vLLM</option><option value="codex">Codex</option></select></label>
-                    {providerForm.type !== 'codex' && <label className="provider-wide-field">Base URL<input aria-invalid={Boolean(providerFormErrors.baseUrl)} inputMode="url" required value={providerForm.baseUrl} onChange={(event) => setProviderForm({ ...providerForm, baseUrl: event.target.value })} />{providerFormErrors.baseUrl && <small className="field-error">{providerFormErrors.baseUrl}</small>}</label>}
-                    {providerForm.type === 'codex' && <div className="provider-wide-field"><strong>Local Codex app-server</strong><small>No base URL is used. Codex providers are available for chat only.</small></div>}
+                    }}>{providerPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>
+                    {providerFormPlugin?.requiresBaseUrl && <label className="provider-wide-field">Base URL<input aria-invalid={Boolean(providerFormErrors.baseUrl)} inputMode="url" maxLength={2000} required value={providerForm.baseUrl} onChange={(event) => setProviderForm({ ...providerForm, baseUrl: event.target.value })} />{providerFormErrors.baseUrl && <small className="field-error">{providerFormErrors.baseUrl}</small>}</label>}
+                    {providerFormPlugin && !providerFormPlugin.requiresBaseUrl && <div className="provider-wide-field"><strong>Provider-managed transport</strong><small>This plugin does not use a configurable base URL.</small></div>}
                     <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerForm.type === 'codex' && <small>Connecting Codex creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
                     <label>Timeout (seconds)<input aria-invalid={Boolean(providerFormErrors.requestTimeoutSeconds)} min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{providerFormErrors.requestTimeoutSeconds && <small className="field-error">{providerFormErrors.requestTimeoutSeconds}</small>}</label>
-                    {providerForm.type !== 'codex' && <label>Embedding dimensions<input aria-invalid={Boolean(providerFormErrors.embeddingDimensions)} min="1" max="4096" placeholder="Not an embedding provider" type="number" value={providerForm.embeddingDimensions} onChange={(event) => setProviderForm({ ...providerForm, embeddingDimensions: event.target.value })} />{providerFormErrors.embeddingDimensions && <small className="field-error">{providerFormErrors.embeddingDimensions}</small>}</label>}
+                    {providerFormPlugin?.supportsEmbeddingDimensions && <label>Embedding dimensions<input aria-invalid={Boolean(providerFormErrors.embeddingDimensions)} min="1" max="4096" placeholder="Not an embedding provider" type="number" value={providerForm.embeddingDimensions} onChange={(event) => setProviderForm({ ...providerForm, embeddingDimensions: event.target.value })} />{providerFormErrors.embeddingDimensions && <small className="field-error">{providerFormErrors.embeddingDimensions}</small>}</label>}
                   </div>
                   <label className="provider-checkbox"><input checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
                   <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
                 </form>
               )}
-              {providers.map((provider) => (
+              {providers.map((provider) => {
+                const plugin = providerPlugins.find((item) => item.type === provider.type)
+                const hasHealth = providerSupports(plugin, providerCapabilities.health)
+                const supportsChat = providerSupportsPurpose(plugin, 'chat')
+                const supportsCompaction = providerSupportsPurpose(plugin, 'compaction')
+                const supportsMemoryCurator = providerSupportsPurpose(plugin, 'memoryCurator')
+                const supportsEmbeddings = providerSupportsPurpose(plugin, 'embedding')
+                return (
                 <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
                   <div className="surface-header">
-                    <div><strong>{provider.name}</strong><small>{provider.baseUrl ?? 'Local Codex app-server'}</small></div>
+                    <div><strong>{provider.name}</strong><small>{provider.baseUrl ?? 'Provider-managed transport'}</small></div>
                     <span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>
                   </div>
                   <dl className="provider-detail-grid">
                     <div><dt>Type</dt><dd>{provider.type}</dd></div><div><dt>Model</dt><dd>{provider.model}</dd></div>
                     <div><dt>Timeout</dt><dd>{provider.requestTimeoutSeconds} seconds</dd></div><div><dt>Order</dt><dd>{provider.displayOrder + 1}</dd></div>
-                    <div><dt>Embedding dimensions</dt><dd>{provider.type === 'codex' ? 'Not supported' : provider.embeddingDimensions ?? 'Not configured'}</dd></div>
-                    <div className="provider-detail-wide"><dt>Transport</dt><dd>{provider.baseUrl ?? 'Local Codex app-server'}</dd></div>
+                    <div><dt>Embedding dimensions</dt><dd>{plugin?.supportsEmbeddingDimensions === false ? 'Not supported' : provider.embeddingDimensions ?? 'Not configured'}</dd></div>
+                    <div className="provider-detail-wide"><dt>Transport</dt><dd>{provider.baseUrl ?? 'Provider-managed'}</dd></div>
                   </dl>
                   <div className="provider-badges provider-detail-badges">
                     {provider.isDefaultChat && <span>Default chat</span>}
@@ -2641,29 +2677,30 @@ export function App() {
                   {selectedStatusProviderId === provider.id && (
                     <div className="provider-live-status" aria-live="polite">
                       <strong>Live status</strong>
-                      {provider.type === 'codex' && <span>Codex chat readiness follows the local app-server and account status shown above.</span>}
-                      {provider.type !== 'codex' && registryStatusLoading && <span>Checking…</span>}
-                      {provider.type !== 'codex' && !registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status} · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status} · compatibility {registryProviderStatus.metadata.compatibility.status}</span>}
+                      {!hasHealth && <span>This plugin does not expose health information.</span>}
+                      {hasHealth && registryStatusLoading && <span>Checking…</span>}
+                      {hasHealth && !registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status} · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status} · compatibility {registryProviderStatus.metadata.compatibility.status}</span>}
                     </div>
                   )}
                   <div className="provider-detail-actions">
-                    {provider.type !== 'codex' && <button disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
+                    {hasHealth && <button disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
                     <button disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
                     <button disabled={providerMutation !== null} onClick={() => void toggleProvider(provider)} type="button">{provider.enabled ? 'Disable' : 'Enable'}</button>
-                    <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${provider.id}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>
-                    {provider.type !== 'codex' && <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${provider.id}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>}
-                    {provider.type !== 'codex' && <button disabled={!provider.enabled || provider.isDefaultMemoryCurator || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>}
-                    {provider.type !== 'codex' && <button disabled={!provider.enabled || provider.embeddingDimensions === null || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${provider.id}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
+                    {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${provider.id}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
+                    {supportsCompaction && <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${provider.id}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>}
+                    {supportsMemoryCurator && <button disabled={!provider.enabled || provider.isDefaultMemoryCurator || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>}
+                    {supportsEmbeddings && <button disabled={!provider.enabled || provider.embeddingDimensions === null || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${provider.id}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
                     <button className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
                   </div>
                 </article>
-              ))}
+                )
+              })}
               <section className={`${workspaceClasses.surface} compaction-defaults`}>
-                <div><strong>Compaction provider</strong><p>When no explicit provider is selected, compaction falls back to the chat default. Codex is chat-only, so choose an HTTP provider when Codex is the chat default.</p></div>
+                <div><strong>Compaction provider</strong><p>When no explicit provider is selected, compaction falls back to the chat default. Eligible plugins provide prompt metrics and text completion.</p></div>
                 <button disabled={!providers.some((provider) => provider.isDefaultCompaction) || providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Explicit compaction default cleared.')} type="button">Clear explicit default</button>
               </section>
               <section className={`${workspaceClasses.surface} compaction-defaults`}>
-                <div><strong>Memory curator provider</strong><p>Memory curation falls back to compaction, then chat. Codex is chat-only, so choose an HTTP memory-curator provider when either fallback resolves to Codex.</p></div>
+                <div><strong>Memory curator provider</strong><p>Memory curation falls back to compaction, then chat. Only plugins with text-completion capability are eligible.</p></div>
                 <button disabled={!providers.some((provider) => provider.isDefaultMemoryCurator) || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(), 'DELETE', 'clear-memory-curator', 'Explicit memory curator default cleared.')} type="button">Clear explicit default</button>
               </section>
               <section aria-labelledby="completion-headroom-title">

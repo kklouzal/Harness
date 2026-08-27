@@ -6,43 +6,32 @@ namespace Harness.Server.Tests;
 public sealed class CodexProviderAdapterTests
 {
     [Fact]
-    public void DurableContextMappingPreservesOrderedRolesToolCallsAndResults()
+    public void NewThreadTranslationPreservesInstructionsOrderedMessagesToolCallsAndResults()
     {
-        var messages = new object[]
+        HarnessMessage[] messages =
         {
-            new Dictionary<string, object?> { ["role"] = "system", ["content"] = "policy" },
-            new Dictionary<string, object?> { ["role"] = "user", ["content"] = "question" },
-            new Dictionary<string, object?>
-            {
-                ["role"] = "assistant",
-                ["content"] = "working",
-                ["tool_calls"] = new[]
-                {
-                    new
-                    {
-                        id = "call-1", type = "function",
-                        function = new { name = "exec", arguments = "{\"command\":\"true\"}" }
-                    }
-                }
-            },
-            new Dictionary<string, object?>
-            {
-                ["role"] = "tool", ["tool_call_id"] = "call-1", ["content"] = "ok"
-            },
-            new Dictionary<string, object?> { ["role"] = "assistant", ["content"] = "done" }
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("question"),
+            HarnessMessage.Assistant("working",
+                [new HarnessToolCall("call-1", "exec", "{\"command\":\"true\"}")]),
+            HarnessMessage.ToolResult("call-1", "ok"),
+            HarnessMessage.Assistant("done"),
+            HarnessMessage.User("follow up")
         };
 
-        var mapped = RunWorker.ToProviderTurnMessages(messages);
+        var projection = CodexMessageTranslator.Translate(messages, resumedThread: false);
 
-        Assert.Equal(["system", "user", "assistant", "tool", "assistant"],
-            mapped.Select(message => message.Role));
-        Assert.Equal(["policy", "question", "working", "ok", "done"],
-            mapped.Select(message => message.Content));
-        var call = Assert.Single(mapped[2].ToolCalls!);
-        Assert.Equal("call-1", call.ProviderCallId);
-        Assert.Equal("exec", call.Name);
-        Assert.Equal("true", call.Arguments.GetProperty("command").GetString());
-        Assert.Equal("call-1", mapped[3].ProviderToolCallId);
+        Assert.Equal("policy", projection.DeveloperInstructions);
+        Assert.Equal("follow up", projection.UserText);
+        Assert.Equal(
+            ["message", "message", "function_call", "function_call_output", "message"],
+            projection.HistoryItems.Select(item => item.GetProperty("type").GetString()));
+        Assert.Equal("user", projection.HistoryItems[0].GetProperty("role").GetString());
+        Assert.Equal("assistant", projection.HistoryItems[1].GetProperty("role").GetString());
+        Assert.Equal("call-1", projection.HistoryItems[2].GetProperty("call_id").GetString());
+        Assert.Equal("exec", projection.HistoryItems[2].GetProperty("name").GetString());
+        Assert.Equal("call-1", projection.HistoryItems[3].GetProperty("call_id").GetString());
+        Assert.Equal("ok", projection.HistoryItems[3].GetProperty("output").GetString());
     }
 
     [Fact]
@@ -50,15 +39,15 @@ public sealed class CodexProviderAdapterTests
     {
         var durableTranscript = new[]
         {
-            new ProviderTurnMessage("system", "policy"),
-            new ProviderTurnMessage("user", "old question"),
-            new ProviderTurnMessage("assistant", "old answer"),
-            new ProviderTurnMessage("user", "new question")
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("old question"),
+            HarnessMessage.Assistant("old answer"),
+            HarnessMessage.User("new question")
         };
 
-        var selected = RunWorker.SelectCodexTurnMessages(
+        var selected = RunWorker.SelectNativeTurnMessages(
             durableTranscript,
-            [new ProviderTurnMessage("user", "new question")],
+            [HarnessMessage.User("new question")],
             providerThreadId: null);
 
         Assert.Equal(durableTranscript, selected);
@@ -69,18 +58,18 @@ public sealed class CodexProviderAdapterTests
     {
         var durableTranscript = new[]
         {
-            new ProviderTurnMessage("system", "policy"),
-            new ProviderTurnMessage("user", "old question"),
-            new ProviderTurnMessage("assistant", "old answer"),
-            new ProviderTurnMessage("user", "new question")
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("old question"),
+            HarnessMessage.Assistant("old answer"),
+            HarnessMessage.User("new question")
         };
-        var currentRun = new[] { new ProviderTurnMessage("user", "new question") };
+        var currentRun = new[] { HarnessMessage.User("new question") };
 
-        var selected = RunWorker.SelectCodexTurnMessages(
+        var selected = RunWorker.SelectNativeTurnMessages(
             durableTranscript, currentRun, "thread-existing");
 
         var message = Assert.Single(selected);
-        Assert.Equal("user", message.Role);
+        Assert.Equal(HarnessMessageKind.User, message.Kind);
         Assert.Equal("new question", message.Content);
     }
 
@@ -88,27 +77,27 @@ public sealed class CodexProviderAdapterTests
     public void ResumedNativeThreadWithoutCurrentRunInputFailsClosed()
     {
         var exception = Assert.Throws<InvalidOperationException>(() =>
-            RunWorker.SelectCodexTurnMessages(
-                [new ProviderTurnMessage("user", "old question")],
+            RunWorker.SelectNativeTurnMessages(
+                [HarnessMessage.User("old question")],
                 [],
                 "thread-existing"));
 
-        Assert.Equal("Codex turn has no new input for its native thread.", exception.Message);
+        Assert.Equal("Provider turn has no new input for its native continuation.", exception.Message);
     }
 
     [Fact]
     public void TerminalPreambleRetryContainsOnlyNewCorrection()
     {
-        var message = Assert.Single(RunWorker.CodexCorrectiveRetryMessages());
+        var message = Assert.Single(RunWorker.NativeCorrectiveRetryMessages());
 
-        Assert.Equal("user", message.Role);
+        Assert.Equal(HarnessMessageKind.User, message.Kind);
         Assert.Contains("made no tool call", message.Content, StringComparison.Ordinal);
     }
 
     [Fact]
     public void NativeToolDeclarationsAreTheExactExistingHarnessToolSet()
     {
-        var tools = LlamaCppRequestBuilder.ProviderTurnTools;
+        var tools = HarnessToolCatalog.All;
 
         Assert.Equal(
             [ExecTool.Name, ExecStatusTool.Name, ExecCancelTool.Name,
@@ -127,7 +116,7 @@ public sealed class CodexProviderAdapterTests
     public void CatalogResolvesCodexNativeTurnExecutorWithoutChangingLegacyHttpResolution()
     {
         var httpFactory = new UnexpectedHttpClientFactory();
-        var contextService = new LlamaCppContextService(
+        var contextService = new OpenAiCompatibleContextService(
             httpFactory,
             new LlamaCppSettings(new Uri("http://legacy.invalid/"), "legacy-model", TimeSpan.FromSeconds(30)),
             new StaticRuntimeSettingsAccessor(4096));
@@ -139,10 +128,15 @@ public sealed class CodexProviderAdapterTests
             new RecordingRuntime(), new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"));
         var catalog = new ProviderAdapterCatalog(llamaCpp, vllm, codex);
 
-        Assert.Same(llamaCpp, catalog.Resolve(ProviderTypes.LlamaCpp));
-        Assert.Same(codex, catalog.ResolveTurnExecutor(ProviderTypes.Codex));
-        Assert.Equal(ProviderTypes.LlamaCpp, catalog.ResolveTurnExecutor(ProviderTypes.LlamaCpp).ProviderType);
-        Assert.Throws<UnsupportedProviderTypeException>(() => catalog.Resolve(ProviderTypes.Codex));
+        Assert.Same(llamaCpp, catalog.ResolvePlugin(ProviderTypes.LlamaCpp));
+        Assert.Same(codex, catalog.ResolveCapability<IProviderChatCapability>(
+            ProviderTypes.Codex).TurnExecutor);
+        Assert.Equal(
+            ProviderTypes.LlamaCpp,
+            catalog.ResolveCapability<IProviderChatCapability>(
+                ProviderTypes.LlamaCpp).TurnExecutor.ProviderType);
+        Assert.Throws<UnsupportedProviderCapabilityException>(() =>
+            catalog.ResolveCapability<IProviderCompactionCapability>(ProviderTypes.Codex));
     }
 
     [Fact]
@@ -158,24 +152,21 @@ public sealed class CodexProviderAdapterTests
             null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
         var contentDeltas = new List<string>();
         var reasoningDeltas = new List<string>();
-        ProviderTurnToolCall? observedCall = null;
+        HarnessToolCall? observedCall = null;
         using var cancellation = new CancellationTokenSource();
 
         var result = await adapter.ExecuteTurnAsync(
             provider,
-            new ProviderTurnRequest(
-                [
-                    new ProviderTurnMessage("system", "follow policy"),
-                    new ProviderTurnMessage("user", "find it")
-                ],
+            new HarnessTurnRequest(
+                [HarnessMessage.User("find it")],
                 "gpt-codex",
                 "thread-existing",
-                [new ProviderTurnToolDeclaration("lookup", "Find a value", schemaDocument.RootElement.Clone())],
+                [new HarnessToolDefinition("lookup", "Find a value", schemaDocument.RootElement.Clone())],
                 (call, token) =>
                 {
                     Assert.Equal(cancellation.Token, token);
                     observedCall = call;
-                    return Task.FromResult(new ProviderTurnToolResult("tool-ok", true));
+                    return Task.FromResult(new HarnessToolResult("tool-ok", true));
                 },
                 delta => { contentDeltas.Add(delta); return ValueTask.CompletedTask; },
                 delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
@@ -184,7 +175,7 @@ public sealed class CodexProviderAdapterTests
             cancellation.Token);
 
         Assert.Equal("/opt/codex", runtime.LaunchOptions!.FileName);
-        Assert.Equal("/workspace", runtime.LaunchOptions.WorkingDirectory);
+        Assert.Null(runtime.LaunchOptions.WorkingDirectory);
         Assert.Equal("/state/codex", runtime.LaunchOptions.Environment!["CODEX_HOME"]);
         Assert.Equal("thread-existing", runtime.Execution!.ThreadId);
         Assert.Equal("gpt-codex", runtime.Execution.Model);
@@ -195,18 +186,15 @@ public sealed class CodexProviderAdapterTests
         Assert.Equal("Find a value", tool.Description);
         Assert.Equal("object", tool.InputSchema.GetProperty("type").GetString());
 
-        using var prompt = JsonDocument.Parse(runtime.Execution.Prompt);
-        var messages = prompt.RootElement.GetProperty("messages");
-        Assert.Equal(2, messages.GetArrayLength());
-        Assert.Equal("system", messages[0].GetProperty("role").GetString());
-        Assert.Equal("follow policy", messages[0].GetProperty("content").GetString());
-        Assert.Equal("user", messages[1].GetProperty("role").GetString());
-        Assert.Equal("find it", messages[1].GetProperty("content").GetString());
+        Assert.Equal("find it", runtime.Execution.UserText);
+        Assert.Null(runtime.Execution.DeveloperInstructions);
+        Assert.Empty(runtime.Execution.HistoryItems!);
 
         Assert.NotNull(observedCall);
-        Assert.Equal("call-native-1", observedCall.ProviderCallId);
+        Assert.Equal("call-native-1", observedCall.CallId);
         Assert.Equal("lookup", observedCall.Name);
-        Assert.Equal("needle", observedCall.Arguments.GetProperty("q").GetString());
+        using var observedArguments = JsonDocument.Parse(observedCall.ArgumentsJson);
+        Assert.Equal("needle", observedArguments.RootElement.GetProperty("q").GetString());
         Assert.Equal("tool-ok", runtime.ToolResponse!.ContentItems.Single().Text);
         Assert.True(runtime.ToolResponse.Success);
         Assert.Equal(["answer"], contentDeltas);
@@ -235,14 +223,14 @@ public sealed class CodexProviderAdapterTests
 
         var result = await adapter.ExecuteTurnAsync(
             provider,
-            new ProviderTurnRequest(
-                [new ProviderTurnMessage("user", "try it")],
+            new HarnessTurnRequest(
+                [HarnessMessage.User("try it")],
                 "gpt-codex",
                 "thread-existing",
-                [new ProviderTurnToolDeclaration(
+                [new HarnessToolDefinition(
                     "lookup", "Find a value", schema.RootElement.Clone())],
                 (_, _) => Task.FromResult(
-                    new ProviderTurnToolResult("{\"error\":\"not found\"}", false))),
+                    new HarnessToolResult("{\"error\":\"not found\"}", false))),
             CancellationToken.None);
 
         Assert.NotNull(runtime.ToolResponse);

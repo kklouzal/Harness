@@ -13,6 +13,37 @@ namespace Harness.Server.Tests;
 public sealed class RuntimeSettingsEndpointTests
 {
     [Fact]
+    public async Task PutAllowsCodexDefaultWithoutHttpMetadataResolution()
+    {
+        var store = new MemoryRuntimeSettingsStore();
+        var handler = new MetadataHandler();
+        var codex = new ProviderConfig(
+            Guid.NewGuid(),
+            TestApplicationFactory.User.Id,
+            "Codex subscription",
+            ProviderTypes.Codex,
+            null,
+            "gpt-codex",
+            TimeSpan.FromSeconds(30),
+            true,
+            0);
+        await using var factory = new SettingsFactory(store, handler, codex);
+        using var client = factory.CreateClient();
+
+        using var response = await client.PutAsJsonAsync("/api/settings", new
+        {
+            reservedCompletionTokens = 8192,
+            foregroundExecTimeoutSeconds = 1200,
+            backgroundExecTimeoutSeconds = 7200,
+            expectedRevision = 0
+        });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(0, handler.RequestCount);
+        Assert.Equal(8192, (await response.Content.ReadFromJsonAsync<RuntimeSettings>())?.ReservedCompletionTokens);
+    }
+
+    [Fact]
     public async Task GetPutRoundTripUsesRevisionAndOwnerDefaultProviderValidation()
     {
         var store = new MemoryRuntimeSettingsStore();
@@ -107,7 +138,8 @@ public sealed class RuntimeSettingsEndpointTests
 
     private sealed class SettingsFactory(
         MemoryRuntimeSettingsStore store,
-        MetadataHandler? handler = null) : WebApplicationFactory<Program>
+        MetadataHandler? handler = null,
+        ProviderConfig? provider = null) : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -128,7 +160,7 @@ public sealed class RuntimeSettingsEndpointTests
                 services.RemoveAll<IRuntimeSettingsStore>();
                 services.RemoveAll<IRuntimeSettingsAccessor>();
                 services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
-                services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader());
+                services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader(provider));
                 services.AddSingleton<IRuntimeSettingsStore>(store);
                 services.AddSingleton<IRuntimeSettingsAccessor>(store);
                 services.AddHttpClient("llama.cpp").ConfigurePrimaryHttpMessageHandler(() => handler ?? new MetadataHandler());
@@ -136,9 +168,9 @@ public sealed class RuntimeSettingsEndpointTests
         }
     }
 
-    private sealed class StaticProviderRegistryReader : IProviderRegistryReader
+    private sealed class StaticProviderRegistryReader(ProviderConfig? configuredProvider = null) : IProviderRegistryReader
     {
-        private static readonly ProviderConfig Provider = new(
+        private static readonly ProviderConfig DefaultProvider = new(
             Guid.Parse("97b57c30-22d6-4cf2-896f-e19133d01b10"),
             TestApplicationFactory.User.Id,
             "Durable default",
@@ -148,19 +180,20 @@ public sealed class RuntimeSettingsEndpointTests
             TimeSpan.FromSeconds(30),
             true,
             0);
+        private readonly ProviderConfig _provider = configuredProvider ?? DefaultProvider;
 
         public Task<ProviderConfig?> GetAsync(
             Guid ownerUserId,
             Guid providerId,
-            CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(Provider);
+            CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(_provider);
 
         public Task<ProviderConfig?> GetDefaultChatAsync(
             Guid ownerUserId,
-            CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(Provider);
+            CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(_provider);
 
         public Task<ProviderConfig?> GetDefaultCompactionAsync(
             Guid ownerUserId,
-            CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(Provider);
+            CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(_provider);
     }
 
     private sealed class MemoryRuntimeSettingsStore : IRuntimeSettingsStore

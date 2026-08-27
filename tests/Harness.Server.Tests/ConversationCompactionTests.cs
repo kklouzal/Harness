@@ -62,6 +62,17 @@ public sealed class CompactionSettingsTests
     }
 
     [Fact]
+    public void FromConfiguration_RejectsCredentialsAndOversizedTransportFields()
+    {
+        Assert.Throws<InvalidOperationException>(() => CompactionSettings.FromConfiguration(
+            Configuration("https://user:secret@compactor/", "summary-model", "120")));
+        Assert.Throws<InvalidOperationException>(() => CompactionSettings.FromConfiguration(
+            Configuration("https://compactor/" + new string('x', 2_000), "summary-model", "120")));
+        Assert.Throws<InvalidOperationException>(() => CompactionSettings.FromConfiguration(
+            Configuration("https://compactor/", new string('m', ProviderConfig.MaxModelLength + 1), "120")));
+    }
+
+    [Fact]
     public void FromConfiguration_BoundsCompletionReserveBelowProtectedSuffix()
     {
         var values = Values("http://compactor/", "summary-model", "120");

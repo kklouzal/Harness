@@ -96,19 +96,16 @@ public sealed class MemoryToolsTests
     {
         var definitions = new[]
         {
-            MemoryTools.SearchDefinition, MemoryTools.GetDefinition, MemoryTools.WriteDefinition
+            MemoryTools.SearchToolDefinition,
+            MemoryTools.GetToolDefinition,
+            MemoryTools.WriteToolDefinition
         };
-        using var document = JsonDocument.Parse(JsonSerializer.Serialize(definitions));
-        var functions = document.RootElement.EnumerateArray()
-            .Select(item => item.GetProperty("function"))
-            .ToArray();
 
         Assert.Equal(new[] { "memory_search", "memory_get", "memory_write" },
-            functions.Select(function => function.GetProperty("name").GetString()));
-        Assert.All(functions, function =>
+            definitions.Select(definition => definition.Name));
+        Assert.All(definitions, definition =>
         {
-            Assert.True(function.GetProperty("strict").GetBoolean());
-            var parameters = function.GetProperty("parameters");
+            var parameters = definition.InputSchema;
             Assert.False(parameters.GetProperty("additionalProperties").GetBoolean());
             Assert.DoesNotContain(parameters.GetProperty("properties").EnumerateObject(),
                 property => property.Name is "agentId" or "ownerUserId");

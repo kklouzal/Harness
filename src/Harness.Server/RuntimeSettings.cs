@@ -1,3 +1,4 @@
+using System.Globalization;
 using Npgsql;
 
 internal sealed record RuntimeSettings(
@@ -24,7 +25,7 @@ internal sealed record RuntimeSettingsDefaults(
     {
         // Retain the legacy key as the one-time durable-store seed during provider-registry migration.
         var value = configuration["LlamaCpp:ReservedCompletionTokens"]
-            ?? DefaultReservedCompletionTokens.ToString();
+            ?? DefaultReservedCompletionTokens.ToString(CultureInfo.InvariantCulture);
         if (!int.TryParse(value, out var reservedCompletionTokens)
             || !IsValidReservedCompletionTokens(reservedCompletionTokens))
         {

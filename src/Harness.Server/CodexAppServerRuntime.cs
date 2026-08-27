@@ -3,13 +3,15 @@ using System.Text.Json;
 using System.Threading.Channels;
 
 internal sealed record CodexAppServerExecution(
-    string Prompt,
+    string UserText,
     string? ThreadId = null,
     string? Cwd = null,
     string? Model = null,
     string? ModelProvider = null,
     IReadOnlyList<CodexAppServerProtocol.DynamicToolSpec>? DynamicTools = null,
-    string? ReasoningEffort = null);
+    string? ReasoningEffort = null,
+    string? DeveloperInstructions = null,
+    IReadOnlyList<JsonElement>? HistoryItems = null);
 
 internal sealed record CodexAppServerEvent(
     string Kind,
@@ -19,13 +21,45 @@ internal sealed record CodexAppServerEvent(
     string? CallId = null,
     string? Text = null);
 
+internal sealed record CodexAppServerOutputItem(
+    bool Reasoning,
+    string Text,
+    string? ItemId = null);
+
+internal sealed class CodexAppServerPartialFailureException(
+    Exception innerException,
+    HarnessPartialTurn partialTurn) : Exception(innerException.Message, innerException),
+    IHarnessProviderStreamFailure
+{
+    public HarnessPartialTurn PartialTurn { get; } = partialTurn;
+}
+
+internal sealed class CodexAppServerPartialCancellationException(
+    OperationCanceledException innerException,
+    HarnessPartialTurn partialTurn) : OperationCanceledException(
+        innerException.Message, innerException, innerException.CancellationToken),
+    IHarnessProviderStreamFailure,
+    IHarnessProviderStreamCancellation
+{
+    public HarnessPartialTurn PartialTurn { get; } = partialTurn;
+}
+
+internal sealed class CodexAppServerPartialTimeoutException(
+    HarnessPartialTurn partialTurn) : TimeoutException(
+        "Codex app-server execution exceeded its configured timeout."),
+    IHarnessProviderStreamFailure
+{
+    public HarnessPartialTurn PartialTurn { get; } = partialTurn;
+}
+
 internal sealed record CodexAppServerResult(
     string ThreadId,
     string TurnId,
     string Status,
     string AssistantText,
     string ReasoningText,
-    IReadOnlyList<CodexAppServerEvent> Events);
+    IReadOnlyList<CodexAppServerEvent> Events,
+    IReadOnlyList<CodexAppServerOutputItem>? OrderedOutput = null);
 
 internal interface ICodexAppServerRuntime
 {
@@ -41,12 +75,57 @@ internal interface ICodexAppServerRuntime
         CancellationToken cancellationToken = default);
 }
 
-internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICodexAppServerRuntime
+internal interface ICodexOrderedAppServerRuntime : ICodexAppServerRuntime
 {
+    Task<CodexAppServerResult> ExecuteOrderedAsync(
+        CodexAppServerLaunchOptions launchOptions,
+        CodexAppServerProtocol.ClientInfo clientInfo,
+        CodexAppServerExecution execution,
+        Func<CodexAppServerProtocol.DynamicToolCallParams,
+            IReadOnlyList<CodexAppServerOutputItem>, CancellationToken,
+            Task<CodexAppServerProtocol.DynamicToolCallResponse>>? orderedDynamicToolHandler = null,
+        TimeSpan? timeout = null,
+        Func<string, ValueTask>? onContentDelta = null,
+        Func<string, ValueTask>? onReasoningDelta = null,
+        CancellationToken cancellationToken = default);
+}
+
+internal sealed class CodexAppServerRuntime(
+    CodexAppServerConnectionHost connectionHost) : ICodexOrderedAppServerRuntime, IAsyncDisposable
+{
+    internal CodexAppServerRuntime(CodexAppServerClient client)
+        : this(new CodexAppServerConnectionHost(client)) { }
+
     internal static readonly TimeSpan DefaultExecutionTimeout = TimeSpan.FromMinutes(5);
     internal const int MaxRetainedEventCount = 10_000;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { MaxDepth = 64 };
-    private int _active;
+    private static readonly IReadOnlyDictionary<string, JsonElement> IsolatedThreadConfig =
+        new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+        {
+            ["agents.enabled"] = JsonSerializer.SerializeToElement(false),
+            ["features.apps"] = JsonSerializer.SerializeToElement(false),
+            ["features.browser_use"] = JsonSerializer.SerializeToElement(false),
+            ["features.browser_use_external"] = JsonSerializer.SerializeToElement(false),
+            ["features.browser_use_full_cdp_access"] = JsonSerializer.SerializeToElement(false),
+            ["features.computer_use"] = JsonSerializer.SerializeToElement(false),
+            ["features.default_mode_request_user_input"] = JsonSerializer.SerializeToElement(false),
+            ["features.goals"] = JsonSerializer.SerializeToElement(false),
+            ["features.image_generation"] = JsonSerializer.SerializeToElement(false),
+            ["features.in_app_browser"] = JsonSerializer.SerializeToElement(false),
+            ["features.multi_agent"] = JsonSerializer.SerializeToElement(false),
+            ["features.multi_agent_v2"] = JsonSerializer.SerializeToElement(false),
+            ["features.plugins"] = JsonSerializer.SerializeToElement(false),
+            ["features.remote_plugin"] = JsonSerializer.SerializeToElement(false),
+            ["features.shell_tool"] = JsonSerializer.SerializeToElement(false),
+            ["features.standalone_web_search"] = JsonSerializer.SerializeToElement(false),
+            ["features.tool_suggest"] = JsonSerializer.SerializeToElement(false),
+            ["features.unified_exec"] = JsonSerializer.SerializeToElement(false),
+            ["features.view_image"] = JsonSerializer.SerializeToElement(false),
+            ["tools.experimental_request_user_input.enabled"] = JsonSerializer.SerializeToElement(false),
+            ["tools.update_plan.enabled"] = JsonSerializer.SerializeToElement(false),
+            ["web_search"] = JsonSerializer.SerializeToElement("disabled")
+        };
+    private static readonly IReadOnlyList<JsonElement> NoEnvironments = Array.Empty<JsonElement>();
 
     public async Task<CodexAppServerResult> ExecuteAsync(
         CodexAppServerLaunchOptions launchOptions,
@@ -57,64 +136,108 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
         TimeSpan? timeout = null,
         Func<string, ValueTask>? onContentDelta = null,
         Func<string, ValueTask>? onReasoningDelta = null,
+        CancellationToken cancellationToken = default) =>
+        await ExecuteOrderedAsync(
+            launchOptions, clientInfo, execution,
+            dynamicToolHandler is null
+                ? null
+                : (call, _, token) => dynamicToolHandler(call, token),
+            timeout,
+            onContentDelta, onReasoningDelta, cancellationToken);
+
+    public async Task<CodexAppServerResult> ExecuteOrderedAsync(
+        CodexAppServerLaunchOptions launchOptions,
+        CodexAppServerProtocol.ClientInfo clientInfo,
+        CodexAppServerExecution execution,
+        Func<CodexAppServerProtocol.DynamicToolCallParams,
+            IReadOnlyList<CodexAppServerOutputItem>, CancellationToken,
+            Task<CodexAppServerProtocol.DynamicToolCallResponse>>? orderedDynamicToolHandler = null,
+        TimeSpan? timeout = null,
+        Func<string, ValueTask>? onContentDelta = null,
+        Func<string, ValueTask>? onReasoningDelta = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(execution);
-        if (string.IsNullOrWhiteSpace(execution.Prompt))
-            throw new ArgumentException("Codex app-server prompt is required.", nameof(execution));
+        if (string.IsNullOrWhiteSpace(execution.UserText))
+            throw new ArgumentException("Codex app-server user input is required.", nameof(execution));
+        if (execution.ThreadId is not null && execution.HistoryItems is { Count: > 0 })
+            throw new ArgumentException(
+                "Codex history can only be injected while creating a new thread.", nameof(execution));
         var executionTimeout = timeout ?? DefaultExecutionTimeout;
         if (executionTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
-        if (Interlocked.CompareExchange(ref _active, 1, 0) != 0)
-            throw new InvalidOperationException("Codex app-server runtime does not support overlapping executions.");
-
         using var timeoutSource = new CancellationTokenSource(executionTimeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
         var deadline = DateTime.UtcNow + executionTimeout;
+        CodexAppServerConnectionLease? lease = null;
         CodexAppServerConnection? connection = null;
         string? threadId = null;
         string? turnId = null;
         try
         {
-            connection = await client.ConnectAsync(
-                launchOptions, clientInfo, executionTimeout, linked.Token,
-                execution.DynamicTools is { Count: > 0 }
-                    ? new CodexAppServerProtocol.InitializeCapabilities(ExperimentalApi: true)
-                    : null);
+            lease = await connectionHost.AcquireAsync(
+                launchOptions, clientInfo, executionTimeout,
+                requireAuthentication: true,
+                cancellationToken: linked.Token);
+            connection = lease.Connection;
 
             threadId = execution.ThreadId is null
                 ? RequireId((await connection.RequestAsync<CodexAppServerProtocol.ThreadStartResponse>(
                     CodexAppServerProtocol.ThreadStartMethod,
                     new CodexAppServerProtocol.ThreadStartParams(
-                        execution.Cwd, execution.Model, execution.ModelProvider,
-                        execution.DynamicTools, Ephemeral: false), executionTimeout, linked.Token)).Thread?.Id, "thread")
+                        Cwd: execution.Cwd,
+                        Model: execution.Model,
+                        ModelProvider: execution.ModelProvider,
+                        DynamicTools: execution.DynamicTools,
+                        DeveloperInstructions: execution.DeveloperInstructions,
+                        Config: IsolatedThreadConfig,
+                        Environments: NoEnvironments,
+                        Ephemeral: false), executionTimeout, linked.Token)).Thread?.Id, "thread")
                 : RequireMatchingId((await connection.RequestAsync<CodexAppServerProtocol.ThreadResumeResponse>(
                     CodexAppServerProtocol.ThreadResumeMethod,
                     new CodexAppServerProtocol.ThreadResumeParams(
-                        RequireId(execution.ThreadId, "thread"), execution.Cwd,
-                        execution.Model, execution.ModelProvider), executionTimeout, linked.Token)).Thread?.Id,
+                        ThreadId: RequireId(execution.ThreadId, "thread"),
+                        Cwd: execution.Cwd,
+                        Model: execution.Model,
+                        ModelProvider: execution.ModelProvider,
+                        Config: IsolatedThreadConfig), executionTimeout, linked.Token)).Thread?.Id,
                     execution.ThreadId, "resumed thread");
+
+            if (execution.HistoryItems is { Count: > 0 } historyItems)
+            {
+                var injectRemaining = deadline - DateTime.UtcNow;
+                if (injectRemaining <= TimeSpan.Zero) linked.Token.ThrowIfCancellationRequested();
+                await connection.RequestAsync<CodexAppServerProtocol.ThreadInjectItemsResponse>(
+                    CodexAppServerProtocol.ThreadInjectItemsMethod,
+                    new CodexAppServerProtocol.ThreadInjectItemsParams(threadId, historyItems),
+                    injectRemaining,
+                    linked.Token);
+            }
 
             var remaining = deadline - DateTime.UtcNow;
             if (remaining <= TimeSpan.Zero) linked.Token.ThrowIfCancellationRequested();
-            using var notifications = connection.CollectProtocolNotifications();
+            using var notifications = connection.CollectProtocolNotifications(threadId);
             var turnResponse = await connection.RequestAsync<CodexAppServerProtocol.TurnStartResponse>(
                 CodexAppServerProtocol.TurnStartMethod,
                 new CodexAppServerProtocol.TurnStartParams(
-                    threadId, [CodexAppServerProtocol.TextUserInput.FromText(execution.Prompt)],
-                    execution.Cwd, execution.Model, execution.ReasoningEffort), remaining, linked.Token);
+                    threadId, [CodexAppServerProtocol.TextUserInput.FromText(execution.UserText)],
+                    execution.Cwd, execution.Model, execution.ReasoningEffort,
+                    Environments: NoEnvironments), remaining, linked.Token);
             var startedTurn = turnResponse.Turn
                 ?? throw new CodexAppServerProtocolException("Codex app-server turn/start omitted a turn.");
             turnId = RequireId(startedTurn.Id, "turn");
             if (!string.Equals(startedTurn.Status, "inProgress", StringComparison.Ordinal))
                 throw new CodexAppServerProtocolException("Codex app-server turn/start returned a non-running turn.");
 
-            return await CollectAsync(
-                connection, notifications, threadId, turnId, dynamicToolHandler,
-                onContentDelta, onReasoningDelta, linked.Token);
+            var result = await CollectAsync(
+                connection, notifications, threadId, turnId, null,
+                orderedDynamicToolHandler, onContentDelta, onReasoningDelta, linked.Token);
+            return result;
         }
-        catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException exception) when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             await TryInterruptAsync(connection, threadId, turnId);
+            if (exception is IHarnessProviderStreamFailure failure)
+                throw new CodexAppServerPartialTimeoutException(failure.PartialTurn);
             throw new TimeoutException("Codex app-server execution exceeded its configured timeout.");
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -124,10 +247,12 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
         }
         finally
         {
-            if (connection is not null) await connection.DisposeAsync();
-            Volatile.Write(ref _active, 0);
+            if (lease is not null)
+                await lease.DisposeAsync();
         }
     }
+
+    public ValueTask DisposeAsync() => connectionHost.DisposeAsync();
 
     private static async Task<CodexAppServerResult> CollectAsync(
         CodexAppServerConnection connection,
@@ -136,6 +261,9 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
         string turnId,
         Func<CodexAppServerProtocol.DynamicToolCallParams, CancellationToken,
             Task<CodexAppServerProtocol.DynamicToolCallResponse>>? dynamicToolHandler,
+        Func<CodexAppServerProtocol.DynamicToolCallParams,
+            IReadOnlyList<CodexAppServerOutputItem>, CancellationToken,
+            Task<CodexAppServerProtocol.DynamicToolCallResponse>>? orderedDynamicToolHandler,
         Func<string, ValueTask>? onContentDelta,
         Func<string, ValueTask>? onReasoningDelta,
         CancellationToken cancellationToken)
@@ -143,8 +271,11 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
         var assistant = new StringBuilder();
         var reasoning = new StringBuilder();
         var events = new List<CodexAppServerEvent>();
+        var pendingOutput = new List<CodexAppServerOutputItem>();
+        var emittedOutput = new List<CodexAppServerOutputItem>();
         var assistantBytes = 0;
         var reasoningBytes = 0;
+        var seenToolCallIds = new HashSet<string>(StringComparer.Ordinal);
         string? activeAssistantItemId = null;
         var activeAssistantStartLength = 0;
         var activeAssistantStartBytes = 0;
@@ -154,7 +285,8 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
         using var pendingWaits = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Task<SequencedNotification> notificationWait =
             notifications.ReadAsync(pendingWaits.Token).AsTask();
-        Task<SequencedServerRequest> requestWait = connection.ReadSequencedServerRequestAsync(pendingWaits.Token).AsTask();
+        Task<SequencedServerRequest> requestWait = notifications
+            .ReadServerRequestAsync(pendingWaits.Token).AsTask();
         try
         {
             while (true)
@@ -194,7 +326,8 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
                                             activeAssistantItemId, itemId, "assistant");
                                         assistantBytes = AppendBoundedContent(
                                             assistant, delta.Delta, assistantBytes,
-                                            RunWorker.MaxAssistantContentBytes, "assistant");
+                                            HarnessProviderLimits.MaxAssistantContentBytes, "assistant");
+                                        AppendOutput(pendingOutput, reasoning: false, itemId, delta.Delta);
                                         if (onContentDelta is not null)
                                             await onContentDelta(delta.Delta);
                                     }
@@ -202,7 +335,8 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
                                     {
                                         reasoningBytes = AppendBoundedContent(
                                             reasoning, delta.Delta, reasoningBytes,
-                                            RunWorker.MaxReasoningContentBytes, "reasoning");
+                                            HarnessProviderLimits.MaxReasoningContentBytes, "reasoning");
+                                        AppendOutput(pendingOutput, reasoning: true, itemId, delta.Delta);
                                         if (onReasoningDelta is not null)
                                             await onReasoningDelta(delta.Delta);
                                     }
@@ -225,7 +359,8 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
                                         {
                                             assistantBytes = AppendBoundedContent(
                                                 assistant, completedText, assistantBytes,
-                                                RunWorker.MaxAssistantContentBytes, "assistant");
+                                                HarnessProviderLimits.MaxAssistantContentBytes, "assistant");
+                                            pendingOutput.Add(new(false, completedText!, itemId));
                                         }
                                         else
                                         {
@@ -233,7 +368,8 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
                                             assistantBytes = ReplaceBoundedSuffix(
                                                 assistant, activeAssistantStartLength, activeAssistantStartBytes,
                                                 completedText,
-                                                RunWorker.MaxAssistantContentBytes, "assistant");
+                                                HarnessProviderLimits.MaxAssistantContentBytes, "assistant");
+                                            ReplaceOutput(pendingOutput, itemId, completedText!);
                                             activeAssistantItemId = null;
                                         }
                                     }
@@ -276,17 +412,25 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
                     // A read already in progress provides a deterministic observation boundary:
                     // accept success only if no duplicate terminal or actionable request was already
                     // parsed by the connection when the first terminal was drained.
-                    if (connection.HasParsedInboundAfter(terminalSequence))
+                    if (notifications.HasReceivedAfter(terminalSequence))
                     {
                         await Task.WhenAny(notificationWait, requestWait);
                         continue;
                     }
-                    return new(threadId, turnId, "completed", assistant.ToString(), reasoning.ToString(), events);
+                    var allOutput = emittedOutput.Concat(pendingOutput).ToArray();
+                    return new(
+                        threadId,
+                        turnId,
+                        "completed",
+                        JoinOutput(allOutput, reasoning: false),
+                        JoinOutput(allOutput, reasoning: true),
+                        events,
+                        pendingOutput.ToArray());
                 }
                 if (requestWait.IsCompleted)
                 {
                     var request = (await requestWait).Value;
-                    requestWait = connection.ReadSequencedServerRequestAsync(pendingWaits.Token).AsTask();
+                    requestWait = notifications.ReadServerRequestAsync(pendingWaits.Token).AsTask();
                     if (!string.Equals(request.Method, CodexAppServerProtocol.DynamicToolCallMethod, StringComparison.Ordinal))
                     {
                         await connection.RespondErrorAsync(request, -32601, "Unsupported Codex app-server request.", cancellationToken: cancellationToken);
@@ -297,20 +441,38 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
                     {
                         toolCall = Deserialize<CodexAppServerProtocol.DynamicToolCallParams>(request.Params, request.Method);
                         ValidateScope(toolCall.ThreadId, toolCall.TurnId, threadId, turnId);
-                        RequireId(toolCall.CallId, "tool call");
-                        RequireId(toolCall.Tool, "tool");
+                        RequireBoundedId(
+                            toolCall.CallId, "tool call", HarnessProviderLimits.MaxToolCallIdLength);
+                        RequireBoundedId(
+                            toolCall.Tool, "tool", HarnessProviderLimits.MaxToolNameLength);
+                        if (!seenToolCallIds.Add(toolCall.CallId))
+                            throw new CodexAppServerProtocolException(
+                                "Codex app-server repeated a dynamic-tool call ID.");
+                        if (Encoding.UTF8.GetByteCount(toolCall.Arguments.GetRawText())
+                            > HarnessProviderLimits.MaxToolArgumentsBytes)
+                            throw new CodexAppServerProtocolException(
+                                $"Codex app-server tool arguments exceeded the {HarnessProviderLimits.MaxToolArgumentsBytes}-byte limit.");
                     }
                     catch (CodexAppServerProtocolException)
                     {
                         await TryRespondErrorAsync(connection, request, -32602, "Invalid dynamic-tool call parameters.");
                         throw;
                     }
-                    if (dynamicToolHandler is null)
+                    if (dynamicToolHandler is null && orderedDynamicToolHandler is null)
                     {
                         await connection.RespondErrorAsync(request, -32601, "Dynamic tools are not configured.", cancellationToken: cancellationToken);
                         throw new CodexAppServerProtocolException("Codex app-server requested an unconfigured dynamic tool.");
                     }
-                    var handlerTask = dynamicToolHandler(toolCall, cancellationToken)
+                    if (activeAssistantItemId is not null)
+                        throw new CodexAppServerProtocolException(
+                            "Codex app-server requested a dynamic tool before completing its active assistant item.");
+                    var precedingOutput = pendingOutput.ToArray();
+                    emittedOutput.AddRange(precedingOutput);
+                    pendingOutput.Clear();
+                    var handlerTask = orderedDynamicToolHandler is not null
+                        ? orderedDynamicToolHandler(toolCall, precedingOutput, cancellationToken)
+                        : dynamicToolHandler!(toolCall, cancellationToken);
+                    handlerTask = handlerTask
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
                     var response = await handlerTask.WaitAsync(cancellationToken)
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
@@ -318,6 +480,25 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
                     RetainEvent(events, new("toolCall", threadId, turnId, CallId: toolCall.CallId));
                 }
             }
+        }
+        catch (OperationCanceledException exception)
+        {
+            var partial = PartialTurn(pendingOutput);
+            if (partial.Content is not null || partial.ReasoningContent is not null)
+                throw new CodexAppServerPartialCancellationException(exception, partial);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            var partial = PartialTurn(pendingOutput);
+            if (partial.Content is not null || partial.ReasoningContent is not null)
+            {
+                if (exception is CodexAppServerProtocolException protocol)
+                    throw new CodexAppServerProtocolException(
+                        protocol.Message, protocol, partial);
+                throw new CodexAppServerPartialFailureException(exception, partial);
+            }
+            throw;
         }
         finally
         {
@@ -328,6 +509,61 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
 
         throw new InvalidOperationException("Codex app-server collection ended without a terminal result.");
     }
+
+    private static void AppendOutput(
+        List<CodexAppServerOutputItem> output,
+        bool reasoning,
+        string itemId,
+        string text)
+    {
+        if (text.Length == 0) return;
+        if (output.Count > 0
+            && output[^1] is var last
+            && last.Reasoning == reasoning
+            && string.Equals(last.ItemId, itemId, StringComparison.Ordinal))
+        {
+            output[^1] = last with { Text = last.Text + text };
+            return;
+        }
+        output.Add(new(reasoning, text, itemId));
+    }
+
+    private static void ReplaceOutput(
+        List<CodexAppServerOutputItem> output,
+        string itemId,
+        string text)
+    {
+        var index = output.FindIndex(item =>
+            !item.Reasoning && string.Equals(item.ItemId, itemId, StringComparison.Ordinal));
+        if (index < 0)
+        {
+            output.Add(new(false, text, itemId));
+            return;
+        }
+        output[index] = output[index] with { Text = text };
+        for (var candidate = output.Count - 1; candidate > index; candidate--)
+        {
+            if (!output[candidate].Reasoning
+                && string.Equals(output[candidate].ItemId, itemId, StringComparison.Ordinal))
+                output.RemoveAt(candidate);
+        }
+    }
+
+    private static HarnessPartialTurn PartialTurn(
+        IReadOnlyList<CodexAppServerOutputItem> output)
+    {
+        var assistant = JoinOutput(output, reasoning: false);
+        var reasoning = JoinOutput(output, reasoning: true);
+        return new(
+            assistant.Length == 0 ? null : assistant,
+            reasoning.Length == 0 ? null : reasoning);
+    }
+
+    private static string JoinOutput(
+        IReadOnlyList<CodexAppServerOutputItem> output,
+        bool reasoning) => string.Join("\n", output
+            .Where(item => item.Reasoning == reasoning)
+            .Select(item => item.Text));
 
     internal static int AppendBoundedContent(
         StringBuilder content, string? delta, int accumulatedBytes, int maxBytes, string label)
@@ -438,6 +674,15 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
         if (string.IsNullOrWhiteSpace(value))
             throw new CodexAppServerProtocolException($"Codex app-server {label} ID is missing or invalid.");
         return value;
+    }
+
+    private static string RequireBoundedId(string? value, string label, int maxLength)
+    {
+        var required = RequireId(value, label);
+        if (required != required.Trim() || required.Length > maxLength)
+            throw new CodexAppServerProtocolException(
+                $"Codex app-server {label} ID is missing or invalid.");
+        return required;
     }
 
     private static async Task TryInterruptAsync(CodexAppServerConnection? connection, string? threadId, string? turnId)

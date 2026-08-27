@@ -1,11 +1,12 @@
 using System.Text.Json;
+using System.Text;
 using Npgsql;
 
 internal sealed class ToolPairCompactionMaintenance(
     IConfiguration configuration,
     CompactionSettings settings,
     ProviderAdapterCatalog providerAdapters,
-    LlamaCppCompactionService compactionService,
+    ProviderCompactionService compactionService,
     ILogger<ToolPairCompactionMaintenance> logger)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -28,40 +29,75 @@ internal sealed class ToolPairCompactionMaintenance(
         if (!loaded.Tools.Any(tool => tool.PairSummary is null
                                      && tool.Status is not ("pending" or "running")))
             return;
-
-        var providerAdapter = providerAdapters.Resolve(loaded.Provider.Type);
-        var baseline = await providerAdapter.CountPromptTokensAsync(
-            loaded.Provider,
-            LlamaCppRequestBuilder.CreateInitialMessages("", []),
-            cancellationToken);
-        var systemTokens = await providerAdapter.CountPromptTokensAsync(
-            loaded.Provider,
-            LlamaCppRequestBuilder.CreateInitialMessages(loaded.SystemPrompt, []),
-            cancellationToken);
         var messageTokens = new Dictionary<Guid, int>();
-        foreach (var message in loaded.Messages)
-        {
-            var count = await providerAdapter.CountPromptTokensAsync(
-                loaded.Provider,
-                LlamaCppRequestBuilder.CreateInitialMessages("", [(message.Role, message.Content)]),
-                cancellationToken);
-            messageTokens[message.Id] = Math.Max(0, count - baseline);
-        }
-
         var toolTokens = new Dictionary<Guid, (int Call, int Result)>();
-        foreach (var tool in loaded.Tools)
+        int systemTokens;
+        int contextMaximum;
+        int protectedSuffix;
+        if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+                loaded.Provider.Type, out var providerAdapter))
         {
-            var callCount = await providerAdapter.CountPromptTokensAsync(
+            var baseline = await providerAdapter!.CountPromptTokensAsync(
                 loaded.Provider,
-                ToolCallMessages(tool),
+                HarnessTranscript.Create("", []),
                 cancellationToken);
-            var pairCount = await providerAdapter.CountPromptTokensAsync(
+            systemTokens = await providerAdapter.CountPromptTokensAsync(
                 loaded.Provider,
-                ToolPairMessages(tool),
+                HarnessTranscript.Create(loaded.SystemPrompt, []),
                 cancellationToken);
-            toolTokens[tool.Id] = (
-                Math.Max(0, callCount - baseline),
-                Math.Max(0, pairCount - callCount));
+            foreach (var message in loaded.Messages)
+            {
+                var count = await providerAdapter.CountPromptTokensAsync(
+                    loaded.Provider,
+                    HarnessTranscript.Create("", [(message.Role, message.Content)]),
+                    cancellationToken);
+                messageTokens[message.Id] = Math.Max(0, count - baseline);
+            }
+
+            foreach (var tool in loaded.Tools)
+            {
+                var callCount = await providerAdapter.CountPromptTokensAsync(
+                    loaded.Provider,
+                    ToolCallMessages(tool),
+                    cancellationToken);
+                var pairCount = await providerAdapter.CountPromptTokensAsync(
+                    loaded.Provider,
+                    ToolPairMessages(tool),
+                    cancellationToken);
+                toolTokens[tool.Id] = (
+                    Math.Max(0, callCount - baseline),
+                    Math.Max(0, pairCount - callCount));
+            }
+
+            var metadata = await providerAdapter.GetMetadataAsync(
+                loaded.Provider, cancellationToken);
+            if (metadata.Capability.ContextMaximum is not int maximum) return;
+            contextMaximum = maximum;
+            protectedSuffix = settings.ProtectedSuffixTokens;
+        }
+        else if (providerAdapters.ResolvePlugin(loaded.Provider.Type).Descriptor
+                 .Supports(ProviderCapabilities.NativeContinuation))
+        {
+            // Native providers retain their own live context, but Core still needs a bounded,
+            // reconstructable durable transcript after continuation invalidation. Use exact
+            // UTF-8 storage pressure rather than pretending an unavailable tokenizer is exact.
+            systemTokens = Utf8Bytes(loaded.SystemPrompt);
+            foreach (var message in loaded.Messages)
+                messageTokens[message.Id] = Utf8Bytes(message.Content);
+            foreach (var tool in loaded.Tools)
+            {
+                toolTokens[tool.Id] = (
+                    SaturatingAdd(64, [Utf8Bytes(tool.ProviderCallId), Utf8Bytes(tool.ToolName), Utf8Bytes(tool.ArgumentsJson)]),
+                    SaturatingAdd(32, [Utf8Bytes(tool.ResultContent)]));
+            }
+            contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
+            protectedSuffix = (int)Math.Min(
+                contextMaximum,
+                (long)settings.ProtectedSuffixTokens * 4);
+        }
+        else
+        {
+            return;
         }
 
         var linkedAssistantIds = loaded.Tools
@@ -98,14 +134,12 @@ internal sealed class ToolPairCompactionMaintenance(
         var currentTokens = SaturatingAdd(
             systemTokens,
             units.Select(unit => unit.RenderedTokens));
-        var metadata = await providerAdapter.GetMetadataAsync(loaded.Provider, cancellationToken);
-        if (metadata.Capability.ContextMaximum is not int contextMaximum) return;
         var cut = ConversationCompactionPlanner.Plan(
             units,
             currentTokens,
             contextMaximum,
             settings.TriggerPercentage,
-            settings.ProtectedSuffixTokens);
+            protectedSuffix);
         var eligible = ConversationCompactionPlanner
             .SelectCompletedToolPairsForMaintenance(units, cut)
             .ToHashSet();
@@ -195,7 +229,7 @@ internal sealed class ToolPairCompactionMaintenance(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+            SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
                    (SELECT id FROM runs
                     WHERE conversation_id = c.id AND owner_user_id = c.owner_user_id
@@ -322,48 +356,34 @@ internal sealed class ToolPairCompactionMaintenance(
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private static List<object> ToolCallMessages(LoadedTool tool) =>
-    [
-        new Dictionary<string, object?>
-        {
-            ["role"] = "system", ["content"] = ""
-        },
-        new Dictionary<string, object?>
-        {
-            ["role"] = "assistant", ["content"] = null,
-            ["tool_calls"] = new[]
-            {
-                new { id = tool.ProviderCallId, type = "function",
-                    function = new
-                    {
-                        name = tool.ToolName,
-                        arguments = tool.PairSummary is null
-                            ? tool.ArgumentsJson
-                            : SummaryDerivedArguments(tool.PairSummary)
-                    } }
-            }
-        }
-    ];
-
-    private static List<object> ToolPairMessages(LoadedTool tool)
+    private static List<HarnessMessage> ToolCallMessages(LoadedTool tool)
     {
-        var messages = ToolCallMessages(tool);
-        messages.Add(new Dictionary<string, object?>
-        {
-            ["role"] = "tool",
-            ["tool_call_id"] = tool.ProviderCallId,
-            ["content"] = tool.PairSummary is null
-                ? tool.ResultContent
-                : LlamaCppRequestBuilder.SummaryResultContent(tool.PairSummary)
-        });
-        return messages;
+        var argumentsJson = tool.PairSummary is null
+            ? tool.ArgumentsJson
+            : SummaryDerivedArguments(tool.PairSummary);
+        return
+        [
+            HarnessMessage.Instruction(""),
+            HarnessMessage.Assistant(null,
+            [
+                new HarnessToolCall(
+                    tool.ProviderCallId,
+                    tool.ToolName,
+                    argumentsJson)
+            ])
+        ];
     }
 
-    private static LlamaCppRequestBuilder.DurableToolExecution ToDurableTool(LoadedTool tool) => new(
-        tool.Id, tool.RunId, tool.RunSequence, tool.ProviderCallId, tool.ToolName,
-        tool.PairSummary is null ? tool.ArgumentsJson : SummaryDerivedArguments(tool.PairSummary),
-        tool.PairSummary ?? tool.ResultContent, tool.PairSummary is not null,
-        tool.ProviderTurnId, tool.AssistantMessageId, tool.CreatedAt);
+    private static List<HarnessMessage> ToolPairMessages(LoadedTool tool)
+    {
+        var messages = ToolCallMessages(tool);
+        messages.Add(HarnessMessage.ToolResult(
+            tool.ProviderCallId,
+            tool.PairSummary is null
+                ? tool.ResultContent
+                : HarnessTranscript.SummaryResultContent(tool.PairSummary)));
+        return messages;
+    }
 
     private static int SaturatingAdd(int initial, IEnumerable<int> values)
     {
@@ -375,6 +395,9 @@ internal sealed class ToolPairCompactionMaintenance(
         }
         return (int)total;
     }
+
+    private static int Utf8Bytes(string value) =>
+        (int)Math.Min(int.MaxValue, Encoding.UTF8.GetByteCount(value));
 
     internal static string SummaryDerivedArguments(string summary) => JsonSerializer.Serialize(new
     {

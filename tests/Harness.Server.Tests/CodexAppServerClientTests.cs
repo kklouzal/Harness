@@ -532,7 +532,7 @@ public sealed class CodexAppServerClientTests
             });
             await process.ServerLifetime;
         });
-        var service = CreateAccountService(factory);
+        await using var service = CreateAccountService(factory);
 
         var result = await service.ReadAccountAsync();
 
@@ -552,8 +552,10 @@ public sealed class CodexAppServerClientTests
             Assert.Equal("chatgptDeviceCode", request.RootElement.GetProperty("params").GetProperty("type").GetString());
             await ReplyAsync(process, request, new
             {
-                type = "chatgptDeviceCode", loginId = "login-1",
-                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+                type = "chatgptDeviceCode",
+                loginId = "login-1",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
             });
             await process.ServerLifetime;
         });
@@ -588,7 +590,31 @@ public sealed class CodexAppServerClientTests
 
         await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.ReadAccountAsync());
 
-        Assert.True(factory.Process!.Disposed);
+        Assert.False(factory.Process!.Disposed);
+        await service.DisposeAsync();
+        Assert.True(factory.Process.Disposed);
+    }
+
+    [Fact]
+    public async Task GlobalAndThreadCollectorsPartitionConcurrentProtocolTraffic()
+    {
+        var process = new FakeProcess(candidate => candidate.ServerLifetime);
+        await using var connection = new CodexAppServerConnection(process);
+        using var global = connection.CollectProtocolNotifications();
+        using var thread = connection.CollectProtocolNotifications("thread-1");
+        var unscoped = JsonSerializer.SerializeToElement(new { authMode = "chatgpt" });
+        var matching = JsonSerializer.SerializeToElement(new { threadId = "thread-1" });
+        var other = JsonSerializer.SerializeToElement(new { threadId = "thread-2" });
+
+        Assert.True(global.AcceptsNotification(unscoped));
+        Assert.False(global.AcceptsNotification(matching));
+        Assert.False(global.AcceptsRequest(unscoped));
+        Assert.False(global.AcceptsRequest(matching));
+        Assert.False(thread.AcceptsNotification(unscoped));
+        Assert.True(thread.AcceptsNotification(matching));
+        Assert.False(thread.AcceptsNotification(other));
+        Assert.True(thread.AcceptsRequest(matching));
+        Assert.False(thread.AcceptsRequest(other));
     }
 
     [Theory]
@@ -604,8 +630,10 @@ public sealed class CodexAppServerClientTests
             using var request = await process.ReadClientMessageAsync();
             await ReplyAsync(process, request, new
             {
-                type = "chatgptDeviceCode", loginId = "login-1",
-                verificationUrl, userCode
+                type = "chatgptDeviceCode",
+                loginId = "login-1",
+                verificationUrl,
+                userCode
             });
             await process.ServerLifetime;
         });
@@ -625,8 +653,10 @@ public sealed class CodexAppServerClientTests
             using var request = await process.ReadClientMessageAsync();
             await ReplyAsync(process, request, new
             {
-                type = "chatgptDeviceCode", loginId = "login-1",
-                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+                type = "chatgptDeviceCode",
+                loginId = "login-1",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
             });
             await process.ServerLifetime;
         });
@@ -651,8 +681,10 @@ public sealed class CodexAppServerClientTests
             using var request = await process.ReadClientMessageAsync();
             await ReplyAsync(process, request, new
             {
-                type = "chatgptDeviceCode", loginId = "login-1",
-                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+                type = "chatgptDeviceCode",
+                loginId = "login-1",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
             });
             await process.ServerLifetime;
         });
@@ -677,16 +709,20 @@ public sealed class CodexAppServerClientTests
             using var request = await process.ReadClientMessageAsync();
             await ReplyAsync(process, request, new
             {
-                type = "chatgptDeviceCode", loginId = "login-1",
-                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+                type = "chatgptDeviceCode",
+                loginId = "login-1",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
             });
             await process.WriteServerMessageAsync(new
             {
                 method = "account/login/completed",
                 @params = new
                 {
-                    loginId = "login-1", success = false,
-                    error = new string('x', 4_097), onboardingEntrypoint = (string?)null
+                    loginId = "login-1",
+                    success = false,
+                    error = new string('x', 4_097),
+                    onboardingEntrypoint = (string?)null
                 }
             });
             await process.ServerLifetime;
@@ -702,7 +738,7 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
-    public async Task ConcurrentDeviceCodeLoginAdmissionStartsAtMostFourProcessesAndReusesFailedSlot()
+    public async Task ConcurrentDeviceCodeLoginAdmissionStartsOnlyOneProcessAndReusesFailedSlot()
     {
         var releaseStarts = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var factory = new CountingFakeProcessFactory(async (ordinal, process) =>
@@ -710,14 +746,18 @@ public sealed class CodexAppServerClientTests
             using var initialize = await process.ReadClientMessageAsync();
             await ReplyAsync(process, initialize, new
             {
-                userAgent = "codex-test", platformFamily = "unix", platformOs = "linux", codexHome = "/tmp/codex-home"
+                userAgent = "codex-test",
+                platformFamily = "unix",
+                platformOs = "linux",
+                codexHome = "/tmp/codex-home"
             });
             using var initialized = await process.ReadClientMessageAsync();
             await releaseStarts.Task;
             using var request = await process.ReadClientMessageAsync();
             await ReplyAsync(process, request, new
             {
-                type = "chatgptDeviceCode", loginId = $"login-{ordinal}",
+                type = "chatgptDeviceCode",
+                loginId = $"login-{ordinal}",
                 verificationUrl = ordinal == 1 ? "http://invalid.example.test" : "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
@@ -725,9 +765,9 @@ public sealed class CodexAppServerClientTests
         });
         await using var service = CreateAccountService(factory);
 
-        var starts = Enumerable.Range(0, 5).Select(_ => service.StartDeviceCodeLoginAsync()).ToArray();
-        await factory.FourStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(4, factory.StartCount);
+        var starts = Enumerable.Range(0, 2).Select(_ => service.StartDeviceCodeLoginAsync()).ToArray();
+        await factory.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, factory.StartCount);
         _ = Assert.Single(starts, task => task.IsFaulted);
         releaseStarts.SetResult();
         var outcomes = await Task.WhenAll(starts.Select(async task =>
@@ -736,10 +776,10 @@ public sealed class CodexAppServerClientTests
             catch (Exception exception) when (exception is CodexAppServerProtocolException or CodexLoginCapacityException)
             { return false; }
         }));
-        Assert.Equal(3, outcomes.Count(success => success));
+        Assert.Equal(0, outcomes.Count(success => success));
 
         _ = await service.StartDeviceCodeLoginAsync();
-        Assert.Equal(5, factory.StartCount);
+        Assert.Equal(2, factory.StartCount);
     }
 
     [Fact]
@@ -751,21 +791,26 @@ public sealed class CodexAppServerClientTests
             using var initialize = await process.ReadClientMessageAsync();
             await ReplyAsync(process, initialize, new
             {
-                userAgent = "codex-test", platformFamily = "unix", platformOs = "linux", codexHome = "/tmp/codex-home"
+                userAgent = "codex-test",
+                platformFamily = "unix",
+                platformOs = "linux",
+                codexHome = "/tmp/codex-home"
             });
             using var initialized = await process.ReadClientMessageAsync();
             await releaseStarts.Task;
             using var request = await process.ReadClientMessageAsync();
             await ReplyAsync(process, request, new
             {
-                type = "chatgptDeviceCode", loginId = $"login-{ordinal}",
-                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+                type = "chatgptDeviceCode",
+                loginId = $"login-{ordinal}",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
             });
             await process.ServerLifetime;
         });
         var service = CreateAccountService(factory);
-        var starts = Enumerable.Range(0, 4).Select(_ => service.StartDeviceCodeLoginAsync()).ToArray();
-        await factory.FourStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var starts = new[] { service.StartDeviceCodeLoginAsync() };
+        await factory.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         var disposal = service.DisposeAsync().AsTask();
         Assert.False(disposal.IsCompleted);
@@ -774,7 +819,7 @@ public sealed class CodexAppServerClientTests
         await Task.WhenAll(starts.Select(task => Assert.ThrowsAsync<ObjectDisposedException>(() => task)));
         await disposal.WaitAsync(TimeSpan.FromSeconds(5));
         await Assert.ThrowsAsync<ObjectDisposedException>(() => service.StartDeviceCodeLoginAsync());
-        Assert.Equal(4, factory.StartCount);
+        Assert.Equal(1, factory.StartCount);
         Assert.All(factory.Processes, process => Assert.True(process.Disposed));
     }
 
@@ -787,15 +832,20 @@ public sealed class CodexAppServerClientTests
             using var initialize = await process.ReadClientMessageAsync();
             await ReplyAsync(process, initialize, new
             {
-                userAgent = "codex-test", platformFamily = "unix", platformOs = "linux", codexHome = "/tmp/codex-home"
+                userAgent = "codex-test",
+                platformFamily = "unix",
+                platformOs = "linux",
+                codexHome = "/tmp/codex-home"
             });
             using var initialized = await process.ReadClientMessageAsync();
             await releaseStart.Task;
             using var request = await process.ReadClientMessageAsync();
             await ReplyAsync(process, request, new
             {
-                type = "chatgptDeviceCode", loginId = $"login-{ordinal}",
-                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+                type = "chatgptDeviceCode",
+                loginId = $"login-{ordinal}",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
             });
             await process.ServerLifetime;
         });
@@ -816,27 +866,29 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
-    public async Task DeviceCodeLoginCapsConcurrentProcessesAtFour()
+    public async Task DeviceCodeLoginCapsConcurrentProcessesAtOne()
     {
         var factory = InitializedFactory(async process =>
         {
             using var request = await process.ReadClientMessageAsync();
             await ReplyAsync(process, request, new
             {
-                type = "chatgptDeviceCode", loginId = "protocol-login",
-                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+                type = "chatgptDeviceCode",
+                loginId = "protocol-login",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
             });
             await process.ServerLifetime;
         });
         await using var service = CreateAccountService(factory);
 
         var sessions = new List<CodexDeviceCodeLogin>();
-        for (var index = 0; index < 4; index++)
+        for (var index = 0; index < 1; index++)
             sessions.Add(await service.StartDeviceCodeLoginAsync());
 
         await Assert.ThrowsAsync<CodexLoginCapacityException>(() =>
             service.StartDeviceCodeLoginAsync());
-        Assert.Equal(4, sessions.Select(session => session.LoginId).Distinct().Count());
+        Assert.Single(sessions.Select(session => session.LoginId).Distinct());
     }
 
     [Fact]
@@ -844,6 +896,13 @@ public sealed class CodexAppServerClientTests
     {
         var factory = InitializedFactory(async process =>
         {
+            using var account = await process.ReadClientMessageAsync();
+            Assert.Equal("account/read", account.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, account, new
+            {
+                account = new { type = "chatgpt", email = "operator@example.test", planType = "plus" },
+                requiresOpenaiAuth = true
+            });
             using var request = await process.ReadClientMessageAsync();
             Assert.Equal("model/list", request.RootElement.GetProperty("method").GetString());
             var parameters = request.RootElement.GetProperty("params");
@@ -871,7 +930,8 @@ public sealed class CodexAppServerClientTests
             await process.ServerLifetime;
         });
 
-        var result = await CreateAccountService(factory).ListModelsAsync("cursor-1", 10, true);
+        await using var service = CreateAccountService(factory);
+        var result = await service.ListModelsAsync("cursor-1", 10, true);
 
         Assert.Equal("cursor-2", result.NextCursor);
         Assert.Single(result.Data);
@@ -886,6 +946,13 @@ public sealed class CodexAppServerClientTests
     {
         var factory = InitializedFactory(async process =>
         {
+            using var account = await process.ReadClientMessageAsync();
+            Assert.Equal("account/read", account.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, account, new
+            {
+                account = new { type = "chatgpt", email = "operator@example.test", planType = "plus" },
+                requiresOpenaiAuth = true
+            });
             using var request = await process.ReadClientMessageAsync();
             await ReplyAsync(process, request, new
             {
@@ -925,8 +992,10 @@ public sealed class CodexAppServerClientTests
             using var request = await process.ReadClientMessageAsync();
             await ReplyAsync(process, request, new
             {
-                type = "chatgptDeviceCode", loginId = "login-1",
-                verificationUrl = "https://auth.example.test/device", userCode = "ABCD-EFGH"
+                type = "chatgptDeviceCode",
+                loginId = "login-1",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
             });
             startReplied.SetResult();
             await Task.Delay(25);
@@ -934,6 +1003,13 @@ public sealed class CodexAppServerClientTests
             {
                 method = "account/login/completed",
                 @params = new { loginId = "login-1", success = true, error = (string?)null, onboardingEntrypoint = "life_sciences" }
+            });
+            using var account = await process.ReadClientMessageAsync();
+            Assert.Equal("account/read", account.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, account, new
+            {
+                account = new { type = "chatgpt", email = "operator@example.test", planType = "plus" },
+                requiresOpenaiAuth = true
             });
             await process.ServerLifetime;
         });
@@ -947,10 +1023,13 @@ public sealed class CodexAppServerClientTests
         Assert.Equal(CodexLoginCompletionState.Succeeded, result.State);
     }
 
-    private static CodexAccountService CreateAccountService(ICodexAppServerProcessFactory factory) =>
-        new(new CodexAppServerClient(factory), new CodexSettings(
-            "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.149.0"),
+    private static CodexAccountService CreateAccountService(ICodexAppServerProcessFactory factory)
+    {
+        var client = new CodexAppServerClient(factory);
+        return new(new CodexAppServerConnectionHost(client), new CodexSettings(
+                "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.149.0"),
             TimeProvider.System);
+    }
 
     private static FakeProcessFactory InitializedFactory(Func<FakeProcess, Task> afterInitialize) =>
         new(async process =>
@@ -974,6 +1053,122 @@ public sealed class CodexAppServerClientTests
 
 
     [Fact]
+    public async Task RuntimeReusesOneAuthenticatedProcessAcrossTurnsAndClosesAtHostShutdown()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            for (var index = 1; index <= 2; index++)
+            {
+                using var thread = await process.ReadClientMessageAsync();
+                Assert.Equal("thread/start", thread.RootElement.GetProperty("method").GetString());
+                await ReplyAsync(process, thread, new { thread = new { id = $"thread-{index}" } });
+                using var turn = await process.ReadClientMessageAsync();
+                Assert.Equal("turn/start", turn.RootElement.GetProperty("method").GetString());
+                await ReplyAsync(process, turn, new
+                {
+                    turn = new { id = $"turn-{index}", status = "inProgress", items = Array.Empty<object>() }
+                });
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "turn/completed",
+                    @params = new
+                    {
+                        threadId = $"thread-{index}",
+                        turn = new { id = $"turn-{index}", status = "completed", items = Array.Empty<object>() }
+                    }
+                });
+            }
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var first = await runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("first"), timeout: TimeSpan.FromSeconds(5));
+        var process = factory.Process;
+        var second = await runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("second"), timeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal("thread-1", first.ThreadId);
+        Assert.Equal("thread-2", second.ThreadId);
+        Assert.Same(process, factory.Process);
+        Assert.False(process!.Disposed);
+        await runtime.DisposeAsync();
+        Assert.True(process.Disposed);
+    }
+
+    [Fact]
+    public async Task AccountAndRuntimeShareTheSameAuthenticatedHarnessProcess()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var account = await process.ReadClientMessageAsync();
+            Assert.Equal("account/read", account.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, account, new
+            {
+                account = new { type = "chatgpt", email = "operator@example.test", planType = "plus" },
+                requiresOpenaiAuth = true
+            });
+            using var thread = await process.ReadClientMessageAsync();
+            Assert.Equal("thread/start", thread.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, thread, new { thread = new { id = "shared-thread" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new { id = "shared-turn", status = "inProgress", items = Array.Empty<object>() }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "turn/completed",
+                @params = new
+                {
+                    threadId = "shared-thread",
+                    turn = new { id = "shared-turn", status = "completed", items = Array.Empty<object>() }
+                }
+            });
+            await process.ServerLifetime;
+        });
+        var client = new CodexAppServerClient(factory);
+        var host = new CodexAppServerConnectionHost(client);
+        var settings = new CodexSettings(
+            "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.149.0");
+        await using var accountService = new CodexAccountService(
+            host, settings, TimeProvider.System);
+        var runtime = new CodexAppServerRuntime(host);
+
+        var account = await accountService.ReadAccountAsync();
+        var result = await runtime.ExecuteAsync(
+            settings.LaunchOptions(), new("harness", "1", "Harness"),
+            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal("chatgpt", account.Type);
+        Assert.Equal("shared-thread", result.ThreadId);
+        Assert.False(factory.Process!.Disposed);
+        await accountService.DisposeAsync();
+        Assert.True(factory.Process.Disposed);
+    }
+
+    [Fact]
+    public async Task RuntimeDoesNotRetainOrStartTurnsOnUnauthenticatedConnection()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var account = await process.ReadClientMessageAsync();
+            Assert.Equal("account/read", account.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, account, new { account = (object?)null, requiresOpenaiAuth = true });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        await Assert.ThrowsAsync<CodexAuthenticationRequiredException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("must not run"), timeout: TimeSpan.FromSeconds(5)));
+
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
     public async Task RuntimeStartsThreadAndCompletesOneTurnWithExactMethods()
     {
         var reasoningObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -984,8 +1179,21 @@ public sealed class CodexAppServerClientTests
             Assert.Equal("thread/start", threadStart.RootElement.GetProperty("method").GetString());
             var threadParams = threadStart.RootElement.GetProperty("params");
             Assert.Equal("/work", threadParams.GetProperty("cwd").GetString());
+            Assert.Equal("follow policy", threadParams.GetProperty("developerInstructions").GetString());
             Assert.False(threadParams.GetProperty("ephemeral").GetBoolean());
+            Assert.Empty(threadParams.GetProperty("environments").EnumerateArray());
+            AssertIsolatedThreadConfig(threadParams);
             await ReplyAsync(process, threadStart, new { thread = new { id = "thread-1" } });
+
+            using var inject = await process.ReadClientMessageAsync();
+            Assert.Equal("thread/inject_items", inject.RootElement.GetProperty("method").GetString());
+            var injectParams = inject.RootElement.GetProperty("params");
+            Assert.Equal("thread-1", injectParams.GetProperty("threadId").GetString());
+            var injected = Assert.Single(injectParams.GetProperty("items").EnumerateArray());
+            Assert.Equal("message", injected.GetProperty("type").GetString());
+            Assert.Equal("user", injected.GetProperty("role").GetString());
+            Assert.Equal("old question", injected.GetProperty("content")[0].GetProperty("text").GetString());
+            await ReplyAsync(process, inject, new { });
 
             using var turnStart = await process.ReadClientMessageAsync();
             Assert.Equal("turn/start", turnStart.RootElement.GetProperty("method").GetString());
@@ -994,6 +1202,7 @@ public sealed class CodexAppServerClientTests
             Assert.Equal("text", turnParams.GetProperty("input")[0].GetProperty("type").GetString());
             Assert.Equal("hello", turnParams.GetProperty("input")[0].GetProperty("text").GetString());
             Assert.Equal("high", turnParams.GetProperty("effort").GetString());
+            Assert.Empty(turnParams.GetProperty("environments").EnumerateArray());
             await ReplyAsync(process, turnStart, new { turn = new { id = "turn-1", status = "inProgress", items = Array.Empty<object>() } });
             await process.WriteServerMessageAsync(new { method = "item/reasoning/textDelta", @params = new { threadId = "thread-1", turnId = "turn-1", itemId = "reasoning-1", delta = "think" } });
             await reasoningObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -1001,13 +1210,25 @@ public sealed class CodexAppServerClientTests
             await contentObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-1", turn = new { id = "turn-1", status = "completed", items = Array.Empty<object>() } } });
             await process.ServerLifetime;
-        });
+        }, initialize => Assert.True(initialize.GetProperty("params").GetProperty("capabilities")
+            .GetProperty("experimentalApi").GetBoolean()));
 
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
         var contentDeltas = new List<string>();
         var reasoningDeltas = new List<string>();
+        var historyItem = JsonSerializer.SerializeToElement(new
+        {
+            type = "message",
+            role = "user",
+            content = new[] { new { type = "input_text", text = "old question" } }
+        });
         var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
-            new CodexAppServerExecution("hello", Cwd: "/work", ReasoningEffort: "high"), timeout: TimeSpan.FromSeconds(5),
+            new CodexAppServerExecution(
+                "hello",
+                Cwd: "/work",
+                ReasoningEffort: "high",
+                DeveloperInstructions: "follow policy",
+                HistoryItems: [historyItem]), timeout: TimeSpan.FromSeconds(5),
             onContentDelta: delta => { contentDeltas.Add(delta); contentObserved.SetResult(); return ValueTask.CompletedTask; },
             onReasoningDelta: delta => { reasoningDeltas.Add(delta); reasoningObserved.SetResult(); return ValueTask.CompletedTask; });
 
@@ -1017,7 +1238,9 @@ public sealed class CodexAppServerClientTests
         Assert.Equal("think", result.ReasoningText);
         Assert.Equal(["answer"], contentDeltas);
         Assert.Equal(["think"], reasoningDeltas);
-        Assert.True(factory.Process!.Disposed);
+        Assert.False(factory.Process!.Disposed);
+        await runtime.DisposeAsync();
+        Assert.True(factory.Process.Disposed);
     }
 
     [Fact]
@@ -1027,9 +1250,13 @@ public sealed class CodexAppServerClientTests
         {
             using var resume = await process.ReadClientMessageAsync();
             Assert.Equal("thread/resume", resume.RootElement.GetProperty("method").GetString());
-            Assert.Equal("thread-existing", resume.RootElement.GetProperty("params").GetProperty("threadId").GetString());
+            var resumeParams = resume.RootElement.GetProperty("params");
+            Assert.Equal("thread-existing", resumeParams.GetProperty("threadId").GetString());
+            AssertIsolatedThreadConfig(resumeParams);
             await ReplyAsync(process, resume, new { thread = new { id = "thread-existing" } });
             using var turnStart = await process.ReadClientMessageAsync();
+            Assert.Empty(turnStart.RootElement.GetProperty("params")
+                .GetProperty("environments").EnumerateArray());
             await ReplyAsync(process, turnStart, new { turn = new { id = "turn-failed", status = "inProgress", items = Array.Empty<object>() } });
             await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-existing", turn = new { id = "turn-failed", status = "failed", items = Array.Empty<object>(), error = new { message = "model failed" } } } });
             await process.ServerLifetime;
@@ -1078,6 +1305,113 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
+    public async Task RuntimePreservesOrderedOutputAcrossSequentialDynamicToolBoundaries()
+    {
+        IReadOnlyList<CodexAppServerOutputItem>? precedingOutput = null;
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-ordered" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new { id = "turn-ordered", status = "inProgress", items = Array.Empty<object>() }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/agentMessage/delta",
+                @params = new
+                {
+                    threadId = "thread-ordered", turnId = "turn-ordered",
+                    itemId = "message-before", delta = "be"
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/reasoning/textDelta",
+                @params = new
+                {
+                    threadId = "thread-ordered", turnId = "turn-ordered",
+                    itemId = "reasoning-before", delta = "think"
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/agentMessage/delta",
+                @params = new
+                {
+                    threadId = "thread-ordered", turnId = "turn-ordered",
+                    itemId = "message-before", delta = "fore"
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/completed",
+                @params = new
+                {
+                    threadId = "thread-ordered", turnId = "turn-ordered",
+                    item = new { id = "message-before", type = "agentMessage", text = "before" }
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                id = "request-ordered",
+                method = "item/tool/call",
+                @params = new
+                {
+                    threadId = "thread-ordered", turnId = "turn-ordered",
+                    callId = "call-ordered", tool = "lookup", arguments = new { q = "x" }
+                }
+            });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.True(response.RootElement.GetProperty("result").GetProperty("success").GetBoolean());
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/completed",
+                @params = new
+                {
+                    threadId = "thread-ordered", turnId = "turn-ordered",
+                    item = new { id = "message-after", type = "agentMessage", text = "after" }
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "turn/completed",
+                @params = new
+                {
+                    threadId = "thread-ordered",
+                    turn = new { id = "turn-ordered", status = "completed", items = Array.Empty<object>() }
+                }
+            });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var result = await runtime.ExecuteOrderedAsync(
+            CodexAppServerLaunchOptions.Default,
+            ClientInfo,
+            new CodexAppServerExecution("hello"),
+            (call, output, _) =>
+            {
+                Assert.Equal("call-ordered", call.CallId);
+                precedingOutput = output;
+                return Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
+                    [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("ok")], true));
+            },
+            TimeSpan.FromSeconds(5));
+
+        Assert.Collection(
+            precedingOutput!,
+            item => { Assert.False(item.Reasoning); Assert.Equal("before", item.Text); },
+            item => { Assert.True(item.Reasoning); Assert.Equal("think", item.Text); });
+        var terminal = Assert.Single(result.OrderedOutput!);
+        Assert.False(terminal.Reasoning);
+        Assert.Equal("after", terminal.Text);
+        Assert.Equal("before\nafter", result.AssistantText);
+        Assert.Equal("think", result.ReasoningText);
+    }
+
+    [Fact]
     public async Task RuntimeRetainsEveryCompletedAgentMessageItem()
     {
         var factory = RuntimeFactory(async process =>
@@ -1098,7 +1432,7 @@ public sealed class CodexAppServerClientTests
             CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
             timeout: TimeSpan.FromSeconds(5));
 
-        Assert.Equal("firstsecond", result.AssistantText);
+        Assert.Equal("first\nsecond", result.AssistantText);
     }
 
     [Fact]
@@ -1169,7 +1503,9 @@ public sealed class CodexAppServerClientTests
         cancellation.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
-        Assert.True(factory.Process!.Disposed);
+        Assert.False(factory.Process!.Disposed);
+        await runtime.DisposeAsync();
+        Assert.True(factory.Process.Disposed);
     }
 
     [Fact]
@@ -1189,7 +1525,9 @@ public sealed class CodexAppServerClientTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runtime.ExecuteAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo,
             new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5)));
-        Assert.True(factory.Process!.Disposed);
+        Assert.False(factory.Process!.Disposed);
+        await runtime.DisposeAsync();
+        Assert.True(factory.Process.Disposed);
     }
 
     [Fact]
@@ -1211,7 +1549,9 @@ public sealed class CodexAppServerClientTests
         await Assert.ThrowsAsync<TimeoutException>(() => runtime.ExecuteAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo,
             new CodexAppServerExecution("hello"), timeout: TimeSpan.FromMilliseconds(100)));
-        Assert.True(factory.Process!.Disposed);
+        Assert.False(factory.Process!.Disposed);
+        await runtime.DisposeAsync();
+        Assert.True(factory.Process.Disposed);
     }
 
     [Fact]
@@ -1228,11 +1568,15 @@ public sealed class CodexAppServerClientTests
             await ReplyAsync(process, turn, new { turn = new { id = "turn-tool-timeout", status = "inProgress", items = Array.Empty<object>() } });
             await process.WriteServerMessageAsync(new
             {
-                id = "request-timeout", method = "item/tool/call",
+                id = "request-timeout",
+                method = "item/tool/call",
                 @params = new
                 {
-                    threadId = "thread-tool-timeout", turnId = "turn-tool-timeout",
-                    callId = "call-timeout", tool = "hang", arguments = new { }
+                    threadId = "thread-tool-timeout",
+                    turnId = "turn-tool-timeout",
+                    callId = "call-timeout",
+                    tool = "hang",
+                    arguments = new { }
                 }
             });
             toolRequested.SetResult();
@@ -1253,7 +1597,9 @@ public sealed class CodexAppServerClientTests
 
         await Assert.ThrowsAsync<TimeoutException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5));
-        Assert.True(factory.Process!.Disposed);
+        Assert.False(factory.Process!.Disposed);
+        await runtime.DisposeAsync();
+        Assert.True(factory.Process.Disposed);
     }
 
     [Fact]
@@ -1278,7 +1624,59 @@ public sealed class CodexAppServerClientTests
             new CodexAppServerExecution("hello"), (_, _) => throw new InvalidOperationException("must not run"),
             TimeSpan.FromSeconds(5)));
         Assert.Contains("tool call ID", error.Message, StringComparison.Ordinal);
-        Assert.True(factory.Process!.Disposed);
+        Assert.False(factory.Process!.Disposed);
+        await runtime.DisposeAsync();
+        Assert.True(factory.Process.Disposed);
+    }
+
+    [Fact]
+    public async Task RuntimeRejectsDynamicToolIdentifiersThatCannotBePersisted()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-invalid-tool-id" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new
+                {
+                    id = "turn-invalid-tool-id",
+                    status = "inProgress",
+                    items = Array.Empty<object>()
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                id = 8,
+                method = "item/tool/call",
+                @params = new
+                {
+                    threadId = "thread-invalid-tool-id",
+                    turnId = "turn-invalid-tool-id",
+                    callId = " padded ",
+                    @namespace = (string?)null,
+                    tool = "lookup",
+                    arguments = new { }
+                }
+            });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.Equal(-32602, response.RootElement.GetProperty("error").GetProperty("code").GetInt64());
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default,
+            ClientInfo,
+            new CodexAppServerExecution("hello"),
+            (_, _) => throw new InvalidOperationException("must not run"),
+            TimeSpan.FromSeconds(5)));
+
+        Assert.Contains("tool call ID", error.Message, StringComparison.Ordinal);
+        Assert.False(factory.Process!.Disposed);
+        await runtime.DisposeAsync();
+        Assert.True(factory.Process.Disposed);
     }
 
     [Fact]
@@ -1414,31 +1812,72 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
-    public async Task RuntimeRejectsOverlappingExecutionAndOutOfOrderTerminal()
+    public async Task RuntimeMultiplexesConcurrentExecutionsAndRoutesEachThreadIndependently()
     {
-        var turnStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var factory = RuntimeFactory(async process =>
         {
-            using var start = await process.ReadClientMessageAsync();
-            await ReplyAsync(process, start, new { thread = new { id = "thread-overlap" } });
-            using var turn = await process.ReadClientMessageAsync();
-            await ReplyAsync(process, turn, new { turn = new { id = "turn-overlap", status = "inProgress", items = Array.Empty<object>() } });
-            turnStarted.SetResult();
-            await release.Task;
-            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-overlap", turn = new { id = "wrong-turn", status = "completed", items = Array.Empty<object>() } } });
+            var startedTurns = new HashSet<string>(StringComparer.Ordinal);
+            while (startedTurns.Count < 2)
+            {
+                using var request = await process.ReadClientMessageAsync();
+                var method = request.RootElement.GetProperty("method").GetString();
+                var parameters = request.RootElement.GetProperty("params");
+                if (method == "thread/start")
+                {
+                    var suffix = parameters.GetProperty("model").GetString() == "model-a" ? "a" : "b";
+                    await ReplyAsync(process, request, new { thread = new { id = $"thread-{suffix}" } });
+                    continue;
+                }
+
+                Assert.Equal("turn/start", method);
+                var threadId = parameters.GetProperty("threadId").GetString()!;
+                var turnId = threadId.Replace("thread", "turn", StringComparison.Ordinal);
+                await ReplyAsync(process, request, new
+                {
+                    turn = new { id = turnId, status = "inProgress", items = Array.Empty<object>() }
+                });
+                startedTurns.Add(threadId);
+            }
+
+            foreach (var suffix in new[] { "b", "a" })
+            {
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "item/completed",
+                    @params = new
+                    {
+                        threadId = $"thread-{suffix}",
+                        turnId = $"turn-{suffix}",
+                        item = new { id = $"message-{suffix}", type = "agentMessage", text = $"answer-{suffix}" }
+                    }
+                });
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "turn/completed",
+                    @params = new
+                    {
+                        threadId = $"thread-{suffix}",
+                        turn = new { id = $"turn-{suffix}", status = "completed", items = Array.Empty<object>() }
+                    }
+                });
+            }
             await process.ServerLifetime;
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
         var first = runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
-            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5));
-        await turnStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            new CodexAppServerExecution("first", Model: "model-a"), timeout: TimeSpan.FromSeconds(5));
+        var second = runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("second", Model: "model-b"), timeout: TimeSpan.FromSeconds(5));
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => runtime.ExecuteAsync(
-            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("second")));
-        release.SetResult();
-        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => first);
-        Assert.Contains("scope", error.Message, StringComparison.Ordinal);
+        var results = await Task.WhenAll(first, second);
+
+        Assert.Equal("thread-a", results[0].ThreadId);
+        Assert.Equal("answer-a", results[0].AssistantText);
+        Assert.Equal("thread-b", results[1].ThreadId);
+        Assert.Equal("answer-b", results[1].AssistantText);
+        Assert.False(factory.Process!.Disposed);
+        await runtime.DisposeAsync();
+        Assert.True(factory.Process.Disposed);
     }
 
     [Fact]
@@ -1472,12 +1911,54 @@ public sealed class CodexAppServerClientTests
             inspectInitialize?.Invoke(initialize.RootElement);
             await ReplyAsync(process, initialize, new
             {
-                userAgent = "codex-test", platformFamily = "unix", platformOs = "linux", codexHome = "/tmp/codex-home"
+                userAgent = "codex-test",
+                platformFamily = "unix",
+                platformOs = "linux",
+                codexHome = "/tmp/codex-home"
             });
             using var initialized = await process.ReadClientMessageAsync();
             Assert.Equal("initialized", initialized.RootElement.GetProperty("method").GetString());
+            using var account = await process.ReadClientMessageAsync();
+            Assert.Equal("account/read", account.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, account, new
+            {
+                account = new { type = "chatgpt", email = "operator@example.test", planType = "plus" },
+                requiresOpenaiAuth = true
+            });
             await server(process);
         });
+
+    private static void AssertIsolatedThreadConfig(JsonElement parameters)
+    {
+        var config = parameters.GetProperty("config");
+        var falseKeys = new[]
+        {
+            "agents.enabled",
+            "features.apps",
+            "features.browser_use",
+            "features.browser_use_external",
+            "features.browser_use_full_cdp_access",
+            "features.computer_use",
+            "features.default_mode_request_user_input",
+            "features.goals",
+            "features.image_generation",
+            "features.in_app_browser",
+            "features.multi_agent",
+            "features.multi_agent_v2",
+            "features.plugins",
+            "features.remote_plugin",
+            "features.shell_tool",
+            "features.standalone_web_search",
+            "features.tool_suggest",
+            "features.unified_exec",
+            "features.view_image",
+            "tools.experimental_request_user_input.enabled",
+            "tools.update_plan.enabled"
+        };
+        Assert.Equal(falseKeys.Length + 1, config.EnumerateObject().Count());
+        Assert.All(falseKeys, key => Assert.False(config.GetProperty(key).GetBoolean()));
+        Assert.Equal("disabled", config.GetProperty("web_search").GetString());
+    }
 
     private static Task ReplyAsync(FakeProcess process, JsonDocument request, object result) =>
         process.WriteServerMessageAsync(new { id = request.RootElement.GetProperty("id").GetInt64(), result });

@@ -212,10 +212,10 @@ internal static class ConversationCompactionPlanner
         int protectedSuffixTokens)
     {
         ArgumentNullException.ThrowIfNull(units);
-        if (currentRenderedTokens < 0) throw new ArgumentOutOfRangeException(nameof(currentRenderedTokens));
-        if (contextMaximumTokens <= 0) throw new ArgumentOutOfRangeException(nameof(contextMaximumTokens));
+        ArgumentOutOfRangeException.ThrowIfNegative(currentRenderedTokens);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximumTokens);
         if (triggerPercentage is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(triggerPercentage));
-        if (protectedSuffixTokens <= 0) throw new ArgumentOutOfRangeException(nameof(protectedSuffixTokens));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(protectedSuffixTokens);
         if (units.Any(unit => unit.RenderedTokens < 0)) throw new ArgumentOutOfRangeException(nameof(units));
 
         var triggerTokens = ((long)contextMaximumTokens * triggerPercentage + 99) / 100;
@@ -321,7 +321,7 @@ internal static class ConversationCompactionPlanner
         if (message.Role is not ("user" or "assistant"))
             throw new ArgumentException($"Message '{message.Id}' has an unsupported role.");
         if (message.RenderedTokens < 0)
-            throw new ArgumentOutOfRangeException(nameof(message.RenderedTokens));
+            throw new ArgumentOutOfRangeException(nameof(message));
         if (linkedToRun != message.RunSequence.HasValue)
             throw new ArgumentException($"Message '{message.Id}' has inconsistent run metadata.");
         if (message.RunSequence < 0)
@@ -332,7 +332,7 @@ internal static class ConversationCompactionPlanner
     {
         if (tool.RunSequence < 0) throw new ArgumentException($"Tool execution '{tool.Id}' has a negative run sequence.");
         if (tool.CallRenderedTokens < 0 || tool.ResultRenderedTokens < 0)
-            throw new ArgumentOutOfRangeException(nameof(tool.CallRenderedTokens));
+            throw new ArgumentOutOfRangeException(nameof(tool));
         if (!Enum.IsDefined(tool.Status))
             throw new ArgumentException($"Tool execution '{tool.Id}' has an unsupported status.");
     }

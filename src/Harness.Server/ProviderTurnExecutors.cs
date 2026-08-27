@@ -1,68 +1,22 @@
 using System.Text.Json;
 
-internal sealed record ProviderTurnMessage(
-    string Role,
-    string? Content,
-    string? ProviderToolCallId = null,
-    IReadOnlyList<ProviderTurnToolCall>? ToolCalls = null);
-
-internal sealed record ProviderTurnToolDeclaration(
-    string Name,
-    string Description,
-    JsonElement InputSchema);
-
-internal sealed record ProviderTurnToolCall(
-    string ProviderCallId,
-    string Name,
-    JsonElement Arguments);
-
-internal sealed record ProviderTurnToolResult(string Content, bool Success);
-
-internal sealed record ProviderTurnRequest(
-    IReadOnlyList<ProviderTurnMessage> Messages,
-    string SelectedModel,
-    string? ProviderThreadId = null,
-    IReadOnlyList<ProviderTurnToolDeclaration>? Tools = null,
-    Func<ProviderTurnToolCall, CancellationToken, Task<ProviderTurnToolResult>>? ToolCallback = null,
-    Func<string, ValueTask>? ContentDeltaCallback = null,
-    Func<string, ValueTask>? ReasoningDeltaCallback = null,
-    string? WorkingDirectory = null,
-    int? MaxCompletionTokens = null,
-    string ToolChoice = "auto",
-    Action<int>? ResponseProgress = null,
-    string? ReasoningEffort = null);
-
-internal sealed record ProviderTurnUsage(
-    long? PromptTokens,
-    long? CompletionTokens,
-    long? CachedPromptTokens);
-
-internal sealed record ProviderTurnResult(
-    string? ProviderThreadId,
-    string? ProviderTurnId,
-    string? AssistantContent,
-    string? ReasoningContent,
-    IReadOnlyList<ProviderTurnToolCall> ToolCalls,
-    ProviderTurnUsage Usage,
-    string FinishReason);
-
 internal interface IProviderTurnExecutor
 {
     string ProviderType { get; }
 
-    Task<ProviderTurnResult> ExecuteTurnAsync(
+    Task<HarnessTurnResult> ExecuteTurnAsync(
         ProviderConfig provider,
-        ProviderTurnRequest request,
+        HarnessTurnRequest request,
         CancellationToken cancellationToken);
 }
 
-internal sealed class OpenAiHttpProviderTurnExecutor(IProviderAdapter adapter) : IProviderTurnExecutor
+internal sealed class OpenAiHttpProviderTurnExecutor(IProviderPlugin plugin) : IProviderTurnExecutor
 {
-    public string ProviderType => adapter.ProviderType;
+    public string ProviderType => plugin.Descriptor.Type;
 
-    public async Task<ProviderTurnResult> ExecuteTurnAsync(
+    public async Task<HarnessTurnResult> ExecuteTurnAsync(
         ProviderConfig provider,
-        ProviderTurnRequest request,
+        HarnessTurnRequest request,
         CancellationToken cancellationToken)
     {
         ValidateRequest(provider, request);
@@ -73,73 +27,13 @@ internal sealed class OpenAiHttpProviderTurnExecutor(IProviderAdapter adapter) :
         if (request.MaxCompletionTokens is not > 0)
             throw new InvalidOperationException($"{ProviderType} requires caller-supplied positive completion-token admission.");
 
-        var messages = request.Messages.Select(ToOpenAiMessage).Cast<object>().ToArray();
-        var turn = await adapter.CompleteChatAsync(
-            provider,
-            messages,
-            request.MaxCompletionTokens.Value,
-            request.ToolChoice,
-            request.ContentDeltaCallback ?? NoDelta,
-            request.ReasoningDeltaCallback ?? NoDelta,
-            cancellationToken,
-            request.ResponseProgress ?? (_ => { }));
-        var toolCalls = turn.ToolCalls.Select(call => new ProviderTurnToolCall(
-            call.Id,
-            call.Name,
-            ParseArguments(call.ArgumentsJson))).ToArray();
-        var usage = turn.Usage is null
-            ? new ProviderTurnUsage(null, null, null)
-            : new ProviderTurnUsage(
-                turn.Usage.PromptTokens,
-                turn.Usage.CompletionTokens,
-                turn.Usage.CachedPromptTokens);
-        return new(
-            null,
-            null,
-            turn.Content,
-            turn.ReasoningContent,
-            toolCalls,
-            usage,
-            turn.FinishReason);
+        if (plugin is not IProviderToolAwareChatCapability toolAware)
+            throw new UnsupportedProviderCapabilityException(
+                ProviderType, nameof(IProviderToolAwareChatCapability));
+        return await toolAware.CompleteChatAsync(provider, request, cancellationToken);
     }
 
-    private static Dictionary<string, object?> ToOpenAiMessage(ProviderTurnMessage message)
-    {
-        if (string.IsNullOrWhiteSpace(message.Role))
-            throw new ArgumentException("Provider message role is required.", nameof(message));
-        var result = new Dictionary<string, object?>
-        {
-            ["role"] = message.Role,
-            ["content"] = message.Content
-        };
-        if (message.ProviderToolCallId is not null)
-            result["tool_call_id"] = message.ProviderToolCallId;
-        if (message.ToolCalls is { Count: > 0 })
-        {
-            result["tool_calls"] = message.ToolCalls.Select(call => new
-            {
-                id = call.ProviderCallId,
-                type = "function",
-                function = new { name = call.Name, arguments = call.Arguments.GetRawText() }
-            }).ToArray();
-        }
-        return result;
-    }
-
-    private static JsonElement ParseArguments(string value)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(value);
-            return document.RootElement.Clone();
-        }
-        catch (JsonException exception)
-        {
-            throw new InvalidOperationException("Provider returned invalid tool-call arguments JSON.", exception);
-        }
-    }
-
-    private void ValidateRequest(ProviderConfig provider, ProviderTurnRequest request)
+    private void ValidateRequest(ProviderConfig provider, HarnessTurnRequest request)
     {
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentNullException.ThrowIfNull(request);
@@ -152,53 +46,180 @@ internal sealed class OpenAiHttpProviderTurnExecutor(IProviderAdapter adapter) :
         if (request.Messages is not { Count: > 0 })
             throw new ArgumentException("At least one ordered provider message is required.", nameof(request));
     }
-
-    private static ValueTask NoDelta(string _) => ValueTask.CompletedTask;
 }
 
 internal sealed class CodexProviderAdapter(
     ICodexAppServerRuntime runtime,
-    CodexSettings settings) : IProviderTurnExecutor
+    CodexSettings settings,
+    ICodexAccountService? accountService = null) :
+    IProviderTurnExecutor,
+    IProviderPlugin,
+    IProviderChatCapability,
+    IProviderHealthCapability,
+    IProviderModelCatalogCapability,
+    IProviderStreamingChatCapability,
+    IProviderReasoningCapability,
+    IProviderNativeContinuationCapability,
+    IProviderAuthenticationCapability
 {
     private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
         new("harness", "1", "Harness");
-    private static readonly JsonSerializerOptions MessageJsonOptions = new(JsonSerializerDefaults.Web);
-
     public string ProviderType => ProviderTypes.Codex;
+    public ProviderPluginDescriptor Descriptor => ProviderPluginDescriptors.Codex;
+    public IProviderTurnExecutor TurnExecutor => this;
 
-    public async Task<ProviderTurnResult> ExecuteTurnAsync(
+    public async Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
         ProviderConfig provider,
-        ProviderTurnRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (accountService is null)
+            throw new InvalidOperationException("Codex account capability is unavailable.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(provider.RequestTimeout);
+        var account = await accountService.ReadAccountAsync(timeout.Token);
+        return new(
+            account.IsAuthenticated(),
+            account.Type,
+            account.Email);
+    }
+
+    public async Task<(string Status, ProviderMetadata Metadata)> GetHealthAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        if (accountService is null)
+            throw new InvalidOperationException("Codex account capability is unavailable.");
+        var health = await CodexProviderHealthProbe.ProbeAsync(
+            provider, accountService, cancellationToken);
+        return (health.Status, health.Metadata);
+    }
+
+    public async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        if (accountService is null)
+            throw new InvalidOperationException("Codex model catalog capability is unavailable.");
+        const int maxModels = 1_000;
+        const int maxPages = 32;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(provider.RequestTimeout);
+        var models = new List<ProviderModel>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var cursors = new HashSet<string>(StringComparer.Ordinal);
+        string? cursor = null;
+        for (var page = 0; page < maxPages; page++)
+        {
+            var response = await accountService.ListModelsAsync(
+                cursor, (uint)(maxModels - ids.Count), false, timeout.Token);
+            if (response.Data is null)
+                throw new CodexAppServerProtocolException("Codex app-server returned invalid model metadata.");
+            foreach (var model in response.Data)
+            {
+                if (ids.Count >= maxModels || model is null
+                    || string.IsNullOrWhiteSpace(model.Id)
+                    || model.InputModalities is null || !ids.Add(model.Id))
+                    throw new CodexAppServerProtocolException(
+                        "Codex app-server model catalog exceeded its limit or contained invalid or duplicate models.");
+                if (!model.Hidden && model.InputModalities.Contains("text", StringComparer.Ordinal))
+                {
+                    models.Add(new ProviderModel(
+                        model.Id,
+                        Name: model.ModelName,
+                        DisplayName: model.DisplayName,
+                        Description: model.Description,
+                        InputModalities: model.InputModalities.ToArray(),
+                        SupportedReasoningEfforts: model.SupportedReasoningEfforts
+                            .Select(option => option.ReasoningEffort).ToArray(),
+                        DefaultReasoningEffort: model.DefaultReasoningEffort,
+                        SupportsPersonality: model.SupportsPersonality,
+                        IsDefault: model.IsDefault));
+                }
+            }
+            if (response.NextCursor is null)
+                return models;
+            if (string.IsNullOrWhiteSpace(response.NextCursor)
+                || ids.Count >= maxModels || !cursors.Add(response.NextCursor))
+                throw new CodexAppServerProtocolException(
+                    "Codex app-server returned invalid model pagination.");
+            cursor = response.NextCursor;
+        }
+        throw new CodexAppServerProtocolException(
+            "Codex app-server model catalog exceeded its page limit.");
+    }
+
+    public async Task<HarnessTurnResult> ExecuteTurnAsync(
+        ProviderConfig provider,
+        HarnessTurnRequest request,
         CancellationToken cancellationToken)
     {
         ValidateRequest(provider, request);
+        var input = CodexMessageTranslator.Translate(
+            request.Messages,
+            resumedThread: request.ProviderThreadId is not null);
         var tools = request.Tools?.Select(tool => new CodexAppServerProtocol.DynamicToolSpec(
             "function", tool.Name, tool.Description, tool.InputSchema)).ToArray();
-        var result = await runtime.ExecuteAsync(
-            settings.LaunchOptions(request.WorkingDirectory),
-            ClientInfo,
-            new CodexAppServerExecution(
-                SerializeMessages(request.Messages),
-                request.ProviderThreadId,
-                request.WorkingDirectory,
-                request.SelectedModel,
+        var execution = new CodexAppServerExecution(
+                UserText: input.UserText,
+                ThreadId: request.ProviderThreadId,
+                Cwd: request.WorkingDirectory,
+                Model: request.SelectedModel,
                 DynamicTools: tools,
-                ReasoningEffort: request.ReasoningEffort),
-            request.ToolCallback is null ? null : async (call, token) =>
-            {
-                var toolResult = await request.ToolCallback(
-                    new ProviderTurnToolCall(call.CallId, call.Tool, call.Arguments.Clone()),
-                    token);
-                if (toolResult is null)
-                    throw new InvalidOperationException("Provider tool callback returned no result.");
-                return new CodexAppServerProtocol.DynamicToolCallResponse(
-                    [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText(toolResult.Content)],
-                    toolResult.Success);
-            },
-            provider.RequestTimeout,
-            request.ContentDeltaCallback,
-            request.ReasoningDeltaCallback,
-            cancellationToken);
+                ReasoningEffort: request.ReasoningEffort,
+                DeveloperInstructions: input.DeveloperInstructions,
+                HistoryItems: input.HistoryItems);
+
+        async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleLegacyAsync(
+            CodexAppServerProtocol.DynamicToolCallParams call,
+            CancellationToken token)
+        {
+            var toolResult = await request.ToolCallback!(
+                new HarnessToolCall(call.CallId, call.Tool, call.Arguments.GetRawText()),
+                token);
+            if (toolResult is null)
+                throw new InvalidOperationException("Provider tool callback returned no result.");
+            return new(
+                [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText(toolResult.Content)],
+                toolResult.Success);
+        }
+
+        async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleOrderedAsync(
+            CodexAppServerProtocol.DynamicToolCallParams call,
+            IReadOnlyList<CodexAppServerOutputItem> precedingOutput,
+            CancellationToken token)
+        {
+            var toolResult = await request.OrderedToolCallback!(
+                new HarnessToolInvocation(
+                    new HarnessToolCall(call.CallId, call.Tool, call.Arguments.GetRawText()),
+                    precedingOutput.Select(item =>
+                        new HarnessOutputItem(item.Reasoning, item.Text)).ToArray()),
+                token);
+            if (toolResult is null)
+                throw new InvalidOperationException("Provider ordered-tool callback returned no result.");
+            return new(
+                [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText(toolResult.Content)],
+                toolResult.Success);
+        }
+
+        CodexAppServerResult result;
+        if (request.OrderedToolCallback is not null
+            && runtime is ICodexOrderedAppServerRuntime orderedRuntime)
+        {
+            result = await orderedRuntime.ExecuteOrderedAsync(
+                settings.LaunchOptions(), ClientInfo, execution, HandleOrderedAsync,
+                provider.RequestTimeout, request.ContentDeltaCallback,
+                request.ReasoningDeltaCallback, cancellationToken);
+        }
+        else
+        {
+            result = await runtime.ExecuteAsync(
+                settings.LaunchOptions(), ClientInfo, execution,
+                request.OrderedToolCallback is not null
+                    ? async (call, token) => await HandleOrderedAsync(call, [], token)
+                    : request.ToolCallback is null ? null : HandleLegacyAsync,
+                provider.RequestTimeout, request.ContentDeltaCallback,
+                request.ReasoningDeltaCallback, cancellationToken);
+        }
 
         return new(
             result.ThreadId,
@@ -206,14 +227,16 @@ internal sealed class CodexProviderAdapter(
             result.AssistantText,
             result.ReasoningText,
             [],
-            new ProviderTurnUsage(null, null, null),
-            result.Status);
+            new HarnessTurnUsage(null, null, null),
+            result.Status == "completed"
+                ? result.Status
+                : throw new CodexAppServerProtocolException(
+                    $"Codex returned unsupported terminal status '{result.Status}'."),
+            result.OrderedOutput?.Select(item =>
+                new HarnessOutputItem(item.Reasoning, item.Text)).ToArray());
     }
 
-    internal static string SerializeMessages(IReadOnlyList<ProviderTurnMessage> messages) =>
-        JsonSerializer.Serialize(new { messages }, MessageJsonOptions);
-
-    private static void ValidateRequest(ProviderConfig provider, ProviderTurnRequest request)
+    private static void ValidateRequest(ProviderConfig provider, HarnessTurnRequest request)
     {
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentNullException.ThrowIfNull(request);
@@ -225,12 +248,97 @@ internal sealed class CodexProviderAdapter(
             throw new InvalidOperationException("Selected model did not match the provider configuration.");
         if (request.Messages is not { Count: > 0 })
             throw new ArgumentException("At least one ordered provider message is required.", nameof(request));
-        if (request.Tools is { Count: > 0 } && request.ToolCallback is null)
+        if (request.Tools is { Count: > 0 }
+            && request.ToolCallback is null
+            && request.OrderedToolCallback is null)
             throw new ArgumentException("A tool callback is required when Codex dynamic tools are declared.", nameof(request));
-        foreach (var message in request.Messages)
-        {
-            if (string.IsNullOrWhiteSpace(message.Role))
-                throw new ArgumentException("Provider message role is required.", nameof(request));
-        }
+        if (request.ToolChoice == HarnessToolChoice.Required)
+            throw new UnsupportedProviderCapabilityException(
+                ProviderTypes.Codex, nameof(ProviderCapabilities.RequiredToolChoice));
     }
+}
+
+internal sealed record CodexMessageProjection(
+    string UserText,
+    string? DeveloperInstructions,
+    IReadOnlyList<JsonElement> HistoryItems);
+
+internal static class CodexMessageTranslator
+{
+    internal static CodexMessageProjection Translate(
+        IReadOnlyList<HarnessMessage> messages,
+        bool resumedThread)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        HarnessTranscript.Validate(messages);
+        if (messages.Count == 0 || messages[^1].Kind != HarnessMessageKind.User)
+            throw new InvalidOperationException(
+                "A Codex turn must end with exactly one live Harness user message.");
+
+        if (resumedThread)
+        {
+            if (messages.Count != 1)
+                throw new InvalidOperationException(
+                    "A resumed Codex thread accepts only the new Harness user message.");
+            return new(messages[0].Content!, null, []);
+        }
+
+        var historyStart = 0;
+        string? developerInstructions = null;
+        if (messages[0].Kind == HarnessMessageKind.Instruction)
+        {
+            developerInstructions = messages[0].Content;
+            historyStart = 1;
+        }
+
+        var historyItems = new List<JsonElement>();
+        for (var index = historyStart; index < messages.Count - 1; index++)
+        {
+            var message = messages[index];
+            switch (message.Kind)
+            {
+                case HarnessMessageKind.Instruction:
+                    throw new InvalidOperationException(
+                        "Codex history cannot contain an instruction after conversation history begins.");
+                case HarnessMessageKind.User:
+                    historyItems.Add(TextMessage("user", "input_text", message.Content!));
+                    break;
+                case HarnessMessageKind.Assistant:
+                    if (message.Content is not null)
+                        historyItems.Add(TextMessage("assistant", "output_text", message.Content));
+                    historyItems.AddRange(message.ToolCalls.Select(FunctionCall));
+                    break;
+                case HarnessMessageKind.ToolResult:
+                    historyItems.Add(JsonSerializer.SerializeToElement(new
+                    {
+                        type = "function_call_output",
+                        call_id = message.ToolCallId,
+                        output = message.Content
+                    }));
+                    break;
+                default:
+                    throw new InvalidOperationException(
+                        $"Unsupported Harness message kind '{message.Kind}'.");
+            }
+        }
+
+        return new(messages[^1].Content!, developerInstructions, historyItems);
+    }
+
+    private static JsonElement TextMessage(string role, string contentType, string text) =>
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "message",
+            role,
+            content = new[] { new { type = contentType, text } }
+        });
+
+    private static JsonElement FunctionCall(HarnessToolCall call) =>
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "function_call",
+            call_id = call.CallId,
+            name = call.Name,
+            arguments = call.ArgumentsJson
+        });
 }

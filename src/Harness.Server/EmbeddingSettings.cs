@@ -16,7 +16,7 @@ internal sealed record EmbeddingSettings(
         }
 
         var model = Required(configuration["Embeddings:Model"], "Embeddings:Model");
-        if (model.Length > 500)
+        if (model.Length > ProviderConfig.MaxModelLength)
         {
             throw new InvalidOperationException("Required configuration 'Embeddings:Model' must contain at most 500 characters.");
         }

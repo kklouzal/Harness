@@ -34,6 +34,9 @@ public sealed class ProviderRegistryTests
         Assert.False(ProviderConfig.TryNormalize(
             "HTTP", "vllm", null, "model", 120,
             true, 0, null, out _, out _));
+        Assert.False(ProviderConfig.TryNormalize(
+            "HTTP", "vllm", "https://example.invalid/" + new string('x', 2_000), "model", 120,
+            true, 0, null, out _, out _));
     }
 
     [PostgreSqlFact]
@@ -62,6 +65,9 @@ public sealed class ProviderRegistryTests
             await DatabaseInitializer.InitializeAsync(configuration);
             await using var connection = await OpenAsync(schemaConnectionString);
             await using (var installLegacyAndOperatorChecks = new NpgsqlCommand("""
+                ALTER TABLE providers DROP CONSTRAINT providers_type_check;
+                ALTER TABLE providers ADD CONSTRAINT providers_type_check
+                    CHECK (type IN ('llama.cpp', 'vllm', 'codex')) NOT VALID;
                 ALTER TABLE providers DROP CONSTRAINT providers_transport_check;
                 ALTER TABLE providers ADD CHECK (
                     base_url = btrim(base_url) AND char_length(base_url) BETWEEN 1 AND 2000);
@@ -103,14 +109,12 @@ public sealed class ProviderRegistryTests
 
             await InsertProvider("codex", null);
             await InsertProvider("vllm", "https://valid-vllm.invalid/");
-            var invalidCodex = await Assert.ThrowsAsync<PostgresException>(
-                () => InsertProvider("codex", "https://sentinel.invalid/"));
-            Assert.Equal(PostgresErrorCodes.CheckViolation, invalidCodex.SqlState);
-            Assert.Equal("providers_transport_check", invalidCodex.ConstraintName);
-            var invalidHttp = await Assert.ThrowsAsync<PostgresException>(
-                () => InsertProvider("llama.cpp", null));
-            Assert.Equal(PostgresErrorCodes.CheckViolation, invalidHttp.SqlState);
-            Assert.Equal("providers_transport_check", invalidHttp.ConstraintName);
+            await InsertProvider("custom.local", null);
+            await InsertProvider("custom.http", "https://sentinel.invalid/");
+            var invalidTransport = await Assert.ThrowsAsync<PostgresException>(
+                () => InsertProvider("custom.invalid", ""));
+            Assert.Equal(PostgresErrorCodes.CheckViolation, invalidTransport.SqlState);
+            Assert.Equal("providers_transport_check", invalidTransport.ConstraintName);
         }
         finally
         {
@@ -121,7 +125,7 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
-    public async Task ProviderTransportAndSnapshotConstraints_EnforceTypeSpecificBaseUrls()
+    public async Task ProviderTransportAndSnapshotConstraints_AreProviderNeutralAndBounded()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "provider-transport-constraints");
@@ -149,18 +153,18 @@ public sealed class ProviderRegistryTests
                 return id;
             }
 
-            async Task AssertProviderRejected(string type, string? baseUrl)
+            async Task AssertProviderRejected(string type, string? baseUrl, string constraintName)
             {
                 var exception = await Assert.ThrowsAsync<PostgresException>(() => InsertProvider(type, baseUrl));
                 Assert.Equal(PostgresErrorCodes.CheckViolation, exception.SqlState);
-                Assert.Equal("providers_transport_check", exception.ConstraintName);
+                Assert.Equal(constraintName, exception.ConstraintName);
             }
 
-            await AssertProviderRejected("llama.cpp", null);
-            await AssertProviderRejected("vllm", null);
+            var localProvider = await InsertProvider("custom.local", null);
             var vllmProvider = await InsertProvider("vllm", "https://vllm-snapshot.invalid/");
-            var codexProvider = await InsertProvider("codex", null);
-            await AssertProviderRejected("codex", "https://sentinel.invalid/");
+            var remoteProvider = await InsertProvider("custom.remote", "https://sentinel.invalid/");
+            await AssertProviderRejected("custom.invalid", "", "providers_transport_check");
+            await AssertProviderRejected("custom.padded ", null, "providers_type_check");
 
             var agent = Guid.NewGuid();
             var conversation = Guid.NewGuid();
@@ -230,28 +234,24 @@ public sealed class ProviderRegistryTests
                 Assert.Equal(constraintName, exception.ConstraintName);
             }
 
-            foreach (var (type, providerId) in new[]
+            foreach (var (type, baseUrl, providerId) in new[]
                      {
-                         ("llama.cpp", llamaProvider.Id),
-                         ("vllm", vllmProvider)
+                         ("llama.cpp", (string?)null, llamaProvider.Id),
+                         ("custom.local", (string?)null, localProvider),
+                         ("vllm", "https://vllm-snapshot.invalid/", vllmProvider),
+                         ("custom.remote", "https://sentinel.invalid/", remoteProvider)
                      })
             {
-                await AssertSnapshotRejected(
-                    "runs_provider_snapshot_check",
-                    () => InsertRunSnapshot(providerId, type, null));
-                await AssertSnapshotRejected(
-                    "conversation_compactions_provider_snapshot_check",
-                    () => InsertCompactionSnapshot(providerId, type, null));
+                await InsertRunSnapshot(providerId, type, baseUrl);
+                await InsertCompactionSnapshot(providerId, type, baseUrl);
             }
 
-            await InsertRunSnapshot(codexProvider, "codex", null);
-            await InsertCompactionSnapshot(codexProvider, "codex", null);
             await AssertSnapshotRejected(
                 "runs_provider_snapshot_check",
-                () => InsertRunSnapshot(codexProvider, "codex", "https://sentinel.invalid/"));
+                () => InsertRunSnapshot(remoteProvider, "custom.invalid", ""));
             await AssertSnapshotRejected(
                 "conversation_compactions_provider_snapshot_check",
-                () => InsertCompactionSnapshot(codexProvider, "codex", "https://sentinel.invalid/"));
+                () => InsertCompactionSnapshot(remoteProvider, "custom.invalid", ""));
         }
         finally
         {

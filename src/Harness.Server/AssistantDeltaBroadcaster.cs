@@ -246,8 +246,8 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 if (_disposed || _runId != runId) return;
                 var accumulated = reasoning ? _reasoningText : _text;
                 var maxBytes = reasoning
-                    ? RunWorker.MaxReasoningContentBytes
-                    : RunWorker.MaxAssistantContentBytes;
+                    ? HarnessProviderLimits.MaxReasoningContentBytes
+                    : HarnessProviderLimits.MaxAssistantContentBytes;
                 var accumulatedBytes = reasoning ? _reasoningTextBytes : _textBytes;
                 var textBytes = Encoding.UTF8.GetByteCount(text);
                 if (textBytes > maxBytes - accumulatedBytes)

@@ -7,5 +7,8 @@ RUN npm run build
 
 FROM nginx:1.29-alpine
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
+COPY deploy/nginx-security-headers.conf /etc/nginx/snippets/harness-security-headers.conf
 COPY --from=build /web/dist /usr/share/nginx/html
+RUN chown -R nginx:nginx /var/cache/nginx /run
+USER nginx
 EXPOSE 80

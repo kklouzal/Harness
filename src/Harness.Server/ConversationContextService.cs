@@ -16,19 +16,26 @@ internal sealed class ConversationContextService(
             return null;
         }
 
-        var adapter = providerAdapters.Resolve(loaded.Provider.Type);
-        var capability = (await adapter.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
-        if (capability.ContextMaximum is not int contextMaximum)
+        if (!providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+                loaded.Provider.Type, out var adapter))
         {
             throw new ProviderContextUnavailableException(
+                "The selected provider does not expose exact prompt counting.");
+        }
+        var capability = (await adapter!.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
+        if (capability.ContextMaximum is not int contextMaximum)
+        {
+            var providerLabel = RunWorker.ProviderLabel(loaded.Provider.Type);
+            throw new ProviderContextUnavailableException(
                 capability.Status == "inconsistent"
-                    ? "llama.cpp context metadata was inconsistent."
-                    : "llama.cpp context metadata was unavailable.");
+                    ? $"{providerLabel} context metadata was inconsistent."
+                    : $"{providerLabel} context metadata was unavailable.");
         }
 
-        var currentMessages = LlamaCppRequestBuilder.CreateInitialMessages(
+        var currentMessages = HarnessTranscript.Create(
             loaded.SystemPrompt,
-            loaded.Messages);
+            loaded.Messages,
+            loaded.Tools);
         var currentPromptTokens = await adapter.CountPromptTokensAsync(
             loaded.Provider,
             currentMessages,
@@ -36,9 +43,10 @@ internal sealed class ConversationContextService(
         var promptTokens = currentPromptTokens;
         if (candidateUserMessage is not null)
         {
-            var candidateMessages = LlamaCppRequestBuilder.CreateInitialMessages(
+            var candidateMessages = HarnessTranscript.Create(
                 loaded.SystemPrompt,
                 loaded.Messages,
+                loaded.Tools,
                 candidateUserMessage);
             promptTokens = await adapter.CountPromptTokensAsync(
                 loaded.Provider,
@@ -68,12 +76,27 @@ internal sealed class ConversationContextService(
             INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
-            SELECT m.role, m.content
+            SELECT m.id, m.run_id, m.run_sequence, m.role, m.content, m.created_at
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id
               AND c.owner_user_id = @owner_user_id
             ORDER BY m.created_at, m.id;
+
+            SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
+                   te.provider_tool_name, te.provider_arguments_json,
+                   te.provider_result_content, te.provider_pair_summary,
+                   te.provider_turn_id, te.assistant_message_id, te.requested_at
+            FROM tool_executions te
+            INNER JOIN conversations c ON c.id = te.conversation_id
+            WHERE te.conversation_id = @conversation_id
+              AND c.owner_user_id = @owner_user_id
+              AND te.status NOT IN ('pending', 'running')
+              AND te.provider_tool_name IS NOT NULL
+              AND (te.provider_arguments_json IS NOT NULL OR te.raw_payload_retired_at IS NOT NULL)
+              AND (te.provider_result_content IS NOT NULL OR te.provider_pair_summary IS NOT NULL)
+              AND te.provider_turn_id IS NOT NULL
+            ORDER BY te.requested_at, te.id;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -89,20 +112,48 @@ internal sealed class ConversationContextService(
 
         var systemPrompt = reader.GetString(0);
         var provider = ProviderConfig.Read(reader, 1);
-        var messages = new List<(string Role, string Content)>();
+        var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            messages.Add((reader.GetString(0), reader.GetString(1)));
+            messages.Add(new HarnessDurableMessage(
+                reader.GetGuid(0),
+                reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetDateTime(5)));
         }
 
-        return new(systemPrompt, provider, messages);
+        var tools = new List<HarnessDurableToolExecution>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var pairSummary = reader.IsDBNull(7) ? null : reader.GetString(7);
+            tools.Add(new HarnessDurableToolExecution(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                reader.GetInt32(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                pairSummary is not null
+                    ? ToolPairCompactionMaintenance.SummaryDerivedArguments(pairSummary)
+                    : reader.GetString(5),
+                pairSummary ?? reader.GetString(6),
+                pairSummary is not null,
+                reader.GetGuid(8),
+                reader.IsDBNull(9) ? null : reader.GetGuid(9),
+                reader.GetDateTime(10)));
+        }
+
+        return new(systemPrompt, provider, messages, tools);
     }
 
     private sealed record LoadedConversation(
         string SystemPrompt,
         ProviderConfig Provider,
-        IReadOnlyList<(string Role, string Content)> Messages);
+        IReadOnlyList<HarnessDurableMessage> Messages,
+        IReadOnlyList<HarnessDurableToolExecution> Tools);
 }
 
 internal sealed record ConversationContextEstimate(

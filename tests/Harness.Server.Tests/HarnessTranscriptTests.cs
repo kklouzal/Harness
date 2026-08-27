@@ -1,0 +1,202 @@
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class HarnessTranscriptTests
+{
+    [Fact]
+    public void ContinuationFingerprintIsStableAndBindsProviderModelPromptAndToolContract()
+    {
+        var baseline = HarnessToolCatalog.ContinuationFingerprint("codex", "model-a", "policy");
+
+        Assert.Equal(64, baseline.Length);
+        Assert.Equal(
+            baseline,
+            HarnessToolCatalog.ContinuationFingerprint("codex", "model-a", "policy"));
+        Assert.NotEqual(
+            baseline,
+            HarnessToolCatalog.ContinuationFingerprint("codex", "model-b", "policy"));
+        Assert.NotEqual(
+            baseline,
+            HarnessToolCatalog.ContinuationFingerprint("codex", "model-a", "changed policy"));
+        Assert.NotEqual(
+            baseline,
+            HarnessToolCatalog.ContinuationFingerprint("future-native", "model-a", "policy"));
+    }
+
+    [Fact]
+    public void ProviderTranslationsPreserveTheSameCoreToolConversationSemantics()
+    {
+        using var schema = JsonDocument.Parse("{\"type\":\"object\",\"required\":[\"q\"]}");
+        HarnessMessage[] transcript =
+        [
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("old question"),
+            HarnessMessage.Assistant("checking",
+                [new HarnessToolCall("call-1", "lookup", "{\"q\":\"needle\"}")]),
+            HarnessMessage.ToolResult("call-1", "found"),
+            HarnessMessage.User("new question")
+        ];
+        HarnessToolDefinition[] tools =
+        [
+            new("lookup", "Find a value", schema.RootElement.Clone())
+        ];
+
+        using var openAi = JsonDocument.Parse(LlamaCppRequestBuilder.SerializeChatRequest(
+            "model", transcript, stream: true, maxCompletionTokens: 128, "auto", tools));
+        var wireMessages = openAi.RootElement.GetProperty("messages");
+        Assert.Equal(
+            ["system", "user", "assistant", "tool", "user"],
+            wireMessages.EnumerateArray().Select(message =>
+                message.GetProperty("role").GetString()));
+        var wireAssistant = wireMessages[2];
+        Assert.Equal("checking", wireAssistant.GetProperty("content").GetString());
+        Assert.Equal("call-1", wireAssistant.GetProperty("tool_calls")[0]
+            .GetProperty("id").GetString());
+        Assert.Equal("lookup", wireAssistant.GetProperty("tool_calls")[0]
+            .GetProperty("function").GetProperty("name").GetString());
+        Assert.Equal("call-1", wireMessages[3].GetProperty("tool_call_id").GetString());
+        Assert.Equal("found", wireMessages[3].GetProperty("content").GetString());
+        Assert.Equal("lookup", openAi.RootElement.GetProperty("tools")[0]
+            .GetProperty("function").GetProperty("name").GetString());
+
+        var codex = CodexMessageTranslator.Translate(transcript, resumedThread: false);
+        Assert.Equal("policy", codex.DeveloperInstructions);
+        Assert.Equal("new question", codex.UserText);
+        Assert.Equal(
+            ["message", "message", "function_call", "function_call_output"],
+            codex.HistoryItems.Select(item => item.GetProperty("type").GetString()));
+        Assert.Equal("assistant", codex.HistoryItems[1].GetProperty("role").GetString());
+        Assert.Equal("checking", codex.HistoryItems[1].GetProperty("content")[0]
+            .GetProperty("text").GetString());
+        Assert.Equal("call-1", codex.HistoryItems[2].GetProperty("call_id").GetString());
+        Assert.Equal("lookup", codex.HistoryItems[2].GetProperty("name").GetString());
+        Assert.Equal("call-1", codex.HistoryItems[3].GetProperty("call_id").GetString());
+        Assert.Equal("found", codex.HistoryItems[3].GetProperty("output").GetString());
+    }
+
+    [Fact]
+    public void MalformedDurableToolArgumentsRemainRepresentable()
+    {
+        var runId = Guid.NewGuid();
+        var assistantId = Guid.NewGuid();
+        var providerTurnId = Guid.NewGuid();
+        var messages = new[]
+        {
+            Message(runId, 0, "user", "question"),
+            Message(runId, 1, "assistant", "working", assistantId)
+        };
+        var tools = new[]
+        {
+            Tool(runId, 2, "call-1", "{not-json", providerTurnId, assistantId)
+        };
+
+        var transcript = HarnessTranscript.Create("system", messages, tools);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(
+            OpenAiChatMessageTranslator.Translate(transcript)));
+
+        var assistant = serialized.RootElement.EnumerateArray()
+            .Single(item => item.GetProperty("role").GetString() == "assistant");
+        Assert.Equal(
+            "{not-json",
+            assistant.GetProperty("tool_calls")[0]
+                .GetProperty("function").GetProperty("arguments").GetString());
+    }
+
+    [Fact]
+    public void ValidationRejectsOrphanRepeatedAndMissingToolResults()
+    {
+        Assert.Throws<InvalidOperationException>(() => HarnessTranscript.Validate(
+            [HarnessMessage.ToolResult("call-1", "orphan")]));
+
+        Assert.Throws<InvalidOperationException>(() => HarnessTranscript.Validate(
+        [
+            HarnessMessage.Assistant(null, [new HarnessToolCall("call-1", "exec", "{}")]),
+            HarnessMessage.ToolResult("call-1", "first"),
+            HarnessMessage.ToolResult("call-1", "repeated")
+        ]));
+
+        Assert.Throws<InvalidOperationException>(() => HarnessTranscript.Validate(
+        [
+            HarnessMessage.Assistant(null, [new HarnessToolCall("call-1", "exec", "{}")]),
+            HarnessMessage.User("continued too early")
+        ]));
+    }
+
+    [Fact]
+    public void DurableProjectionRejectsCrossRunAssistantLinkage()
+    {
+        var firstRun = Guid.NewGuid();
+        var secondRun = Guid.NewGuid();
+        var assistantId = Guid.NewGuid();
+        var messages = new[]
+        {
+            Message(firstRun, 0, "user", "first"),
+            Message(firstRun, 1, "assistant", "answer", assistantId),
+            Message(secondRun, 0, "user", "second")
+        };
+        var tools = new[]
+        {
+            Tool(secondRun, 1, "call-1", "{}", Guid.NewGuid(), assistantId)
+        };
+
+        Assert.Throws<InvalidOperationException>(() =>
+            HarnessTranscript.Create("system", messages, tools));
+    }
+
+    [Fact]
+    public void DurableProjectionRejectsRepeatedRunSequence()
+    {
+        var runId = Guid.NewGuid();
+        var messages = new[]
+        {
+            Message(runId, 0, "user", "question"),
+            Message(runId, 1, "assistant", "first answer"),
+            Message(runId, 1, "assistant", "second answer")
+        };
+        var tools = Array.Empty<HarnessDurableToolExecution>();
+
+        Assert.Throws<InvalidOperationException>(() =>
+            HarnessTranscript.Create("system", messages, tools));
+    }
+
+    [Fact]
+    public void DurableProjectionDoesNotReorderAnAssistantPastInterveningMessages()
+    {
+        var runId = Guid.NewGuid();
+        var assistantId = Guid.NewGuid();
+        var messages = new[]
+        {
+            Message(runId, 0, "user", "question"),
+            Message(runId, 1, "assistant", "calling", assistantId),
+            Message(runId, 2, "assistant", "intervening")
+        };
+        var tools = new[]
+        {
+            Tool(runId, 3, "call-1", "{}", Guid.NewGuid(), assistantId)
+        };
+
+        Assert.Throws<InvalidOperationException>(() =>
+            HarnessTranscript.Create("system", messages, tools));
+    }
+
+    private static HarnessDurableMessage Message(
+        Guid runId,
+        int sequence,
+        string role,
+        string content,
+        Guid? id = null) =>
+        new(id ?? Guid.NewGuid(), runId, sequence, role, content, DateTime.UtcNow);
+
+    private static HarnessDurableToolExecution Tool(
+        Guid runId,
+        int sequence,
+        string callId,
+        string argumentsJson,
+        Guid providerTurnId,
+        Guid? assistantId) =>
+        new(
+            Guid.NewGuid(), runId, sequence, callId, "exec", argumentsJson, "result",
+            false, providerTurnId, assistantId, DateTime.UtcNow);
+}

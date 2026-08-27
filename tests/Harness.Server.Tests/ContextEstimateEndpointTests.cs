@@ -15,6 +15,53 @@ namespace Harness.Server.Tests;
 public sealed class ContextEstimateEndpointTests
 {
     [PostgreSqlFact]
+    public async Task CodexEstimateReturnsBoundedUnavailableInsteadOfUnsupportedProviderFailure()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(
+                connectionString, $"context-codex-{Guid.NewGuid():N}", "Owner"));
+        var handler = CountingHandler.Available();
+        try
+        {
+            await using var factory = new ContextFactory(connectionString, owner, handler);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            using var providerResponse = await client.PostAsJsonAsync("/api/providers", new
+            {
+                name = "Codex subscription",
+                type = ProviderTypes.Codex,
+                baseUrl = (string?)null,
+                model = "gpt-codex",
+                requestTimeoutSeconds = 30,
+                enabled = true,
+                displayOrder = 1
+            });
+            providerResponse.EnsureSuccessStatusCode();
+            using var providerBody = JsonDocument.Parse(
+                await providerResponse.Content.ReadAsStringAsync());
+            var providerId = providerBody.RootElement.GetProperty("id").GetGuid();
+            using var switchResponse = await client.PutAsync(
+                $"/api/conversations/{conversation.Id}/provider/{providerId}", null);
+            switchResponse.EnsureSuccessStatusCode();
+
+            using var response = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/context-estimate",
+                new { candidateMessage = "Candidate" });
+            var text = await response.Content.ReadAsStringAsync();
+
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            Assert.Contains("unavailable", text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(nameof(UnsupportedProviderTypeException), text, StringComparison.Ordinal);
+            Assert.Empty(handler.Requests);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task Estimate_IsOwnershipCheckedOrderedExactAndReturnsCandidateDelta()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -100,6 +147,28 @@ public sealed class ContextEstimateEndpointTests
                 ("user", "Candidate")
             }));
             Assert.All(handler.TokenizeBodies, body => Assert.True(body.AddSpecial));
+
+            await InsertCompletedToolExecution(
+                connectionString, owner.Id, conversation.Id, "First");
+            var toolAwareStart = handler.AppliedPayloads.Count;
+            using var toolAwareResponse = await ownerClient.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/context-estimate",
+                new { candidateMessage = "Candidate" });
+            toolAwareResponse.EnsureSuccessStatusCode();
+
+            var toolAwarePayloads = handler.AppliedPayloads[toolAwareStart..];
+            Assert.Equal(2, toolAwarePayloads.Count);
+            using var currentPayload = JsonDocument.Parse(toolAwarePayloads[0]);
+            var toolAwareMessages = currentPayload.RootElement.GetProperty("messages")
+                .EnumerateArray().ToArray();
+            Assert.Equal(
+                ["system", "user", "assistant", "tool", "user"],
+                toolAwareMessages.Select(message => message.GetProperty("role").GetString()));
+            var call = Assert.Single(toolAwareMessages[2].GetProperty("tool_calls").EnumerateArray());
+            Assert.Equal("estimate_call", call.GetProperty("id").GetString());
+            Assert.Equal("exec", call.GetProperty("function").GetProperty("name").GetString());
+            Assert.Equal("estimate_call", toolAwareMessages[3].GetProperty("tool_call_id").GetString());
+            Assert.Equal("tool output", toolAwareMessages[3].GetProperty("content").GetString());
         }
         finally
         {
@@ -167,6 +236,58 @@ public sealed class ContextEstimateEndpointTests
         response.EnsureSuccessStatusCode();
     }
 
+    private static async Task InsertCompletedToolExecution(
+        string connectionString,
+        Guid ownerUserId,
+        Guid conversationId,
+        string userContent)
+    {
+        const string sql = """
+            WITH inserted_run AS (
+                INSERT INTO runs (
+                    id, owner_user_id, conversation_id, status,
+                    started_at, completed_at)
+                VALUES (
+                    @run_id, @owner_user_id, @conversation_id, 'succeeded',
+                    clock_timestamp(), clock_timestamp())
+                RETURNING id, owner_user_id, conversation_id
+            ),
+            linked_message AS (
+                UPDATE messages m
+                SET run_id = r.id, run_sequence = 0
+                FROM inserted_run r
+                WHERE m.owner_user_id = r.owner_user_id
+                  AND m.conversation_id = r.conversation_id
+                  AND m.role = 'user'
+                  AND m.content = @content
+                  AND m.run_id IS NULL
+                RETURNING m.owner_user_id, m.conversation_id, m.run_id
+            )
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id,
+                sequence, run_sequence, provider_call_id, provider_turn_id,
+                provider_tool_name, provider_arguments_json, provider_result_content,
+                command, status, stdout, stderr, exit_code,
+                requested_at, started_at, completed_at)
+            SELECT gen_random_uuid(), m.owner_user_id, c.agent_id, m.conversation_id, m.run_id,
+                   1, 1, 'estimate_call', gen_random_uuid(),
+                   'exec', '{"command":"pwd"}', 'tool output',
+                   'pwd', 'succeeded', 'tool output', '', 0,
+                   clock_timestamp(), clock_timestamp(), clock_timestamp()
+            FROM linked_message m
+            INNER JOIN conversations c
+                ON c.id = m.conversation_id AND c.owner_user_id = m.owner_user_id
+            """;
+        await using var connection = new Npgsql.NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new Npgsql.NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("run_id", Guid.NewGuid());
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("content", userContent);
+        Assert.Equal(1, await command.ExecuteNonQueryAsync());
+    }
+
     private sealed class ContextFactory(
         string connectionString,
         CurrentUser user,
@@ -199,6 +320,7 @@ public sealed class ContextEstimateEndpointTests
         private readonly object _gate = new();
         internal List<(HttpMethod Method, string Path)> Requests { get; } = [];
         internal List<(string Role, string Content)[]> AppliedMessages { get; } = [];
+        internal List<string> AppliedPayloads { get; } = [];
         internal List<(string Content, bool AddSpecial)> TokenizeBodies { get; } = [];
 
         internal static CountingHandler Available() => new(true);
@@ -214,7 +336,7 @@ public sealed class ContextEstimateEndpointTests
                 case "/prefix/props":
                     return Json("{\"default_generation_settings\":{\"n_ctx\":100}}");
                 case "/prefix/v1/models":
-                    return Json("{\"data\":[{\"id\":\"/models/gemma.gguf\",\"n_ctx\":100,\"n_ctx_train\":999}]}" );
+                    return Json("{\"data\":[{\"id\":\"/models/gemma.gguf\",\"n_ctx\":100,\"n_ctx_train\":999}]}");
                 case "/prefix/apply-template":
                     if (!countingAvailable)
                     {
@@ -223,20 +345,20 @@ public sealed class ContextEstimateEndpointTests
                             Content = new StringContent("sensitive provider error")
                         };
                     }
-                    using (var document = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken)))
+                    var applyBody = await request.Content!.ReadAsStringAsync(cancellationToken);
+                    lock (_gate) AppliedPayloads.Add(applyBody);
+                    using (var document = JsonDocument.Parse(applyBody))
                     {
                         var messages = document.RootElement.GetProperty("messages").EnumerateArray()
+                            .Where(item => item.GetProperty("content").ValueKind == JsonValueKind.String)
                             .Select(item => (
                                 item.GetProperty("role").GetString()!,
                                 item.GetProperty("content").GetString()!))
                             .ToArray();
                         lock (_gate) AppliedMessages.Add(messages);
-                        var marker = messages.Length switch
-                        {
-                            3 => "current",
-                            4 => "inclusive",
-                            _ => "other"
-                        };
+                        var marker = messages.LastOrDefault().Item2 == "Candidate"
+                            ? "inclusive"
+                            : "current";
                         return Json($"{{\"prompt\":\"{marker}\"}}");
                     }
                 case "/prefix/tokenize":

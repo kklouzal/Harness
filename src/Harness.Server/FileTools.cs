@@ -19,139 +19,118 @@ internal static class FileTools
 
     internal static int PathLockCount => PathLocks.Count;
 
-    internal static readonly object ReadDefinition = new
-    {
-        type = "function",
-        function = new
+    internal static readonly HarnessToolDefinition ReadToolDefinition = new(
+        ReadName,
+        "Read exact UTF-8 text from a file relative to this agent's workspace. Line numbers are 1-based; content is returned without line-number prefixes. Use start_byte instead of line ranges to continue a truncated oversized line.",
+        JsonSerializer.SerializeToElement(new
         {
-            name = ReadName,
-            description = "Read exact UTF-8 text from a file relative to this agent's workspace. Line numbers are 1-based; content is returned without line-number prefixes. Use start_byte instead of line ranges to continue a truncated oversized line.",
-            strict = true,
-            parameters = new
+            type = "object",
+            properties = new
             {
-                type = "object",
-                properties = new
+                path = new
                 {
-                    path = new
-                    {
-                        type = "string",
-                        minLength = 1,
-                        maxLength = MaxPathLength,
-                        description = "File path relative to the agent workspace."
-                    },
-                    start_line = new
-                    {
-                        type = "integer",
-                        minimum = 1,
-                        description = "First line to return; defaults to 1."
-                    },
-                    end_line = new
-                    {
-                        type = "integer",
-                        minimum = 1,
-                        description = "Last line to return, inclusive; omit to read until the output bound or end of file."
-                    },
-                    start_byte = new
-                    {
-                        type = "integer",
-                        minimum = 0,
-                        description = "Zero-based UTF-8 byte offset for bounded continuation mode. Must be a code-point boundary and cannot be combined with start_line or end_line."
-                    }
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxPathLength,
+                    description = "File path relative to the agent workspace."
                 },
-                required = new[] { "path" },
-                additionalProperties = false
-            }
-        }
-    };
+                start_line = new
+                {
+                    type = "integer",
+                    minimum = 1,
+                    description = "First line to return; defaults to 1."
+                },
+                end_line = new
+                {
+                    type = "integer",
+                    minimum = 1,
+                    description = "Last line to return, inclusive; omit to read until the output bound or end of file."
+                },
+                start_byte = new
+                {
+                    type = "integer",
+                    minimum = 0,
+                    description = "Zero-based UTF-8 byte offset for bounded continuation mode. Must be a code-point boundary and cannot be combined with start_line or end_line."
+                }
+            },
+            required = new[] { "path" },
+            additionalProperties = false
+        }));
 
-    internal static readonly object EditDefinition = new
-    {
-        type = "function",
-        function = new
+    internal static readonly HarnessToolDefinition EditToolDefinition = new(
+        EditName,
+        "Replace exactly one ordinal old_text occurrence in a UTF-8 file relative to this agent's workspace. If expected_sha256 is stale, the edit proceeds only when old_text is still unique.",
+        JsonSerializer.SerializeToElement(new
         {
-            name = EditName,
-            description = "Replace exactly one ordinal old_text occurrence in a UTF-8 file relative to this agent's workspace. If expected_sha256 is stale, the edit proceeds only when old_text is still unique.",
-            strict = true,
-            parameters = new
+            type = "object",
+            properties = new
             {
-                type = "object",
-                properties = new
+                path = new
                 {
-                    path = new
-                    {
-                        type = "string",
-                        minLength = 1,
-                        maxLength = MaxPathLength,
-                        description = "File path relative to the agent workspace."
-                    },
-                    old_text = new
-                    {
-                        type = "string",
-                        minLength = 1,
-                        maxLength = MaxEditTextLength,
-                        description = "Exact nonempty text to replace once."
-                    },
-                    new_text = new
-                    {
-                        type = "string",
-                        maxLength = MaxEditTextLength,
-                        description = "Exact replacement text."
-                    },
-                    expected_sha256 = new
-                    {
-                        type = "string",
-                        minLength = 64,
-                        maxLength = 64,
-                        pattern = "^[0-9a-f]{64}$",
-                        description = "Lowercase SHA-256 from read_file; stale revisions use exact unique relocation only."
-                    }
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxPathLength,
+                    description = "File path relative to the agent workspace."
                 },
-                required = new[] { "path", "old_text", "new_text", "expected_sha256" },
-                additionalProperties = false
-            }
-        }
-    };
+                old_text = new
+                {
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxEditTextLength,
+                    description = "Exact nonempty text to replace once."
+                },
+                new_text = new
+                {
+                    type = "string",
+                    maxLength = MaxEditTextLength,
+                    description = "Exact replacement text."
+                },
+                expected_sha256 = new
+                {
+                    type = "string",
+                    minLength = 64,
+                    maxLength = 64,
+                    pattern = "^[0-9a-f]{64}$",
+                    description = "Lowercase SHA-256 from read_file; stale revisions use exact unique relocation only."
+                }
+            },
+            required = new[] { "path", "old_text", "new_text", "expected_sha256" },
+            additionalProperties = false
+        }));
 
-    internal static readonly object CreateDefinition = new
-    {
-        type = "function",
-        function = new
+    internal static readonly HarnessToolDefinition CreateToolDefinition = new(
+        CreateName,
+        "Atomically create a UTF-8 text file relative to this agent's workspace, creating safe missing parent directories. Without expected_sha256, an existing target is rejected. Supply expected_sha256 to replace only that exact existing revision.",
+        JsonSerializer.SerializeToElement(new
         {
-            name = CreateName,
-            description = "Atomically create a UTF-8 text file relative to this agent's workspace, creating safe missing parent directories. Without expected_sha256, an existing target is rejected. Supply expected_sha256 to replace only that exact existing revision.",
-            strict = true,
-            parameters = new
+            type = "object",
+            properties = new
             {
-                type = "object",
-                properties = new
+                path = new
                 {
-                    path = new
-                    {
-                        type = "string",
-                        minLength = 1,
-                        maxLength = MaxPathLength,
-                        description = "File path relative to the agent workspace."
-                    },
-                    content = new
-                    {
-                        type = "string",
-                        maxLength = MaxCreateContentLength,
-                        description = "Complete UTF-8 text content to write."
-                    },
-                    expected_sha256 = new
-                    {
-                        type = "string",
-                        minLength = 64,
-                        maxLength = 64,
-                        pattern = "^[0-9a-f]{64}$",
-                        description = "Optional lowercase SHA-256 of the existing UTF-8 file; stale or missing revisions are not overwritten."
-                    }
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxPathLength,
+                    description = "File path relative to the agent workspace."
                 },
-                required = new[] { "path", "content" },
-                additionalProperties = false
-            }
-        }
-    };
+                content = new
+                {
+                    type = "string",
+                    maxLength = MaxCreateContentLength,
+                    description = "Complete UTF-8 text content to write."
+                },
+                expected_sha256 = new
+                {
+                    type = "string",
+                    minLength = 64,
+                    maxLength = 64,
+                    pattern = "^[0-9a-f]{64}$",
+                    description = "Optional lowercase SHA-256 of the existing UTF-8 file; stale or missing revisions are not overwritten."
+                }
+            },
+            required = new[] { "path", "content" },
+            additionalProperties = false
+        }));
 
     internal static bool TryParseReadArguments(
         string json,
@@ -700,8 +679,9 @@ internal static class FileTools
             pathLock.References--;
             if (pathLock.References != 0) return;
             pathLock.Retired = true;
-            ((ICollection<KeyValuePair<string, PathLock>>)PathLocks)
-                .Remove(new KeyValuePair<string, PathLock>(path, pathLock));
+            if (((ICollection<KeyValuePair<string, PathLock>>)PathLocks)
+                .Remove(new KeyValuePair<string, PathLock>(path, pathLock)))
+                pathLock.Semaphore.Dispose();
         }
     }
 

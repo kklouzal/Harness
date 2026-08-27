@@ -60,7 +60,8 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             name text NOT NULL CHECK (name = btrim(name) AND char_length(name) BETWEEN 1 AND 100),
-            type text NOT NULL CHECK (type IN ('llama.cpp', 'vllm', 'codex')),
+            type text NOT NULL CHECK (
+                type = btrim(type) AND char_length(type) BETWEEN 1 AND 100),
             base_url text,
             model text NOT NULL CHECK (model = btrim(model) AND char_length(model) BETWEEN 1 AND 500),
             request_timeout_seconds integer NOT NULL CHECK (request_timeout_seconds BETWEEN 1 AND 600),
@@ -73,43 +74,114 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_dimensions integer;
         ALTER TABLE providers ALTER COLUMN base_url DROP NOT NULL;
         DO $migration$
-        DECLARE constraint_name text;
+        DECLARE
+            constraint_name text;
+            actual record;
+            expected record;
         BEGIN
-            SELECT conname INTO constraint_name
-            FROM pg_constraint
-            WHERE conrelid = 'providers'::regclass
-              AND contype = 'c'
-              AND pg_get_constraintdef(oid) LIKE '%type%llama.cpp%'
-              AND pg_get_constraintdef(oid) NOT LIKE '%codex%'
-            LIMIT 1;
-            IF constraint_name IS NOT NULL THEN
+            FOR constraint_name IN
+                SELECT conname FROM pg_constraint
+                WHERE conrelid = 'providers'::regclass
+                  AND contype = 'c'
+                  AND conname <> 'providers_type_check'
+                  AND pg_get_constraintdef(oid) LIKE '%type%llama.cpp%'
+            LOOP
                 EXECUTE format('ALTER TABLE providers DROP CONSTRAINT %I', constraint_name);
-            END IF;
-            IF NOT EXISTS (
+            END LOOP;
+            IF EXISTS (
                 SELECT 1 FROM pg_constraint
                 WHERE conrelid = 'providers'::regclass
-                  AND conname = 'providers_type_check') THEN
-                ALTER TABLE providers ADD CONSTRAINT providers_type_check
-                    CHECK (type IN ('llama.cpp', 'vllm', 'codex'));
+                  AND conname = '__harness_expected_providers_type_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on providers';
+            END IF;
+
+            ALTER TABLE providers
+                ADD CONSTRAINT __harness_expected_providers_type_check
+                CHECK (type = btrim(type) AND char_length(type) BETWEEN 1 AND 100)
+                NOT VALID;
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual FROM pg_constraint
+            WHERE conrelid = 'providers'::regclass
+              AND conname = 'providers_type_check';
+            SELECT contype, conkey, conbin
+            INTO STRICT expected FROM pg_constraint
+            WHERE conrelid = 'providers'::regclass
+              AND conname = '__harness_expected_providers_type_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE providers DROP CONSTRAINT __harness_expected_providers_type_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE providers VALIDATE CONSTRAINT providers_type_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE providers DROP CONSTRAINT providers_type_check;
+                END IF;
+                ALTER TABLE providers
+                    RENAME CONSTRAINT __harness_expected_providers_type_check
+                    TO providers_type_check;
+                ALTER TABLE providers VALIDATE CONSTRAINT providers_type_check;
             END IF;
         END
         $migration$;
         DO $migration$
-        DECLARE constraint_name text;
+        DECLARE
+            constraint_name text;
+            actual record;
+            expected record;
         BEGIN
             FOR constraint_name IN
                 SELECT conname FROM pg_constraint
                 WHERE conrelid = 'providers'::regclass AND contype = 'c'
-                  AND (conname = 'providers_transport_check'
-                       OR pg_get_constraintdef(oid, true) =
-                          'CHECK (base_url = btrim(base_url) AND char_length(base_url) >= 1 AND char_length(base_url) <= 2000)')
+                  AND conname <> 'providers_transport_check'
+                  AND pg_get_constraintdef(oid, true) =
+                      'CHECK (base_url = btrim(base_url) AND char_length(base_url) >= 1 AND char_length(base_url) <= 2000)'
             LOOP
                 EXECUTE format('ALTER TABLE providers DROP CONSTRAINT %I', constraint_name);
             END LOOP;
-            ALTER TABLE providers ADD CONSTRAINT providers_transport_check CHECK (
-                (type IN ('llama.cpp', 'vllm') AND base_url IS NOT NULL
-                    AND base_url = btrim(base_url) AND char_length(base_url) BETWEEN 1 AND 2000)
-                OR (type = 'codex' AND base_url IS NULL AND embedding_dimensions IS NULL));
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'providers'::regclass
+                  AND conname = '__harness_expected_providers_transport_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on providers';
+            END IF;
+
+            ALTER TABLE providers
+                ADD CONSTRAINT __harness_expected_providers_transport_check CHECK (
+                    base_url IS NULL OR
+                    (base_url = btrim(base_url)
+                     AND char_length(base_url) BETWEEN 1 AND 2000)) NOT VALID;
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual FROM pg_constraint
+            WHERE conrelid = 'providers'::regclass
+              AND conname = 'providers_transport_check';
+            SELECT contype, conkey, conbin
+            INTO STRICT expected FROM pg_constraint
+            WHERE conrelid = 'providers'::regclass
+              AND conname = '__harness_expected_providers_transport_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE providers DROP CONSTRAINT __harness_expected_providers_transport_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE providers VALIDATE CONSTRAINT providers_transport_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE providers DROP CONSTRAINT providers_transport_check;
+                END IF;
+                ALTER TABLE providers
+                    RENAME CONSTRAINT __harness_expected_providers_transport_check
+                    TO providers_transport_check;
+                ALTER TABLE providers VALIDATE CONSTRAINT providers_transport_check;
+            END IF;
         END
         $migration$;
         DO $migration$
@@ -275,7 +347,6 @@ internal sealed class DatabaseInitializer(
                     CHECK ((status = 'processing') = (lease_id IS NOT NULL));
             END IF;
         END $$;
-
         DO $migration$
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_owner_fkey') THEN
@@ -428,7 +499,103 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS selected_model text;
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS reasoning_effort text;
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS codex_thread_id text;
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS provider_continuation_id text;
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS provider_continuation_fingerprint text;
+        UPDATE conversations
+        SET provider_continuation_id = codex_thread_id
+        WHERE provider_continuation_id IS NULL AND codex_thread_id IS NOT NULL;
+        UPDATE conversations
+        SET provider_continuation_id = NULL,
+            codex_thread_id = NULL
+        WHERE provider_continuation_id IS NOT NULL
+          AND provider_continuation_fingerprint IS NULL;
+        CREATE OR REPLACE FUNCTION sync_legacy_conversation_continuation()
+        RETURNS trigger AS $function$
+        BEGIN
+            IF TG_OP = 'INSERT' THEN
+                NEW.provider_continuation_id := COALESCE(
+                    NEW.provider_continuation_id, NEW.codex_thread_id);
+                NEW.codex_thread_id := NEW.provider_continuation_id;
+            ELSIF NEW.provider_continuation_id IS DISTINCT FROM OLD.provider_continuation_id THEN
+                NEW.codex_thread_id := NEW.provider_continuation_id;
+            ELSIF NEW.codex_thread_id IS DISTINCT FROM OLD.codex_thread_id THEN
+                NEW.provider_continuation_id := NEW.codex_thread_id;
+            END IF;
+            RETURN NEW;
+        END
+        $function$ LANGUAGE plpgsql;
+        DROP TRIGGER IF EXISTS sync_legacy_conversation_continuation_trigger ON conversations;
+        CREATE TRIGGER sync_legacy_conversation_continuation_trigger
+            BEFORE INSERT OR UPDATE OF provider_continuation_id, codex_thread_id ON conversations
+            FOR EACH ROW EXECUTE FUNCTION sync_legacy_conversation_continuation();
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'conversations'::regclass
+                  AND conname = '__harness_expected_conversations_provider_continuation_id_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on conversations';
+            END IF;
 
+            ALTER TABLE conversations
+                ADD CONSTRAINT __harness_expected_conversations_provider_continuation_id_check CHECK (
+                    provider_continuation_id IS NULL OR
+                    (provider_continuation_id = btrim(provider_continuation_id)
+                     AND char_length(provider_continuation_id) BETWEEN 1 AND 500)) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'conversations'::regclass
+              AND conname = 'conversations_provider_continuation_id_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'conversations'::regclass
+              AND conname = '__harness_expected_conversations_provider_continuation_id_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE conversations
+                    DROP CONSTRAINT __harness_expected_conversations_provider_continuation_id_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE conversations
+                        VALIDATE CONSTRAINT conversations_provider_continuation_id_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE conversations
+                        DROP CONSTRAINT conversations_provider_continuation_id_check;
+                END IF;
+                ALTER TABLE conversations
+                    RENAME CONSTRAINT __harness_expected_conversations_provider_continuation_id_check
+                    TO conversations_provider_continuation_id_check;
+                ALTER TABLE conversations
+                    VALIDATE CONSTRAINT conversations_provider_continuation_id_check;
+            END IF;
+        END
+        $migration$;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'conversations'::regclass
+                  AND conname = 'conversations_provider_continuation_fingerprint_check') THEN
+                ALTER TABLE conversations
+                    ADD CONSTRAINT conversations_provider_continuation_fingerprint_check CHECK (
+                        (provider_continuation_id IS NULL AND provider_continuation_fingerprint IS NULL)
+                        OR (provider_continuation_id IS NOT NULL
+                            AND provider_continuation_fingerprint ~ '^[0-9a-f]{64}$'));
+            END IF;
+        END
+        $migration$;
         DO $migration$
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversations'::regclass AND conname = 'conversations_provider_selection_check') THEN
@@ -708,6 +875,103 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS codex_thread_id text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS codex_turn_id text;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_continuation_id text;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_native_turn_id text;
+        UPDATE runs
+        SET provider_continuation_id = codex_thread_id,
+            provider_native_turn_id = codex_turn_id
+        WHERE (provider_continuation_id IS NULL AND codex_thread_id IS NOT NULL)
+           OR (provider_native_turn_id IS NULL AND codex_turn_id IS NOT NULL);
+        CREATE OR REPLACE FUNCTION sync_legacy_run_native_ids()
+        RETURNS trigger AS $function$
+        BEGIN
+            IF NEW.provider_type <> 'codex' THEN
+                NEW.codex_thread_id := NULL;
+                NEW.codex_turn_id := NULL;
+                RETURN NEW;
+            END IF;
+            IF TG_OP = 'INSERT' THEN
+                NEW.provider_continuation_id := COALESCE(
+                    NEW.provider_continuation_id, NEW.codex_thread_id);
+                NEW.provider_native_turn_id := COALESCE(
+                    NEW.provider_native_turn_id, NEW.codex_turn_id);
+                NEW.codex_thread_id := NEW.provider_continuation_id;
+                NEW.codex_turn_id := NEW.provider_native_turn_id;
+            ELSE
+                IF NEW.provider_continuation_id IS DISTINCT FROM OLD.provider_continuation_id THEN
+                    NEW.codex_thread_id := NEW.provider_continuation_id;
+                ELSIF NEW.codex_thread_id IS DISTINCT FROM OLD.codex_thread_id THEN
+                    NEW.provider_continuation_id := NEW.codex_thread_id;
+                END IF;
+                IF NEW.provider_native_turn_id IS DISTINCT FROM OLD.provider_native_turn_id THEN
+                    NEW.codex_turn_id := NEW.provider_native_turn_id;
+                ELSIF NEW.codex_turn_id IS DISTINCT FROM OLD.codex_turn_id THEN
+                    NEW.provider_native_turn_id := NEW.codex_turn_id;
+                END IF;
+            END IF;
+            RETURN NEW;
+        END
+        $function$ LANGUAGE plpgsql;
+        DROP TRIGGER IF EXISTS sync_legacy_run_native_ids_trigger ON runs;
+        CREATE TRIGGER sync_legacy_run_native_ids_trigger
+            BEFORE INSERT OR UPDATE OF provider_continuation_id, provider_native_turn_id,
+                codex_thread_id, codex_turn_id ON runs
+            FOR EACH ROW EXECUTE FUNCTION sync_legacy_run_native_ids();
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'runs'::regclass
+                  AND conname = '__harness_expected_runs_provider_native_ids_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on runs';
+            END IF;
+
+            ALTER TABLE runs
+                ADD CONSTRAINT __harness_expected_runs_provider_native_ids_check CHECK (
+                    (provider_continuation_id IS NULL OR
+                     (provider_continuation_id = btrim(provider_continuation_id)
+                      AND char_length(provider_continuation_id) BETWEEN 1 AND 500))
+                    AND
+                    (provider_native_turn_id IS NULL OR
+                     (provider_native_turn_id = btrim(provider_native_turn_id)
+                      AND char_length(provider_native_turn_id) BETWEEN 1 AND 500))) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'runs'::regclass
+              AND conname = 'runs_provider_native_ids_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'runs'::regclass
+              AND conname = '__harness_expected_runs_provider_native_ids_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE runs
+                    DROP CONSTRAINT __harness_expected_runs_provider_native_ids_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE runs VALIDATE CONSTRAINT runs_provider_native_ids_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE runs DROP CONSTRAINT runs_provider_native_ids_check;
+                END IF;
+                ALTER TABLE runs
+                    RENAME CONSTRAINT __harness_expected_runs_provider_native_ids_check
+                    TO runs_provider_native_ids_check;
+                ALTER TABLE runs VALIDATE CONSTRAINT runs_provider_native_ids_check;
+            END IF;
+        END
+        $migration$;
         DO $migration$
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_request_id_check') THEN
@@ -737,11 +1001,11 @@ internal sealed class DatabaseInitializer(
             ALTER TABLE runs
                 ADD CONSTRAINT __harness_expected_runs_provider_snapshot_check CHECK (
                     provider_name = btrim(provider_name) AND char_length(provider_name) BETWEEN 1 AND 100 AND
-                    provider_type IN ('llama.cpp', 'vllm', 'codex') AND
-                    ((provider_type IN ('llama.cpp', 'vllm') AND provider_base_url IS NOT NULL
-                        AND provider_base_url = btrim(provider_base_url)
-                        AND char_length(provider_base_url) BETWEEN 1 AND 2000)
-                     OR (provider_type = 'codex' AND provider_base_url IS NULL)) AND
+                    provider_type = btrim(provider_type) AND
+                    char_length(provider_type) BETWEEN 1 AND 100 AND
+                    (provider_base_url IS NULL OR
+                        (provider_base_url = btrim(provider_base_url)
+                         AND char_length(provider_base_url) BETWEEN 1 AND 2000)) AND
                     provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
                     (provider_reasoning_effort IS NULL OR
                         (provider_reasoning_effort = btrim(provider_reasoning_effort)
@@ -2248,29 +2512,69 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         DO $migration$
         BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'conversation_compactions'::regclass
-                  AND conname = 'conversation_compactions_provider_snapshot_check'
-                  AND (pg_get_constraintdef(oid) NOT LIKE '%codex%'
-                       OR pg_get_constraintdef(oid) NOT LIKE '%provider_base_url IS NOT NULL%')) THEN
-                ALTER TABLE conversation_compactions DROP CONSTRAINT conversation_compactions_provider_snapshot_check;
-            END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversation_compactions'::regclass AND conname = 'conversation_compactions_provider_fkey') THEN
                 ALTER TABLE conversation_compactions ADD CONSTRAINT conversation_compactions_provider_fkey
                     FOREIGN KEY (provider_id, owner_user_id) REFERENCES providers (id, owner_user_id);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversation_compactions'::regclass AND conname = 'conversation_compactions_provider_snapshot_check') THEN
-                ALTER TABLE conversation_compactions ADD CONSTRAINT conversation_compactions_provider_snapshot_check CHECK (
+        END
+        $migration$;
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'conversation_compactions'::regclass
+                  AND conname = '__harness_expected_conversation_compactions_provider_snapshot_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on conversation_compactions';
+            END IF;
+
+            ALTER TABLE conversation_compactions
+                ADD CONSTRAINT __harness_expected_conversation_compactions_provider_snapshot_check CHECK (
                     provider_name = btrim(provider_name) AND char_length(provider_name) BETWEEN 1 AND 100 AND
-                    provider_type IN ('llama.cpp', 'vllm', 'codex') AND
-                    ((provider_type IN ('llama.cpp', 'vllm') AND provider_base_url IS NOT NULL
-                        AND provider_base_url = btrim(provider_base_url)
-                        AND char_length(provider_base_url) BETWEEN 1 AND 2000)
-                     OR (provider_type = 'codex' AND provider_base_url IS NULL)) AND
+                    provider_type = btrim(provider_type) AND
+                    char_length(provider_type) BETWEEN 1 AND 100 AND
+                    (provider_base_url IS NULL OR
+                        (provider_base_url = btrim(provider_base_url)
+                         AND char_length(provider_base_url) BETWEEN 1 AND 2000)) AND
                     provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
                     provider_request_timeout_seconds BETWEEN 1 AND 600
                 ) NOT VALID;
+
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual
+            FROM pg_constraint
+            WHERE conrelid = 'conversation_compactions'::regclass
+              AND conname = 'conversation_compactions_provider_snapshot_check';
+
+            SELECT contype, conkey, conbin
+            INTO STRICT expected
+            FROM pg_constraint
+            WHERE conrelid = 'conversation_compactions'::regclass
+              AND conname = '__harness_expected_conversation_compactions_provider_snapshot_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE conversation_compactions
+                    DROP CONSTRAINT __harness_expected_conversation_compactions_provider_snapshot_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE conversation_compactions
+                        VALIDATE CONSTRAINT conversation_compactions_provider_snapshot_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE conversation_compactions
+                        DROP CONSTRAINT conversation_compactions_provider_snapshot_check;
+                END IF;
+                ALTER TABLE conversation_compactions
+                    RENAME CONSTRAINT __harness_expected_conversation_compactions_provider_snapshot_check
+                    TO conversation_compactions_provider_snapshot_check;
+                ALTER TABLE conversation_compactions
+                    VALIDATE CONSTRAINT conversation_compactions_provider_snapshot_check;
             END IF;
         END
         $migration$;

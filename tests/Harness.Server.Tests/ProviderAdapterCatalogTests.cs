@@ -11,7 +11,7 @@ public sealed class ProviderAdapterCatalogTests
     [Fact]
     public void Resolve_ReturnsStaticLlamaCppAdapter()
     {
-        var contextService = new LlamaCppContextService(
+        var contextService = new OpenAiCompatibleContextService(
             new StubHttpClientFactory(),
             new LlamaCppSettings(
                 new Uri("http://legacy.invalid/"),
@@ -24,7 +24,7 @@ public sealed class ProviderAdapterCatalogTests
             new OpenAiChatTransport(new StubHttpClientFactory()));
         var catalog = new ProviderAdapterCatalog(adapter, CreateVllmAdapter());
 
-        Assert.Same(adapter, catalog.Resolve(ProviderTypes.LlamaCpp));
+        Assert.Same(adapter, catalog.ResolvePlugin(ProviderTypes.LlamaCpp));
         Assert.Equal(ProviderTypes.LlamaCpp, adapter.ProviderType);
     }
 
@@ -34,7 +34,7 @@ public sealed class ProviderAdapterCatalogTests
     [InlineData("LLAMA.CPP")]
     public void Resolve_FailsClosedForUnknownProviderType(string providerType)
     {
-        var contextService = new LlamaCppContextService(
+        var contextService = new OpenAiCompatibleContextService(
             new StubHttpClientFactory(),
             new LlamaCppSettings(
                 new Uri("http://legacy.invalid/"),
@@ -46,7 +46,8 @@ public sealed class ProviderAdapterCatalogTests
             new ProviderStatusProbe(new StubHttpClientFactory()),
             new OpenAiChatTransport(new StubHttpClientFactory())), CreateVllmAdapter());
 
-        Assert.Throws<UnsupportedProviderTypeException>(() => catalog.Resolve(providerType));
+        Assert.Throws<UnsupportedProviderTypeException>(() => catalog.ResolvePlugin(providerType));
+        Assert.False(catalog.TryResolveCapability<IProviderHealthCapability>(providerType, out _));
     }
 
     [Fact]
@@ -81,13 +82,13 @@ public sealed class ProviderAdapterCatalogTests
 
         var turn = await adapter.CompleteChatAsync(
             provider,
-            [new Dictionary<string, object?> { ["role"] = "user", ["content"] = "hello" }],
+            [HarnessMessage.User("hello")],
             123,
             "required",
             delta => { contentDeltas.Add(delta); return ValueTask.CompletedTask; },
             delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
-            CancellationToken.None,
-            _ => { });
+            _ => { },
+            CancellationToken.None);
 
         Assert.Equal(HttpMethod.Post, observedRequest!.Method);
         Assert.Equal("/prefix/v1/chat/completions", observedRequest.RequestUri!.AbsolutePath);
@@ -99,10 +100,10 @@ public sealed class ProviderAdapterCatalogTests
         Assert.True(payload.RootElement.GetProperty("stream").GetBoolean());
         Assert.True(payload.RootElement.GetProperty("stream_options").GetProperty("include_usage").GetBoolean());
         Assert.Equal("think", turn.ReasoningContent);
-        Assert.Equal("answer", turn.Content);
+        Assert.Equal("answer", turn.AssistantContent);
         Assert.Equal(["think"], reasoningDeltas);
         Assert.Equal(["answer"], contentDeltas);
-        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(7, 2, 9), turn.Usage);
+        Assert.Equal(new HarnessTurnUsage(7, 2, null), turn.Usage);
     }
 
     [Fact]
@@ -115,7 +116,7 @@ public sealed class ProviderAdapterCatalogTests
         var vllm = CreateVllmAdapter();
         var catalog = new ProviderAdapterCatalog(llamaCpp, vllm);
 
-        Assert.Same(vllm, catalog.Resolve(ProviderTypes.Vllm));
+        Assert.Same(vllm, catalog.ResolvePlugin(ProviderTypes.Vllm));
         Assert.Equal(ProviderTypes.Vllm, vllm.ProviderType);
     }
 
@@ -151,13 +152,13 @@ public sealed class ProviderAdapterCatalogTests
 
         var turn = await adapter.CompleteChatAsync(
             provider,
-            [new Dictionary<string, object?> { ["role"] = "user", ["content"] = "hello" }],
+            [HarnessMessage.User("hello")],
             123,
             "required",
             _ => ValueTask.CompletedTask,
             delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
-            CancellationToken.None,
-            _ => { });
+            _ => { },
+            CancellationToken.None);
 
         Assert.Equal("/prefix/v1/chat/completions", observedRequest!.RequestUri!.AbsolutePath);
         using var payload = JsonDocument.Parse(observedBody!);
@@ -166,8 +167,8 @@ public sealed class ProviderAdapterCatalogTests
         Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
         Assert.Equal("inspect state", turn.ReasoningContent);
         Assert.Equal(["inspect ", "state"], reasoningDeltas);
-        Assert.Equal("answer", turn.Content);
-        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(7, 1, 8), turn.Usage);
+        Assert.Equal("answer", turn.AssistantContent);
+        Assert.Equal(new HarnessTurnUsage(7, 1, null), turn.Usage);
     }
 
     [Fact]
@@ -186,7 +187,7 @@ public sealed class ProviderAdapterCatalogTests
                 _ => new HttpResponseMessage(HttpStatusCode.NotFound)
             };
         });
-        var contextService = new LlamaCppContextService(
+        var contextService = new OpenAiCompatibleContextService(
             factory,
             new LlamaCppSettings(new Uri("http://fallback.invalid/"), "fallback", TimeSpan.FromSeconds(30)),
             new StaticRuntimeSettingsAccessor(4096));
@@ -196,22 +197,17 @@ public sealed class ProviderAdapterCatalogTests
             Guid.NewGuid(), Guid.NewGuid(), "Selected vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/selected/"), "selected-model",
             TimeSpan.FromSeconds(30), true, 0);
-        IReadOnlyList<object> toolPair =
+        IReadOnlyList<HarnessMessage> toolPair =
         [
-            new Dictionary<string, object?> { ["role"] = "system", ["content"] = "" },
-            new Dictionary<string, object?>
-            {
-                ["role"] = "assistant", ["content"] = null,
-                ["tool_calls"] = new[]
-                {
-                    new { id = "call_1", type = "function",
-                        function = new { name = "exec", arguments = "{\"command\":\"pwd\"}" } }
-                }
-            },
-            new Dictionary<string, object?>
-            {
-                ["role"] = "tool", ["tool_call_id"] = "call_1", ["content"] = "/workspace"
-            }
+            HarnessMessage.Instruction(""),
+            HarnessMessage.Assistant(null,
+            [
+                new HarnessToolCall(
+                    "call_1",
+                    "exec",
+                    JsonSerializer.Serialize(new { command = "pwd" }))
+            ]),
+            HarnessMessage.ToolResult("call_1", "/workspace")
         ];
 
         Assert.Equal(17, await adapter.CountPromptTokensAsync(provider, toolPair, CancellationToken.None));
@@ -248,18 +244,18 @@ public sealed class ProviderAdapterCatalogTests
         var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
             adapter.CompleteChatAsync(
                 provider,
-                [new Dictionary<string, object?> { ["role"] = "user", ["content"] = "hello" }],
+                [HarnessMessage.User("hello")],
                 123,
                 "auto",
                 _ => ValueTask.CompletedTask,
                 _ => ValueTask.CompletedTask,
-                CancellationToken.None,
-                _ => { }));
+                _ => { },
+                CancellationToken.None));
 
         Assert.StartsWith("vLLM returned invalid JSON", exception.Message, StringComparison.Ordinal);
     }
 
-    private static LlamaCppContextService CreateContextService() => new(
+    private static OpenAiCompatibleContextService CreateContextService() => new(
         new StubHttpClientFactory(),
         new LlamaCppSettings(
             new Uri("http://legacy.invalid/"),

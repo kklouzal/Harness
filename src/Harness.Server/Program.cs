@@ -13,6 +13,7 @@ builder.Services.AddSingleton(sp => EmbeddingSettings.FromConfiguration(sp.GetRe
 builder.Services.AddHttpClient("llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddHttpClient(OpenAiChatTransport.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddHttpClient("compaction.llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
+builder.Services.AddHttpClient(OpenAiEmbeddingTransport.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddHttpClient("embeddings.llama.cpp", client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddSingleton<RuntimeSettingsStore>();
 builder.Services.AddSingleton<IRuntimeSettingsStore>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
@@ -26,22 +27,35 @@ builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
 builder.Services.AddSingleton<ICodexProviderReconciler, CodexProviderReconciler>();
-builder.Services.AddSingleton<LlamaCppContextService>();
+builder.Services.AddSingleton<OpenAiCompatibleContextService>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
+builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
 builder.Services.AddSingleton(sp => CodexSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<ICodexVersionProbe, CodexVersionProbe>();
 builder.Services.AddSingleton<ICodexStartupAdmission, CodexStartupAdmission>();
 builder.Services.AddSingleton<ICodexAppServerProcessFactory, CodexAppServerProcessFactory>();
 builder.Services.AddSingleton<CodexAppServerClient>();
-builder.Services.AddSingleton<CodexAppServerRuntime>();
+builder.Services.AddSingleton<CodexAppServerConnectionHost>();
+builder.Services.AddSingleton(sp => new CodexAppServerRuntime(
+    sp.GetRequiredService<CodexAppServerConnectionHost>()));
 builder.Services.AddSingleton<ICodexAppServerRuntime>(sp => sp.GetRequiredService<CodexAppServerRuntime>());
 builder.Services.AddSingleton<CodexAccountService>();
 builder.Services.AddSingleton<ICodexAccountService>(sp => sp.GetRequiredService<CodexAccountService>());
+builder.Services.AddHostedService<CodexAppServerWarmupService>();
 builder.Services.AddSingleton<LlamaCppProviderAdapter>();
 builder.Services.AddSingleton<VllmProviderAdapter>();
 builder.Services.AddSingleton<CodexProviderAdapter>();
-builder.Services.AddSingleton<ProviderAdapterCatalog>();
-builder.Services.AddSingleton<LlamaCppCompactionService>();
+builder.Services.AddSingleton(ProviderPluginDescriptors.LlamaCpp);
+builder.Services.AddSingleton(ProviderPluginDescriptors.Vllm);
+builder.Services.AddSingleton(ProviderPluginDescriptors.Codex);
+builder.Services.AddSingleton<ProviderPluginDescriptorCatalog>();
+builder.Services.AddSingleton<IProviderPlugin>(sp => sp.GetRequiredService<LlamaCppProviderAdapter>());
+builder.Services.AddSingleton<IProviderPlugin>(sp => sp.GetRequiredService<VllmProviderAdapter>());
+builder.Services.AddSingleton<IProviderPlugin>(sp => sp.GetRequiredService<CodexProviderAdapter>());
+builder.Services.AddSingleton(sp => new ProviderAdapterCatalog(
+    sp.GetServices<IProviderPlugin>(),
+    sp.GetRequiredService<ProviderPluginDescriptorCatalog>()));
+builder.Services.AddSingleton<ProviderCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<ToolPairCompactionMaintenance>();
 builder.Services.AddSingleton(TimeProvider.System);
@@ -108,37 +122,34 @@ app.MapGet("/api/provider/status", async (
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
-    IProviderAdapter adapter;
     try
     {
-        adapter = providerAdapters.Resolve(provider.Type);
+        var health = await providerAdapters
+            .ResolveCapability<IProviderHealthCapability>(provider.Type)
+            .GetHealthAsync(provider, cancellationToken);
+        var runtimeSettings = await runtimeSettingsStore.GetAsync(cancellationToken);
+        return Results.Ok(new
+        {
+            provider = provider.Type,
+            model = provider.Model,
+            status = health.Status,
+            contextMaximum = health.Metadata.Capability.ContextMaximum,
+            contextCapabilityStatus = health.Metadata.Capability.Status,
+            compatibilityStatus = health.Metadata.Compatibility.Status,
+            reservedCompletionTokens = runtimeSettings.ReservedCompletionTokens,
+            exactPromptCountingStatus = "not_probed"
+        });
     }
-    catch (UnsupportedProviderTypeException)
+    catch (UnsupportedProviderCapabilityException)
     {
         return Results.Json(
-            new { error = "The default chat provider type is unsupported." },
+            new { error = "The default chat provider does not expose health information." },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
-
-    var statusTask = adapter.GetStatusAsync(provider, cancellationToken);
-    var metadataTask = adapter.GetMetadataAsync(provider, cancellationToken);
-    var runtimeSettingsTask = runtimeSettingsStore.GetAsync(cancellationToken);
-    await Task.WhenAll(statusTask, metadataTask, runtimeSettingsTask);
-    var metadata = await metadataTask;
-    var capability = metadata.Capability;
-    var compatibility = metadata.Compatibility;
-    return Results.Ok(new
-    {
-        provider = provider.Type,
-        model = provider.Model,
-        status = await statusTask,
-        contextMaximum = capability.ContextMaximum,
-        contextCapabilityStatus = capability.Status,
-        compatibilityStatus = compatibility.Status,
-        reservedCompletionTokens = (await runtimeSettingsTask).ReservedCompletionTokens,
-        exactPromptCountingStatus = "not_probed"
-    });
 });
+
+app.MapGet("/api/provider-plugins", (ProviderPluginDescriptorCatalog descriptors) =>
+    Results.Ok(descriptors.All));
 
 app.MapGet("/api/me", (CurrentIdentity currentIdentity) => Results.Ok(currentIdentity.User));
 
@@ -180,19 +191,11 @@ app.MapPut("/api/settings", async (
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
-    ProviderContextCapability capability;
-    try
-    {
-        capability = (await providerAdapters.Resolve(provider.Type)
-            .GetMetadataAsync(provider, cancellationToken)).Capability;
-    }
-    catch (UnsupportedProviderTypeException)
-    {
-        return Results.Json(
-            new { error = "The default chat provider type is unsupported." },
-            statusCode: StatusCodes.Status503ServiceUnavailable);
-    }
-    if (capability.ContextMaximum is int contextMaximum
+    ProviderContextCapability? capability = null;
+    if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+            provider.Type, out var promptMetrics))
+        capability = (await promptMetrics!.GetMetadataAsync(provider, cancellationToken)).Capability;
+    if (capability?.ContextMaximum is int contextMaximum
         && request.ReservedCompletionTokens >= contextMaximum)
     {
         return Results.BadRequest(new

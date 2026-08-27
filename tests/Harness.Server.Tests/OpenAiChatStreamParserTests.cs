@@ -320,6 +320,14 @@ public sealed class OpenAiChatStreamParserTests
             + Chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"other\"}}]}", "tool_calls") + Done, "changed");
         await Reject(Chunk("{\"tool_calls\":[{\"index\":1}]}", "tool_calls") + Done, "out-of-order");
         await Reject(Chunk("{\"content\":\"x\"}", "tool_calls") + Done, "finish reason");
+        await Reject(
+            Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\" padded \"}]}", "tool_calls") + Done,
+            "tool-call ID");
+        await Reject(
+            Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\""
+                  + new string('n', HarnessProviderLimits.MaxToolNameLength + 1)
+                  + "\",\"arguments\":\"{}\"}}]}", "tool_calls") + Done,
+            "tool name");
     }
 
     [Fact]

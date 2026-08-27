@@ -13,6 +13,40 @@ namespace Harness.Server.Tests;
 public sealed class ProviderStatusEndpointTests
 {
     [Fact]
+    public async Task CodexStatusUsesAppServerAccountWithoutHttpAdapterResolution()
+    {
+        var handler = new StubHandler(_ =>
+            throw new InvalidOperationException("HTTP transport must not be used for Codex."));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(),
+            TestApplicationFactory.User.Id,
+            "Codex subscription",
+            ProviderTypes.Codex,
+            null,
+            "gpt-codex",
+            TimeSpan.FromSeconds(30),
+            true,
+            0);
+        await using var factory = new ProviderFactory(
+            handler,
+            provider,
+            new StaticCodexAccountService(new CodexAccountStatus(
+                "chatgpt", "owner@example.invalid", "pro", true, true)));
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync("/api/provider/status");
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(ProviderTypes.Codex, body.RootElement.GetProperty("provider").GetString());
+        Assert.Equal("gpt-codex", body.RootElement.GetProperty("model").GetString());
+        Assert.Equal("reachable", body.RootElement.GetProperty("status").GetString());
+        Assert.Equal("unavailable", body.RootElement.GetProperty("contextCapabilityStatus").GetString());
+        Assert.Equal("compatible", body.RootElement.GetProperty("compatibilityStatus").GetString());
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public async Task Status_UsesExactHealthGet_AndReturnsCompactReachableShape()
     {
         var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.NoContent));
@@ -149,7 +183,10 @@ public sealed class ProviderStatusEndpointTests
         Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
     }
 
-    private sealed class ProviderFactory(StubHandler handler) : WebApplicationFactory<Program>
+    private sealed class ProviderFactory(
+        StubHandler handler,
+        ProviderConfig? provider = null,
+        ICodexAccountService? codexAccountService = null) : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -170,7 +207,7 @@ public sealed class ProviderStatusEndpointTests
                 services.RemoveAll<IRuntimeSettingsAccessor>();
                 services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
                 services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader(
-                    new ProviderConfig(
+                    provider ?? new ProviderConfig(
                         Guid.Parse("324691ef-c96e-4375-a08d-215189fb6964"),
                         TestApplicationFactory.User.Id,
                         "Default chat",
@@ -180,10 +217,38 @@ public sealed class ProviderStatusEndpointTests
                         TimeSpan.FromSeconds(120),
                         true,
                         0)));
+                if (codexAccountService is not null)
+                {
+                    services.RemoveAll<ICodexAccountService>();
+                    services.AddSingleton(codexAccountService);
+                }
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
                 services.AddHttpClient("llama.cpp").ConfigurePrimaryHttpMessageHandler(() => handler);
             });
         }
+    }
+
+    private sealed class StaticCodexAccountService(CodexAccountStatus status) : ICodexAccountService
+    {
+        public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(status);
+
+        public Task<CodexAppServerProtocol.ModelListResponse> ListModelsAsync(
+            string? cursor = null,
+            uint? limit = null,
+            bool? includeHidden = null,
+            CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("Model listing is not expected.");
+
+        public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(
+            CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("Login is not expected.");
+
+        public Task<CodexLoginCompletion> PollLoginCompletionAsync(
+            string loginId,
+            TimeSpan wait,
+            CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("Login polling is not expected.");
     }
 
     private sealed class StaticProviderRegistryReader(ProviderConfig provider) : IProviderRegistryReader

@@ -24,14 +24,14 @@ internal static class CodexAuthEndpoints
         try
         {
             var status = await accountService.ReadAccountAsync(cancellationToken);
-            if (status.Type is not null)
+            if (status.IsAuthenticated())
             {
                 await providerReconciler.ReconcileAsync(
                     currentIdentity.User.Id, accountService, cancellationToken);
             }
             return Results.Ok(new
             {
-                authenticated = status.Type is not null,
+                authenticated = status.IsAuthenticated(),
                 accountType = status.Type,
                 email = status.Email,
                 planType = status.PlanType,
@@ -120,7 +120,7 @@ internal static class CodexAuthEndpoints
             try
             {
                 var status = await accountService.ReadAccountAsync(cancellationToken);
-                if (status.Type is null) return Unavailable();
+                if (!status.IsAuthenticated()) return Unavailable();
                 await providerReconciler.ReconcileAsync(
                     currentIdentity.User.Id, accountService, cancellationToken);
             }

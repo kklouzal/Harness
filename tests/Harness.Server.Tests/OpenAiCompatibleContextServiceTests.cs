@@ -6,7 +6,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class LlamaCppContextServiceTests
+public sealed class OpenAiCompatibleContextServiceTests
 {
     [Fact]
     public async Task Capability_CorroboratesMatchingMetadata_AndUsesPrefixedPaths()
@@ -118,7 +118,7 @@ public sealed class LlamaCppContextServiceTests
         });
 
         var admission = await CreateService(handler).GetAdmissionAsync(
-            LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+            HarnessTranscript.Create("system", []),
             CancellationToken.None);
 
         Assert.Equal(new ProviderAdmission(5000, 3, 901), admission);
@@ -144,7 +144,7 @@ public sealed class LlamaCppContextServiceTests
         });
 
         var admission = await CreateService(handler, reservedCompletionTokens: 1024).GetAdmissionAsync(
-            LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+            HarnessTranscript.Create("system", []),
             CancellationToken.None);
 
         Assert.Equal(new ProviderAdmission(5000, 3, 3973), admission);
@@ -166,7 +166,7 @@ public sealed class LlamaCppContextServiceTests
         });
 
         var admission = await CreateService(handler).GetAdmissionAsync(
-            LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+            HarnessTranscript.Create("system", []),
             CancellationToken.None);
 
         Assert.Equal(new ProviderAdmission(262144, 3, 258045), admission);
@@ -190,7 +190,7 @@ public sealed class LlamaCppContextServiceTests
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             CreateService(handler).GetAdmissionAsync(
-                LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+                HarnessTranscript.Create("system", []),
                 CancellationToken.None));
 
         Assert.Contains("4096 context tokens are reserved as headroom", exception.Message, StringComparison.Ordinal);
@@ -239,7 +239,7 @@ public sealed class LlamaCppContextServiceTests
     [Fact]
     public async Task Capability_ToleratesMalformedAndOversizeSourcesAsUnavailable()
     {
-        var oversized = new string('x', LlamaCppContextService.MaxMetadataResponseBytes + 1);
+        var oversized = new string('x', OpenAiCompatibleContextService.MaxMetadataResponseBytes + 1);
         var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
         {
             "/prefix/props" => Json("not-json"),
@@ -311,7 +311,7 @@ public sealed class LlamaCppContextServiceTests
             tokenizeBody = await request.Content!.ReadAsStringAsync();
             return Json("{\"tokens\":[1,2,3,4]}");
         });
-        var messages = LlamaCppRequestBuilder.CreateInitialMessages(
+        var messages = HarnessTranscript.Create(
             "system",
             new[] { ("user", "durable") },
             "candidate");
@@ -336,12 +336,11 @@ public sealed class LlamaCppContextServiceTests
             MemoryTools.GetName,
             MemoryTools.WriteName
         }, tools.Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
-        Assert.Equal(JsonSerializer.Serialize(ExecTool.Definition), tools[0].GetRawText());
-        Assert.Equal(JsonSerializer.Serialize(ExecStatusTool.Definition), tools[1].GetRawText());
-        Assert.Equal(JsonSerializer.Serialize(ExecCancelTool.Definition), tools[2].GetRawText());
-        Assert.Equal(JsonSerializer.Serialize(FileTools.ReadDefinition), tools[3].GetRawText());
-        Assert.Equal(JsonSerializer.Serialize(FileTools.EditDefinition), tools[4].GetRawText());
-        Assert.Equal(JsonSerializer.Serialize(FileTools.CreateDefinition), tools[5].GetRawText());
+        Assert.Equal(
+            HarnessToolCatalog.All.Select(definition => definition.InputSchema.GetRawText()),
+            tools.Select(tool => tool.GetProperty("function").GetProperty("parameters").GetRawText()));
+        Assert.All(tools, tool =>
+            Assert.True(tool.GetProperty("function").GetProperty("strict").GetBoolean()));
         Assert.Equal(
             new[] { ("system", "system"), ("user", "durable"), ("user", "candidate") },
             apply.RootElement.GetProperty("messages").EnumerateArray()
@@ -360,33 +359,35 @@ public sealed class LlamaCppContextServiceTests
         var at = DateTime.UnixEpoch;
         var messages = new[]
         {
-            new LlamaCppRequestBuilder.DurableMessage(
+            new HarnessDurableMessage(
                 Guid.Parse("00000000-0000-0000-0000-000000000004"), runId, 3,
                 "assistant", "after tool", at.AddSeconds(4)),
-            new LlamaCppRequestBuilder.DurableMessage(
+            new HarnessDurableMessage(
                 assistantToolMessageId, runId, 1,
                 "assistant", "calling tool", at.AddSeconds(3)),
-            new LlamaCppRequestBuilder.DurableMessage(
+            new HarnessDurableMessage(
                 Guid.Parse("00000000-0000-0000-0000-000000000002"), runId, 0,
                 "user", "run user", at.AddSeconds(2)),
-            new LlamaCppRequestBuilder.DurableMessage(
+            new HarnessDurableMessage(
                 Guid.Parse("00000000-0000-0000-0000-000000000001"), null, null,
                 "user", "ordinary user", at.AddSeconds(1))
         };
         var tools = new[]
         {
-            new LlamaCppRequestBuilder.DurableToolExecution(
+            new HarnessDurableToolExecution(
                 Guid.Parse("00000000-0000-0000-0000-000000000003"), runId, 1,
                 "call_1", "exec", "{\"command\":\"pwd\"}", "done",
                 false, toolTurnId, assistantToolMessageId, at.AddSeconds(3))
         };
 
-        var first = LlamaCppRequestBuilder.CreateInitialMessages("system", messages, tools);
-        var restarted = LlamaCppRequestBuilder.CreateInitialMessages(
+        var first = HarnessTranscript.Create("system", messages, tools);
+        var restarted = HarnessTranscript.Create(
             "system", messages.Reverse().ToArray(), tools.Reverse().ToArray());
-        var firstJson = JsonSerializer.Serialize(first);
+        var firstJson = JsonSerializer.Serialize(OpenAiChatMessageTranslator.Translate(first));
 
-        Assert.Equal(firstJson, JsonSerializer.Serialize(restarted));
+        Assert.Equal(
+            firstJson,
+            JsonSerializer.Serialize(OpenAiChatMessageTranslator.Translate(restarted)));
         using var json = JsonDocument.Parse(firstJson);
         var reconstructed = json.RootElement.EnumerateArray().ToArray();
         Assert.Equal(["system", "user", "user", "assistant", "tool", "assistant"],
@@ -409,19 +410,20 @@ public sealed class LlamaCppContextServiceTests
         var toolId = Guid.NewGuid();
         var messages = new[]
         {
-            new LlamaCppRequestBuilder.DurableMessage(
+            new HarnessDurableMessage(
                 Guid.NewGuid(), runId, 0, "user", "continue", DateTime.UnixEpoch)
         };
         var tools = new[]
         {
-            new LlamaCppRequestBuilder.DurableToolExecution(
+            new HarnessDurableToolExecution(
                 toolId, runId, 1, "call_retired", "exec",
                 ToolPairCompactionMaintenance.SummaryDerivedArguments(summary),
                 summary, true, Guid.NewGuid(), null, DateTime.UnixEpoch)
         };
 
-        var projected = LlamaCppRequestBuilder.CreateInitialMessages("system", messages, tools);
-        using var json = JsonDocument.Parse(JsonSerializer.Serialize(projected));
+        var projected = HarnessTranscript.Create("system", messages, tools);
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(
+            OpenAiChatMessageTranslator.Translate(projected)));
         var turns = json.RootElement.EnumerateArray().ToArray();
         var argumentsJson = turns[2].GetProperty("tool_calls")[0]
             .GetProperty("function").GetProperty("arguments").GetString()!;
@@ -441,6 +443,43 @@ public sealed class LlamaCppContextServiceTests
     }
 
     [Fact]
+    public void DistinctDurableToolTurnsRemainSequentialInsteadOfBecomingOneParallelBatch()
+    {
+        var runId = Guid.NewGuid();
+        var messages = new[]
+        {
+            new HarnessDurableMessage(
+                Guid.NewGuid(), runId, 0, "user", "work", DateTime.UnixEpoch)
+        };
+        var tools = new[]
+        {
+            new HarnessDurableToolExecution(
+                Guid.NewGuid(), runId, 1, "call_1", "exec", "{\"command\":\"one\"}",
+                "result one", false, Guid.NewGuid(), null, DateTime.UnixEpoch.AddSeconds(1)),
+            new HarnessDurableToolExecution(
+                Guid.NewGuid(), runId, 2, "call_2", "exec", "{\"command\":\"two\"}",
+                "result two", false, Guid.NewGuid(), null, DateTime.UnixEpoch.AddSeconds(2))
+        };
+
+        var transcript = HarnessTranscript.Create("system", messages, tools);
+
+        Assert.Equal(
+            [
+                HarnessMessageKind.Instruction,
+                HarnessMessageKind.User,
+                HarnessMessageKind.Assistant,
+                HarnessMessageKind.ToolResult,
+                HarnessMessageKind.Assistant,
+                HarnessMessageKind.ToolResult
+            ],
+            transcript.Select(message => message.Kind));
+        Assert.Equal("call_1", Assert.Single(transcript[2].ToolCalls).CallId);
+        Assert.Equal("call_1", transcript[3].ToolCallId);
+        Assert.Equal("call_2", Assert.Single(transcript[4].ToolCalls).CallId);
+        Assert.Equal("call_2", transcript[5].ToolCallId);
+    }
+
+    [Fact]
     public async Task ExactCount_AcceptsLlamaCppJsonContentTypeWithUtf8Charset()
     {
         var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
@@ -451,7 +490,7 @@ public sealed class LlamaCppContextServiceTests
         });
 
         var count = await CreateService(handler).CountPromptTokensAsync(
-            LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+            HarnessTranscript.Create("system", []),
             CancellationToken.None);
 
         Assert.Equal(2, count);
@@ -476,7 +515,7 @@ public sealed class LlamaCppContextServiceTests
             Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/prefix/"), "selected",
             TimeSpan.FromSeconds(30), true, 0);
-        var messages = LlamaCppRequestBuilder.CreateInitialMessages("system", [("user", "hello")]);
+        var messages = HarnessTranscript.Create("system", [("user", "hello")]);
 
         var metadata = await service.GetVllmMetadataAsync(provider, CancellationToken.None);
         var count = await service.CountVllmPromptTokensAsync(provider, messages, "required", CancellationToken.None);
@@ -510,14 +549,14 @@ public sealed class LlamaCppContextServiceTests
             service.GetCapabilityAsync(cancellation.Token));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             service.CountPromptTokensAsync(
-                LlamaCppRequestBuilder.CreateInitialMessages("system", []),
+                HarnessTranscript.Create("system", []),
                 cancellation.Token));
     }
 
     [Fact]
     public void SharedGenerationAndTemplateRequestsAdvertiseIdenticalToolsAndChoice()
     {
-        var messages = LlamaCppRequestBuilder.CreateInitialMessages("system", []);
+        var messages = HarnessTranscript.Create("system", []);
         using var generation = JsonDocument.Parse(
             LlamaCppRequestBuilder.SerializeChatRequest(
                 "selected", messages, stream: true, maxCompletionTokens: 512));
@@ -533,7 +572,7 @@ public sealed class LlamaCppContextServiceTests
         Assert.Equal(512, generation.RootElement.GetProperty("max_tokens").GetInt32());
     }
 
-    private static LlamaCppContextService CreateService(
+    private static OpenAiCompatibleContextService CreateService(
         HttpMessageHandler handler,
         string model = "selected",
         int reservedCompletionTokens = 4096) => new(

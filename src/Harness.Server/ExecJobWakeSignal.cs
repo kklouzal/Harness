@@ -1,4 +1,4 @@
-internal sealed class ExecJobWakeSignal
+internal sealed class ExecJobWakeSignal : IDisposable
 {
     private readonly SemaphoreSlim _pending = new(0, 1);
     internal void Signal()
@@ -8,4 +8,6 @@ internal sealed class ExecJobWakeSignal
     }
     internal Task<bool> WaitAsync(TimeSpan interval, CancellationToken token) =>
         _pending.WaitAsync(interval, token);
+
+    public void Dispose() => _pending.Dispose();
 }

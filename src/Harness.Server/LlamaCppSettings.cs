@@ -7,26 +7,16 @@ internal sealed record LlamaCppSettings(
     internal static LlamaCppSettings FromConfiguration(IConfiguration configuration)
     {
         var baseUrlValue = Required(configuration["LlamaCpp:BaseUrl"], "LlamaCpp:BaseUrl");
-        if (!Uri.TryCreate(baseUrlValue, UriKind.Absolute, out var baseUrl)
-            || (baseUrl.Scheme != Uri.UriSchemeHttp && baseUrl.Scheme != Uri.UriSchemeHttps))
+        if (!ProviderConfig.TryNormalizeBaseUrl(baseUrlValue, out var baseUrl))
         {
             throw new InvalidOperationException(
-                "Required configuration 'LlamaCpp:BaseUrl' must be an absolute HTTP or HTTPS URL.");
-        }
-
-        if (!string.IsNullOrEmpty(baseUrl.Query) || !string.IsNullOrEmpty(baseUrl.Fragment))
-        {
-            throw new InvalidOperationException(
-                "Required configuration 'LlamaCpp:BaseUrl' must not contain a query or fragment.");
-        }
-
-        if (!baseUrl.AbsolutePath.EndsWith('/'))
-        {
-            var builder = new UriBuilder(baseUrl) { Path = $"{baseUrl.AbsolutePath}/" };
-            baseUrl = builder.Uri;
+                "Required configuration 'LlamaCpp:BaseUrl' must be an absolute HTTP or HTTPS URL of at most 2000 characters and must not contain a query or fragment or user information.");
         }
 
         var model = Required(configuration["LlamaCpp:Model"], "LlamaCpp:Model");
+        if (model.Length > ProviderConfig.MaxModelLength)
+            throw new InvalidOperationException(
+                "Required configuration 'LlamaCpp:Model' must contain at most 500 characters.");
         var timeoutValue = Required(
             configuration["LlamaCpp:RequestTimeoutSeconds"],
             "LlamaCpp:RequestTimeoutSeconds");
@@ -39,7 +29,7 @@ internal sealed record LlamaCppSettings(
         var reservedCompletionTokens = RuntimeSettingsDefaults.FromConfiguration(configuration).ReservedCompletionTokens;
 
         return new LlamaCppSettings(
-            baseUrl,
+            baseUrl!,
             model,
             TimeSpan.FromSeconds(timeoutSeconds),
             reservedCompletionTokens);

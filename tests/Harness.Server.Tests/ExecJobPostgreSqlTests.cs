@@ -428,7 +428,7 @@ public sealed class ExecJobPostgreSqlTests
         return (T)(await command.ExecuteScalarAsync())!;
     }
 
-    private static LlamaCppContextService CreateProviderContextService() => new(
+    private static OpenAiCompatibleContextService CreateProviderContextService() => new(
         new StubHttpClientFactory(new StubHandler(request => Task.FromResult(
             request.RequestUri!.AbsolutePath switch
             {

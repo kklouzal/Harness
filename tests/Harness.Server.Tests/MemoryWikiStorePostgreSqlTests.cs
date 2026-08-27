@@ -718,9 +718,9 @@ public sealed class MemoryWikiStorePostgreSqlTests
             Guid.NewGuid(), ownerId, "Curator", ProviderTypes.LlamaCpp,
             new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0);
         var factory = new HttpClientFactory(handler);
-        var contextService = new LlamaCppContextService(
+        var contextService = new OpenAiCompatibleContextService(
             factory,
-            new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout),
+            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             new StaticRuntimeSettingsAccessor(4096));
         var statusProbe = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory);

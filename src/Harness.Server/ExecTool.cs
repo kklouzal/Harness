@@ -23,58 +23,51 @@ internal static class ExecTool
     private static readonly TimeSpan ProcessGroupShutdownGrace = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ReaderShutdownGrace = TimeSpan.FromSeconds(2);
 
-    internal static readonly object Definition = new
-    {
-        type = "function",
-        function = new
+    internal static readonly HarnessToolDefinition ToolDefinition = new(
+        Name,
+        "Execute one Bash command in this agent's persistent workspace with a fixed environment and 022 umask.",
+        JsonSerializer.SerializeToElement(new
         {
-            name = Name,
-            description = "Execute one Bash command in this agent's persistent workspace with a fixed environment and 022 umask.",
-            strict = true,
-            parameters = new
+            type = "object",
+            properties = new
             {
-                type = "object",
-                properties = new
+                command = new
                 {
-                    command = new
-                    {
-                        type = "string",
-                        minLength = 1,
-                        maxLength = MaxCommandLength,
-                        description = "Nonblank command to execute through non-login, non-interactive Bash."
-                    },
-                    background = new
-                    {
-                        type = "boolean",
-                        @default = false,
-                        description = "Queue the command as a durable conversation-scoped background job instead of waiting for it."
-                    },
-                    parallel = new
-                    {
-                        type = "boolean",
-                        @default = false,
-                        description = "Run this foreground command concurrently with sibling exec calls in the same assistant tool-call batch that also set parallel=true."
-                    },
-                    timeout_seconds = new
-                    {
-                        anyOf = new object[]
-                        {
-                            new { type = "integer", @const = -1 },
-                            new
-                            {
-                                type = "integer",
-                                minimum = RuntimeSettingsDefaults.MinimumExecTimeoutSeconds,
-                                maximum = RuntimeSettingsDefaults.MaximumBackgroundExecTimeoutSeconds
-                            }
-                        },
-                        description = "Optional per-call timeout in whole seconds. Foreground values must be 1..86400; background values must be 1..604800, or -1 to disable the timeout."
-                    }
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxCommandLength,
+                    description = "Nonblank command to execute through non-login, non-interactive Bash."
                 },
-                required = new[] { "command" },
-                additionalProperties = false
-            }
-        }
-    };
+                background = new
+                {
+                    type = "boolean",
+                    @default = false,
+                    description = "Queue the command as a durable conversation-scoped background job instead of waiting for it."
+                },
+                parallel = new
+                {
+                    type = "boolean",
+                    @default = false,
+                    description = "Run this foreground command concurrently with sibling exec calls in the same assistant tool-call batch that also set parallel=true."
+                },
+                timeout_seconds = new
+                {
+                    anyOf = new object[]
+                    {
+                        new { type = "integer", @const = -1 },
+                        new
+                        {
+                            type = "integer",
+                            minimum = RuntimeSettingsDefaults.MinimumExecTimeoutSeconds,
+                            maximum = RuntimeSettingsDefaults.MaximumBackgroundExecTimeoutSeconds
+                        }
+                    },
+                    description = "Optional per-call timeout in whole seconds. Foreground values must be 1..86400; background values must be 1..604800, or -1 to disable the timeout."
+                }
+            },
+            required = new[] { "command" },
+            additionalProperties = false
+        }));
 
     internal static bool TryParseArguments(
         string argumentsJson,
@@ -248,9 +241,9 @@ internal static class ExecTool
         Guid? executionId = null)
     {
         var outputDirectory = $"{OutputRoot}/{(executionId ?? Guid.NewGuid()):N}";
-        var stdout = new BoundedUtf8Capture(
+        using var stdout = new BoundedUtf8Capture(
             MaxOutputBytes, workingDirectory, outputDirectory, "stdout.log");
-        var stderr = new BoundedUtf8Capture(
+        using var stderr = new BoundedUtf8Capture(
             MaxOutputBytes, workingDirectory, outputDirectory, "stderr.log");
         if (!File.Exists(SetsidPath))
         {
@@ -504,7 +497,7 @@ internal static class ExecTool
         catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
     }
 
-    private static IReadOnlyList<int> GetLiveProcessGroupMembers(int processGroupId)
+    private static List<int> GetLiveProcessGroupMembers(int processGroupId)
     {
         var members = new List<int>();
         foreach (var processDirectory in Directory.EnumerateDirectories("/proc"))
@@ -587,7 +580,7 @@ internal static class ExecTool
         int maxBytes,
         string workspace,
         string outputDirectory,
-        string fileName)
+        string fileName) : IDisposable
     {
         private readonly MemoryStream _bytes = new(maxBytes);
         private FileStream? _spill;
@@ -715,6 +708,13 @@ internal static class ExecTool
                 false,
                 null,
                 _spillError);
+        }
+
+        public void Dispose()
+        {
+            _spill?.Dispose();
+            _spill = null;
+            _bytes.Dispose();
         }
 
         private static string DecodeUtf8Prefix(

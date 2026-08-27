@@ -1,13 +1,13 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 
-internal sealed class LlamaCppContextService(
+internal sealed class OpenAiCompatibleContextService(
     IHttpClientFactory httpClientFactory,
     LlamaCppSettings settings,
     IRuntimeSettingsAccessor runtimeSettingsStore)
 {
     internal const int MaxMetadataResponseBytes = 262_144;
-    internal const int MaxTemplateResponseBytes = RunWorker.MaxProviderResponseBytes;
+    internal const int MaxTemplateResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
     private static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
 
     internal async Task<ProviderContextCapability> GetCapabilityAsync(CancellationToken cancellationToken)
@@ -17,14 +17,14 @@ internal sealed class LlamaCppContextService(
         GetMetadataAsync(settings, cancellationToken);
 
     internal Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
-        GetMetadataAsync(new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout), cancellationToken);
+        GetMetadataAsync(new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), cancellationToken);
 
     internal async Task<IReadOnlyList<HttpProviderModel>> ListModelsAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
         var settings = new LlamaCppSettings(
-            provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout);
+            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         using var document = await GetJsonAsync(
@@ -77,7 +77,7 @@ internal sealed class LlamaCppContextService(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var settings = new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout);
+        var settings = new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         var context = await TryGetModelContextAsync(settings, cancellationToken, "vLLM");
         if (context is null)
         {
@@ -90,7 +90,7 @@ internal sealed class LlamaCppContextService(
         {
             await CountVllmPromptTokensAsync(
                 provider,
-                [new Dictionary<string, object?> { ["role"] = "system", ["content"] = string.Empty }],
+                [HarnessMessage.Instruction(string.Empty)],
                 "auto",
                 cancellationToken);
             return new(
@@ -109,7 +109,7 @@ internal sealed class LlamaCppContextService(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var settings = new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout);
+        var settings = new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -140,7 +140,7 @@ internal sealed class LlamaCppContextService(
 
     internal async Task<ProviderAdmission> GetVllmAdmissionAsync(
         ProviderConfig provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken)
     {
@@ -169,11 +169,11 @@ internal sealed class LlamaCppContextService(
 
     internal async Task<int> CountVllmPromptTokensAsync(
         ProviderConfig provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken)
     {
-        var settings = new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout);
+        var settings = new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -216,11 +216,11 @@ internal sealed class LlamaCppContextService(
 
     internal async Task<int> CountPlainVllmPromptTokensAsync(
         ProviderConfig provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken)
     {
         var providerSettings = new LlamaCppSettings(
-            provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout);
+            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -260,34 +260,34 @@ internal sealed class LlamaCppContextService(
         => (await GetMetadataAsync(cancellationToken)).Compatibility;
 
     internal async Task<ProviderAdmission> GetAdmissionAsync(
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await GetAdmissionAsync(settings, messages, cancellationToken);
 
     internal async Task<ProviderAdmission> GetAdmissionAsync(
         ProviderConfig provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await GetAdmissionAsync(
-            new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout), messages, cancellationToken);
+            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), messages, cancellationToken);
 
     internal async Task<ProviderAdmission> GetAdmissionAsync(
         ProviderConfig provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken) => await GetAdmissionAsync(
-            new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout),
+            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
             toolChoice,
             cancellationToken);
 
     internal async Task<ProviderAdmission> GetAdmissionAsync(
         LlamaCppSettings provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken)
         => await GetAdmissionAsync(provider, messages, "auto", cancellationToken);
 
     internal async Task<ProviderAdmission> GetAdmissionAsync(
         LlamaCppSettings provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken)
     {
@@ -320,32 +320,42 @@ internal sealed class LlamaCppContextService(
     }
 
     internal async Task<int> CountPromptTokensAsync(
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await CountPromptTokensAsync(settings, messages, cancellationToken);
 
     internal async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await CountPromptTokensAsync(
-            new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout), messages, cancellationToken);
+            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), messages, cancellationToken);
+
+    internal async Task<int> CountPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages,
+        string toolChoice,
+        CancellationToken cancellationToken) => await CountPromptTokensAsync(
+            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
+            messages,
+            toolChoice,
+            cancellationToken);
 
     internal async Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await CountPlainPromptTokensAsync(
-            new LlamaCppSettings(provider.RequireHttpBaseUrl(), provider.Model, provider.RequestTimeout),
+            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
             cancellationToken);
 
     private async Task<int> CountPromptTokensAsync(
         LlamaCppSettings provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) =>
         await CountPromptTokensAsync(provider, messages, "auto", cancellationToken);
 
     private async Task<int> CountPromptTokensAsync(
         LlamaCppSettings provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken)
     {
@@ -376,7 +386,7 @@ internal sealed class LlamaCppContextService(
 
     private async Task<int> CountPlainPromptTokensAsync(
         LlamaCppSettings provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken)
     {
         try
@@ -385,7 +395,7 @@ internal sealed class LlamaCppContextService(
             templateTimeout.CancelAfter(CapabilityTimeout);
             var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
             {
-                messages,
+                messages = OpenAiChatMessageTranslator.Translate(messages),
                 add_generation_prompt = true
             });
             using var applied = await SendJsonAsync(
@@ -421,16 +431,16 @@ internal sealed class LlamaCppContextService(
 
     private static byte[] SerializePlainVllmTokenizeRequest(
         string model,
-        IReadOnlyList<object> messages)
+        IReadOnlyList<HarnessMessage> messages)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
             model,
-            messages,
+            messages = OpenAiChatMessageTranslator.Translate(messages),
             add_generation_prompt = true,
             add_special_tokens = false
         });
-        if (bytes.Length > RunWorker.MaxProviderRequestBytes)
+        if (bytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
         {
             throw new ProviderContextUnavailableException(
                 "vLLM token-count request exceeded the provider request limit.");
@@ -527,7 +537,7 @@ internal sealed class LlamaCppContextService(
 
     private async Task<string> ApplyTemplateAsync(
         LlamaCppSettings provider,
-        IReadOnlyList<object> messages,
+        IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken)
     {
@@ -551,7 +561,7 @@ internal sealed class LlamaCppContextService(
     private async Task<int> TokenizeAsync(LlamaCppSettings provider, string content, CancellationToken cancellationToken)
     {
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new { content, add_special = true });
-        if (requestBytes.Length > RunWorker.MaxProviderRequestBytes)
+        if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
         {
             throw new ProviderContextUnavailableException("llama.cpp token-count request exceeded the provider request limit.");
         }
@@ -626,7 +636,8 @@ internal sealed class LlamaCppContextService(
         }
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        await using var bounded = new BoundedReadStream(stream, maxBytes);
+        await using var bounded = new BoundedReadStream(
+            stream, maxBytes, static () => new ResponseTooLargeException());
         try
         {
             return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
@@ -692,40 +703,6 @@ internal sealed class LlamaCppContextService(
             or JsonException
             or ProviderContextUnavailableException
         || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
-
-    private sealed class BoundedReadStream(Stream inner, int maxBytes) : Stream
-    {
-        private int _read;
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override void Flush() => throw new NotSupportedException();
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            var allowed = Math.Min(buffer.Length, maxBytes + 1 - _read);
-            if (allowed <= 0) throw new ResponseTooLargeException();
-            var read = await inner.ReadAsync(buffer[..allowed], cancellationToken);
-            _read += read;
-            if (_read > maxBytes) throw new ResponseTooLargeException();
-            return read;
-        }
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) inner.Dispose();
-            base.Dispose(disposing);
-        }
-        public override async ValueTask DisposeAsync()
-        {
-            await inner.DisposeAsync();
-            GC.SuppressFinalize(this);
-        }
-    }
 
     private sealed class ResponseTooLargeException : Exception;
     private sealed record PropsMetadata(int? ContextMaximum, ProviderCompatibility Compatibility);

@@ -5,8 +5,6 @@ internal static class ProviderTypes
     internal const string LlamaCpp = "llama.cpp";
     internal const string Vllm = "vllm";
     internal const string Codex = "codex";
-    internal static bool IsSupported(string? value) => value is LlamaCpp or Vllm or Codex;
-    internal static bool UsesHttpTransport(string? value) => value is LlamaCpp or Vllm;
 }
 
 internal sealed record ProviderConfig(
@@ -21,6 +19,9 @@ internal sealed record ProviderConfig(
     int DisplayOrder,
     int? EmbeddingDimensions = null)
 {
+    internal const int MaxBaseUrlLength = 2_000;
+    internal const int MaxModelLength = 500;
+
     internal static bool TryNormalize(
         string? name,
         string? type,
@@ -33,26 +34,48 @@ internal sealed record ProviderConfig(
         out ProviderConfigInput? input,
         out string? error)
     {
+        if (!ProviderPluginDescriptors.TryGet(type, out var descriptor))
+        {
+            input = null; error = "Type must be 'llama.cpp', 'vllm', or 'codex'."; return false;
+        }
+        return TryNormalize(
+            name, type, baseUrlValue, model, requestTimeoutSeconds, enabled,
+            displayOrder, embeddingDimensions, descriptor, out input, out error);
+    }
+
+    internal static bool TryNormalize(
+        string? name,
+        string? type,
+        string? baseUrlValue,
+        string? model,
+        int requestTimeoutSeconds,
+        bool enabled,
+        int displayOrder,
+        int? embeddingDimensions,
+        ProviderPluginDescriptor descriptor,
+        out ProviderConfigInput? input,
+        out string? error)
+    {
+        if (!string.Equals(type, descriptor.Type, StringComparison.Ordinal))
+        {
+            input = null; error = "Provider type does not match the selected plugin."; return false;
+        }
         var cleanName = name?.Trim();
         if (string.IsNullOrEmpty(cleanName) || cleanName.Length > 100)
         {
             input = null; error = "Name must contain 1 to 100 characters after trimming."; return false;
         }
-        if (!ProviderTypes.IsSupported(type))
-        {
-            input = null; error = "Type must be 'llama.cpp', 'vllm', or 'codex'."; return false;
-        }
         Uri? baseUrl = null;
-        if (ProviderTypes.UsesHttpTransport(type) && !TryNormalizeBaseUrl(baseUrlValue, out baseUrl))
+        if (descriptor.RequiresBaseUrl && !TryNormalizeBaseUrl(baseUrlValue, out baseUrl))
         {
-            input = null; error = "Base URL must be an absolute HTTP(S) URL without query, fragment, or user information."; return false;
+            input = null; error = "Base URL must be an absolute HTTP(S) URL of at most 2000 characters without query, fragment, or user information."; return false;
         }
-        if (type == ProviderTypes.Codex && !string.IsNullOrWhiteSpace(baseUrlValue))
+        if (!descriptor.RequiresBaseUrl && !string.IsNullOrWhiteSpace(baseUrlValue))
         {
-            input = null; error = "Base URL must be empty for a local Codex app-server provider."; return false;
+            input = null; error = "Base URL must be empty for this provider plugin."; return false;
         }
         var cleanModel = model?.Trim();
-        if (string.IsNullOrEmpty(cleanModel) || cleanModel.Length > 500)
+        if (string.IsNullOrEmpty(cleanModel) || cleanModel.Length > MaxModelLength)
         {
             input = null; error = "Model must contain 1 to 500 characters after trimming."; return false;
         }
@@ -68,9 +91,9 @@ internal sealed record ProviderConfig(
         {
             input = null; error = $"Embedding dimensions must be empty or an integer from 1 to {EmbeddingSettings.MaxDimensions}."; return false;
         }
-        if (type == ProviderTypes.Codex && embeddingDimensions is not null)
+        if (!descriptor.SupportsEmbeddingDimensions && embeddingDimensions is not null)
         {
-            input = null; error = "Embedding dimensions are not supported for a Codex provider."; return false;
+            input = null; error = "Embedding dimensions are not supported by this provider plugin."; return false;
         }
         input = new(cleanName, type!, baseUrl?.AbsoluteUri, cleanModel, requestTimeoutSeconds, enabled, displayOrder, embeddingDimensions);
         error = null;
@@ -92,22 +115,25 @@ internal sealed record ProviderConfig(
     internal static bool TryNormalizeBaseUrl(string? value, out Uri? normalized)
     {
         normalized = null;
-        if (!Uri.TryCreate(value?.Trim(), UriKind.Absolute, out var parsed)
+        var cleanValue = value?.Trim();
+        if (string.IsNullOrEmpty(cleanValue)
+            || cleanValue.Length > MaxBaseUrlLength
+            || !Uri.TryCreate(cleanValue, UriKind.Absolute, out var parsed)
             || (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps)
             || !string.IsNullOrEmpty(parsed.Query)
             || !string.IsNullOrEmpty(parsed.Fragment)
             || !string.IsNullOrEmpty(parsed.UserInfo)) return false;
         if (!parsed.AbsolutePath.EndsWith('/'))
             parsed = new UriBuilder(parsed) { Path = parsed.AbsolutePath + "/" }.Uri;
+        if (parsed.AbsoluteUri.Length > MaxBaseUrlLength) return false;
         normalized = parsed;
         return true;
     }
 
-    internal Uri RequireHttpBaseUrl()
+    internal Uri RequireBaseUrl()
     {
-        if (!ProviderTypes.UsesHttpTransport(Type) || BaseUrl is null)
-            throw new InvalidOperationException($"Provider type '{Type}' does not have an HTTP base URL.");
-        return BaseUrl;
+        return BaseUrl ?? throw new InvalidOperationException(
+            $"Provider type '{Type}' does not have a configured base URL.");
     }
 
     internal static ProviderConfig Read(NpgsqlDataReader reader, int offset = 0) => new(
@@ -413,8 +439,6 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
               AND (r.provider_id IS NULL
                    OR r.provider_name IS NULL
                    OR r.provider_type IS NULL
-                   OR (p.type IN ('llama.cpp', 'vllm') AND r.provider_base_url IS NULL)
-                   OR (p.type = 'codex' AND r.provider_base_url IS NOT NULL)
                    OR r.provider_model IS NULL
                    OR r.provider_request_timeout_seconds IS NULL);
 
@@ -433,8 +457,6 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
               AND (cc.provider_id IS NULL
                    OR cc.provider_name IS NULL
                    OR cc.provider_type IS NULL
-                   OR (p.type IN ('llama.cpp', 'vllm') AND cc.provider_base_url IS NULL)
-                   OR (p.type = 'codex' AND cc.provider_base_url IS NOT NULL)
                    OR cc.provider_model IS NULL
                    OR cc.provider_request_timeout_seconds IS NULL);
 

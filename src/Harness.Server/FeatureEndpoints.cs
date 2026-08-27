@@ -46,6 +46,7 @@ internal static class FeatureEndpoints
         app.MapPut("/api/providers/default-embedding/{providerId:guid}", SetDefaultEmbeddingProviderAsync);
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
+        app.MapGet("/api/providers/{providerId:guid}/authentication", GetProviderAuthenticationAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider-selection", SelectConversationProviderAsync);
     }
@@ -73,10 +74,13 @@ internal static class FeatureEndpoints
         return Results.Ok(result);
     }
 
-    private static async Task<IResult> CreateProviderAsync(ProviderMutationRequest request, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static async Task<IResult> CreateProviderAsync(ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
+        if (!providerPlugins.TryGet(request.Type, out var descriptor))
+            return Invalid("Provider type is not installed.");
         if (!ProviderConfig.TryNormalize(request.Name, request.Type, request.BaseUrl, request.Model, request.RequestTimeoutSeconds,
-                request.Enabled, request.DisplayOrder, request.EmbeddingDimensions, out var input, out var error)) return Invalid(error!);
+                request.Enabled, request.DisplayOrder, request.EmbeddingDimensions, descriptor,
+                out var input, out var error)) return Invalid(error!);
         var id = Guid.NewGuid();
         const string sql = """
             UPDATE providers
@@ -102,25 +106,32 @@ internal static class FeatureEndpoints
             input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder, input.EmbeddingDimensions, false, false, false, false));
     }
 
-    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
+        if (!providerPlugins.TryGet(request.Type, out var requestedDescriptor))
+            return Invalid("Provider type is not installed.");
         if (!ProviderConfig.TryNormalize(request.Name, request.Type, request.BaseUrl, request.Model, request.RequestTimeoutSeconds,
-                request.Enabled, request.DisplayOrder, request.EmbeddingDimensions, out var input, out var error)) return Invalid(error!);
+                request.Enabled, request.DisplayOrder, request.EmbeddingDimensions, requestedDescriptor,
+                out var input, out var error)) return Invalid(error!);
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
         const string stateSql = """
             SELECT p.display_order,
-                   p.id = d.default_chat_provider_id OR COALESCE(p.id = d.default_compaction_provider_id, FALSE)
-                       OR COALESCE(p.id = d.default_memory_curator_provider_id, FALSE)
-                       OR COALESCE(p.id = d.default_embedding_provider_id, FALSE)
+                   COALESCE(p.id = d.default_chat_provider_id, FALSE),
+                   COALESCE(p.id = d.default_compaction_provider_id, FALSE),
+                   COALESCE(p.id = d.default_memory_curator_provider_id, FALSE),
+                   COALESCE(p.id = d.default_embedding_provider_id, FALSE)
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
             WHERE p.id = @id AND p.owner_user_id = @owner;
             """;
         int oldOrder;
-        bool isDefault;
+        bool isDefaultChat;
+        bool isDefaultCompaction;
+        bool isDefaultMemoryCurator;
+        bool isDefaultEmbedding;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
@@ -128,10 +139,25 @@ internal static class FeatureEndpoints
             await using var reader = await state.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
             oldOrder = reader.GetInt32(0);
-            isDefault = reader.GetBoolean(1);
+            isDefaultChat = reader.GetBoolean(1);
+            isDefaultCompaction = reader.GetBoolean(2);
+            isDefaultMemoryCurator = reader.GetBoolean(3);
+            isDefaultEmbedding = reader.GetBoolean(4);
         }
+        var isDefault = isDefaultChat || isDefaultCompaction
+            || isDefaultMemoryCurator || isDefaultEmbedding;
         if (!input!.Enabled && isDefault)
             return Results.Conflict(new { error = "A current default provider cannot be disabled." });
+        var descriptor = providerPlugins.Get(input.Type);
+        if ((isDefaultChat && !descriptor.Supports(ProviderPurpose.Chat))
+            || (isDefaultCompaction && !descriptor.Supports(ProviderPurpose.Compaction))
+            || (isDefaultMemoryCurator && !descriptor.Supports(ProviderPurpose.MemoryCurator))
+            || (isDefaultEmbedding && (!descriptor.Supports(ProviderPurpose.Embedding)
+                || input.EmbeddingDimensions is null)))
+            return Results.Conflict(new
+            {
+                error = "The updated provider would no longer support one of its current default purposes."
+            });
 
         var newOrder = await NormalizeProviderOrderAsync(
             connection, transaction, currentIdentity.User.Id, input.DisplayOrder, true, cancellationToken);
@@ -225,20 +251,18 @@ internal static class FeatureEndpoints
         await command.ExecuteNonQueryAsync(cancellationToken); await transaction.CommitAsync(cancellationToken); return Results.NoContent();
     }
 
-    private static Task<IResult> SetDefaultChatProviderAsync(Guid providerId, IConfiguration c, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, false, c, i, t);
-    private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, true, c, i, t);
-    private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, "memory-curator", c, i, t);
-    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, "embedding", c, i, t);
-    private static Task<IResult> SetDefaultAsync(Guid providerId, bool compaction, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken) =>
-        SetDefaultAsync(providerId, compaction ? "compaction" : "chat", configuration, currentIdentity, cancellationToken);
-    private static async Task<IResult> SetDefaultAsync(Guid providerId, string purpose, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static Task<IResult> SetDefaultChatProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Chat, c, p, i, t);
+    private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Compaction, c, p, i, t);
+    private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MemoryCurator, c, p, i, t);
+    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, i, t);
+    private static async Task<IResult> SetDefaultAsync(Guid providerId, ProviderPurpose purpose, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         var column = purpose switch
         {
-            "chat" => "default_chat_provider_id",
-            "compaction" => "default_compaction_provider_id",
-            "memory-curator" => "default_memory_curator_provider_id",
-            "embedding" => "default_embedding_provider_id",
+            ProviderPurpose.Chat => "default_chat_provider_id",
+            ProviderPurpose.Compaction => "default_compaction_provider_id",
+            ProviderPurpose.MemoryCurator => "default_memory_curator_provider_id",
+            ProviderPurpose.Embedding => "default_embedding_provider_id",
             _ => throw new ArgumentOutOfRangeException(nameof(purpose))
         };
         var sql = $"UPDATE provider_defaults SET {column}=@id WHERE owner_user_id=@owner";
@@ -253,9 +277,10 @@ internal static class FeatureEndpoints
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
             var providerType = reader.GetString(0);
             if (!reader.GetBoolean(1)) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
-            if (purpose == "embedding" && reader.IsDBNull(2))
+            if (purpose == ProviderPurpose.Embedding && reader.IsDBNull(2))
                 return Results.Conflict(new { error = "An embedding default must declare embedding dimensions." });
-            if (purpose is "compaction" or "memory-curator" && providerType == ProviderTypes.Codex)
+            if (!providerPlugins.TryGet(providerType, out var descriptor)
+                || !descriptor.Supports(purpose))
                 return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
         }
         await using var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("id", providerId); command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
@@ -278,32 +303,10 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id); await command.ExecuteNonQueryAsync(cancellationToken); return Results.NoContent();
     }
 
-    private static async Task<IResult> GetProviderStatusAsync(Guid providerId, IProviderRegistryReader store, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
-    {
-        var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
-        if (provider is null) return Results.NotFound();
-
-        IProviderAdapter adapter;
-        try
-        {
-            adapter = providerAdapters.Resolve(provider.Type);
-        }
-        catch (UnsupportedProviderTypeException)
-        {
-            return Results.Json(
-                new { error = "Provider type is unsupported." },
-                statusCode: StatusCodes.Status503ServiceUnavailable);
-        }
-
-        var statusTask = adapter.GetStatusAsync(provider, cancellationToken); var metadataTask = adapter.GetMetadataAsync(provider, cancellationToken);
-        await Task.WhenAll(statusTask, metadataTask); return Results.Ok(new { providerId, status = await statusTask, metadata = await metadataTask });
-    }
-
-    private static async Task<IResult> GetProviderModelsAsync(
+    private static async Task<IResult> GetProviderStatusAsync(
         Guid providerId,
         IProviderRegistryReader store,
-        LlamaCppContextService contextService,
-        ICodexAccountService codexAccountService,
+        ProviderAdapterCatalog providerAdapters,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
@@ -312,8 +315,42 @@ internal static class FeatureEndpoints
 
         try
         {
-            var models = await DiscoverProviderModelsAsync(
-                provider, contextService, codexAccountService, cancellationToken);
+            var health = await providerAdapters
+                .ResolveCapability<IProviderHealthCapability>(provider.Type)
+                .GetHealthAsync(provider, cancellationToken);
+            return Results.Ok(new
+            {
+                providerId,
+                status = health.Status,
+                metadata = health.Metadata
+            });
+        }
+        catch (Exception exception) when (exception is
+            UnsupportedProviderTypeException or UnsupportedProviderCapabilityException)
+        {
+            return Results.Json(
+                new { error = "Provider health capability is unsupported." },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+
+    private static async Task<IResult> GetProviderModelsAsync(
+        Guid providerId,
+        IProviderRegistryReader store,
+        ProviderAdapterCatalog providerAdapters,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
+        if (provider is null) return Results.NotFound();
+
+        try
+        {
+            var models = (await providerAdapters
+                    .ResolveCapability<IProviderModelCatalogCapability>(provider.Type)
+                    .ListModelsAsync(provider, cancellationToken))
+                .Select(ProviderModelResponse.FromProviderModel)
+                .ToArray();
 
             return Results.Ok(new ProviderModelsResponse(
                 provider.Id, provider.Type, "available", null, models));
@@ -324,44 +361,33 @@ internal static class FeatureEndpoints
         }
     }
 
-    private static async Task<IReadOnlyList<ProviderModelResponse>> ListCodexModelsAsync(
-        TimeSpan requestTimeout,
-        ICodexAccountService accountService,
+    private static async Task<IResult> GetProviderAuthenticationAsync(
+        Guid providerId,
+        IProviderRegistryReader store,
+        ProviderAdapterCatalog providerAdapters,
+        CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        const int maxModels = 1_000;
-        const int maxPages = 32;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(requestTimeout);
-        var models = new List<ProviderModelResponse>();
-        var modelIds = new HashSet<string>(StringComparer.Ordinal);
-        var cursors = new HashSet<string>(StringComparer.Ordinal);
-        string? cursor = null;
-        for (var page = 0; page < maxPages; page++)
+        var provider = await store.GetAsync(
+            currentIdentity.User.Id, providerId, cancellationToken);
+        if (provider is null) return Results.NotFound();
+        if (!providerAdapters.TryResolveCapability<IProviderAuthenticationCapability>(
+                provider.Type, out var authentication))
+            return Results.Json(
+                new { error = "Provider authentication capability is unsupported." },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        try
         {
-            var response = await accountService.ListModelsAsync(
-                cursor, (uint)(maxModels - modelIds.Count), false, timeout.Token);
-            if (response.Data is null)
-                throw new CodexAppServerProtocolException("Codex app-server returned invalid model metadata.");
-            foreach (var model in response.Data)
-            {
-                if (modelIds.Count >= maxModels
-                    || model is null
-                    || string.IsNullOrWhiteSpace(model.Id)
-                    || model.InputModalities is null
-                    || !modelIds.Add(model.Id))
-                    throw new CodexAppServerProtocolException("Codex app-server model catalog exceeded its limit or contained invalid or duplicate models.");
-                if (!model.Hidden && model.InputModalities.Contains("text", StringComparer.Ordinal))
-                    models.Add(ProviderModelResponse.ForCodex(model));
-            }
-            if (response.NextCursor is null) return models;
-            if (string.IsNullOrWhiteSpace(response.NextCursor)
-                || modelIds.Count >= maxModels
-                || !cursors.Add(response.NextCursor))
-                throw new CodexAppServerProtocolException("Codex app-server returned invalid model pagination.");
-            cursor = response.NextCursor;
+            return Results.Ok(await authentication!.GetAuthenticationStatusAsync(
+                provider, cancellationToken));
         }
-        throw new CodexAppServerProtocolException("Codex app-server model catalog exceeded its page limit.");
+        catch (Exception exception) when (IsProviderModelDiscoveryFailure(
+                   exception, cancellationToken))
+        {
+            return Results.Json(
+                new { error = "Provider authentication status is unavailable." },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
     }
 
     private static bool IsProviderModelDiscoveryFailure(
@@ -373,27 +399,13 @@ internal static class FeatureEndpoints
             or HttpRequestException
             or IOException
             or InvalidOperationException
+            or UnsupportedProviderCapabilityException
+            or UnsupportedProviderTypeException
         || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
 
     private static IResult ProviderModelsUnavailable(ProviderConfig provider, string error) =>
         Results.Ok(new ProviderModelsResponse(
             provider.Id, provider.Type, "unavailable", error, []));
-
-    private static async Task<IReadOnlyList<ProviderModelResponse>> DiscoverProviderModelsAsync(
-        ProviderConfig provider,
-        LlamaCppContextService contextService,
-        ICodexAccountService codexAccountService,
-        CancellationToken cancellationToken)
-    {
-        if (ProviderTypes.UsesHttpTransport(provider.Type))
-            return (await contextService.ListModelsAsync(provider, cancellationToken))
-                .Select(model => ProviderModelResponse.ForHttp(model.Id, model.ContextMaximum))
-                .ToArray();
-        if (provider.Type == ProviderTypes.Codex)
-            return await ListCodexModelsAsync(
-                provider.RequestTimeout, codexAccountService, cancellationToken);
-        throw new InvalidOperationException("Provider type is unsupported.");
-    }
 
     private static async Task<IResult> SwitchConversationProviderAsync(Guid conversationId, Guid providerId, IConfiguration configuration, CurrentIdentity currentIdentity, AssistantDeltaBroadcaster deltaBroadcaster, CancellationToken cancellationToken)
     {
@@ -425,9 +437,13 @@ internal static class FeatureEndpoints
         }
         await using (var command = new NpgsqlCommand("""
             UPDATE conversations
-            SET codex_thread_id = CASE
+            SET provider_continuation_id = CASE
                     WHEN provider_id IS DISTINCT FROM @provider THEN NULL
-                    ELSE codex_thread_id
+                    ELSE provider_continuation_id
+                END,
+                provider_continuation_fingerprint = CASE
+                    WHEN provider_id IS DISTINCT FROM @provider THEN NULL
+                    ELSE provider_continuation_fingerprint
                 END,
                 selected_model = CASE
                     WHEN provider_id IS DISTINCT FROM @provider THEN @model
@@ -457,8 +473,7 @@ internal static class FeatureEndpoints
         ConversationProviderSelectionRequest request,
         IConfiguration configuration,
         IProviderRegistryReader providerStore,
-        LlamaCppContextService contextService,
-        ICodexAccountService codexAccountService,
+        ProviderAdapterCatalog providerAdapters,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
         CancellationToken cancellationToken)
@@ -483,8 +498,11 @@ internal static class FeatureEndpoints
         IReadOnlyList<ProviderModelResponse> models;
         try
         {
-            models = await DiscoverProviderModelsAsync(
-                discoveredProvider, contextService, codexAccountService, cancellationToken);
+            models = (await providerAdapters
+                    .ResolveCapability<IProviderModelCatalogCapability>(discoveredProvider.Type)
+                    .ListModelsAsync(discoveredProvider, cancellationToken))
+                .Select(ProviderModelResponse.FromProviderModel)
+                .ToArray();
         }
         catch (Exception exception) when (IsProviderModelDiscoveryFailure(exception, cancellationToken))
         {
@@ -545,10 +563,15 @@ internal static class FeatureEndpoints
         ConversationResponse response;
         await using (var command = new NpgsqlCommand("""
             UPDATE conversations c
-            SET codex_thread_id = CASE
+            SET provider_continuation_id = CASE
                     WHEN c.provider_id IS DISTINCT FROM @provider
                       OR c.selected_model IS DISTINCT FROM @model THEN NULL
-                    ELSE c.codex_thread_id
+                    ELSE c.provider_continuation_id
+                END,
+                provider_continuation_fingerprint = CASE
+                    WHEN c.provider_id IS DISTINCT FROM @provider
+                      OR c.selected_model IS DISTINCT FROM @model THEN NULL
+                    ELSE c.provider_continuation_fingerprint
                 END,
                 provider_id = @provider,
                 selected_model = @model,
@@ -702,10 +725,20 @@ internal static class FeatureEndpoints
         }
 
         const string sql = """
-            UPDATE agents
-            SET name = @name, system_prompt = @system_prompt
-            WHERE id = @id AND owner_user_id = @owner_user_id
-            RETURNING id, owner_user_id, name, system_prompt;
+            WITH updated AS (
+                UPDATE agents
+                SET name = @name, system_prompt = @system_prompt
+                WHERE id = @id AND owner_user_id = @owner_user_id
+                RETURNING id, owner_user_id, name, system_prompt
+            ), reset_continuations AS (
+                UPDATE conversations c
+                SET provider_continuation_id = NULL,
+                    provider_continuation_fingerprint = NULL
+                WHERE c.agent_id = @id AND c.owner_user_id = @owner_user_id
+                  AND EXISTS (SELECT 1 FROM updated)
+                  AND c.provider_continuation_id IS NOT NULL
+            )
+            SELECT id, owner_user_id, name, system_prompt FROM updated;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -1508,12 +1541,27 @@ internal static class FeatureEndpoints
               AND status IN ('pending', 'running');
             """;
         const string cancelRunSql = """
-            UPDATE runs
-            SET status = 'cancelled', completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)), error = NULL
-            WHERE id = @id AND owner_user_id = @owner_user_id AND status IN ('queued', 'running')
-            RETURNING id, owner_user_id, conversation_id, status,
-                      created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
-                      provider_id, provider_name, provider_model, provider_reasoning_effort;
+            WITH cancelled AS (
+                UPDATE runs
+                SET status = 'cancelled',
+                    completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
+                    error = NULL
+                WHERE id = @id AND owner_user_id = @owner_user_id
+                  AND status IN ('queued', 'running')
+                RETURNING *
+            ), reset_continuation AS (
+                UPDATE conversations c
+                SET provider_continuation_id = NULL,
+                    provider_continuation_fingerprint = NULL
+                FROM cancelled
+                WHERE c.id = cancelled.conversation_id
+                  AND c.owner_user_id = cancelled.owner_user_id
+            )
+            SELECT id, owner_user_id, conversation_id, status,
+                   created_at, started_at, completed_at, error,
+                   prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                   provider_id, provider_name, provider_model, provider_reasoning_effort
+            FROM cancelled;
             """;
         const string existingSql = """
             SELECT id, owner_user_id, conversation_id, status,
@@ -1705,15 +1753,15 @@ internal static class FeatureEndpoints
         internal static ProviderModelResponse ForHttp(string id, int? contextMaximum) =>
             new(id, null, null, contextMaximum, null, null, null, null, null);
 
-        internal static ProviderModelResponse ForCodex(CodexAppServerProtocol.Model model) =>
+        internal static ProviderModelResponse FromProviderModel(ProviderModel model) =>
             new(
                 model.Id,
-                model.ModelName,
+                model.Name,
                 model.DisplayName,
-                null,
-                model.SupportedReasoningEfforts.Select(option => option.ReasoningEffort).ToArray(),
+                model.ContextMaximum,
+                model.SupportedReasoningEfforts,
                 model.DefaultReasoningEffort,
-                model.InputModalities.ToArray(),
+                model.InputModalities,
                 model.SupportsPersonality,
                 model.IsDefault);
     }
