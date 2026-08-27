@@ -98,6 +98,8 @@ public sealed class ConversationEventsTests
                 [fixture.OlderRunId, fixture.ActiveRunId],
                 initial.GetProperty("runs").EnumerateArray()
                     .Select(run => run.GetProperty("id").GetGuid()).ToArray());
+            Assert.All(initial.GetProperty("runs").EnumerateArray(),
+                run => AssertProviderSnapshot(run, fixture.Provider));
             Assert.False(initial.TryGetProperty("latestRunId", out _));
             Assert.Equal(
                 [1, 1, 2],
@@ -135,6 +137,8 @@ public sealed class ConversationEventsTests
                     .Select(message => message.GetProperty("runSequence").GetInt32()).ToArray());
             var latestRun = updated.GetProperty("runs")[1];
             Assert.Equal("succeeded", latestRun.GetProperty("status").GetString());
+            Assert.All(updated.GetProperty("runs").EnumerateArray(),
+                run => AssertProviderSnapshot(run, fixture.Provider));
             Assert.Equal(
                 ["succeeded", "succeeded", "failed"],
                 updated.GetProperty("toolExecutions").EnumerateArray()
@@ -564,6 +568,18 @@ public sealed class ConversationEventsTests
         return toolIds;
     }
 
+    private static void AssertProviderSnapshot(JsonElement run, ProviderSnapshot expected)
+    {
+        Assert.Equal(expected.Id, run.GetProperty("providerId").GetGuid());
+        Assert.Equal(expected.Name, run.GetProperty("providerName").GetString());
+        Assert.Equal(expected.Model, run.GetProperty("providerModel").GetString());
+        if (expected.ReasoningEffort is null)
+            Assert.Equal(JsonValueKind.Null, run.GetProperty("providerReasoningEffort").ValueKind);
+        else
+            Assert.Equal(expected.ReasoningEffort,
+                run.GetProperty("providerReasoningEffort").GetString());
+    }
+
     private static void AssertNinePendingTools(JsonElement[] tools, Guid[] expectedIds)
     {
         Assert.Equal(9, tools.Length);
@@ -640,7 +656,21 @@ public sealed class ConversationEventsTests
         command.Parameters.AddWithValue("first_tool", Guid.NewGuid());
         command.Parameters.AddWithValue("second_tool", Guid.NewGuid());
         await command.ExecuteNonQueryAsync();
-        return new StateFixture(olderRunId, activeRunId);
+
+        await using var providerCommand = new NpgsqlCommand("""
+            SELECT provider_id, provider_name, provider_model, provider_reasoning_effort
+            FROM runs
+            WHERE id = @run_id;
+            """, connection);
+        providerCommand.Parameters.AddWithValue("run_id", activeRunId);
+        await using var providerReader = await providerCommand.ExecuteReaderAsync();
+        Assert.True(await providerReader.ReadAsync());
+        var provider = new ProviderSnapshot(
+            providerReader.GetGuid(0),
+            providerReader.GetString(1),
+            providerReader.GetString(2),
+            providerReader.IsDBNull(3) ? null : providerReader.GetString(3));
+        return new StateFixture(olderRunId, activeRunId, provider);
     }
 
     private static async Task<Guid> PersistUpdate(string connectionString, Guid conversationId, Guid runId)
@@ -723,7 +753,8 @@ public sealed class ConversationEventsTests
         return (long)(await command.ExecuteScalarAsync())!;
     }
 
-    private sealed record StateFixture(Guid OlderRunId, Guid ActiveRunId);
+    private sealed record ProviderSnapshot(Guid Id, string Name, string Model, string? ReasoningEffort);
+    private sealed record StateFixture(Guid OlderRunId, Guid ActiveRunId, ProviderSnapshot Provider);
     private sealed record SseFrame(string? Id, JsonElement Data);
 
     private sealed class OpenSseStream(

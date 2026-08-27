@@ -211,10 +211,12 @@ internal static class ConversationEvents
             ORDER BY created_at, id;
 
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                   provider_id, provider_name, provider_model, provider_reasoning_effort
             FROM (
                 SELECT id, owner_user_id, conversation_id, status,
-                       created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
+                       created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                       provider_id, provider_name, provider_model, provider_reasoning_effort
                 FROM runs
                 WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
                 ORDER BY created_at DESC, id DESC
@@ -310,7 +312,11 @@ internal static class ConversationEvents
                 reader.IsDBNull(8) ? null : reader.GetInt64(8),
                 reader.IsDBNull(9) ? null : reader.GetInt64(9),
                 reader.IsDBNull(10) ? null : reader.GetInt64(10),
-                reader.IsDBNull(11) ? null : reader.GetInt64(11)));
+                reader.IsDBNull(11) ? null : reader.GetInt64(11),
+                reader.GetGuid(12),
+                reader.GetString(13),
+                reader.GetString(14),
+                reader.IsDBNull(15) ? null : reader.GetString(15)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -391,7 +397,11 @@ internal static class ConversationEvents
         long? PromptTokens,
         long? CompletionTokens,
         long? TotalTokens,
-        long? CachedPromptTokens);
+        long? CachedPromptTokens,
+        Guid ProviderId,
+        string ProviderName,
+        string ProviderModel,
+        string? ProviderReasoningEffort);
 
     private sealed record ToolExecutionState(
         Guid Id,
