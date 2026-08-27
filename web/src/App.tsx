@@ -103,6 +103,17 @@ import {
   type ProviderStatusRequestIdentity,
 } from './providerRegistry.ts'
 import {
+  decodeProviderModelCatalog,
+  deriveProviderSelection,
+  providerModelLabel,
+  providerSelectionRequest,
+  providerSelectionRequestIsCurrent,
+  selectionForModel,
+  type ConversationProviderSelection,
+  type ProviderModelCatalog,
+  type ProviderSelectionRequestIdentity,
+} from './providerSelection.ts'
+import {
   codexAccountDetails,
   codexLoginIsExpired,
   codexRequestIsCurrent,
@@ -164,7 +175,16 @@ type RuntimeSettings = {
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
 type MemoryWikiPageSummary = { id: string; path: string; title: string; createdAt: string; updatedAt: string }
 type MemoryWikiPage = MemoryWikiPageSummary & { markdown: string }
-type Conversation = { id: string; ownerUserId: string; agentId: string; title: string; providerId: string; providerName: string }
+type Conversation = {
+  id: string
+  ownerUserId: string
+  agentId: string
+  title: string
+  providerId: string
+  providerName: string
+  selectedModel: string
+  reasoningEffort: string | null
+}
 type Message = { id: string; conversationId: string; runId: string | null; runSequence: number | null; role: 'user' | 'assistant'; content: string; createdAt: string }
 type ReasoningMessage = { id: string; conversationId: string; runId: string; runSequence: number; content: string; createdAt: string }
 type Run = {
@@ -180,6 +200,10 @@ type Run = {
   completionTokens: number | null
   totalTokens: number | null
   cachedPromptTokens: number | null
+  providerId: string
+  providerName: string
+  providerModel: string
+  providerReasoningEffort: string | null
 }
 type RegistryProviderStatus = {
   providerId: string
@@ -404,6 +428,14 @@ export function App() {
   selectedStatusProviderIdRef.current = selectedStatusProviderId
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
+  const [conversationModelCatalog, setConversationModelCatalog] = useState<ProviderModelCatalog | null>(null)
+  const [conversationModelCatalogLoading, setConversationModelCatalogLoading] = useState(false)
+  const conversationCatalogGenerationRef = useRef(0)
+  const conversationCatalogRequestRef = useRef<ProviderSelectionRequestIdentity | null>(null)
+  const conversationCatalogAbortRef = useRef<AbortController | null>(null)
+  const conversationSelectionGenerationRef = useRef(0)
+  const conversationSelectionRequestRef = useRef<ProviderSelectionRequestIdentity | null>(null)
+  const conversationSelectionAbortRef = useRef<AbortController | null>(null)
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null)
@@ -505,6 +537,10 @@ export function App() {
   const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
+  const selectedConversationModel = selectedConversation && conversationModelCatalog?.providerId === selectedConversation.providerId
+    ? conversationModelCatalog.models.find((model) => model.id === selectedConversation.selectedModel) ?? null
+    : null
+  const selectedReasoningEfforts = selectedConversationModel?.supportedReasoningEfforts ?? null
   const visibleExecJobs = execJobsConversationId === selectedConversationId ? execJobs : []
   const selectedExecJob = visibleExecJobs.find((job) => job.id === selectedExecJobId) ?? null
   const selectedExecJobRevision = execJobDetailRevision(selectedExecJob)
@@ -521,6 +557,7 @@ export function App() {
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? []
     : []
+  const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const durableContextRevision = `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}`
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
@@ -809,11 +846,78 @@ export function App() {
 
   useEffect(() => {
     conversationSelectionVersionRef.current += 1
+    conversationSelectionGenerationRef.current += 1
+    conversationSelectionAbortRef.current?.abort()
+    conversationSelectionAbortRef.current = null
+    conversationSelectionRequestRef.current = null
+    setSwitchingProvider(false)
     const conversation = conversations.find((item) => item.id === selectedConversationId)
     setEditConversationTitle(conversation?.title ?? '')
     setConversationEditStatus(null)
     setConversationProviderError(null)
   }, [selectedAgentId, selectedConversationId])
+
+  useEffect(() => {
+    conversationCatalogAbortRef.current?.abort()
+    conversationCatalogAbortRef.current = null
+    conversationCatalogRequestRef.current = null
+    setConversationModelCatalog(null)
+    setConversationModelCatalogLoading(false)
+    if (!selectedConversationId || !selectedConversation) return
+
+    const request = {
+      generation: ++conversationCatalogGenerationRef.current,
+      conversationId: selectedConversationId,
+      providerId: selectedConversation.providerId,
+    }
+    const controller = new AbortController()
+    conversationCatalogRequestRef.current = request
+    conversationCatalogAbortRef.current = controller
+    setConversationModelCatalogLoading(true)
+    setConversationProviderError(null)
+    void api<unknown>(`/api/providers/${request.providerId}/models`, { signal: controller.signal })
+      .then((value) => {
+        if (!providerSelectionRequestIsCurrent(
+          request,
+          conversationCatalogRequestRef.current,
+          selectedConversationIdRef.current,
+        )) return
+        const catalog = decodeProviderModelCatalog(value)
+        if (catalog.providerId !== request.providerId) {
+          throw new Error('Provider model catalog returned for an unexpected provider.')
+        }
+        setConversationModelCatalog(catalog)
+        if (catalog.availability === 'unavailable') {
+          setConversationProviderError(catalog.error ?? 'Provider model catalog is unavailable.')
+        } else if (catalog.models.length === 0) {
+          setConversationProviderError('Provider returned no selectable models.')
+        }
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || !providerSelectionRequestIsCurrent(
+          request,
+          conversationCatalogRequestRef.current,
+          selectedConversationIdRef.current,
+        )) return
+        setConversationModelCatalog(null)
+        setConversationProviderError(error instanceof Error ? error.message : 'Provider model catalog could not be loaded.')
+      })
+      .finally(() => {
+        if (providerSelectionRequestIsCurrent(
+          request,
+          conversationCatalogRequestRef.current,
+          selectedConversationIdRef.current,
+        )) setConversationModelCatalogLoading(false)
+      })
+
+    return () => {
+      controller.abort()
+      if (conversationCatalogRequestRef.current?.generation === request.generation) {
+        conversationCatalogRequestRef.current = null
+      }
+      if (conversationCatalogAbortRef.current === controller) conversationCatalogAbortRef.current = null
+    }
+  }, [selectedConversationId, selectedConversation?.providerId])
 
   useEffect(() => {
     setConversationDeletionConfirmation(null)
@@ -2026,26 +2130,139 @@ export function App() {
     }
   }
 
-  async function switchConversationProvider(providerId: string) {
-    if (!selectedConversation || providerId === selectedConversation.providerId || activeRun || queuedTurns.length > 0) return
+  async function persistConversationProviderSelection(selection: ConversationProviderSelection) {
+    if (!selectedConversation || conversationSelectionLocked) return
     const conversationId = selectedConversation.id
-    const provider = enabledProviders.find((item) => item.id === providerId)
-    if (!provider) return
+    const request = {
+      generation: ++conversationSelectionGenerationRef.current,
+      conversationId,
+      providerId: selection.providerId,
+    }
+    conversationSelectionAbortRef.current?.abort()
+    const controller = new AbortController()
+    conversationSelectionRequestRef.current = request
+    conversationSelectionAbortRef.current = controller
     setSwitchingProvider(true)
     setConversationProviderError(null)
     try {
-      await api<void>(`/api/conversations/${conversationId}/provider/${providerId}`, { method: 'PUT' })
+      const updated = await api<Conversation>(
+        `/api/conversations/${conversationId}/provider-selection`,
+        { ...jsonRequest(providerSelectionRequest(selection), 'PUT'), signal: controller.signal },
+      )
+      if (!providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) return
       setConversations((current) => current.map((conversation) => conversation.id === conversationId
-        ? { ...conversation, providerId, providerName: provider.name }
+        ? updated
         : conversation))
       setContextEstimate(null)
     } catch (error) {
-      if (selectedConversationIdRef.current === conversationId) {
+      if (!controller.signal.aborted && providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) {
+        setConversationProviderError(error instanceof Error ? error.message : 'Conversation selection could not be saved.')
+      }
+    } finally {
+      if (providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) setSwitchingProvider(false)
+    }
+  }
+
+  async function switchConversationProvider(providerId: string) {
+    if (!selectedConversation || providerId === selectedConversation.providerId || conversationSelectionLocked) return
+    const provider = enabledProviders.find((item) => item.id === providerId)
+    if (!provider) return
+    const conversationId = selectedConversation.id
+    const request = {
+      generation: ++conversationSelectionGenerationRef.current,
+      conversationId,
+      providerId,
+    }
+    conversationCatalogAbortRef.current?.abort()
+    conversationCatalogAbortRef.current = null
+    conversationCatalogRequestRef.current = null
+    conversationSelectionAbortRef.current?.abort()
+    const controller = new AbortController()
+    conversationSelectionRequestRef.current = request
+    conversationSelectionAbortRef.current = controller
+    setSwitchingProvider(true)
+    setConversationModelCatalogLoading(true)
+    setConversationProviderError(null)
+    try {
+      const catalog = decodeProviderModelCatalog(await api<unknown>(
+        `/api/providers/${providerId}/models`,
+        { signal: controller.signal },
+      ))
+      if (catalog.providerId !== providerId) {
+        throw new Error('Provider model catalog returned for an unexpected provider.')
+      }
+      const selection = deriveProviderSelection(catalog, {
+        providerId: selectedConversation.providerId,
+        model: selectedConversation.selectedModel,
+        reasoningEffort: selectedConversation.reasoningEffort,
+      })
+      if (!selection) {
+        throw new Error(catalog.error ?? (catalog.availability === 'unavailable'
+          ? 'Provider model catalog is unavailable.'
+          : 'Provider returned no selectable models.'))
+      }
+      const updated = await api<Conversation>(
+        `/api/conversations/${conversationId}/provider-selection`,
+        { ...jsonRequest(providerSelectionRequest(selection), 'PUT'), signal: controller.signal },
+      )
+      if (!providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) return
+      setConversationModelCatalog(catalog)
+      setConversations((current) => current.map((conversation) => conversation.id === conversationId
+        ? updated
+        : conversation))
+      setContextEstimate(null)
+    } catch (error) {
+      if (!controller.signal.aborted && providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) {
         setConversationProviderError(error instanceof Error ? error.message : 'Provider could not be switched.')
       }
     } finally {
-      setSwitchingProvider(false)
+      if (providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) {
+        setSwitchingProvider(false)
+        setConversationModelCatalogLoading(false)
+      }
     }
+  }
+
+  function switchConversationModel(modelId: string) {
+    if (!selectedConversation || !conversationModelCatalog || conversationSelectionLocked) return
+    const selection = selectionForModel(conversationModelCatalog, modelId)
+    if (selection) void persistConversationProviderSelection(selection)
+  }
+
+  function switchConversationReasoning(reasoningEffort: string) {
+    if (!selectedConversation || !selectedConversationModel || conversationSelectionLocked) return
+    const selection = {
+      providerId: selectedConversation.providerId,
+      model: selectedConversationModel.id,
+      reasoningEffort: reasoningEffort || null,
+    }
+    if (selection.reasoningEffort !== null
+        && !selectedConversationModel.supportedReasoningEfforts?.includes(selection.reasoningEffort)) return
+    void persistConversationProviderSelection(selection)
   }
 
   function refreshRegistryProviderStatus(providerId: string) {
@@ -2685,12 +2902,59 @@ export function App() {
             title={selectedConversation?.title ?? 'No conversation selected'}
             titleId="messages-title"
             actions={selectedConversation ? (<>
-              <label className="conversation-provider-select" htmlFor="conversation-provider">
+              <label className="conversation-selection-field" htmlFor="conversation-model">
+                <span>Model</span>
+                <select
+                  aria-describedby={conversationProviderError ? 'conversation-provider-error' : undefined}
+                  aria-label={`Model: ${selectedConversation.selectedModel}`}
+                  disabled={conversationSelectionLocked
+                    || conversationModelCatalogLoading
+                    || conversationModelCatalog?.availability !== 'available'
+                    || conversationModelCatalog.models.length === 0}
+                  id="conversation-model"
+                  onChange={(event) => switchConversationModel(event.target.value)}
+                  value={selectedConversation.selectedModel}
+                >
+                  {!selectedConversationModel && (
+                    <option value={selectedConversation.selectedModel}>
+                      {selectedConversation.selectedModel}{conversationModelCatalogLoading ? ' (loading…)' : ' (unavailable)'}
+                    </option>
+                  )}
+                  {conversationModelCatalog?.availability === 'available'
+                    && conversationModelCatalog.models.map((model) => (
+                      <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>
+                    ))}
+                </select>
+              </label>
+              <label className="conversation-selection-field" htmlFor="conversation-thinking">
+                <span>Thinking</span>
+                <select
+                  aria-describedby={conversationProviderError ? 'conversation-provider-error' : undefined}
+                  aria-label={`Thinking: ${selectedConversation.reasoningEffort ?? 'provider default'}`}
+                  disabled={conversationSelectionLocked
+                    || conversationModelCatalogLoading
+                    || !selectedConversationModel
+                    || selectedReasoningEfforts === null
+                    || selectedReasoningEfforts.length === 0}
+                  id="conversation-thinking"
+                  onChange={(event) => switchConversationReasoning(event.target.value)}
+                  value={selectedConversation.reasoningEffort ?? ''}
+                >
+                  {selectedReasoningEfforts === null
+                    ? <option value="">Not configurable</option>
+                    : <option value="">Provider default</option>}
+                  {selectedConversation.reasoningEffort !== null
+                    && !selectedReasoningEfforts?.includes(selectedConversation.reasoningEffort)
+                    && <option value={selectedConversation.reasoningEffort}>{selectedConversation.reasoningEffort} (unavailable)</option>}
+                  {selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+                </select>
+              </label>
+              <label className="conversation-selection-field" htmlFor="conversation-provider">
                 <span>Provider</span>
                 <select
                   aria-describedby={conversationProviderError ? 'conversation-provider-error' : undefined}
                   aria-label={`Provider: ${selectedConversation.providerName}`}
-                  disabled={switchingProvider || Boolean(activeRun) || queuedTurns.length > 0 || enabledProviders.length === 0}
+                  disabled={conversationSelectionLocked || enabledProviders.length === 0}
                   id="conversation-provider"
                   onChange={(event) => void switchConversationProvider(event.target.value)}
                   value={selectedConversation.providerId}
@@ -2705,7 +2969,9 @@ export function App() {
             </>) : undefined}
           />
           {conversationProviderError && <p className="provider-switch-error" id="conversation-provider-error" role="alert">{conversationProviderError}</p>}
-          {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note">Provider switching is locked while queued or running work exists.</p>}
+          {selectedConversation && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
+          {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
+          {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note">Conversation selection is locked while queued or running work exists.</p>}
           {selectedConversation && conciseLatestRunStatus && (
             <p
               className={`run-status ${latestRun?.status ?? ''}`}

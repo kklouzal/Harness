@@ -179,6 +179,10 @@ const representativeConversationState = () => ({
     completionTokens: 2,
     totalTokens: 12,
     cachedPromptTokens: 4,
+    providerId: 'provider-a',
+    providerName: 'Provider A',
+    providerModel: 'model-a',
+    providerReasoningEffort: 'high',
   }],
   toolExecutions: [{
     id: 'tool-a',
@@ -287,6 +291,8 @@ test('conversation-state validation rejects malformed run status and error field
   assert.equal(isConversationState(withRun('status', 'unknown'), 'conversation-a'), false)
   assert.equal(isConversationState(withRun('status', { value: 'running' }), 'conversation-a'), false)
   assert.equal(isConversationState(withRun('error', ['failure']), 'conversation-a'), false)
+  assert.equal(isConversationState(withRun('providerModel', null), 'conversation-a'), false)
+  assert.equal(isConversationState(withRun('providerReasoningEffort', ['high']), 'conversation-a'), false)
 })
 
 test('conversation-state validation rejects malformed rendered tool fields', () => {

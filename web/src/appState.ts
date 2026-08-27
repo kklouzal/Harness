@@ -211,6 +211,10 @@ export type SnapshotRun = {
   completionTokens: number | null
   totalTokens: number | null
   cachedPromptTokens: number | null
+  providerId: string
+  providerName: string
+  providerModel: string
+  providerReasoningEffort: string | null
 }
 export type SnapshotReasoningMessage = {
   id: string
@@ -306,6 +310,8 @@ export function isConversationState(
     isNullableInteger(run.promptTokens) && isNullableInteger(run.completionTokens) &&
     isNullableInteger(run.totalTokens) &&
     isNullableInteger(run.cachedPromptTokens) &&
+    isId(run.providerId) && isId(run.providerName) && isId(run.providerModel) &&
+    isNullableString(run.providerReasoningEffort) &&
     ((run.promptTokens === null && run.completionTokens === null && run.totalTokens === null) ||
       (typeof run.promptTokens === 'number' && run.promptTokens >= 0 &&
        typeof run.completionTokens === 'number' && run.completionTokens >= 0 &&
