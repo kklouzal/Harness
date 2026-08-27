@@ -2902,6 +2902,20 @@ export function App() {
             title={selectedConversation?.title ?? 'No conversation selected'}
             titleId="messages-title"
             actions={selectedConversation ? (<>
+              <label className="conversation-selection-field" htmlFor="conversation-provider">
+                <span>Provider</span>
+                <select
+                  aria-describedby={conversationProviderError ? 'conversation-provider-error' : undefined}
+                  aria-label={`Provider: ${selectedConversation.providerName}`}
+                  disabled={conversationSelectionLocked || enabledProviders.length === 0}
+                  id="conversation-provider"
+                  onChange={(event) => void switchConversationProvider(event.target.value)}
+                  value={selectedConversation.providerId}
+                >
+                  {!enabledProviders.some((provider) => provider.id === selectedConversation.providerId) && <option value={selectedConversation.providerId}>{selectedConversation.providerName} (disabled)</option>}
+                  {enabledProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+                </select>
+              </label>
               <label className="conversation-selection-field" htmlFor="conversation-model">
                 <span>Model</span>
                 <select
@@ -2947,20 +2961,6 @@ export function App() {
                     && !selectedReasoningEfforts?.includes(selectedConversation.reasoningEffort)
                     && <option value={selectedConversation.reasoningEffort}>{selectedConversation.reasoningEffort} (unavailable)</option>}
                   {selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
-                </select>
-              </label>
-              <label className="conversation-selection-field" htmlFor="conversation-provider">
-                <span>Provider</span>
-                <select
-                  aria-describedby={conversationProviderError ? 'conversation-provider-error' : undefined}
-                  aria-label={`Provider: ${selectedConversation.providerName}`}
-                  disabled={conversationSelectionLocked || enabledProviders.length === 0}
-                  id="conversation-provider"
-                  onChange={(event) => void switchConversationProvider(event.target.value)}
-                  value={selectedConversation.providerId}
-                >
-                  {!enabledProviders.some((provider) => provider.id === selectedConversation.providerId) && <option value={selectedConversation.providerId}>{selectedConversation.providerName} (disabled)</option>}
-                  {enabledProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
                 </select>
               </label>
               {activeRun && <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
