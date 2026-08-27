@@ -67,6 +67,7 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
 
 internal sealed class CodexAppServerConnection : IAsyncDisposable
 {
+    internal string InstanceId { get; } = Guid.NewGuid().ToString("N");
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         MaxDepth = 64
@@ -1004,9 +1005,8 @@ internal class CodexAppServerProtocolException : ProviderProtocolException
 {
     internal CodexAppServerProtocolException(
         string message,
-        Exception? innerException = null,
-        HarnessPartialTurn? partialTurn = null)
-        : base(message, innerException, partialTurn) { }
+        Exception? innerException = null)
+        : base(message, innerException) { }
 }
 
 internal sealed class CodexAppServerRemoteException : CodexAppServerProtocolException

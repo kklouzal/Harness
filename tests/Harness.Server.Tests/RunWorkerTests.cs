@@ -278,22 +278,24 @@ public sealed class RunWorkerFailureTextTests
     [InlineData("llama.cpp")]
     [InlineData("vLLM")]
     [InlineData("Codex")]
-    public void JsonAndHttpFailuresUseTrustedProviderDisplayLabel(string providerLabel)
+    public void NeutralProviderFailuresCarryOnlyAdapterNormalizedMessages(string providerLabel)
     {
         Assert.Equal(
             $"{providerLabel} returned invalid JSON.",
-            RunWorker.FailureText(new JsonException("raw parser detail"), providerLabel));
+            RunWorker.FailureText(new ProviderProtocolException(
+                $"{providerLabel} returned invalid JSON."), providerLabel));
         Assert.Equal(
-            $"{providerLabel} request failed: upstream unavailable",
-            RunWorker.FailureText(new HttpRequestException("upstream unavailable"), providerLabel));
+            $"{providerLabel} request is unavailable.",
+            RunWorker.FailureText(new ProviderUnavailableException(
+                $"{providerLabel} request is unavailable."), providerLabel));
     }
 
     [Fact]
-    public void DefaultProviderLabelDoesNotDependOnAProviderTypeRegistry()
+    public void RawTransportFailuresAreNotInterpretedByCore()
     {
         var failure = RunWorker.FailureText(new HttpRequestException("upstream unavailable"));
 
-        Assert.Equal("Provider request failed: upstream unavailable", failure);
+        Assert.Equal("Run failed unexpectedly.", failure);
     }
 
     private static OpenAiChatStreamParser.ProviderStreamCanceledException ProviderTimeout(
@@ -3404,7 +3406,7 @@ public sealed class RunWorkerPostgreSqlTests
                 new OpenAiChatStreamParser.ProviderTurn(
                     null, null, [duplicateCall, duplicateCall], HarnessFinishReason.ToolCalls, null));
 
-            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            var exception = await Assert.ThrowsAsync<ProviderProtocolException>(() =>
                 ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
@@ -3416,7 +3418,7 @@ public sealed class RunWorkerPostgreSqlTests
                     providerPromptMetrics: adapter,
                     providerDisplayName: providerLabel));
 
-            Assert.Equal($"{providerLabel} reused duplicate tool-call ID 'duplicate_1'.", exception.Message);
+            Assert.Equal($"{providerLabel} returned duplicate tool-call IDs.", exception.Message);
         }
         finally
         {
@@ -3808,7 +3810,8 @@ public sealed class RunWorkerPostgreSqlTests
             WHERE id = @conversation AND owner_user_id = @owner;
             UPDATE runs SET provider_id = @provider, provider_name = 'Codex test',
                 provider_type = 'codex', provider_base_url = NULL,
-                provider_model = 'gpt-codex-test', provider_request_timeout_seconds = 30
+                provider_model = 'gpt-codex-test', provider_request_timeout_seconds = 30,
+                provider_configuration = '{}'::jsonb
             WHERE id = @run AND owner_user_id = @owner;
             """, connection);
         command.Parameters.AddWithValue("provider", providerId);
@@ -3890,13 +3893,25 @@ public sealed class RunWorkerPostgreSqlTests
                 ?? ProviderCapabilities.DeferredToolExecution;
         providerDisplayName ??= descriptor?.DisplayName ?? "Provider";
         runtimeSettingsAccessor ??= new StaticRuntimeSettingsAccessor(4096);
+        IProviderNativeContinuationCapability? nativeContinuation =
+            (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0
+                ? new StaticNativeContinuationCapability()
+                : null;
 
         await RunWorker.ExecuteClaimedRunAsync(
             connectionString, workspaceSettings, claim, providerTurnExecutor,
             providerPromptMetrics, providerCapabilities, deltaBroadcaster,
             cancellationToken, memoryStore, memoryWikiStore, memoryWriteQueue,
             toolPairCompactionMaintenance, maintenanceAsOf, execJobStore, logger,
-            runtimeSettingsAccessor, providerDisplayName);
+            runtimeSettingsAccessor, providerDisplayName, nativeContinuation);
+    }
+
+    private sealed class StaticNativeContinuationCapability :
+        IProviderNativeContinuationCapability
+    {
+        public Task<string> GetContinuationScopeAsync(
+            ProviderConfig provider,
+            CancellationToken cancellationToken) => Task.FromResult("test-scope");
     }
 
     private static MemoryStore CreateMemoryStore(Fixture fixture)
@@ -4098,8 +4113,8 @@ public sealed class RunWorkerPostgreSqlTests
         public Task<ProviderMetadata> GetOrchestrationMetadataAsync(
             ProviderConfig provider, CancellationToken cancellationToken) => Task.FromResult(
                 new ProviderMetadata(
-                    new ProviderContextCapability("available", 8195),
-                    new ProviderCompatibility("compatible", null)));
+                    new ProviderContextCapability(ProviderContextState.Available, 8195),
+                    new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)));
         public Task<ProviderMetadata> GetMetadataAsync(
             ProviderConfig provider, CancellationToken cancellationToken) =>
             GetOrchestrationMetadataAsync(provider, cancellationToken);

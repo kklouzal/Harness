@@ -1,0 +1,301 @@
+using System.Text.Json.Serialization;
+using System.Text;
+
+internal interface IProviderTurnExecutor
+{
+    string ProviderType { get; }
+
+    Task<HarnessTurnResult> ExecuteTurnAsync(
+        ProviderConfig provider,
+        HarnessTurnRequest request,
+        CancellationToken cancellationToken);
+}
+
+internal enum ProviderHealthState
+{
+    Reachable,
+    Unavailable
+}
+
+internal sealed record ProviderHealthStatus(
+    [property: JsonIgnore] ProviderHealthState State)
+{
+    public string Status => State switch
+    {
+        ProviderHealthState.Reachable => "reachable",
+        ProviderHealthState.Unavailable => "unavailable",
+        _ => throw new ProviderProtocolException("Provider returned an unknown health state.")
+    };
+}
+
+internal enum ProviderContextState
+{
+    Available,
+    Unavailable,
+    Inconsistent
+}
+
+internal sealed record ProviderContextCapability(
+    [property: JsonIgnore] ProviderContextState State,
+    int? ContextMaximum)
+{
+    public string Status => State switch
+    {
+        ProviderContextState.Available => "available",
+        ProviderContextState.Unavailable => "unavailable",
+        ProviderContextState.Inconsistent => "inconsistent",
+        _ => throw new ProviderProtocolException("Provider returned an unknown context state.")
+    };
+}
+
+internal enum ProviderCompatibilityState
+{
+    Compatible,
+    Incompatible,
+    Unavailable
+}
+
+internal sealed record ProviderCompatibility(
+    [property: JsonIgnore] ProviderCompatibilityState State,
+    string? Detail)
+{
+    public string Status => State switch
+    {
+        ProviderCompatibilityState.Compatible => "compatible",
+        ProviderCompatibilityState.Incompatible => "incompatible",
+        ProviderCompatibilityState.Unavailable => "unavailable",
+        _ => throw new ProviderProtocolException("Provider returned an unknown compatibility state.")
+    };
+}
+
+internal sealed record ProviderMetadata(
+    ProviderContextCapability Capability,
+    ProviderCompatibility Compatibility);
+
+internal static class ProviderResultContract
+{
+    internal const int MaxPresentationFieldLength = 1_024;
+    internal const int MaxDetailLength = 4_096;
+
+    internal static ProviderHealthStatus Validate(ProviderHealthStatus? status)
+    {
+        if (status is null || !Enum.IsDefined(status.State))
+            throw new ProviderProtocolException("Provider returned invalid health metadata.");
+        return status;
+    }
+
+    internal static ProviderMetadata Validate(ProviderMetadata? metadata)
+    {
+        if (metadata?.Capability is not { } capability
+            || metadata.Compatibility is not { } compatibility
+            || !Enum.IsDefined(capability.State)
+            || !Enum.IsDefined(compatibility.State)
+            || capability.State == ProviderContextState.Available
+                != capability.ContextMaximum.HasValue
+            || capability.ContextMaximum is <= 0
+            || !ValidOptionalText(compatibility.Detail, MaxDetailLength))
+            throw new ProviderProtocolException("Provider returned invalid context metadata.");
+        return metadata;
+    }
+
+    internal static ProviderAuthenticationStatus Validate(
+        ProviderAuthenticationStatus? status)
+    {
+        if (status is null
+            || !ValidOptionalText(status.AccountType, MaxPresentationFieldLength)
+            || !ValidOptionalText(status.DisplayIdentifier, MaxPresentationFieldLength)
+            || !ValidOptionalText(status.PlanType, MaxPresentationFieldLength))
+            throw new ProviderProtocolException("Provider returned invalid authentication metadata.");
+        return status;
+    }
+
+    internal static ProviderAuthenticationChallenge Validate(
+        ProviderAuthenticationChallenge? challenge,
+        DateTimeOffset now)
+    {
+        if (challenge is null
+            || !ValidText(challenge.LoginId, MaxPresentationFieldLength)
+            || !ValidText(challenge.UserCode, MaxPresentationFieldLength)
+            || string.IsNullOrEmpty(challenge.VerificationUrl)
+            || challenge.VerificationUrl.Length > MaxDetailLength
+            || !Uri.TryCreate(challenge.VerificationUrl, UriKind.Absolute, out var verification)
+            || verification.Scheme != Uri.UriSchemeHttps
+            || !string.IsNullOrEmpty(verification.UserInfo)
+            || challenge.ExpiresAt <= now)
+            throw new ProviderProtocolException("Provider returned an invalid authentication challenge.");
+        return challenge;
+    }
+
+    internal static ProviderAuthenticationCompletion Validate(
+        ProviderAuthenticationCompletion? completion)
+    {
+        if (completion is null
+            || !Enum.IsDefined(completion.State)
+            || completion.ExpiresAt == default)
+            throw new ProviderProtocolException("Provider returned invalid authentication completion metadata.");
+        return completion;
+    }
+
+    internal static int ValidatePromptTokenCount(int count)
+    {
+        if (count < 0)
+            throw new ProviderProtocolException("Provider returned an invalid prompt-token count.");
+        return count;
+    }
+
+    internal static string ValidateContinuationScope(string? scope)
+    {
+        if (!ValidText(scope, 256))
+            throw new ProviderProtocolException(
+                "Provider returned an invalid native-continuation scope.");
+        return scope!;
+    }
+
+    internal static int ValidateEmbeddingDimensions(int dimensions)
+    {
+        if (dimensions is < 1 or > HarnessProviderLimits.MaxEmbeddingDimensions)
+            throw new ProviderProtocolException(
+                "Provider returned invalid embedding dimensions.");
+        return dimensions;
+    }
+
+    internal static float[] ValidateEmbedding(
+        float[]? embedding,
+        int expectedDimensions)
+    {
+        ValidateEmbeddingDimensions(expectedDimensions);
+        if (embedding is null || embedding.Length != expectedDimensions
+            || embedding.Any(component => !float.IsFinite(component)))
+            throw new ProviderProtocolException(
+                "Provider returned an invalid embedding vector.");
+        return embedding;
+    }
+
+    internal static HarnessTextCompletion ValidateTextCompletion(
+        HarnessTextCompletion? completion,
+        int maximumContentBytes)
+    {
+        if (maximumContentBytes is <= 0 or > HarnessProviderLimits.MaxProviderResponseBytes)
+            throw new ArgumentOutOfRangeException(nameof(maximumContentBytes));
+        if (completion is null
+            || completion.Content is null
+            || !Enum.IsDefined(completion.FinishReason)
+            || Encoding.UTF8.GetByteCount(completion.Content) > maximumContentBytes
+            || completion.Usage is { } usage
+                && (usage.PromptTokens < 0
+                    || usage.CompletionTokens < 0
+                    || usage.TotalTokens < 0
+                    || (long)usage.PromptTokens + usage.CompletionTokens
+                        != usage.TotalTokens))
+            throw new ProviderProtocolException(
+                "Provider returned an invalid text-completion envelope.");
+        return completion;
+    }
+
+    internal static HarnessToolCall ValidateToolCall(HarnessToolCall? call)
+    {
+        if (call is null
+            || !ValidText(call.CallId, HarnessProviderLimits.MaxToolCallIdLength)
+            || !ValidText(call.Name, HarnessProviderLimits.MaxToolNameLength)
+            || call.ArgumentsJson is null
+            || Encoding.UTF8.GetByteCount(call.ArgumentsJson)
+                > HarnessProviderLimits.MaxToolArgumentsBytes)
+            throw new ProviderProtocolException(
+                "Provider returned an invalid tool call.");
+        return call;
+    }
+
+    internal static IReadOnlyList<HarnessOutputItem> ValidateOrderedOutput(
+        IReadOnlyList<HarnessOutputItem>? output)
+    {
+        if (output is null)
+            throw new ProviderProtocolException(
+                "Provider returned invalid ordered output.");
+        var assistantBytes = 0;
+        var reasoningBytes = 0;
+        foreach (var item in output)
+        {
+            if (item?.Content is null)
+                throw new ProviderProtocolException(
+                    "Provider returned invalid ordered output.");
+            var bytes = Encoding.UTF8.GetByteCount(item.Content);
+            if (item.Reasoning)
+            {
+                if (bytes > HarnessProviderLimits.MaxReasoningContentBytes - reasoningBytes)
+                    throw new ProviderProtocolException(
+                        "Provider reasoning output exceeded its size limit.");
+                reasoningBytes += bytes;
+            }
+            else
+            {
+                if (bytes > HarnessProviderLimits.MaxAssistantContentBytes - assistantBytes)
+                    throw new ProviderProtocolException(
+                        "Provider assistant output exceeded its size limit.");
+                assistantBytes += bytes;
+            }
+        }
+        return output;
+    }
+
+    internal static HarnessPartialTurn ValidatePartialTurn(HarnessPartialTurn? partialTurn)
+    {
+        if (partialTurn is null
+            || partialTurn.Content is { } content
+                && Encoding.UTF8.GetByteCount(content)
+                    > HarnessProviderLimits.MaxAssistantContentBytes
+            || partialTurn.ReasoningContent is { } reasoning
+                && Encoding.UTF8.GetByteCount(reasoning)
+                    > HarnessProviderLimits.MaxReasoningContentBytes)
+            throw new ProviderProtocolException(
+                "Provider returned invalid partial output.");
+        return partialTurn;
+    }
+
+    internal static void AccumulateStreamingDelta(
+        ref int accumulatedBytes,
+        string? delta,
+        int maximumBytes,
+        string outputKind)
+    {
+        if (maximumBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(maximumBytes));
+        if (delta is null || !ValidText(outputKind, 100))
+            throw new ProviderProtocolException(
+                "Provider returned an invalid streaming delta.");
+        var deltaBytes = Encoding.UTF8.GetByteCount(delta);
+        while (true)
+        {
+            var current = Volatile.Read(ref accumulatedBytes);
+            if (deltaBytes > maximumBytes - current)
+                throw new ProviderProtocolException(
+                    $"Provider streaming {outputKind} exceeded its size limit.");
+            if (Interlocked.CompareExchange(
+                    ref accumulatedBytes, current + deltaBytes, current) == current)
+                return;
+        }
+    }
+
+    private static bool ValidOptionalText(string? value, int maximum) =>
+        value is null || ValidText(value, maximum);
+
+    private static bool ValidText(string? value, int maximum) =>
+        !string.IsNullOrWhiteSpace(value) && value.Length <= maximum
+        && value == value.Trim();
+}
+
+internal class ProviderProtocolException : InvalidOperationException
+{
+    internal ProviderProtocolException(
+        string message,
+        Exception? inner = null) : base(message, inner) { }
+}
+
+internal class ProviderUnavailableException(string message, Exception? inner = null)
+    : Exception(message, inner);
+
+internal sealed class ProviderContextUnavailableException : ProviderUnavailableException
+{
+    internal ProviderContextUnavailableException(string message) : base(message) { }
+    internal ProviderContextUnavailableException(string message, Exception innerException)
+        : base(message, innerException) { }
+}

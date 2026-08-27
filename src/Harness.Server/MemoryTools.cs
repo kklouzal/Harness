@@ -734,7 +734,10 @@ internal sealed class MemoryStore
                 provider.Type, out var embedding))
             throw new InvalidOperationException(
                 "The default embedding provider does not expose embedding capability.");
-        return new EmbeddingProviderSnapshot(provider, embedding!.GetDimensions(provider));
+        return new EmbeddingProviderSnapshot(
+            provider,
+            ProviderResultContract.ValidateEmbeddingDimensions(
+                embedding!.GetDimensions(provider)));
     }
 
     private async Task<float[]> EmbedAsync(
@@ -742,9 +745,10 @@ internal sealed class MemoryStore
         string input,
         CancellationToken cancellationToken)
     {
-        return await _providerAdapters
+        return ProviderResultContract.ValidateEmbedding(await _providerAdapters
             .ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
-            .EmbedAsync(provider.Provider, input, provider.Dimensions, cancellationToken);
+            .EmbedAsync(provider.Provider, input, provider.Dimensions, cancellationToken),
+            provider.Dimensions);
     }
 
     internal static string ToVectorLiteral(IReadOnlyList<float> values)

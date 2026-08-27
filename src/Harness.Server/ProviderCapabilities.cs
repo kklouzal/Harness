@@ -33,6 +33,23 @@ internal sealed record ProviderPluginDescriptor(
     ProviderCapabilities Capabilities,
     IReadOnlyList<ProviderConfigurationFieldDescriptor> ConfigurationFields)
 {
+    internal const ProviderCapabilities KnownCapabilities =
+        ProviderCapabilities.Chat |
+        ProviderCapabilities.Streaming |
+        ProviderCapabilities.Tools |
+        ProviderCapabilities.RequiredToolChoice |
+        ProviderCapabilities.ReasoningEffortSelection |
+        ProviderCapabilities.NativeContinuation |
+        ProviderCapabilities.PromptMetrics |
+        ProviderCapabilities.TextCompletion |
+        ProviderCapabilities.Embeddings |
+        ProviderCapabilities.ModelCatalog |
+        ProviderCapabilities.Health |
+        ProviderCapabilities.Authentication |
+        ProviderCapabilities.DeferredToolExecution |
+        ProviderCapabilities.InlineToolExecution |
+        ProviderCapabilities.InteractiveAuthentication;
+
     public IReadOnlyList<string> CapabilityNames => CapabilityNamesFor(Capabilities);
 
     internal static IReadOnlyList<string> CapabilityNamesFor(ProviderCapabilities capabilities) =>
@@ -60,7 +77,9 @@ internal sealed record ProviderPluginDescriptor(
         ProviderPurpose.Compaction =>
             Supports(ProviderCapabilities.PromptMetrics |
                      ProviderCapabilities.TextCompletion),
-        ProviderPurpose.MemoryCurator => Supports(ProviderCapabilities.TextCompletion),
+        ProviderPurpose.MemoryCurator =>
+            Supports(ProviderCapabilities.PromptMetrics |
+                     ProviderCapabilities.TextCompletion),
         ProviderPurpose.Embedding => Supports(ProviderCapabilities.Embeddings),
         _ => false
     };
@@ -114,7 +133,12 @@ internal interface IProviderChatCapability
 internal interface IProviderStreamingChatCapability;
 internal interface IProviderRequiredToolChoiceCapability;
 internal interface IProviderReasoningEffortSelectionCapability;
-internal interface IProviderNativeContinuationCapability;
+internal interface IProviderNativeContinuationCapability
+{
+    Task<string> GetContinuationScopeAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken);
+}
 internal interface IProviderDeferredToolExecutionCapability;
 internal interface IProviderInlineToolExecutionCapability;
 
@@ -216,8 +240,6 @@ internal interface IProviderHealthCapability
         CancellationToken cancellationToken);
 }
 
-internal sealed record ProviderHealthStatus(string Status);
-
 internal interface IProviderPromptMetricsCapability
 {
     Task<ProviderMetadata> GetMetadataAsync(
@@ -255,18 +277,6 @@ internal interface IProviderTextCompletionCapability
         int maxCompletionTokens,
         double? temperature,
         int maxResponseBytes,
-        CancellationToken cancellationToken);
-}
-
-internal interface IProviderCompactionCapability :
-    IProviderPromptMetricsCapability,
-    IProviderTextCompletionCapability;
-
-internal interface IProviderDeferredToolChatCapability
-{
-    Task<HarnessTurnResult> CompleteChatAsync(
-        ProviderConfig provider,
-        HarnessTurnRequest request,
         CancellationToken cancellationToken);
 }
 
@@ -353,7 +363,7 @@ internal static class ProviderModelCatalogContract
         && value == value.Trim();
 }
 
-internal sealed class ProviderModelCatalogException : InvalidOperationException
+internal sealed class ProviderModelCatalogException : ProviderProtocolException
 {
     internal ProviderModelCatalogException()
         : base("Provider returned an invalid model catalog.") { }
@@ -368,16 +378,6 @@ internal interface IProviderEmbeddingCapability
         string input,
         int expectedDimensions,
         CancellationToken cancellationToken);
-}
-
-internal static class HarnessToolChoiceExtensions
-{
-    internal static string ToWireValue(this HarnessToolChoice choice) => choice switch
-    {
-        HarnessToolChoice.Auto => "auto",
-        HarnessToolChoice.Required => "required",
-        _ => throw new ArgumentOutOfRangeException(nameof(choice))
-    };
 }
 
 internal sealed class ProviderPluginDescriptorCatalog
@@ -418,6 +418,9 @@ internal sealed class ProviderPluginDescriptorCatalog
             || descriptor.DisplayName.Length > 100)
             throw new InvalidOperationException(
                 $"Provider plugin '{descriptor.Type}' display name must contain 1 to 100 trim-stable characters.");
+        if ((descriptor.Capabilities & ~ProviderPluginDescriptor.KnownCapabilities) != 0)
+            throw new InvalidOperationException(
+                $"Provider plugin '{descriptor.Type}' advertised unknown capability flags.");
         if (descriptor.Supports(ProviderCapabilities.RequiredToolChoice)
             && !descriptor.Supports(ProviderCapabilities.Tools))
             throw new InvalidOperationException(

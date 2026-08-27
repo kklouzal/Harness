@@ -19,6 +19,15 @@ public sealed class MemoryCuratorWorkerTests
         string? observedBody = null;
         var factory = new RecordingHttpClientFactory(async request =>
         {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/props", StringComparison.Ordinal))
+                return Json("{\"default_generation_settings\":{\"n_ctx\":32768},\"chat_template_caps\":{\"supports_tools\":true,\"supports_tool_calls\":true,\"supports_system_role\":true}}");
+            if (path.EndsWith("/v1/models", StringComparison.Ordinal))
+                return Json("{\"data\":[{\"id\":\"curator-model\",\"n_ctx\":32768,\"max_model_len\":32768}],\"models\":[{\"name\":\"curator-model\",\"capabilities\":[\"completion\"]}]}");
+            if (path.EndsWith("/apply-template", StringComparison.Ordinal))
+                return Json("{\"prompt\":\"rendered\"}");
+            if (path.EndsWith("/tokenize", StringComparison.Ordinal))
+                return Json("{\"count\":100,\"tokens\":[1]}");
             observedRequest = request;
             observedBody = await request.Content!.ReadAsStringAsync();
             return new HttpResponseMessage(HttpStatusCode.OK)
@@ -59,106 +68,20 @@ public sealed class MemoryCuratorWorkerTests
     }
 
     [Fact]
-    public void CompletionEnvelope_AcceptsRealisticLlamaCppMetadataAndNoToolCalls()
+    public void CompletionContractEnforcesTerminalContentAndByteBounds()
     {
-        using var valid = JsonDocument.Parse("""
-            {
-              "id":"chatcmpl-a1b2c3",
-              "object":"chat.completion",
-              "created":1787322060,
-              "model":"qwen3-30b-a3b-instruct-2507",
-              "choices":[{
-                "index":0,
-                "message":{"role":"assistant","content":"{}","tool_calls":[]},
-                "logprobs":null,
-                "finish_reason":"stop"
-              }],
-              "usage":{"prompt_tokens":187,"completion_tokens":3,"total_tokens":190},
-              "timings":{"prompt_ms":14.2,"predicted_ms":8.7}
-            }
-            """);
-        Assert.Equal("{}", MemoryCuratorWorker.ReadCompletionContent(valid.RootElement));
-
-        using var nullToolCalls = JsonDocument.Parse(
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\",\"tool_calls\":null}}]}");
-        Assert.Equal("{}", MemoryCuratorWorker.ReadCompletionContent(nullToolCalls.RootElement));
-
-        using var absentToolCalls = JsonDocument.Parse(
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\"}}]}");
-        Assert.Equal("{}", MemoryCuratorWorker.ReadCompletionContent(absentToolCalls.RootElement));
-    }
-
-    [Theory]
-    [MemberData(nameof(InvalidCompletionEnvelopes))]
-    public void CompletionEnvelope_RejectsMalformedOrAmbiguousResponses(string json)
-    {
-        using var invalid = JsonDocument.Parse(json);
+        Assert.Equal("{}", MemoryCuratorWorker.ReadCompletionContent(
+            new HarnessTextCompletion("{}", HarnessFinishReason.Completed, null)));
         Assert.Throws<InvalidOperationException>(() =>
-            MemoryCuratorWorker.ReadCompletionContent(invalid.RootElement));
-    }
-
-    public static TheoryData<string> InvalidCompletionEnvelopes()
-    {
-        const string validChoice = "{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\"}}";
-        return new TheoryData<string>
-        {
-            "{}",
-            "{\"choices\":[]}",
-            "{\"choices\":[" + validChoice + "," + validChoice + "]}",
-            "{\"choices\":[{\"index\":1,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\"}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"length\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\"}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"user\",\"content\":\"{}\"}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\" \"}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":null}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\",\"tool_calls\":[{\"id\":\"call-1\"}]}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\",\"tool_calls\":{}}}]}",
-            "{\"choices\":[" + validChoice + "],\"choices\":[]}",
-            "{\"choices\":[{\"index\":0,\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\"}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\"}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"role\":\"assistant\",\"content\":\"{}\"}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\",\"content\":\"{}\"}}]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\",\"tool_calls\":null,\"tool_calls\":[]}}]}",
-            "{\"choices\":[" + validChoice + "],\"usage\":{\"prompt_tokens\":1,\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}"
-        };
-    }
-
-    [Fact]
-    public void CompletionEnvelope_EnforcesContentBound()
-    {
-        var json = JsonSerializer.Serialize(new
-        {
-            choices = new[]
-            {
-                new
-                {
-                    index = 0,
-                    finish_reason = "stop",
-                    message = new { role = "assistant", content = new string('a', MemoryCuratorWorker.MaxResponseBytes + 1) }
-                }
-            }
-        });
-        using var invalid = JsonDocument.Parse(json);
+            MemoryCuratorWorker.ReadCompletionContent(
+                new HarnessTextCompletion("{}", HarnessFinishReason.OutputLimit, null)));
         Assert.Throws<InvalidOperationException>(() =>
-            MemoryCuratorWorker.ReadCompletionContent(invalid.RootElement));
-    }
-
-    [Fact]
-    public void CompletionEnvelope_AllowsUnrelatedPropertiesWithoutInterpretingThem()
-    {
-        using var valid = JsonDocument.Parse(
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\",\"refusal\":null},\"logprobs\":null}],\"usage\":{},\"metadata\":{}}");
-        Assert.Equal("{}", MemoryCuratorWorker.ReadCompletionContent(valid.RootElement));
-
-        foreach (var json in new[]
-        {
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\"}}],\"choices\":[]}",
-            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\",\"tool_calls\":null,\"tool_calls\":[]}}]}"
-        })
-        {
-            using var invalid = JsonDocument.Parse(json);
-            Assert.Throws<InvalidOperationException>(() =>
-                MemoryCuratorWorker.ReadCompletionContent(invalid.RootElement));
-        }
+            MemoryCuratorWorker.ReadCompletionContent(
+                new HarnessTextCompletion(" ", HarnessFinishReason.Completed, null)));
+        Assert.Throws<InvalidOperationException>(() =>
+            MemoryCuratorWorker.ReadCompletionContent(new HarnessTextCompletion(
+                new string('a', MemoryCuratorWorker.MaxResponseBytes + 1),
+                HarnessFinishReason.Completed, null)));
     }
 
     [Fact]
@@ -258,6 +181,14 @@ public sealed class MemoryCuratorWorkerTests
         string extra = "", string title = "Title", string markdown = "body") =>
         JsonSerializer.Serialize(new { path, title, markdown })[..^1] +
         $",\"existingPageId\":{existingPageId},\"existingUpdatedAt\":{existingUpdatedAt}{extra}}}";
+
+    private static HttpResponseMessage Json(string json) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(json)
+        {
+            Headers = { ContentType = new MediaTypeHeaderValue("application/json") }
+        }
+    };
 
     private sealed class RecordingHttpClientFactory(
         Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : IHttpClientFactory

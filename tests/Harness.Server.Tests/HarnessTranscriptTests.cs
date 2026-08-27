@@ -6,24 +6,46 @@ namespace Harness.Server.Tests;
 public sealed class HarnessTranscriptTests
 {
     [Fact]
-    public void ContinuationFingerprintIsStableAndBindsProviderModelPromptAndToolContract()
+    public void ContinuationFingerprintIsStableAndBindsProviderScopeConfigurationModelPromptAndToolContract()
     {
-        var baseline = HarnessToolCatalog.ContinuationFingerprint("codex", "model-a", "policy");
+        var provider = Provider("codex", "model-a", "{}");
+        var baseline = HarnessToolCatalog.ContinuationFingerprint(
+            provider, "account-a", "policy");
 
         Assert.Equal(64, baseline.Length);
         Assert.Equal(
             baseline,
-            HarnessToolCatalog.ContinuationFingerprint("codex", "model-a", "policy"));
+            HarnessToolCatalog.ContinuationFingerprint(provider, "account-a", "policy"));
         Assert.NotEqual(
             baseline,
-            HarnessToolCatalog.ContinuationFingerprint("codex", "model-b", "policy"));
+            HarnessToolCatalog.ContinuationFingerprint(
+                provider with { Model = "model-b" }, "account-a", "policy"));
         Assert.NotEqual(
             baseline,
-            HarnessToolCatalog.ContinuationFingerprint("codex", "model-a", "changed policy"));
+            HarnessToolCatalog.ContinuationFingerprint(
+                provider, "account-a", "changed policy"));
         Assert.NotEqual(
             baseline,
-            HarnessToolCatalog.ContinuationFingerprint("future-native", "model-a", "policy"));
+            HarnessToolCatalog.ContinuationFingerprint(
+                provider with { Type = "future-native" }, "account-a", "policy"));
+        Assert.NotEqual(
+            baseline,
+            HarnessToolCatalog.ContinuationFingerprint(
+                provider with { ConfigurationJson = "{\"region\":\"west\"}" },
+                "account-a", "policy"));
+        Assert.NotEqual(
+            baseline,
+            HarnessToolCatalog.ContinuationFingerprint(provider, "account-b", "policy"));
     }
+
+    private static ProviderConfig Provider(
+        string type,
+        string model,
+        string configurationJson) => new(
+            Guid.Parse("11111111-1111-4111-8111-111111111111"),
+            Guid.Parse("22222222-2222-4222-8222-222222222222"),
+            "Provider", type, null, model, TimeSpan.FromSeconds(30), true, 0,
+            ConfigurationJson: configurationJson);
 
     [Fact]
     public void ProviderTranslationsPreserveTheSameCoreToolConversationSemantics()

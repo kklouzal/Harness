@@ -181,10 +181,12 @@ internal static class OpenAiNonStreamingCompletionParser
                 || CountProperties(usageElement, "completion_tokens") > 1
                 || CountProperties(usageElement, "total_tokens") > 1)
                 throw Invalid(providerLabel);
-            if (TryReadNonnegativeInt(usageElement, "prompt_tokens", out var promptTokens)
-                && TryReadNonnegativeInt(usageElement, "completion_tokens", out var completionTokens)
-                && TryReadNonnegativeInt(usageElement, "total_tokens", out var totalTokens))
-                usage = new(promptTokens, completionTokens, totalTokens);
+            if (!TryReadNonnegativeInt(usageElement, "prompt_tokens", out var promptTokens)
+                || !TryReadNonnegativeInt(usageElement, "completion_tokens", out var completionTokens)
+                || !TryReadNonnegativeInt(usageElement, "total_tokens", out var totalTokens)
+                || (long)promptTokens + completionTokens != totalTokens)
+                throw Invalid(providerLabel);
+            usage = new(promptTokens, completionTokens, totalTokens);
         }
         else if (CountProperties(root, "usage") > 1)
         {
@@ -243,19 +245,3 @@ internal static class OpenAiNonStreamingCompletionParser
     private static ProviderProtocolException Invalid(string providerLabel) =>
         new($"{providerLabel} returned an invalid completion envelope.");
 }
-
-internal class ProviderProtocolException : InvalidOperationException, IHarnessProviderStreamFailure
-{
-    internal ProviderProtocolException(
-        string message,
-        Exception? inner = null,
-        HarnessPartialTurn? partialTurn = null) : base(message, inner)
-    {
-        PartialTurn = partialTurn ?? new(null, null);
-    }
-
-    public HarnessPartialTurn PartialTurn { get; }
-}
-
-internal class ProviderUnavailableException(string message, Exception? inner = null)
-    : Exception(message, inner);

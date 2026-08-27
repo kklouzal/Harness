@@ -172,8 +172,9 @@ internal static class FeatureEndpoints
                     input.BaseUrl is null ? null : new Uri(input.BaseUrl), input.Model,
                     TimeSpan.FromSeconds(input.RequestTimeoutSeconds), input.Enabled,
                     input.DisplayOrder, input.EmbeddingDimensions, input.ConfigurationJson);
-                _ = providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(input.Type)
-                    .GetDimensions(candidate);
+                _ = ProviderResultContract.ValidateEmbeddingDimensions(
+                    providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(input.Type)
+                        .GetDimensions(candidate));
             }
             catch (Exception exception) when (exception is
                        InvalidOperationException or ArgumentOutOfRangeException)
@@ -318,8 +319,9 @@ internal static class FeatureEndpoints
             {
                 try
                 {
-                    _ = providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(provider.Type)
-                        .GetDimensions(provider);
+                    _ = ProviderResultContract.ValidateEmbeddingDimensions(
+                        providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(provider.Type)
+                            .GetDimensions(provider));
                 }
                 catch (Exception exception) when (exception is
                            InvalidOperationException or ArgumentOutOfRangeException)
@@ -363,14 +365,18 @@ internal static class FeatureEndpoints
 
         try
         {
-            var health = await providerAdapters
+            var health = ProviderResultContract.Validate(await providerAdapters
                 .ResolveCapability<IProviderHealthCapability>(provider.Type)
-                .GetHealthAsync(provider, cancellationToken);
+                .GetHealthAsync(provider, cancellationToken));
             ProviderMetadata? metadata = null;
             if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                     provider.Type, out var promptMetrics))
             {
-                try { metadata = await promptMetrics!.GetMetadataAsync(provider, cancellationToken); }
+                try
+                {
+                    metadata = ProviderResultContract.Validate(
+                        await promptMetrics!.GetMetadataAsync(provider, cancellationToken));
+                }
                 catch (Exception exception) when (IsProviderCapabilityFailure(
                            exception, cancellationToken))
                 { }
@@ -382,11 +388,11 @@ internal static class FeatureEndpoints
                 metadata
             });
         }
-        catch (Exception exception) when (exception is
-            UnsupportedProviderTypeException or UnsupportedProviderCapabilityException)
+        catch (Exception exception) when (IsProviderCapabilityFailure(
+                   exception, cancellationToken))
         {
             return Results.Json(
-                new { error = "Provider health capability is unsupported." },
+                new { error = "Provider health capability is unavailable." },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
     }
@@ -433,8 +439,9 @@ internal static class FeatureEndpoints
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         try
         {
-            return Results.Ok(await authentication!.GetAuthenticationStatusAsync(
-                provider, cancellationToken));
+            return Results.Ok(ProviderResultContract.Validate(
+                await authentication!.GetAuthenticationStatusAsync(
+                    provider, cancellationToken)));
         }
         catch (Exception exception) when (IsProviderCapabilityFailure(
                    exception, cancellationToken))
@@ -467,9 +474,9 @@ internal static class FeatureEndpoints
             {
                 try
                 {
-                    var status = await health.GetHealthAsync(provider, cancellationToken);
-                    if (string.Equals(status.Status, "reachable", StringComparison.Ordinal)
-                        || string.Equals(status.Status, "authenticated", StringComparison.Ordinal))
+                    var status = ProviderResultContract.Validate(
+                        await health.GetHealthAsync(provider, cancellationToken));
+                    if (status.State == ProviderHealthState.Reachable)
                         verified |= ProviderCapabilities.Health;
                     else
                     {
@@ -504,10 +511,11 @@ internal static class FeatureEndpoints
             {
                 try
                 {
-                    var metadata = await promptMetrics.GetOrchestrationMetadataAsync(
-                        provider, cancellationToken);
-                    if (metadata.Capability.Status == "available"
-                        && metadata.Compatibility.Status == "compatible")
+                    var metadata = ProviderResultContract.Validate(
+                        await promptMetrics.GetOrchestrationMetadataAsync(
+                            provider, cancellationToken));
+                    if (metadata.Capability.State == ProviderContextState.Available
+                        && metadata.Compatibility.State == ProviderCompatibilityState.Compatible)
                         verified |= ProviderCapabilities.PromptMetrics;
                     else
                     {
@@ -528,8 +536,9 @@ internal static class FeatureEndpoints
             {
                 try
                 {
-                    var status = await authentication.GetAuthenticationStatusAsync(
-                        provider, cancellationToken);
+                    var status = ProviderResultContract.Validate(
+                        await authentication.GetAuthenticationStatusAsync(
+                            provider, cancellationToken));
                     if (status.Authenticated)
                         verified |= ProviderCapabilities.Authentication;
                     else
@@ -563,11 +572,6 @@ internal static class FeatureEndpoints
         exception is ProviderContextUnavailableException
             or ProviderUnavailableException
             or ProviderProtocolException
-            or System.ComponentModel.Win32Exception
-            or TimeoutException
-            or HttpRequestException
-            or IOException
-            or ProviderModelCatalogException
             or UnsupportedProviderCapabilityException
             or UnsupportedProviderTypeException
         || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
@@ -1191,8 +1195,8 @@ internal static class FeatureEndpoints
         }
         catch (Exception exception) when (
             exception is ProviderContextUnavailableException
-                or HttpRequestException
-                or TimeoutException
+                or ProviderUnavailableException
+                or ProviderProtocolException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
             return Results.Json(

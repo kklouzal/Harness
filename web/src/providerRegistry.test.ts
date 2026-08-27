@@ -81,6 +81,16 @@ test('provider plugin descriptors drive dynamic provider validation and capabili
       projectionName: 'baseUrl',
     }],
   }]), /bounds are invalid/)
+
+  const tooManyFields = Array.from({ length: 101 }, (_, index) => ({
+    key: `field${index}`, label: `Field ${index}`, kind: 'string', required: false,
+    helpText: null, minimum: null, maximum: null, maximumLength: 100,
+    projectionName: null,
+  }))
+  assert.throws(() => decodeProviderPlugins([{
+    type: 'oversized', displayName: 'Oversized', capabilities: 0,
+    capabilityNames: [], supportedPurposes: [], configurationFields: tooManyFields,
+  }]), /field limit was exceeded/)
 })
 
 test('required boolean configuration has an explicit false default and request value', () => {

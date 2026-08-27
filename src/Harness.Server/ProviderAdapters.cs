@@ -1,13 +1,82 @@
 using System.Text.Json;
 
+internal interface IOpenAiCompatibleToolChat
+{
+    Task<HarnessTurnResult> CompleteChatAsync(
+        ProviderConfig provider,
+        HarnessTurnRequest request,
+        CancellationToken cancellationToken);
+}
+
+internal static class OpenAiCompatibleFailureBoundary
+{
+    internal static async Task<T> InvokeAsync<T>(
+        Func<Task<T>> operation,
+        string unavailableMessage,
+        CancellationToken callerToken)
+    {
+        try
+        {
+            return await operation();
+        }
+        catch (Exception exception) when (
+            exception is not IHarnessProviderStreamFailure
+            && (exception is HttpRequestException or IOException or TimeoutException
+                || exception is OperationCanceledException
+                    && !callerToken.IsCancellationRequested))
+        {
+            throw new ProviderUnavailableException(unavailableMessage, exception);
+        }
+    }
+}
+
+internal sealed class OpenAiHttpProviderTurnExecutor(
+    string providerType,
+    IOpenAiCompatibleToolChat toolAware) : IProviderTurnExecutor
+{
+    public string ProviderType { get; } = providerType;
+
+    public async Task<HarnessTurnResult> ExecuteTurnAsync(
+        ProviderConfig provider,
+        HarnessTurnRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        ArgumentNullException.ThrowIfNull(request);
+        if (!string.Equals(provider.Type, ProviderType, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                "Provider type did not match the selected executor.");
+        if (string.IsNullOrWhiteSpace(request.SelectedModel))
+            throw new ArgumentException("Selected model is required.", nameof(request));
+        if (!string.Equals(request.SelectedModel, provider.Model, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                "Selected model did not match the provider configuration.");
+        if (request.Messages is not { Count: > 0 })
+            throw new ArgumentException(
+                "At least one ordered provider message is required.", nameof(request));
+        if (request.ContinuationId is not null)
+            throw new InvalidOperationException(
+                $"{ProviderType} does not support durable continuation IDs.");
+        if (request.ReasoningEffort is not null)
+            throw new InvalidOperationException(
+                $"{ProviderType} does not advertise reasoning-effort selection.");
+        if (request.MaxCompletionTokens is not > 0)
+            throw new InvalidOperationException(
+                $"{ProviderType} requires caller-supplied positive completion-token admission.");
+
+        return await toolAware.CompleteChatAsync(provider, request, cancellationToken);
+    }
+}
+
 internal abstract class OpenAiCompatibleProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
     OpenAiEmbeddingTransport embeddingTransport) : IProviderPlugin,
     IProviderChatCapability,
-    IProviderHealthCapability, IProviderCompactionCapability,
-    IProviderDeferredToolChatCapability,
+    IProviderHealthCapability, IProviderPromptMetricsCapability,
+    IProviderTextCompletionCapability,
+    IOpenAiCompatibleToolChat,
     IProviderModelCatalogCapability, IProviderEmbeddingCapability,
     IProviderStreamingChatCapability, IProviderRequiredToolChoiceCapability,
     IProviderDeferredToolExecutionCapability
@@ -25,7 +94,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             ProviderConfigurationFieldType.Integer,
             HelpText: "Optional exact vector dimensions when this provider is used for embeddings.",
             Minimum: 1,
-            Maximum: EmbeddingSettings.MaxDimensions,
+            Maximum: HarnessProviderLimits.MaxEmbeddingDimensions,
             Projection: ProviderConfigurationProjection.EmbeddingDimensions)
     ];
 
@@ -44,29 +113,33 @@ internal abstract class OpenAiCompatibleProviderAdapter(
 
     public async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(
         ProviderConfig provider,
-        CancellationToken cancellationToken) =>
-        (await contextService.ListModelsAsync(
-            provider, cancellationToken, Descriptor.DisplayName))
-            .Select(model => new ProviderModel(model.Id, model.ContextMaximum)).ToArray();
+        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        async () => (IReadOnlyList<ProviderModel>)(await contextService.ListModelsAsync(
+                provider, cancellationToken, Descriptor.DisplayName))
+            .Select(model => new ProviderModel(model.Id, model.ContextMaximum)).ToArray(),
+        $"{Descriptor.DisplayName} model catalog is unavailable.", cancellationToken);
 
-    public Task<float[]> EmbedAsync(
+    public async Task<float[]> EmbedAsync(
         ProviderConfig provider,
         string input,
         int expectedDimensions,
-        CancellationToken cancellationToken) =>
-        embeddingTransport.EmbedAsync(provider, input, expectedDimensions, cancellationToken);
+        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => embeddingTransport.EmbedAsync(
+            provider, input, expectedDimensions, cancellationToken),
+        $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
 
     public int GetDimensions(ProviderConfig provider) =>
         provider.EmbeddingDimensions
         ?? throw new InvalidOperationException(
             $"Provider '{provider.Name}' does not configure embedding dimensions.");
 
-    public Task<ProviderMetadata> GetMetadataAsync(
+    public async Task<ProviderMetadata> GetMetadataAsync(
         ProviderConfig provider,
-        CancellationToken cancellationToken) =>
-        IsVllm
+        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => IsVllm
             ? contextService.GetVllmMetadataAsync(provider, cancellationToken)
-            : contextService.GetMetadataAsync(provider, cancellationToken);
+            : contextService.GetMetadataAsync(provider, cancellationToken),
+        $"{Descriptor.DisplayName} context metadata is unavailable.", cancellationToken);
 
     public async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
         ProviderConfig provider,
@@ -79,21 +152,23 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             return metadata with
             {
                 Compatibility = new ProviderCompatibility(
-                    "incompatible", $"The configured {Descriptor.DisplayName} model does not advertise completion capability.")
+                    ProviderCompatibilityState.Incompatible,
+                    $"The configured {Descriptor.DisplayName} model does not advertise completion capability.")
             };
         return metadata;
     }
 
-    public Task<int> CountPromptTokensAsync(
+    public async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice toolChoice,
-        CancellationToken cancellationToken) =>
-        IsVllm
+        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => IsVllm
             ? contextService.CountVllmPromptTokensAsync(
-                provider, messages, toolChoice.ToWireValue(), cancellationToken)
+                provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken)
             : contextService.CountPromptTokensAsync(
-                provider, messages, toolChoice.ToWireValue(), cancellationToken);
+                provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken),
+        $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
 
     public Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
@@ -101,42 +176,52 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken) =>
         CountPromptTokensAsync(provider, messages, HarnessToolChoice.Auto, cancellationToken);
 
-    public Task<int> CountPlainPromptTokensAsync(
+    public async Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
-        CancellationToken cancellationToken) =>
-        IsVllm
+        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => IsVllm
             ? contextService.CountPlainVllmPromptTokensAsync(
                 provider, messages, cancellationToken)
             : contextService.CountPlainPromptTokensAsync(
-                provider, messages, cancellationToken);
+                provider, messages, cancellationToken),
+        $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
 
-    public Task<HarnessTextCompletion> CompleteNonStreamingAsync(
+    public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         int maxCompletionTokens,
         double? temperature,
         int maxResponseBytes,
-        CancellationToken cancellationToken) =>
-        chatTransport.CompleteNonStreamingAsync(
+        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => chatTransport.CompleteNonStreamingAsync(
             provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
-            maxResponseBytes, cancellationToken);
+            maxResponseBytes, cancellationToken),
+        $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
 
-    public Task<HarnessTurnResult> CompleteChatAsync(
+    public async Task<HarnessTurnResult> CompleteChatAsync(
         ProviderConfig provider,
         HarnessTurnRequest request,
-        CancellationToken cancellationToken) =>
-        chatTransport.CompleteStreamingWithToolsAsync(
+        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => chatTransport.CompleteStreamingWithToolsAsync(
             provider,
             Descriptor.DisplayName,
             request.Messages,
             request.MaxCompletionTokens!.Value,
-            request.ToolChoice.ToWireValue(),
+            ToolChoiceWireValue(request.ToolChoice),
             request.Tools ?? [],
             request.ContentDeltaCallback ?? (_ => ValueTask.CompletedTask),
             request.ReasoningDeltaCallback ?? (_ => ValueTask.CompletedTask),
             request.ResponseProgress ?? (_ => { }),
-            cancellationToken);
+            cancellationToken),
+        $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);
+
+    private static string ToolChoiceWireValue(HarnessToolChoice choice) => choice switch
+    {
+        HarnessToolChoice.Auto => "auto",
+        HarnessToolChoice.Required => "required",
+        _ => throw new ArgumentOutOfRangeException(nameof(choice))
+    };
 }
 
 internal sealed class LlamaCppProviderAdapter(
@@ -282,15 +367,6 @@ internal sealed class ProviderAdapterCatalog
         ValidateCapability<IProviderAuthenticationCapability>(plugin, descriptor, ProviderCapabilities.Authentication);
         ValidateCapability<IProviderInteractiveAuthenticationCapability>(
             plugin, descriptor, ProviderCapabilities.InteractiveAuthentication);
-
-        if (plugin is IProviderDeferredToolExecutionCapability
-            && plugin is not IProviderDeferredToolChatCapability)
-            throw new InvalidOperationException(
-                $"Provider plugin '{descriptor.Type}' advertises deferred tools without a deferred tool contract.");
-        if (descriptor.Supports(ProviderPurpose.Compaction)
-            && plugin is not IProviderCompactionCapability)
-            throw new InvalidOperationException(
-                $"Provider plugin '{descriptor.Type}' advertises compaction primitives without the composed compaction contract.");
 
         if (plugin is IProviderChatCapability chat)
         {

@@ -136,7 +136,7 @@ public sealed class CodexProviderAdapterTests
             catalog.ResolveCapability<IProviderChatCapability>(
                 ProviderTypes.LlamaCpp).TurnExecutor.ProviderType);
         Assert.Throws<UnsupportedProviderCapabilityException>(() =>
-            catalog.ResolveCapability<IProviderCompactionCapability>(ProviderTypes.Codex));
+            catalog.ResolveCapability<IProviderTextCompletionCapability>(ProviderTypes.Codex));
     }
 
     [Fact]
@@ -240,6 +240,36 @@ public sealed class CodexProviderAdapterTests
         Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
     }
 
+    [Fact]
+    public async Task ContinuationScopeIsStableOnlyForTheSameAuthenticatedRuntimeIdentity()
+    {
+        var accountService = new MutableAccountService
+        {
+            Status = new CodexAccountStatus(
+                "chatgpt", "owner@example.test", "plus", true, false, "runtime-a")
+        };
+        var adapter = new CodexProviderAdapter(
+            new RecordingRuntime(),
+            new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"),
+            accountService);
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "Codex subscription", ProviderTypes.Codex,
+            null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
+
+        var first = await adapter.GetContinuationScopeAsync(provider, CancellationToken.None);
+        var repeated = await adapter.GetContinuationScopeAsync(provider, CancellationToken.None);
+        Assert.Equal(first, repeated);
+        Assert.Matches("^[0-9a-f]{64}$", first);
+
+        accountService.Status = accountService.Status with { RuntimeIdentity = "runtime-b" };
+        var restarted = await adapter.GetContinuationScopeAsync(provider, CancellationToken.None);
+        Assert.NotEqual(first, restarted);
+
+        accountService.Status = new CodexAccountStatus(null, null, null, null, true, "runtime-b");
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
+            adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
+    }
+
     private sealed class RecordingRuntime(JsonElement? arguments = null) : ICodexAppServerRuntime
     {
         internal CodexAppServerLaunchOptions? LaunchOptions { get; private set; }
@@ -280,5 +310,27 @@ public sealed class CodexProviderAdapterTests
     {
         public HttpClient CreateClient(string name) =>
             throw new InvalidOperationException("HTTP calls are not expected.");
+    }
+
+    private sealed class MutableAccountService : ICodexAccountService
+    {
+        internal required CodexAccountStatus Status { get; set; }
+
+        public Task<CodexAccountStatus> ReadAccountAsync(
+            CancellationToken cancellationToken = default) => Task.FromResult(Status);
+
+        public Task<CodexAppServerProtocol.ModelListResponse> ListModelsAsync(
+            string? cursor = null,
+            uint? limit = null,
+            bool? includeHidden = null,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<CodexLoginCompletion> PollLoginCompletionAsync(
+            string loginId,
+            TimeSpan wait,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 }

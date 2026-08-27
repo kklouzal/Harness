@@ -180,7 +180,8 @@ public sealed class ProviderStatusEndpointTests
             0);
         var started = DateTime.UtcNow;
 
-        Assert.Equal("unavailable", await probe.GetStatusAsync(provider, CancellationToken.None));
+        Assert.Equal(ProviderHealthState.Unavailable,
+            await probe.GetStatusAsync(provider, CancellationToken.None));
 
         Assert.InRange(DateTime.UtcNow - started, TimeSpan.Zero, TimeSpan.FromSeconds(1));
     }

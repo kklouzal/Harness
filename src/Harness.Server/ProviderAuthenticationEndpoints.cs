@@ -1,5 +1,3 @@
-using System.ComponentModel;
-
 internal static class ProviderAuthenticationEndpoints
 {
     internal const int MaxPollWaitSeconds = 25;
@@ -28,7 +26,8 @@ internal static class ProviderAuthenticationEndpoints
             return Unsupported();
         try
         {
-            var status = await authentication!.GetAuthenticationStatusAsync(cancellationToken);
+            var status = ProviderResultContract.Validate(
+                await authentication!.GetAuthenticationStatusAsync(cancellationToken));
             if (status.Authenticated)
                 await reconcilers.ReconcileAsync(providerType, identity.User.Id, cancellationToken);
             return Results.Ok(new
@@ -54,7 +53,9 @@ internal static class ProviderAuthenticationEndpoints
             return Unsupported();
         try
         {
-            var challenge = await authentication!.StartAuthenticationAsync(cancellationToken);
+            var challenge = ProviderResultContract.Validate(
+                await authentication!.StartAuthenticationAsync(cancellationToken),
+                DateTimeOffset.UtcNow);
             return Results.Json(new
             {
                 challenge.LoginId,
@@ -93,11 +94,13 @@ internal static class ProviderAuthenticationEndpoints
             return Results.BadRequest(new { error = $"waitSeconds must be from 0 to {MaxPollWaitSeconds}." });
         try
         {
-            var completion = await authentication!.PollAuthenticationAsync(
-                loginId, TimeSpan.FromSeconds(boundedWait), cancellationToken);
+            var completion = ProviderResultContract.Validate(
+                await authentication!.PollAuthenticationAsync(
+                    loginId, TimeSpan.FromSeconds(boundedWait), cancellationToken));
             if (completion.State == ProviderAuthenticationCompletionState.Succeeded)
             {
-                var status = await authentication.GetAuthenticationStatusAsync(cancellationToken);
+                var status = ProviderResultContract.Validate(
+                    await authentication.GetAuthenticationStatusAsync(cancellationToken));
                 if (!status.Authenticated) return Unavailable();
                 await reconcilers.ReconcileAsync(providerType, identity.User.Id, cancellationToken);
             }
@@ -125,6 +128,5 @@ internal static class ProviderAuthenticationEndpoints
         statusCode: StatusCodes.Status503ServiceUnavailable);
     private static bool IsUnavailable(Exception exception) => exception is
         ProviderUnavailableException or ProviderProtocolException
-        or IOException or TimeoutException
-        or Npgsql.NpgsqlException or Win32Exception;
+        or Npgsql.NpgsqlException;
 }

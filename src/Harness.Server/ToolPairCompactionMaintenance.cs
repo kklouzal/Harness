@@ -37,40 +37,40 @@ internal sealed class ToolPairCompactionMaintenance(
         if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 loaded.Provider.Type, out var providerAdapter))
         {
-            var baseline = await providerAdapter!.CountPromptTokensAsync(
-                loaded.Provider,
-                HarnessTranscript.Create("", []),
-                cancellationToken);
-            systemTokens = await providerAdapter.CountPromptTokensAsync(
-                loaded.Provider,
-                HarnessTranscript.Create(loaded.SystemPrompt, []),
-                cancellationToken);
+            var baseline = ProviderResultContract.ValidatePromptTokenCount(
+                await providerAdapter!.CountPromptTokensAsync(
+                    loaded.Provider, HarnessTranscript.Create("", []), cancellationToken));
+            systemTokens = ProviderResultContract.ValidatePromptTokenCount(
+                await providerAdapter.CountPromptTokensAsync(
+                    loaded.Provider,
+                    HarnessTranscript.Create(loaded.SystemPrompt, []),
+                    cancellationToken));
             foreach (var message in loaded.Messages)
             {
-                var count = await providerAdapter.CountPromptTokensAsync(
-                    loaded.Provider,
-                    HarnessTranscript.Create("", [(message.Role, message.Content)]),
-                    cancellationToken);
+                var count = ProviderResultContract.ValidatePromptTokenCount(
+                    await providerAdapter.CountPromptTokensAsync(
+                        loaded.Provider,
+                        HarnessTranscript.Create("", [(message.Role, message.Content)]),
+                        cancellationToken));
                 messageTokens[message.Id] = Math.Max(0, count - baseline);
             }
 
             foreach (var tool in loaded.Tools)
             {
-                var callCount = await providerAdapter.CountPromptTokensAsync(
-                    loaded.Provider,
-                    ToolCallMessages(tool),
-                    cancellationToken);
-                var pairCount = await providerAdapter.CountPromptTokensAsync(
-                    loaded.Provider,
-                    ToolPairMessages(tool),
-                    cancellationToken);
+                var callCount = ProviderResultContract.ValidatePromptTokenCount(
+                    await providerAdapter.CountPromptTokensAsync(
+                        loaded.Provider, ToolCallMessages(tool), cancellationToken));
+                var pairCount = ProviderResultContract.ValidatePromptTokenCount(
+                    await providerAdapter.CountPromptTokensAsync(
+                        loaded.Provider, ToolPairMessages(tool), cancellationToken));
                 toolTokens[tool.Id] = (
                     Math.Max(0, callCount - baseline),
                     Math.Max(0, pairCount - callCount));
             }
 
-            var metadata = await providerAdapter.GetMetadataAsync(
-                loaded.Provider, cancellationToken);
+            var metadata = ProviderResultContract.Validate(
+                await providerAdapter.GetMetadataAsync(
+                    loaded.Provider, cancellationToken));
             if (metadata.Capability.ContextMaximum is not int maximum) return;
             contextMaximum = maximum;
             protectedSuffix = settings.ProtectedSuffixTokens;

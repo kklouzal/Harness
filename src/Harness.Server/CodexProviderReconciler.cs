@@ -52,13 +52,14 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
         const string existingSql = """
             SELECT id, model, enabled
             FROM providers
-            WHERE owner_user_id=@owner AND type='codex'
+            WHERE owner_user_id=@owner AND type=@type
             ORDER BY display_order, id
             LIMIT 1;
             """;
         await using (var existing = new NpgsqlCommand(existingSql, connection, transaction))
         {
             existing.Parameters.AddWithValue("owner", ownerUserId);
+            existing.Parameters.AddWithValue("type", ProviderTypes.Codex);
             await using var reader = await existing.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
             {
@@ -80,7 +81,7 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
                     id, owner_user_id, name, type, base_url, model,
                     request_timeout_seconds, enabled, display_order, embedding_dimensions)
                 VALUES (
-                    @id, @owner, @name, 'codex', NULL, @model,
+                    @id, @owner, @name, @type, NULL, @model,
                     @timeout, TRUE,
                     (SELECT count(*)::integer FROM providers WHERE owner_user_id=@owner), NULL);
                 """;
@@ -88,6 +89,7 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
             insert.Parameters.AddWithValue("id", providerId);
             insert.Parameters.AddWithValue("owner", ownerUserId);
             insert.Parameters.AddWithValue("name", ManagedProviderName);
+            insert.Parameters.AddWithValue("type", ProviderTypes.Codex);
             insert.Parameters.AddWithValue("model", preferredModel.Id);
             insert.Parameters.AddWithValue("timeout", ManagedProviderTimeoutSeconds);
             await insert.ExecuteNonQueryAsync(cancellationToken);
@@ -130,8 +132,9 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
     {
         try
         {
-            return await CodexProviderAdapter.ListVisibleTextModelsAsync(
-                accountService, DiscoveryTimeout, cancellationToken);
+            return ProviderModelCatalogContract.Normalize(
+                await CodexProviderAdapter.ListVisibleTextModelsAsync(
+                    accountService, DiscoveryTimeout, cancellationToken));
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

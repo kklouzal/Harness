@@ -38,7 +38,9 @@ internal sealed class ProviderCompactionService
             _currentIdentity.User.Id,
             cancellationToken);
         if (provider is null || !provider.Enabled
-            || !_providerAdapters.TryResolveCapability<IProviderCompactionCapability>(
+            || !_providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+                provider.Type, out _)
+            || !_providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(
                 provider.Type, out _))
         {
             throw Unavailable("Configured compaction provider was unavailable.");
@@ -56,10 +58,11 @@ internal sealed class ProviderCompactionService
     {
         try
         {
-            var adapter = ResolveAdapter(provider);
-            var metadata = await adapter.GetOrchestrationMetadataAsync(provider, cancellationToken);
+            var adapter = ResolvePromptMetrics(provider);
+            var metadata = ProviderResultContract.Validate(
+                await adapter.GetOrchestrationMetadataAsync(provider, cancellationToken));
             if (metadata.Capability.ContextMaximum is not int contextMaximum
-                || metadata.Compatibility.Status != "compatible")
+                || metadata.Compatibility.State != ProviderCompatibilityState.Compatible)
             {
                 throw Unavailable("Compaction provider capability was unavailable.");
             }
@@ -83,8 +86,9 @@ internal sealed class ProviderCompactionService
         {
             var provider = await ResolveProviderAsync(cancellationToken);
             var messages = BuildMessages(sourceTranscript);
-            return await ResolveAdapter(provider).CountPlainPromptTokensAsync(
-                provider, messages, cancellationToken);
+            return ProviderResultContract.ValidatePromptTokenCount(
+                await ResolvePromptMetrics(provider).CountPlainPromptTokensAsync(
+                    provider, messages, cancellationToken));
         }
         catch (CompactionProviderUnavailableException)
         {
@@ -103,9 +107,11 @@ internal sealed class ProviderCompactionService
         var provider = await ResolveProviderAsync(cancellationToken);
         var messages = BuildMessages(sourceTranscript);
         var capability = await ProbeAsync(provider, cancellationToken);
-        var adapter = ResolveAdapter(provider);
-        var promptTokens = await adapter.CountPlainPromptTokensAsync(
-            provider, messages, cancellationToken);
+        var promptMetrics = ResolvePromptMetrics(provider);
+        var completionAdapter = ResolveTextCompletion(provider);
+        var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
+            await promptMetrics.CountPlainPromptTokensAsync(
+                provider, messages, cancellationToken));
         if (capability.ContextMaximum - (long)promptTokens < _settings.ReservedCompletionTokens)
         {
             throw new CompactionProviderUnavailableException(
@@ -114,9 +120,11 @@ internal sealed class ProviderCompactionService
 
         try
         {
-            var response = await adapter.CompleteNonStreamingAsync(
-                provider, messages, _settings.ReservedCompletionTokens, null,
-                MaxProviderResponseBytes, cancellationToken);
+            var response = ProviderResultContract.ValidateTextCompletion(
+                await completionAdapter.CompleteNonStreamingAsync(
+                    provider, messages, _settings.ReservedCompletionTokens, null,
+                    MaxProviderResponseBytes, cancellationToken),
+                MaxProviderResponseBytes);
             var completion = ParseCompletion(response, promptTokens);
             return new CompactionSummaryResult(
                 completion.Content,
@@ -186,15 +194,14 @@ internal sealed class ProviderCompactionService
         return new Completion(summary, completionTokens, usage.TotalTokens);
     }
 
-    private IProviderCompactionCapability ResolveAdapter(ProviderConfig provider)
-        => _providerAdapters.ResolveCapability<IProviderCompactionCapability>(provider.Type);
+    private IProviderPromptMetricsCapability ResolvePromptMetrics(ProviderConfig provider)
+        => _providerAdapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
+
+    private IProviderTextCompletionCapability ResolveTextCompletion(ProviderConfig provider)
+        => _providerAdapters.ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
 
     private static bool IsProviderFailure(Exception exception, CancellationToken callerToken) =>
-        exception is HttpRequestException
-            or TimeoutException
-            or JsonException
-            or OverflowException
-            or ProviderProtocolException
+        exception is ProviderProtocolException
             or ProviderUnavailableException
             or ProviderContextUnavailableException
         || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);

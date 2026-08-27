@@ -4,7 +4,7 @@ internal sealed record EmbeddingSettings(
     int Dimensions,
     TimeSpan RequestTimeout)
 {
-    internal const int MaxDimensions = 4096;
+    internal const int MaxDimensions = HarnessProviderLimits.MaxEmbeddingDimensions;
 
     internal static EmbeddingSettings FromConfiguration(IConfiguration configuration)
     {

@@ -8,7 +8,8 @@ internal sealed record CodexAccountStatus(
     string? Email,
     string? PlanType,
     bool? UsesCodexManagedCredentials,
-    bool RequiresOpenaiAuth);
+    bool RequiresOpenaiAuth,
+    string? RuntimeIdentity = null);
 
 internal static class CodexAccountAuthentication
 {
@@ -28,7 +29,8 @@ internal static class CodexAccountAuthentication
             response.Account?.Email,
             response.Account?.PlanType,
             response.Account?.UsesCodexManagedCredentials,
-            response.RequiresOpenaiAuth);
+            response.RequiresOpenaiAuth,
+            connection.InstanceId);
     }
 
     internal static bool IsAuthenticated(this CodexAccountStatus status) =>
@@ -57,7 +59,7 @@ internal static class CodexAccountAuthentication
     }
 }
 
-internal sealed record CodexProviderHealth(string Status);
+internal sealed record CodexProviderHealth(ProviderHealthState State);
 
 internal static class CodexProviderHealthProbe
 {
@@ -72,7 +74,9 @@ internal static class CodexProviderHealthProbe
         {
             var account = await accountService.ReadAccountAsync(timeout.Token);
             var authenticated = account.Type is not null || !account.RequiresOpenaiAuth;
-            return new(authenticated ? "reachable" : "unavailable");
+            return new(authenticated
+                ? ProviderHealthState.Reachable
+                : ProviderHealthState.Unavailable);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -92,7 +96,7 @@ internal static class CodexProviderHealthProbe
     }
 
     private static CodexProviderHealth Unavailable() =>
-        new("unavailable");
+        new(ProviderHealthState.Unavailable);
 }
 
 internal sealed record CodexDeviceCodeLogin(

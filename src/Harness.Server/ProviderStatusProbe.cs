@@ -8,10 +8,10 @@ internal sealed class ProviderStatusProbe
         _httpClientFactory = httpClientFactory;
     }
 
-    internal async Task<string> GetStatusAsync(ProviderConfig provider, CancellationToken cancellationToken)
+    internal async Task<ProviderHealthState> GetStatusAsync(ProviderConfig provider, CancellationToken cancellationToken)
         => await GetStatusAsync(provider.RequireBaseUrl(), provider.RequestTimeout, cancellationToken);
 
-    private async Task<string> GetStatusAsync(
+    private async Task<ProviderHealthState> GetStatusAsync(
         Uri baseUrl,
         TimeSpan requestTimeout,
         CancellationToken cancellationToken)
@@ -27,13 +27,15 @@ internal sealed class ProviderStatusProbe
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
                 timeout.Token);
-            return response.IsSuccessStatusCode ? "reachable" : "unavailable";
+            return response.IsSuccessStatusCode
+                ? ProviderHealthState.Reachable
+                : ProviderHealthState.Unavailable;
         }
         catch (Exception exception) when (
             exception is HttpRequestException or TimeoutException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            return "unavailable";
+            return ProviderHealthState.Unavailable;
         }
     }
 }

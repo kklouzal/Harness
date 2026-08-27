@@ -1,6 +1,11 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 
+internal sealed record OpenAiCompatibleEndpoint(
+    Uri BaseUrl,
+    string Model,
+    TimeSpan RequestTimeout);
+
 internal sealed class OpenAiCompatibleContextService
 {
     private readonly IHttpClientFactory httpClientFactory;
@@ -21,14 +26,14 @@ internal sealed class OpenAiCompatibleContextService
         (await GetMetadataAsync(provider, cancellationToken)).Capability;
 
     internal Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
-        GetMetadataAsync(new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), cancellationToken);
+        GetMetadataAsync(new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), cancellationToken);
 
     internal async Task<IReadOnlyList<HttpProviderModel>> ListModelsAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken,
         string providerLabel = "Provider")
     {
-        var settings = new LlamaCppSettings(
+        var settings = new OpenAiCompatibleEndpoint(
             provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
@@ -62,7 +67,7 @@ internal sealed class OpenAiCompatibleContextService
         return result;
     }
 
-    private async Task<ProviderMetadata> GetMetadataAsync(LlamaCppSettings provider, CancellationToken cancellationToken)
+    private async Task<ProviderMetadata> GetMetadataAsync(OpenAiCompatibleEndpoint provider, CancellationToken cancellationToken)
     {
         var propsTask = TryGetPropsMetadataAsync(provider, cancellationToken);
         var modelsTask = TryGetModelContextAsync(provider, cancellationToken);
@@ -71,25 +76,27 @@ internal sealed class OpenAiCompatibleContextService
         var model = await modelsTask;
         var capability = props?.ContextMaximum is int propsContext && model is int modelContext
             && propsContext != modelContext
-                ? new ProviderContextCapability("inconsistent", null)
+                ? new ProviderContextCapability(ProviderContextState.Inconsistent, null)
                 : (props?.ContextMaximum ?? model) is int maximum
-                    ? new ProviderContextCapability("available", maximum)
-                    : new ProviderContextCapability("unavailable", null);
+                    ? new ProviderContextCapability(ProviderContextState.Available, maximum)
+                    : new ProviderContextCapability(ProviderContextState.Unavailable, null);
         return new(capability, props?.Compatibility
-            ?? new ProviderCompatibility("unavailable", "llama.cpp compatibility metadata was unavailable."));
+            ?? new ProviderCompatibility(ProviderCompatibilityState.Unavailable,
+                "llama.cpp compatibility metadata was unavailable."));
     }
 
     internal async Task<ProviderMetadata> GetVllmMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var settings = new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
+        var settings = new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         var context = await TryGetModelContextAsync(settings, cancellationToken, "vLLM");
         if (context is null)
         {
             return new(
-                new ProviderContextCapability("unavailable", null),
-                new ProviderCompatibility("unavailable", "vLLM model metadata was unavailable."));
+                new ProviderContextCapability(ProviderContextState.Unavailable, null),
+                new ProviderCompatibility(ProviderCompatibilityState.Unavailable,
+                    "vLLM model metadata was unavailable."));
         }
 
         try
@@ -100,14 +107,15 @@ internal sealed class OpenAiCompatibleContextService
                 "auto",
                 cancellationToken);
             return new(
-                new ProviderContextCapability("available", context),
-                new ProviderCompatibility("compatible", null));
+                new ProviderContextCapability(ProviderContextState.Available, context),
+                new ProviderCompatibility(ProviderCompatibilityState.Compatible, null));
         }
         catch (ProviderContextUnavailableException exception)
         {
             return new(
-                new ProviderContextCapability("available", context),
-                new ProviderCompatibility("incompatible", exception.Message));
+                new ProviderContextCapability(ProviderContextState.Available, context),
+                new ProviderCompatibility(
+                    ProviderCompatibilityState.Incompatible, exception.Message));
         }
     }
 
@@ -115,7 +123,7 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var settings = new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
+        var settings = new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -150,7 +158,7 @@ internal sealed class OpenAiCompatibleContextService
         string toolChoice,
         CancellationToken cancellationToken)
     {
-        var settings = new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
+        var settings = new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -196,7 +204,7 @@ internal sealed class OpenAiCompatibleContextService
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken)
     {
-        var providerSettings = new LlamaCppSettings(
+        var providerSettings = new OpenAiCompatibleEndpoint(
             provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         try
         {
@@ -237,14 +245,14 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await CountPromptTokensAsync(
-            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), messages, cancellationToken);
+            new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), messages, cancellationToken);
 
     internal async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken) => await CountPromptTokensAsync(
-            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
+            new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
             toolChoice,
             cancellationToken);
@@ -253,18 +261,18 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await CountPlainPromptTokensAsync(
-            new LlamaCppSettings(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
+            new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
             cancellationToken);
 
     private async Task<int> CountPromptTokensAsync(
-        LlamaCppSettings provider,
+        OpenAiCompatibleEndpoint provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) =>
         await CountPromptTokensAsync(provider, messages, "auto", cancellationToken);
 
     private async Task<int> CountPromptTokensAsync(
-        LlamaCppSettings provider,
+        OpenAiCompatibleEndpoint provider,
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken)
@@ -297,7 +305,7 @@ internal sealed class OpenAiCompatibleContextService
     }
 
     private async Task<int> CountPlainPromptTokensAsync(
-        LlamaCppSettings provider,
+        OpenAiCompatibleEndpoint provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken)
     {
@@ -362,7 +370,7 @@ internal sealed class OpenAiCompatibleContextService
         return bytes;
     }
 
-    private async Task<PropsMetadata?> TryGetPropsMetadataAsync(LlamaCppSettings provider, CancellationToken cancellationToken)
+    private async Task<PropsMetadata?> TryGetPropsMetadataAsync(OpenAiCompatibleEndpoint provider, CancellationToken cancellationToken)
     {
         try
         {
@@ -384,8 +392,10 @@ internal sealed class OpenAiCompatibleContextService
                 && TryGetTrue(caps, "supports_tool_calls")
                 && TryGetTrue(caps, "supports_system_role");
             return new(context, compatible
-                ? new ProviderCompatibility("compatible", null)
-                : new ProviderCompatibility("incompatible", "The configured llama.cpp model does not advertise required chat/tool capabilities."));
+                ? new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)
+                : new ProviderCompatibility(
+                    ProviderCompatibilityState.Incompatible,
+                    "The configured llama.cpp model does not advertise required chat/tool capabilities."));
         }
         catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
         {
@@ -394,7 +404,7 @@ internal sealed class OpenAiCompatibleContextService
     }
 
     private async Task<int?> TryGetModelContextAsync(
-        LlamaCppSettings provider,
+        OpenAiCompatibleEndpoint provider,
         CancellationToken cancellationToken,
         string providerLabel = "llama.cpp")
     {
@@ -450,7 +460,7 @@ internal sealed class OpenAiCompatibleContextService
         first <= second ? first : second;
 
     private async Task<string> ApplyTemplateAsync(
-        LlamaCppSettings provider,
+        OpenAiCompatibleEndpoint provider,
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken)
@@ -472,7 +482,7 @@ internal sealed class OpenAiCompatibleContextService
         return prompt.GetString()!;
     }
 
-    private async Task<int> TokenizeAsync(LlamaCppSettings provider, string content, CancellationToken cancellationToken)
+    private async Task<int> TokenizeAsync(OpenAiCompatibleEndpoint provider, string content, CancellationToken cancellationToken)
     {
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new { content, add_special = true });
         if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
@@ -508,7 +518,7 @@ internal sealed class OpenAiCompatibleContextService
     }
 
     private Task<JsonDocument> GetJsonAsync(
-        LlamaCppSettings provider,
+        OpenAiCompatibleEndpoint provider,
         string endpoint,
         int maxBytes,
         CancellationToken cancellationToken,
@@ -516,7 +526,7 @@ internal sealed class OpenAiCompatibleContextService
         SendJsonAsync(provider, HttpMethod.Get, endpoint, null, maxBytes, cancellationToken, providerLabel);
 
     private async Task<JsonDocument> SendJsonAsync(
-        LlamaCppSettings provider,
+        OpenAiCompatibleEndpoint provider,
         HttpMethod method,
         string endpoint,
         byte[]? requestBytes,
@@ -622,16 +632,4 @@ internal sealed class OpenAiCompatibleContextService
     private sealed record PropsMetadata(int? ContextMaximum, ProviderCompatibility Compatibility);
 }
 
-internal sealed record ProviderCompatibility(string Status, string? Detail);
-internal sealed record ProviderMetadata(ProviderContextCapability Capability, ProviderCompatibility Compatibility);
 internal sealed record HttpProviderModel(string Id, int? ContextMaximum);
-
-internal sealed record ProviderContextCapability(
-    string Status,
-    int? ContextMaximum);
-
-internal sealed class ProviderContextUnavailableException : Exception
-{
-    internal ProviderContextUnavailableException(string message) : base(message) { }
-    internal ProviderContextUnavailableException(string message, Exception innerException) : base(message, innerException) { }
-}

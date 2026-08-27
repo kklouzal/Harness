@@ -115,13 +115,14 @@ app.MapGet("/api/provider/status", async (
 
     try
     {
-        var health = await providerAdapters
+        var health = ProviderResultContract.Validate(await providerAdapters
             .ResolveCapability<IProviderHealthCapability>(provider.Type)
-            .GetHealthAsync(provider, cancellationToken);
+            .GetHealthAsync(provider, cancellationToken));
         ProviderMetadata? metadata = null;
         if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 provider.Type, out var promptMetrics))
-            metadata = await promptMetrics!.GetMetadataAsync(provider, cancellationToken);
+            metadata = ProviderResultContract.Validate(
+                await promptMetrics!.GetMetadataAsync(provider, cancellationToken));
         var runtimeSettings = await runtimeSettingsStore.GetAsync(cancellationToken);
         return Results.Ok(new
         {
@@ -135,10 +136,16 @@ app.MapGet("/api/provider/status", async (
             exactPromptCountingStatus = "not_probed"
         });
     }
-    catch (UnsupportedProviderCapabilityException)
+    catch (Exception exception) when (
+        exception is UnsupportedProviderCapabilityException
+            or UnsupportedProviderTypeException
+            or ProviderUnavailableException
+            or ProviderProtocolException
+        || (exception is OperationCanceledException
+            && !cancellationToken.IsCancellationRequested))
     {
         return Results.Json(
-            new { error = "The default chat provider does not expose health information." },
+            new { error = "The default chat provider status is unavailable." },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 });
@@ -187,9 +194,22 @@ app.MapPut("/api/settings", async (
     }
 
     ProviderContextCapability? capability = null;
-    if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
-            provider.Type, out var promptMetrics))
-        capability = (await promptMetrics!.GetMetadataAsync(provider, cancellationToken)).Capability;
+    try
+    {
+        if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+                provider.Type, out var promptMetrics))
+            capability = ProviderResultContract.Validate(
+                await promptMetrics!.GetMetadataAsync(provider, cancellationToken)).Capability;
+    }
+    catch (Exception exception) when (
+        exception is ProviderUnavailableException or ProviderProtocolException
+        || (exception is OperationCanceledException
+            && !cancellationToken.IsCancellationRequested))
+    {
+        return Results.Json(
+            new { error = "Provider context metadata is unavailable." },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
     if (capability?.ContextMaximum is int contextMaximum
         && request.ReservedCompletionTokens >= contextMaximum)
     {

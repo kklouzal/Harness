@@ -37,7 +37,7 @@ public sealed class ProviderCapabilityTests
         {
             Capabilities = ProviderCapabilities.TextCompletion
         };
-        Assert.True(textOnly.Supports(ProviderPurpose.MemoryCurator));
+        Assert.False(textOnly.Supports(ProviderPurpose.MemoryCurator));
         Assert.False(textOnly.Supports(ProviderPurpose.Compaction));
 
         var inlineWithoutContinuation = incompleteChat with
@@ -122,6 +122,65 @@ public sealed class ProviderCapabilityTests
     }
 
     [Fact]
+    public void CoreRejectsInvalidProviderResultContracts()
+    {
+        Assert.False(new ProviderProtocolException("invalid")
+            is IHarnessProviderStreamFailure);
+        Assert.Throws<ProviderProtocolException>(() => ProviderResultContract.Validate(
+            new ProviderHealthStatus((ProviderHealthState)999)));
+        Assert.Throws<ProviderProtocolException>(() => ProviderResultContract.Validate(
+            new ProviderMetadata(
+                new ProviderContextCapability(ProviderContextState.Available, null),
+                new ProviderCompatibility(ProviderCompatibilityState.Compatible, null))));
+        Assert.Throws<ProviderProtocolException>(() => ProviderResultContract.Validate(
+            new ProviderAuthenticationStatus(
+                true, new string('a', ProviderResultContract.MaxPresentationFieldLength + 1))));
+        Assert.Throws<ProviderProtocolException>(() => ProviderResultContract.Validate(
+            new ProviderAuthenticationChallenge(
+                "login", "http://provider.invalid/login", "code",
+                DateTimeOffset.UtcNow.AddMinutes(1)), DateTimeOffset.UtcNow));
+        Assert.Throws<ProviderProtocolException>(() => ProviderResultContract.Validate(
+            new ProviderAuthenticationCompletion(
+                (ProviderAuthenticationCompletionState)999, DateTimeOffset.UtcNow)));
+        Assert.Throws<ProviderProtocolException>(() => ProviderResultContract.Validate(
+            new ProviderAuthenticationCompletion(
+                ProviderAuthenticationCompletionState.Pending, default)));
+        Assert.Throws<ProviderProtocolException>(() =>
+            ProviderResultContract.ValidatePromptTokenCount(-1));
+        Assert.Throws<ProviderProtocolException>(() =>
+            ProviderResultContract.ValidateContinuationScope(" "));
+        Assert.Throws<ProviderProtocolException>(() =>
+            ProviderResultContract.ValidateEmbeddingDimensions(0));
+        Assert.Throws<ProviderProtocolException>(() =>
+            ProviderResultContract.ValidateEmbedding([1, float.NaN], 2));
+        Assert.Throws<ProviderProtocolException>(() =>
+            ProviderResultContract.ValidateTextCompletion(
+                new HarnessTextCompletion(
+                    "answer", HarnessFinishReason.Completed,
+                    new HarnessTextUsage(2, 2, 5)),
+                100));
+        Assert.Throws<ProviderProtocolException>(() =>
+            ProviderResultContract.ValidateToolCall(
+                new HarnessToolCall(" call", "tool", "{}")));
+        Assert.Throws<ProviderProtocolException>(() =>
+            ProviderResultContract.ValidateOrderedOutput([
+                new HarnessOutputItem(false,
+                    new string('a', HarnessProviderLimits.MaxAssistantContentBytes + 1))
+            ]));
+        Assert.Throws<ProviderProtocolException>(() =>
+            ProviderResultContract.ValidatePartialTurn(new HarnessPartialTurn(
+                null,
+                new string('r', HarnessProviderLimits.MaxReasoningContentBytes + 1))));
+        var streamedBytes = 0;
+        ProviderResultContract.AccumulateStreamingDelta(
+            ref streamedBytes, "é", 3, "assistant output");
+        Assert.Equal(2, streamedBytes);
+        Assert.Throws<ProviderProtocolException>(() =>
+            ProviderResultContract.AccumulateStreamingDelta(
+                ref streamedBytes, "é", 3, "assistant output"));
+    }
+
+    [Fact]
     public void PluginCatalogAllowsNonChatPluginsAndRejectsDescriptorImplementationDrift()
     {
         var metadataOnly = new DescriptorOnlyPlugin(new ProviderPluginDescriptor(
@@ -140,6 +199,20 @@ public sealed class ProviderCapabilityTests
             new ProviderAdapterCatalog([falseEmbeddingClaim]));
         Assert.Contains("advertised=True but implemented=False", error.Message,
             StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ComposedWorkflowsResolveOnlyTheirIndependentlyAdvertisedPrimitives()
+    {
+        var plugin = new SeparateCompactionPlugin();
+        var catalog = new ProviderAdapterCatalog([plugin]);
+
+        Assert.True(plugin.Descriptor.Supports(ProviderPurpose.Compaction));
+        Assert.True(plugin.Descriptor.Supports(ProviderPurpose.MemoryCurator));
+        Assert.Same(plugin,
+            catalog.ResolveCapability<IProviderPromptMetricsCapability>(plugin.Descriptor.Type));
+        Assert.Same(plugin,
+            catalog.ResolveCapability<IProviderTextCompletionCapability>(plugin.Descriptor.Type));
     }
 
     [Fact]
@@ -242,6 +315,50 @@ public sealed class ProviderCapabilityTests
                 new ProviderPluginDescriptorCatalog([
                     new DescriptorOnlyPlugin(unsupportedEmbeddingProjection)
                 ])).Message, StringComparison.Ordinal);
+
+        var unknownCapability = descriptor with
+        {
+            Type = "unknown-capability",
+            DisplayName = "Unknown capability",
+            Capabilities = (ProviderCapabilities)(1 << 30)
+        };
+        Assert.Contains("unknown capability flags",
+            Assert.Throws<InvalidOperationException>(() =>
+                new ProviderPluginDescriptorCatalog([
+                    new DescriptorOnlyPlugin(unknownCapability)
+                ])).Message, StringComparison.Ordinal);
+
+        var unknownFieldKind = descriptor with
+        {
+            Type = "unknown-field-kind",
+            DisplayName = "Unknown field kind",
+            Capabilities = ProviderCapabilities.None,
+            ConfigurationFields =
+            [
+                new("field", "Field", (ProviderConfigurationFieldType)999)
+            ]
+        };
+        Assert.Contains("unknown configuration field kind",
+            Assert.Throws<InvalidOperationException>(() =>
+                new ProviderPluginDescriptorCatalog([
+                    new DescriptorOnlyPlugin(unknownFieldKind)
+                ])).Message, StringComparison.Ordinal);
+
+        var unknownProjection = unknownFieldKind with
+        {
+            Type = "unknown-projection",
+            DisplayName = "Unknown projection",
+            ConfigurationFields =
+            [
+                new("field", "Field", ProviderConfigurationFieldType.String,
+                    Projection: (ProviderConfigurationProjection)999)
+            ]
+        };
+        Assert.Contains("unknown configuration field kind",
+            Assert.Throws<InvalidOperationException>(() =>
+                new ProviderPluginDescriptorCatalog([
+                    new DescriptorOnlyPlugin(unknownProjection)
+                ])).Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -322,5 +439,44 @@ public sealed class ProviderCapabilityTests
     {
         public Task ReconcileAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
             Task.CompletedTask;
+    }
+
+    private sealed class SeparateCompactionPlugin :
+        IProviderPlugin,
+        IProviderPromptMetricsCapability,
+        IProviderTextCompletionCapability
+    {
+        public ProviderPluginDescriptor Descriptor { get; } = new(
+            "separate-compaction",
+            "Separate compaction",
+            ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion,
+            []);
+
+        public Task<ProviderMetadata> GetMetadataAsync(
+            ProviderConfig provider,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(
+            ProviderConfig provider,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<int> CountPromptTokensAsync(
+            ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice toolChoice,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<int> CountPlainPromptTokensAsync(
+            ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(
+            ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages,
+            int maxCompletionTokens,
+            double? temperature,
+            int maxResponseBytes,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 }

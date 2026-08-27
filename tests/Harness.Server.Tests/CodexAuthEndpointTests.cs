@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 public sealed class CodexAuthEndpointTests
 {
     private static readonly DateTimeOffset ExpiresAt =
-        new(2026, 8, 26, 1, 2, 3, TimeSpan.Zero);
+        DateTimeOffset.UtcNow.AddHours(1);
 
     [Fact]
     public async Task Account_UnauthenticatedIsNormalBoundedStatus()

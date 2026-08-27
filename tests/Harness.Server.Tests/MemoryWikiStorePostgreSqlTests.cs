@@ -715,9 +715,12 @@ public sealed class MemoryWikiStorePostgreSqlTests
         HttpMessageHandler handler)
     {
         var provider = new ProviderConfig(
-            Guid.NewGuid(), ownerId, "Curator", ProviderTypes.LlamaCpp,
+            Guid.NewGuid(), ownerId, "Curator", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0);
-        var factory = new HttpClientFactory(handler);
+        var factory = new HttpClientFactory(new CuratorAdmissionHandler
+        {
+            InnerHandler = handler
+        });
         var contextService = new OpenAiCompatibleContextService(factory);
         var statusProbe = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory);
@@ -752,6 +755,30 @@ public sealed class MemoryWikiStorePostgreSqlTests
             }
         };
     }
+
+    private sealed class CuratorAdmissionHandler : DelegatingHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/v1/models")
+                return Task.FromResult(JsonResponse(
+                    "{\"data\":[{\"id\":\"test-model\",\"max_model_len\":32768}]}"));
+            if (path == "/tokenize")
+                return Task.FromResult(JsonResponse("{\"count\":100}"));
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
+
+    private static HttpResponseMessage JsonResponse(string json) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(json)
+        {
+            Headers = { ContentType = new MediaTypeHeaderValue("application/json") }
+        }
+    };
 
     private static async Task SetAttempts(string connectionString, Guid[] ids, int attempts)
     {

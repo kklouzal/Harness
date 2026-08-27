@@ -23,14 +23,15 @@ internal sealed class ConversationContextService(
             throw new ProviderContextUnavailableException(
                 "The selected provider does not expose exact prompt counting.");
         }
-        var capability = (await adapter!.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
+        var capability = ProviderResultContract.Validate(
+            await adapter!.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
         if (capability.ContextMaximum is not int contextMaximum)
         {
             var providerLabel = providerPlugins.TryGet(loaded.Provider.Type, out var descriptor)
                 ? descriptor.DisplayName
                 : "Provider";
             throw new ProviderContextUnavailableException(
-                capability.Status == "inconsistent"
+                capability.State == ProviderContextState.Inconsistent
                     ? $"{providerLabel} context metadata was inconsistent."
                     : $"{providerLabel} context metadata was unavailable.");
         }
@@ -39,10 +40,9 @@ internal sealed class ConversationContextService(
             loaded.SystemPrompt,
             loaded.Messages,
             loaded.Tools);
-        var currentPromptTokens = await adapter.CountPromptTokensAsync(
-            loaded.Provider,
-            currentMessages,
-            cancellationToken);
+        var currentPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
+            await adapter.CountPromptTokensAsync(
+                loaded.Provider, currentMessages, cancellationToken));
         var promptTokens = currentPromptTokens;
         if (candidateUserMessage is not null)
         {
@@ -51,10 +51,9 @@ internal sealed class ConversationContextService(
                 loaded.Messages,
                 loaded.Tools,
                 candidateUserMessage);
-            promptTokens = await adapter.CountPromptTokensAsync(
-                loaded.Provider,
-                candidateMessages,
-                cancellationToken);
+            promptTokens = ProviderResultContract.ValidatePromptTokenCount(
+                await adapter.CountPromptTokensAsync(
+                    loaded.Provider, candidateMessages, cancellationToken));
         }
 
         return new(

@@ -33,6 +33,7 @@ internal static class HarnessProviderLimits
     internal const int MaxToolCallIdLength = 200;
     internal const int MaxToolNameLength = 100;
     internal const int MaxToolArgumentsBytes = 65_536;
+    internal const int MaxEmbeddingDimensions = 4_096;
     internal const int MaxAssistantContentBytes = 1_048_576;
     internal const int MaxReasoningContentBytes = 1_048_576;
     internal const int MaxAggregateContextContentBytes = 1_048_576;
@@ -62,15 +63,18 @@ internal static class HarnessToolCatalog
     ];
 
     internal static string ContinuationFingerprint(
-        string providerType,
-        string model,
+        ProviderConfig provider,
+        string providerScope,
         string systemPrompt)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            contractVersion = 1,
-            providerType,
-            model,
+            contractVersion = 2,
+            provider.Id,
+            provider.Type,
+            provider.Model,
+            provider.ConfigurationJson,
+            providerScope,
             systemPrompt,
             tools = All.Select(tool => new
             {

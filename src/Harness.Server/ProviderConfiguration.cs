@@ -147,11 +147,17 @@ internal static partial class ProviderConfiguration
     internal static void ValidateDescriptor(ProviderPluginDescriptor descriptor)
     {
         ArgumentNullException.ThrowIfNull(descriptor.ConfigurationFields);
+        if (descriptor.ConfigurationFields.Count > 100)
+            throw new InvalidOperationException(
+                $"Provider plugin '{descriptor.Type}' exceeded the configuration-field limit.");
         var keys = new HashSet<string>(StringComparer.Ordinal);
         var projections = new HashSet<ProviderConfigurationProjection>();
         foreach (var field in descriptor.ConfigurationFields)
         {
             ArgumentNullException.ThrowIfNull(field);
+            if (!Enum.IsDefined(field.Type) || !Enum.IsDefined(field.Projection))
+                throw new InvalidOperationException(
+                    $"Provider plugin '{descriptor.Type}' has an unknown configuration field kind or projection.");
             if (!ConfigurationKey().IsMatch(field.Key) || !keys.Add(field.Key))
                 throw new InvalidOperationException(
                     $"Provider plugin '{descriptor.Type}' has an invalid or duplicate configuration key.");

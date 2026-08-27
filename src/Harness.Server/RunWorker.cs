@@ -117,6 +117,8 @@ internal sealed class RunWorker(
                     .ResolveCapability<IProviderChatCapability>(claim.ProviderType)
                     .TurnExecutor;
                 var providerPromptMetrics = providerPlugin as IProviderPromptMetricsCapability;
+                var providerNativeContinuation =
+                    providerPlugin as IProviderNativeContinuationCapability;
                 if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
                     throw new InvalidOperationException(
                         "Assistant delta stream could not start for the active run.");
@@ -127,7 +129,8 @@ internal sealed class RunWorker(
                     deltaBroadcaster, cancellation.Token,
                     memoryStore, memoryWikiStore, memoryWriteQueue,
                     toolPairCompactionMaintenance, timeProvider.GetUtcNow().UtcDateTime,
-                    execJobStore, logger, runtimeSettingsAccessor, providerDisplayName);
+                    execJobStore, logger, runtimeSettingsAccessor, providerDisplayName,
+                    providerNativeContinuation);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -278,7 +281,8 @@ internal sealed class RunWorker(
         ExecJobStore? execJobStore = null,
         ILogger<RunWorker>? logger = null,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor = null,
-        string providerDisplayName = "Provider")
+        string providerDisplayName = "Provider",
+        IProviderNativeContinuationCapability? providerNativeContinuation = null)
     {
         if (toolPairCompactionMaintenance is not null)
         {
@@ -304,12 +308,23 @@ internal sealed class RunWorker(
         var messages = context.Messages;
         if ((providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0)
         {
+            string? continuationScope = null;
+            if ((providerCapabilities & ProviderCapabilities.NativeContinuation) != 0)
+            {
+                var continuationCapability = providerNativeContinuation
+                    ?? throw new UnsupportedProviderCapabilityException(
+                        provider.Type, nameof(IProviderNativeContinuationCapability));
+                continuationScope = ProviderResultContract.ValidateContinuationScope(
+                    await continuationCapability.GetContinuationScopeAsync(
+                        provider, cancellationToken));
+            }
             await ExecuteInlineToolRunAsync(
                 connectionString, claim, provider, providerTurnExecutor, context,
                 workspace, deltaBroadcaster, cancellationToken, logger,
                 execJobStore, runtimeSettingsAccessor, memoryStore, memoryWikiStore,
                 memoryWriteQueue,
                 (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0,
+                continuationScope,
                 providerPromptMetrics,
                 providerDisplayName);
             return;
@@ -334,13 +349,15 @@ internal sealed class RunWorker(
             int maxCompletionTokens;
             if (providerPromptMetrics is { } promptMetrics)
             {
-                var metadata = await promptMetrics.GetOrchestrationMetadataAsync(
-                    provider, cancellationToken);
+                var metadata = ProviderResultContract.Validate(
+                    await promptMetrics.GetOrchestrationMetadataAsync(
+                        provider, cancellationToken));
                 if (metadata.Capability.ContextMaximum is not int contextMaximum)
                     throw new ProviderContextUnavailableException(
                         "Provider context metadata was unavailable.");
-                var promptTokenCount = await promptMetrics.CountPromptTokensAsync(
-                    provider, messages, toolChoice, cancellationToken);
+                var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
+                    await promptMetrics.CountPromptTokensAsync(
+                        provider, messages, toolChoice, cancellationToken));
                 var reservedHeadroom = (await (runtimeSettingsAccessor
                         ?? throw new InvalidOperationException("Runtime settings are unavailable."))
                     .GetAsync(cancellationToken)).ReservedCompletionTokens;
@@ -356,6 +373,8 @@ internal sealed class RunWorker(
             providerTimeout.CancelAfter(provider.RequestTimeout);
             void ResetProviderInactivityDeadline(int _) =>
                 providerTimeout.CancelAfter(provider.RequestTimeout);
+            var streamedAssistantBytes = 0;
+            var streamedReasoningBytes = 0;
             HarnessTurnResult turn;
             try
             {
@@ -367,12 +386,18 @@ internal sealed class RunWorker(
                         Tools: HarnessToolCatalog.All,
                         ContentDeltaCallback: delta =>
                         {
+                            ProviderResultContract.AccumulateStreamingDelta(
+                                ref streamedAssistantBytes, delta,
+                                MaxAssistantContentBytes, "assistant output");
                             deltaBroadcaster?.Publish(
                                 claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
                             return ValueTask.CompletedTask;
                         },
                         ReasoningDeltaCallback: delta =>
                         {
+                            ProviderResultContract.AccumulateStreamingDelta(
+                                ref streamedReasoningBytes, delta,
+                                MaxReasoningContentBytes, "reasoning output");
                             deltaBroadcaster?.PublishReasoning(
                                 claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
                             return ValueTask.CompletedTask;
@@ -581,6 +606,7 @@ internal sealed class RunWorker(
         MemoryWikiStore? memoryWikiStore,
         MemoryWriteQueue? memoryWriteQueue,
         bool supportsNativeContinuation,
+        string? continuationScope,
         IProviderPromptMetricsCapability? providerPromptMetrics,
         string providerDisplayName)
     {
@@ -593,7 +619,10 @@ internal sealed class RunWorker(
                 "Inline-tool provider transcript did not begin with a system instruction.");
         var continuationFingerprint = supportsNativeContinuation
             ? HarnessToolCatalog.ContinuationFingerprint(
-                provider.Type, provider.Model, systemPrompt)
+                provider,
+                continuationScope ?? throw new InvalidOperationException(
+                    "Native continuation scope was unavailable."),
+                systemPrompt)
             : null;
         if (continuationId is not null
             && !string.Equals(
@@ -632,13 +661,15 @@ internal sealed class RunWorker(
                 var promptMetrics = providerPromptMetrics
                     ?? throw new UnsupportedProviderCapabilityException(
                         provider.Type, nameof(IProviderPromptMetricsCapability));
-                var metadata = await promptMetrics.GetOrchestrationMetadataAsync(
-                    provider, cancellationToken);
+                var metadata = ProviderResultContract.Validate(
+                    await promptMetrics.GetOrchestrationMetadataAsync(
+                        provider, cancellationToken));
                 if (metadata.Capability.ContextMaximum is not int contextMaximum)
                     throw new ProviderContextUnavailableException(
                         "Provider context metadata was unavailable.");
-                var promptTokenCount = await promptMetrics.CountPromptTokensAsync(
-                    provider, messages, HarnessToolChoice.Auto, cancellationToken);
+                var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
+                    await promptMetrics.CountPromptTokensAsync(
+                        provider, messages, HarnessToolChoice.Auto, cancellationToken));
                 var reservedHeadroom = (await (runtimeSettingsAccessor
                         ?? throw new InvalidOperationException("Runtime settings are unavailable."))
                     .GetAsync(cancellationToken)).ReservedCompletionTokens;
@@ -650,6 +681,9 @@ internal sealed class RunWorker(
                 HarnessToolInvocation invocation,
                 CancellationToken callbackCancellationToken)
             {
+                ArgumentNullException.ThrowIfNull(invocation);
+                ProviderResultContract.ValidateToolCall(invocation.Call);
+                ProviderResultContract.ValidateOrderedOutput(invocation.PrecedingOutput);
                 ParsedToolCall parsedCall;
                 await callbackGate.WaitAsync(callbackCancellationToken);
                 try
@@ -691,6 +725,8 @@ internal sealed class RunWorker(
                 }
             }
 
+            var streamedAssistantBytes = 0;
+            var streamedReasoningBytes = 0;
             HarnessTurnResult result;
             try
             {
@@ -707,12 +743,18 @@ internal sealed class RunWorker(
                     OrderedToolCallback: HandleToolAsync,
                     ContentDeltaCallback: delta =>
                     {
+                        ProviderResultContract.AccumulateStreamingDelta(
+                            ref streamedAssistantBytes, delta,
+                            MaxAssistantContentBytes, "assistant output");
                         deltaBroadcaster?.Publish(
                             claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
                         return ValueTask.CompletedTask;
                     },
                         ReasoningDeltaCallback: delta =>
                     {
+                        ProviderResultContract.AccumulateStreamingDelta(
+                            ref streamedReasoningBytes, delta,
+                            MaxReasoningContentBytes, "reasoning output");
                         deltaBroadcaster?.PublishReasoning(
                             claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
                         return ValueTask.CompletedTask;
@@ -2042,6 +2084,7 @@ internal sealed class RunWorker(
         HarnessPartialTurn partialTurn,
         CancellationToken cancellationToken)
     {
+        ProviderResultContract.ValidatePartialTurn(partialTurn);
         const string reasoningSql = """
             INSERT INTO reasoning_messages (
                 id, owner_user_id, conversation_id, run_id, run_sequence, content)
@@ -2227,6 +2270,22 @@ internal sealed class RunWorker(
             || (result.OrderedOutput?.Any(item => item is null) ?? false))
             throw new ProviderProtocolException(
                 $"{providerDisplayName} returned an invalid turn envelope.");
+        if (result.AssistantContent is { } assistantContent
+            && Encoding.UTF8.GetByteCount(assistantContent) > MaxAssistantContentBytes
+            || result.ReasoningContent is { } reasoningContent
+            && Encoding.UTF8.GetByteCount(reasoningContent) > MaxReasoningContentBytes)
+            throw new ProviderProtocolException(
+                $"{providerDisplayName} returned oversized turn output.");
+        var callIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var call in result.ToolCalls)
+        {
+            ProviderResultContract.ValidateToolCall(call);
+            if (!callIds.Add(call.CallId))
+                throw new ProviderProtocolException(
+                    $"{providerDisplayName} returned duplicate tool-call IDs.");
+        }
+        if (result.OrderedOutput is not null)
+            ProviderResultContract.ValidateOrderedOutput(result.OrderedOutput);
         var hasDeferredCalls = result.ToolCalls.Count != 0;
         if ((hasDeferredCalls && (!allowDeferredToolCalls
                                   || result.FinishReason != HarnessFinishReason.ToolCalls))
@@ -2243,8 +2302,6 @@ internal sealed class RunWorker(
         var providerLabel = providerDisplayName;
         return exception switch
         {
-            JsonException => $"{providerLabel} returned invalid JSON.",
-            HttpRequestException => Bound($"{providerLabel} request failed: {exception.Message}", MaxErrorLength),
             ProviderUnavailableException => Bound(exception.Message, MaxErrorLength),
             IHarnessCompletionLimitFailure limit
                 when HasPartialOutput(limit.PartialTurn) =>

@@ -64,6 +64,9 @@ function nullableInteger(value: unknown, field: string): number | null {
 }
 
 function decodeConfigurationFields(value: unknown[]): ProviderConfigurationFieldDescriptor[] {
+  if (value.length > 100) {
+    throw new Error('Provider plugin configuration field limit was exceeded.')
+  }
   const keys = new Set<string>()
   const projections = new Set<string>()
   return value.map((item): ProviderConfigurationFieldDescriptor => {

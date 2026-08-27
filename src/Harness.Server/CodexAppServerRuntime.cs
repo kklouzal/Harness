@@ -34,6 +34,15 @@ internal sealed class CodexAppServerPartialFailureException(
     public HarnessPartialTurn PartialTurn { get; } = partialTurn;
 }
 
+internal sealed class CodexAppServerPartialProtocolException(
+    CodexAppServerProtocolException innerException,
+    HarnessPartialTurn partialTurn) : CodexAppServerProtocolException(
+        innerException.Message, innerException),
+    IHarnessProviderStreamFailure
+{
+    public HarnessPartialTurn PartialTurn { get; } = partialTurn;
+}
+
 internal sealed class CodexAppServerPartialCancellationException(
     OperationCanceledException innerException,
     HarnessPartialTurn partialTurn) : OperationCanceledException(
@@ -531,8 +540,7 @@ internal sealed class CodexAppServerRuntime(
             if (partial.Content is not null || partial.ReasoningContent is not null)
             {
                 if (exception is CodexAppServerProtocolException protocol)
-                    throw new CodexAppServerProtocolException(
-                        protocol.Message, protocol, partial);
+                    throw new CodexAppServerPartialProtocolException(protocol, partial);
                 throw new CodexAppServerPartialFailureException(exception, partial);
             }
             throw;

@@ -1506,11 +1506,12 @@ public sealed class CodexAppServerClientTests
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
 
-        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+        var error = await Assert.ThrowsAsync<CodexAppServerPartialProtocolException>(() => runtime.ExecuteAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
             timeout: TimeSpan.FromSeconds(5)));
 
         Assert.Equal("Codex app-server completed assistant ID did not match the request.", error.Message);
+        Assert.Equal("partial", error.PartialTurn.Content);
     }
 
     [Fact]
@@ -1884,11 +1885,16 @@ public sealed class CodexAppServerClientTests
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
 
-        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+        var error = await Assert.ThrowsAsync<CodexAppServerPartialProtocolException>(() => runtime.ExecuteAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
             timeout: TimeSpan.FromSeconds(5)));
 
         Assert.Contains($"{label} content exceeded", error.Message, StringComparison.Ordinal);
+        var partial = label == "assistant"
+            ? error.PartialTurn.Content
+            : error.PartialTurn.ReasoningContent;
+        Assert.NotNull(partial);
+        Assert.Equal(maxBytes, System.Text.Encoding.UTF8.GetByteCount(partial));
     }
 
     [Fact]

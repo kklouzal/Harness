@@ -1,49 +1,26 @@
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.ComponentModel;
 
-internal interface IProviderTurnExecutor
+internal static class CodexFailureBoundary
 {
-    string ProviderType { get; }
-
-    Task<HarnessTurnResult> ExecuteTurnAsync(
-        ProviderConfig provider,
-        HarnessTurnRequest request,
-        CancellationToken cancellationToken);
-}
-
-internal sealed class OpenAiHttpProviderTurnExecutor(
-    string providerType,
-    IProviderDeferredToolChatCapability toolAware) : IProviderTurnExecutor
-{
-    public string ProviderType { get; } = providerType;
-
-    public async Task<HarnessTurnResult> ExecuteTurnAsync(
-        ProviderConfig provider,
-        HarnessTurnRequest request,
-        CancellationToken cancellationToken)
+    internal static async Task<T> InvokeAsync<T>(
+        Func<Task<T>> operation,
+        string unavailableMessage,
+        CancellationToken callerToken)
     {
-        ValidateRequest(provider, request);
-        if (request.ContinuationId is not null)
-            throw new InvalidOperationException($"{ProviderType} does not support durable continuation IDs.");
-        if (request.ReasoningEffort is not null)
-            throw new InvalidOperationException($"{ProviderType} does not advertise reasoning-effort selection.");
-        if (request.MaxCompletionTokens is not > 0)
-            throw new InvalidOperationException($"{ProviderType} requires caller-supplied positive completion-token admission.");
-
-        return await toolAware.CompleteChatAsync(provider, request, cancellationToken);
-    }
-
-    private void ValidateRequest(ProviderConfig provider, HarnessTurnRequest request)
-    {
-        ArgumentNullException.ThrowIfNull(provider);
-        ArgumentNullException.ThrowIfNull(request);
-        if (!string.Equals(provider.Type, ProviderType, StringComparison.Ordinal))
-            throw new InvalidOperationException("Provider type did not match the selected executor.");
-        if (string.IsNullOrWhiteSpace(request.SelectedModel))
-            throw new ArgumentException("Selected model is required.", nameof(request));
-        if (!string.Equals(request.SelectedModel, provider.Model, StringComparison.Ordinal))
-            throw new InvalidOperationException("Selected model did not match the provider configuration.");
-        if (request.Messages is not { Count: > 0 })
-            throw new ArgumentException("At least one ordered provider message is required.", nameof(request));
+        try
+        {
+            return await operation();
+        }
+        catch (Exception exception) when (
+            exception is not IHarnessProviderStreamFailure
+            && (exception is IOException or Win32Exception or TimeoutException
+                || exception is OperationCanceledException
+                    && !callerToken.IsCancellationRequested))
+        {
+            throw new ProviderUnavailableException(unavailableMessage, exception);
+        }
     }
 }
 
@@ -88,7 +65,9 @@ internal sealed class CodexProviderAdapter(
             throw new InvalidOperationException("Codex account capability is unavailable.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
-        var account = await accountService.ReadAccountAsync(timeout.Token);
+        var account = await CodexFailureBoundary.InvokeAsync(
+            () => accountService.ReadAccountAsync(timeout.Token),
+            "Codex authentication status is unavailable.", cancellationToken);
         return new(
             account.IsAuthenticated(),
             account.Type,
@@ -101,7 +80,9 @@ internal sealed class CodexProviderAdapter(
     {
         if (accountService is null)
             throw new InvalidOperationException("Codex account capability is unavailable.");
-        var account = await accountService.ReadAccountAsync(cancellationToken);
+        var account = await CodexFailureBoundary.InvokeAsync(
+            () => accountService.ReadAccountAsync(cancellationToken),
+            "Codex authentication status is unavailable.", cancellationToken);
         return new(account.IsAuthenticated(), account.Type, account.Email,
             account.PlanType);
     }
@@ -113,7 +94,9 @@ internal sealed class CodexProviderAdapter(
             throw new InvalidOperationException("Codex account capability is unavailable.");
         try
         {
-            var login = await accountService.StartDeviceCodeLoginAsync(cancellationToken);
+            var login = await CodexFailureBoundary.InvokeAsync(
+                () => accountService.StartDeviceCodeLoginAsync(cancellationToken),
+                "Codex authentication is unavailable.", cancellationToken);
             return new(login.LoginId, login.VerificationUrl, login.UserCode, login.ExpiresAt);
         }
         catch (CodexLoginCapacityException exception)
@@ -131,8 +114,10 @@ internal sealed class CodexProviderAdapter(
             throw new InvalidOperationException("Codex account capability is unavailable.");
         try
         {
-            var completion = await accountService.PollLoginCompletionAsync(
-                loginId, wait, cancellationToken);
+            var completion = await CodexFailureBoundary.InvokeAsync(
+                () => accountService.PollLoginCompletionAsync(
+                    loginId, wait, cancellationToken),
+                "Codex authentication is unavailable.", cancellationToken);
             return new(completion.State switch
             {
                 CodexLoginCompletionState.Pending => ProviderAuthenticationCompletionState.Pending,
@@ -157,7 +142,31 @@ internal sealed class CodexProviderAdapter(
             throw new InvalidOperationException("Codex account capability is unavailable.");
         var health = await CodexProviderHealthProbe.ProbeAsync(
             provider, accountService, cancellationToken);
-        return new(health.Status);
+        return new(health.State);
+    }
+
+    public async Task<string> GetContinuationScopeAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        if (accountService is null)
+            throw new ProviderUnavailableException(
+                "Codex native-continuation scope is unavailable.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(provider.RequestTimeout);
+        var account = await CodexFailureBoundary.InvokeAsync(
+            () => accountService.ReadAccountAsync(timeout.Token),
+            "Codex native-continuation scope is unavailable.", cancellationToken);
+        if (!account.IsAuthenticated())
+            throw new ProviderUnavailableException("Codex authentication is required.");
+        var identity = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            account.Type,
+            account.Email,
+            account.UsesCodexManagedCredentials,
+            account.RuntimeIdentity
+        });
+        return Convert.ToHexString(SHA256.HashData(identity)).ToLowerInvariant();
     }
 
     public async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(
@@ -166,8 +175,10 @@ internal sealed class CodexProviderAdapter(
     {
         if (accountService is null)
             throw new InvalidOperationException("Codex model catalog capability is unavailable.");
-        return await ListVisibleTextModelsAsync(
-            accountService, provider.RequestTimeout, cancellationToken);
+        return await CodexFailureBoundary.InvokeAsync(
+            () => ListVisibleTextModelsAsync(
+                accountService, provider.RequestTimeout, cancellationToken),
+            "Codex model catalog is unavailable.", cancellationToken);
     }
 
     internal static async Task<IReadOnlyList<ProviderModel>> ListVisibleTextModelsAsync(
@@ -257,7 +268,14 @@ internal sealed class CodexProviderAdapter(
             && value == value.Trim() && seen.Add(value));
     }
 
-    public async Task<HarnessTurnResult> ExecuteTurnAsync(
+    public Task<HarnessTurnResult> ExecuteTurnAsync(
+        ProviderConfig provider,
+        HarnessTurnRequest request,
+        CancellationToken cancellationToken) => CodexFailureBoundary.InvokeAsync(
+        () => ExecuteTurnCoreAsync(provider, request, cancellationToken),
+        "Codex chat is unavailable.", cancellationToken);
+
+    private async Task<HarnessTurnResult> ExecuteTurnCoreAsync(
         ProviderConfig provider,
         HarnessTurnRequest request,
         CancellationToken cancellationToken)
