@@ -33,6 +33,7 @@ public sealed class OpenAiNonStreamingCompletionParserTests
         "{\"choices\":[]}",
         "{\"choices\":[{\"index\":1,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"answer\"}}]}",
         "{\"choices\":[{\"index\":0,\"finish_reason\":\"unknown\",\"message\":{\"role\":\"assistant\",\"content\":\"answer\"}}]}",
+        "{\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"answer\",\"tool_calls\":[]}}]}",
         "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"user\",\"content\":\"answer\"}}]}",
         "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"answer\",\"tool_calls\":[{}]}}]}",
         "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"answer\"}}],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":2,\"total_tokens\":1}}",

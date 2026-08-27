@@ -197,7 +197,6 @@ internal static class OpenAiNonStreamingCompletionParser
         {
             "stop" => HarnessFinishReason.Completed,
             "length" => HarnessFinishReason.OutputLimit,
-            "tool_calls" => HarnessFinishReason.ToolCalls,
             _ => throw Invalid(providerLabel)
         };
         return new(content.GetString()!, normalizedFinishReason, usage);
