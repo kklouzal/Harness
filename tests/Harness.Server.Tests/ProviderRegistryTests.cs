@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Json;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using Xunit;
 
@@ -877,6 +879,113 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task ConversationProviderSelection_ValidatesCatalogAndSnapshotsModelAndReasoning()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "conversation-selection-owner");
+        var other = await InitializeConfiguredAsync(connectionString, "conversation-selection-other");
+        var catalog = new SelectionCodexAccountService();
+        static void Configure(IServiceCollection services, ICodexAccountService account)
+        {
+            services.RemoveAll<ICodexAccountService>();
+            services.AddSingleton(account);
+            services.RemoveAll<LlamaCppSettings>();
+            services.AddSingleton(new LlamaCppSettings(
+                new Uri("http://selection-provider.invalid/"),
+                "selection-placeholder", TimeSpan.FromSeconds(30)));
+        }
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(
+                connectionString, owner, configureServices: services => Configure(services, catalog));
+            await using var otherFactory = new DatabaseApplicationFactory(
+                connectionString, other, configureServices: services => Configure(services, catalog));
+            using var client = factory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var codex = await CreateProviderAsync(
+                client, "Selectable Codex", null, "codex-a", true, 1, type: "codex");
+            using (var catalogResponse = await client.GetAsync($"/api/providers/{codex.Id}/models"))
+            {
+                Assert.True(catalogResponse.IsSuccessStatusCode,
+                    await catalogResponse.Content.ReadAsStringAsync());
+            }
+
+            using var agentResult = await client.PostAsJsonAsync(
+                "/api/agents", new { name = "Selector", systemPrompt = "Use snapshots." });
+            var agent = (await agentResult.Content.ReadFromJsonAsync<AgentResponse>())!;
+            using var createResult = await client.PostAsJsonAsync(
+                $"/api/agents/{agent.Id}/conversations", new { title = "Selection" });
+            var conversation = (await createResult.Content.ReadFromJsonAsync<ProviderConversationResponse>())!;
+
+            await AssertStatusAsync(HttpStatusCode.BadRequest, client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = codex.Id, model = "unknown", reasoningEffort = "high" }));
+            await AssertStatusAsync(HttpStatusCode.BadRequest, client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = codex.Id, model = "codex-a", reasoningEffort = "unsupported" }));
+            await AssertStatusAsync(HttpStatusCode.NotFound, otherClient.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = codex.Id, model = "codex-a", reasoningEffort = "high" }));
+
+            using (var selected = await client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = codex.Id, model = "codex-a", reasoningEffort = "high" }))
+            {
+                Assert.Equal(HttpStatusCode.OK, selected.StatusCode);
+                var response = (await selected.Content.ReadFromJsonAsync<ProviderConversationResponse>())!;
+                Assert.Equal("codex-a", response.SelectedModel);
+                Assert.Equal("high", response.ReasoningEffort);
+            }
+
+            await using var connection = await OpenAsync(connectionString);
+            await using (var setThread = new NpgsqlCommand(
+                "UPDATE conversations SET codex_thread_id='thread-a' WHERE id=@conversation", connection))
+            {
+                setThread.Parameters.AddWithValue("conversation", conversation.Id);
+                Assert.Equal(1, await setThread.ExecuteNonQueryAsync());
+            }
+            await AssertStatusAsync(HttpStatusCode.OK, client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = codex.Id, model = "codex-a", reasoningEffort = "high" }));
+            Assert.Equal("thread-a", await ScalarStringAsync(connection,
+                "SELECT codex_thread_id FROM conversations WHERE id=@id", conversation.Id));
+
+            await AssertStatusAsync(HttpStatusCode.OK, client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = codex.Id, model = "codex-b", reasoningEffort = "low" }));
+            Assert.Null(await ScalarStringAsync(connection,
+                "SELECT codex_thread_id FROM conversations WHERE id=@id", conversation.Id));
+
+            var listed = Assert.Single((await client.GetFromJsonAsync<ProviderConversationResponse[]>(
+                $"/api/agents/{agent.Id}/conversations"))!);
+            Assert.Equal("codex-b", listed.SelectedModel);
+            Assert.Equal("low", listed.ReasoningEffort);
+
+            using var turnResult = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/turns", new { content = "Snapshot selection" });
+            var turn = (await turnResult.Content.ReadFromJsonAsync<ProviderTurnResponse>())!;
+            Assert.Equal("codex-b", turn.Run.ProviderModel);
+            Assert.Equal("low", turn.Run.ProviderReasoningEffort);
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = codex.Id, model = "codex-a", reasoningEffort = "high" }));
+            await AssertStatusAsync(HttpStatusCode.OK, client.PostAsync($"/api/runs/{turn.Run.Id}/cancel", null));
+            await AssertStatusAsync(HttpStatusCode.OK, client.PutAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = codex.Id, model = "codex-a", reasoningEffort = "high" }));
+
+            var savedRun = (await client.GetFromJsonAsync<ProviderRunResponse>(
+                $"/api/runs/{turn.Run.Id}"))!;
+            Assert.Equal("codex-b", savedRun.ProviderModel);
+            Assert.Equal("low", savedRun.ProviderReasoningEffort);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task InitializeAsync_BackfillsLegacyProviderReferencesAndSnapshots_AndIsIdempotent()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -1055,7 +1164,8 @@ public sealed class ProviderRegistryTests
     private static async Task AssertStatusAsync(HttpStatusCode expected, Task<HttpResponseMessage> responseTask)
     {
         using var response = await responseTask;
-        Assert.Equal(expected, response.StatusCode);
+        Assert.True(expected == response.StatusCode,
+            $"Expected {(int)expected} but received {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync()}");
     }
 
     private static async Task<NpgsqlConnection> OpenAsync(string connectionString)
@@ -1076,6 +1186,15 @@ public sealed class ProviderRegistryTests
     {
         await using var command = new NpgsqlCommand(sql, connection);
         return (Guid)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<string?> ScalarStringAsync(
+        NpgsqlConnection connection, string sql, Guid id)
+    {
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", id);
+        var value = await command.ExecuteScalarAsync();
+        return value is null or DBNull ? null : (string)value;
     }
 
     private static async Task<ProviderCheck[]> ReadProviderCheckStructureAsync(NpgsqlConnection connection)
@@ -1160,7 +1279,9 @@ public sealed class ProviderRegistryTests
         Guid AgentId,
         string Title,
         Guid ProviderId,
-        string ProviderName);
+        string ProviderName,
+        string SelectedModel,
+        string? ReasoningEffort);
 
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     private sealed record ProviderTurnResponse(MessageResponse Message, ProviderRunResponse Run);
@@ -1178,5 +1299,32 @@ public sealed class ProviderRegistryTests
         long? TotalTokens,
         long? CachedPromptTokens,
         Guid ProviderId,
-        string ProviderName);
+        string ProviderName,
+        string ProviderModel,
+        string? ProviderReasoningEffort);
+
+    private sealed class SelectionCodexAccountService : ICodexAccountService
+    {
+        public Task<CodexAppServerProtocol.ModelListResponse> ListModelsAsync(
+            string? cursor = null,
+            uint? limit = null,
+            bool? includeHidden = null,
+            CancellationToken cancellationToken = default) => Task.FromResult(
+                new CodexAppServerProtocol.ModelListResponse(
+                    [Model("codex-a"), Model("codex-b")], null));
+
+        private static CodexAppServerProtocol.Model Model(string id) => new(
+            id, id, null, null, null, id, "Selectable test model", null, false,
+            [new CodexAppServerProtocol.ReasoningEffortOption("low", "Low"),
+             new CodexAppServerProtocol.ReasoningEffortOption("high", "High")],
+            "high", ["text"], false, null, [], [], null, id == "codex-a");
+
+        public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task<CodexLoginCompletion> PollLoginCompletionAsync(
+            string loginId, TimeSpan wait, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
 }

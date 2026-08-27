@@ -993,6 +993,7 @@ public sealed class CodexAppServerClientTests
             Assert.Equal("thread-1", turnParams.GetProperty("threadId").GetString());
             Assert.Equal("text", turnParams.GetProperty("input")[0].GetProperty("type").GetString());
             Assert.Equal("hello", turnParams.GetProperty("input")[0].GetProperty("text").GetString());
+            Assert.Equal("high", turnParams.GetProperty("effort").GetString());
             await ReplyAsync(process, turnStart, new { turn = new { id = "turn-1", status = "inProgress", items = Array.Empty<object>() } });
             await process.WriteServerMessageAsync(new { method = "item/reasoning/textDelta", @params = new { threadId = "thread-1", turnId = "turn-1", itemId = "reasoning-1", delta = "think" } });
             await reasoningObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -1006,7 +1007,7 @@ public sealed class CodexAppServerClientTests
         var contentDeltas = new List<string>();
         var reasoningDeltas = new List<string>();
         var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
-            new CodexAppServerExecution("hello", Cwd: "/work"), timeout: TimeSpan.FromSeconds(5),
+            new CodexAppServerExecution("hello", Cwd: "/work", ReasoningEffort: "high"), timeout: TimeSpan.FromSeconds(5),
             onContentDelta: delta => { contentDeltas.Add(delta); contentObserved.SetResult(); return ValueTask.CompletedTask; },
             onReasoningDelta: delta => { reasoningDeltas.Add(delta); reasoningObserved.SetResult(); return ValueTask.CompletedTask; });
 

@@ -391,6 +391,13 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             WHERE c.owner_user_id = d.owner_user_id
               AND c.provider_id IS NULL;
 
+            UPDATE conversations c
+            SET selected_model = p.model
+            FROM providers p
+            WHERE p.id = c.provider_id
+              AND p.owner_user_id = c.owner_user_id
+              AND c.selected_model IS NULL;
+
             UPDATE runs r
             SET provider_id = p.id,
                 provider_name = p.name,
@@ -446,6 +453,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             ALTER TABLE conversation_compactions
                 VALIDATE CONSTRAINT conversation_compactions_provider_snapshot_check;
             ALTER TABLE conversations ALTER COLUMN provider_id SET NOT NULL;
+            ALTER TABLE conversations ALTER COLUMN selected_model SET NOT NULL;
             ALTER TABLE runs ALTER COLUMN provider_id SET NOT NULL;
             ALTER TABLE runs ALTER COLUMN provider_name SET NOT NULL;
             ALTER TABLE runs ALTER COLUMN provider_type SET NOT NULL;

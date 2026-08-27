@@ -59,7 +59,10 @@ internal static class PostgresTestSupport
 }
 
 internal sealed class DatabaseApplicationFactory(
-    string connectionString, CurrentUser user, string? workspaceRoot = null)
+    string connectionString,
+    CurrentUser user,
+    string? workspaceRoot = null,
+    Action<IServiceCollection>? configureServices = null)
     : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -77,6 +80,7 @@ internal sealed class DatabaseApplicationFactory(
             services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
             services.RemoveAll<CurrentIdentity>();
             services.AddSingleton(new CurrentIdentity(user));
+            configureServices?.Invoke(services);
         });
     }
 }

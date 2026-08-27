@@ -153,7 +153,8 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("threadId")] string ThreadId,
         [property: JsonPropertyName("input")] IReadOnlyList<TextUserInput> Input,
         [property: JsonPropertyName("cwd"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Cwd = null,
-        [property: JsonPropertyName("model"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null);
+        [property: JsonPropertyName("model"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
+        [property: JsonPropertyName("effort"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Effort = null);
 
     internal sealed record TurnStartResponse([property: JsonPropertyName("turn")] Turn Turn);
     internal sealed record TurnInterruptParams(

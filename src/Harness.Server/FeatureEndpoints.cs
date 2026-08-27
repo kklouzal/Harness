@@ -1,4 +1,5 @@
 using Npgsql;
+using NpgsqlTypes;
 
 internal static class FeatureEndpoints
 {
@@ -46,6 +47,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
+        app.MapPut("/api/conversations/{conversationId:guid}/provider-selection", SelectConversationProviderAsync);
     }
 
     private static async Task<IResult> ListProvidersAsync(IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
@@ -310,22 +312,8 @@ internal static class FeatureEndpoints
 
         try
         {
-            IReadOnlyList<ProviderModelResponse> models;
-            if (ProviderTypes.UsesHttpTransport(provider.Type))
-            {
-                models = (await contextService.ListModelsAsync(provider, cancellationToken))
-                    .Select(model => ProviderModelResponse.ForHttp(model.Id, model.ContextMaximum))
-                    .ToArray();
-            }
-            else if (provider.Type == ProviderTypes.Codex)
-            {
-                models = await ListCodexModelsAsync(
-                    provider.RequestTimeout, codexAccountService, cancellationToken);
-            }
-            else
-            {
-                return ProviderModelsUnavailable(provider, "Provider type is unsupported.");
-            }
+            var models = await DiscoverProviderModelsAsync(
+                provider, contextService, codexAccountService, cancellationToken);
 
             return Results.Ok(new ProviderModelsResponse(
                 provider.Id, provider.Type, "available", null, models));
@@ -386,6 +374,22 @@ internal static class FeatureEndpoints
         Results.Ok(new ProviderModelsResponse(
             provider.Id, provider.Type, "unavailable", error, []));
 
+    private static async Task<IReadOnlyList<ProviderModelResponse>> DiscoverProviderModelsAsync(
+        ProviderConfig provider,
+        LlamaCppContextService contextService,
+        ICodexAccountService codexAccountService,
+        CancellationToken cancellationToken)
+    {
+        if (ProviderTypes.UsesHttpTransport(provider.Type))
+            return (await contextService.ListModelsAsync(provider, cancellationToken))
+                .Select(model => ProviderModelResponse.ForHttp(model.Id, model.ContextMaximum))
+                .ToArray();
+        if (provider.Type == ProviderTypes.Codex)
+            return await ListCodexModelsAsync(
+                provider.RequestTimeout, codexAccountService, cancellationToken);
+        throw new InvalidOperationException("Provider type is unsupported.");
+    }
+
     private static async Task<IResult> SwitchConversationProviderAsync(Guid conversationId, Guid providerId, IConfiguration configuration, CurrentIdentity currentIdentity, AssistantDeltaBroadcaster deltaBroadcaster, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
@@ -404,13 +408,15 @@ internal static class FeatureEndpoints
             if ((bool)(await active.ExecuteScalarAsync(cancellationToken))!)
                 return Results.Conflict(new { error = "Conversation has queued or running work." });
         }
-        await using (var provider = new NpgsqlCommand("SELECT enabled FROM providers WHERE id=@provider AND owner_user_id=@owner FOR SHARE", connection, transaction))
+        string providerModel;
+        await using (var provider = new NpgsqlCommand("SELECT enabled, model FROM providers WHERE id=@provider AND owner_user_id=@owner FOR SHARE", connection, transaction))
         {
             provider.Parameters.AddWithValue("provider", providerId);
             provider.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-            var enabled = await provider.ExecuteScalarAsync(cancellationToken);
-            if (enabled is null) return Results.NotFound();
-            if (!(bool)enabled) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
+            await using var reader = await provider.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
+            providerModel = reader.GetString(1);
         }
         await using (var command = new NpgsqlCommand("""
             UPDATE conversations
@@ -418,18 +424,153 @@ internal static class FeatureEndpoints
                     WHEN provider_id IS DISTINCT FROM @provider THEN NULL
                     ELSE codex_thread_id
                 END,
+                selected_model = CASE
+                    WHEN provider_id IS DISTINCT FROM @provider THEN @model
+                    ELSE selected_model
+                END,
+                reasoning_effort = CASE
+                    WHEN provider_id IS DISTINCT FROM @provider THEN NULL
+                    ELSE reasoning_effort
+                END,
                 provider_id = @provider
             WHERE id = @conversation AND owner_user_id = @owner
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
             command.Parameters.AddWithValue("provider", providerId);
+            command.Parameters.AddWithValue("model", providerModel);
             command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         return Results.NoContent();
+    }
+
+    private static async Task<IResult> SelectConversationProviderAsync(
+        Guid conversationId,
+        ConversationProviderSelectionRequest request,
+        IConfiguration configuration,
+        IProviderRegistryReader providerStore,
+        LlamaCppContextService contextService,
+        ICodexAccountService codexAccountService,
+        CurrentIdentity currentIdentity,
+        AssistantDeltaBroadcaster deltaBroadcaster,
+        CancellationToken cancellationToken)
+    {
+        if (request.ProviderId == Guid.Empty) return Invalid("Provider ID is required.");
+        if (string.IsNullOrWhiteSpace(request.Model)
+            || request.Model.Length > 500
+            || request.Model != request.Model.Trim())
+            return Invalid("Model must contain 1 to 500 characters without leading or trailing whitespace.");
+        if (request.ReasoningEffort is not null
+            && (string.IsNullOrWhiteSpace(request.ReasoningEffort)
+                || request.ReasoningEffort.Length > 100
+                || request.ReasoningEffort != request.ReasoningEffort.Trim()))
+            return Invalid("Reasoning effort must be null or contain 1 to 100 characters without leading or trailing whitespace.");
+
+        var discoveredProvider = await providerStore.GetAsync(
+            currentIdentity.User.Id, request.ProviderId, cancellationToken);
+        if (discoveredProvider is null) return Results.NotFound();
+        if (!discoveredProvider.Enabled)
+            return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
+
+        IReadOnlyList<ProviderModelResponse> models;
+        try
+        {
+            models = await DiscoverProviderModelsAsync(
+                discoveredProvider, contextService, codexAccountService, cancellationToken);
+        }
+        catch (Exception exception) when (IsProviderModelDiscoveryFailure(exception, cancellationToken))
+        {
+            return Results.Json(
+                new { error = "Provider model catalog is unavailable; explicit model or reasoning selection was not changed." },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
+        var selectedModel = models.SingleOrDefault(model =>
+            string.Equals(model.Id, request.Model, StringComparison.Ordinal));
+        if (selectedModel is null)
+            return Invalid("The selected model is not present in the provider model catalog.");
+        if (request.ReasoningEffort is not null
+            && (selectedModel.SupportedReasoningEfforts is null
+                || !selectedModel.SupportedReasoningEfforts.Contains(
+                    request.ReasoningEffort, StringComparer.Ordinal)))
+            return Invalid("The selected reasoning effort is not supported by the selected model.");
+
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
+        await using (var conversation = new NpgsqlCommand(
+            "SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE",
+            connection, transaction))
+        {
+            conversation.Parameters.AddWithValue("conversation", conversationId);
+            conversation.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            if (await conversation.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+        }
+        await using (var active = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running'))",
+            connection, transaction))
+        {
+            active.Parameters.AddWithValue("conversation", conversationId);
+            active.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            if ((bool)(await active.ExecuteScalarAsync(cancellationToken))!)
+                return Results.Conflict(new { error = "Conversation has queued or running work." });
+        }
+        await using (var provider = new NpgsqlCommand(
+            "SELECT enabled, type, base_url, model, request_timeout_seconds FROM providers WHERE id=@provider AND owner_user_id=@owner FOR SHARE",
+            connection, transaction))
+        {
+            provider.Parameters.AddWithValue("provider", request.ProviderId);
+            provider.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            await using var reader = await provider.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!reader.GetBoolean(0))
+                return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
+            var baseUrl = reader.IsDBNull(2) ? null : reader.GetString(2);
+            if (!string.Equals(reader.GetString(1), discoveredProvider.Type, StringComparison.Ordinal)
+                || !string.Equals(baseUrl, discoveredProvider.BaseUrl?.AbsoluteUri, StringComparison.Ordinal)
+                || !string.Equals(reader.GetString(3), discoveredProvider.Model, StringComparison.Ordinal)
+                || reader.GetInt32(4) != (int)discoveredProvider.RequestTimeout.TotalSeconds)
+                return Results.Conflict(new { error = "Provider configuration changed during model discovery; retry the selection." });
+        }
+
+        ConversationResponse response;
+        await using (var command = new NpgsqlCommand("""
+            UPDATE conversations c
+            SET codex_thread_id = CASE
+                    WHEN c.provider_id IS DISTINCT FROM @provider
+                      OR c.selected_model IS DISTINCT FROM @model THEN NULL
+                    ELSE c.codex_thread_id
+                END,
+                provider_id = @provider,
+                selected_model = @model,
+                reasoning_effort = @reasoning_effort
+            FROM providers p
+            WHERE c.id=@conversation AND c.owner_user_id=@owner
+              AND p.id=@provider AND p.owner_user_id=@owner
+            RETURNING c.id, c.owner_user_id, c.agent_id, c.title,
+                      c.provider_id, p.name, c.selected_model, c.reasoning_effort
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            command.Parameters.AddWithValue("provider", request.ProviderId);
+            command.Parameters.AddWithValue("model", request.Model!);
+            command.Parameters.Add("reasoning_effort", NpgsqlDbType.Text).Value =
+                (object?)request.ReasoningEffort ?? DBNull.Value;
+            command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            response = new ConversationResponse(
+                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
+                reader.GetGuid(4), reader.GetString(5), reader.GetString(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7));
+        }
+        await transaction.CommitAsync(cancellationToken);
+        deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        return Results.Ok(response);
     }
 
     private static NpgsqlCommand ProviderCommand(string sql, NpgsqlConnection connection, NpgsqlTransaction transaction, Guid id, Guid owner, ProviderConfigInput input)
@@ -591,7 +732,8 @@ internal static class FeatureEndpoints
                 WHERE id = @agent_id AND owner_user_id = @owner_user_id
             );
 
-            SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name
+            SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
+                   c.selected_model, c.reasoning_effort
             FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
             WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id
             ORDER BY title, id;
@@ -617,7 +759,8 @@ internal static class FeatureEndpoints
                 reader.GetGuid(0),
                 reader.GetGuid(1),
                 reader.GetGuid(2),
-                reader.GetString(3), reader.GetGuid(4), reader.GetString(5)));
+                reader.GetString(3), reader.GetGuid(4), reader.GetString(5),
+                reader.GetString(6), reader.IsDBNull(7) ? null : reader.GetString(7)));
         }
 
         return Results.Ok(conversations);
@@ -690,7 +833,8 @@ internal static class FeatureEndpoints
             FROM agents
             WHERE id = @agent_id AND owner_user_id = @owner_user_id
             RETURNING id, owner_user_id, agent_id, title, provider_id,
-                (SELECT name FROM providers WHERE providers.id=conversations.provider_id);
+                (SELECT name FROM providers WHERE providers.id=conversations.provider_id),
+                selected_model, reasoning_effort;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -710,7 +854,8 @@ internal static class FeatureEndpoints
             reader.GetGuid(0),
             reader.GetGuid(1),
             reader.GetGuid(2),
-            reader.GetString(3), reader.GetGuid(4), reader.GetString(5)), statusCode: StatusCodes.Status201Created);
+            reader.GetString(3), reader.GetGuid(4), reader.GetString(5),
+            reader.GetString(6), reader.IsDBNull(7) ? null : reader.GetString(7)), statusCode: StatusCodes.Status201Created);
     }
 
     private static async Task<IResult> ListMessagesAsync(
@@ -850,7 +995,8 @@ internal static class FeatureEndpoints
             SET title = @title
             WHERE id = @id AND owner_user_id = @owner_user_id
             RETURNING id, owner_user_id, agent_id, title, provider_id,
-                (SELECT name FROM providers WHERE providers.id=conversations.provider_id);
+                (SELECT name FROM providers WHERE providers.id=conversations.provider_id),
+                selected_model, reasoning_effort;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -866,7 +1012,9 @@ internal static class FeatureEndpoints
         }
 
         var response = new ConversationResponse(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3), reader.GetGuid(4), reader.GetString(5));
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
+            reader.GetGuid(4), reader.GetString(5), reader.GetString(6),
+            reader.IsDBNull(7) ? null : reader.GetString(7));
         await reader.DisposeAsync();
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         return Results.Ok(response);
@@ -1010,7 +1158,8 @@ internal static class FeatureEndpoints
             );
 
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                   provider_id, provider_name, provider_model, provider_reasoning_effort
             FROM runs
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             ORDER BY created_at, id;
@@ -1073,7 +1222,7 @@ internal static class FeatureEndpoints
                    r.id, r.owner_user_id, r.conversation_id, r.status,
                    r.created_at, r.started_at, r.completed_at, r.error,
                    r.prompt_tokens, r.completion_tokens, r.total_tokens, r.cached_prompt_tokens,
-                   r.provider_id, r.provider_name
+                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort
             FROM runs r
             INNER JOIN messages m
                 ON m.run_id = r.id
@@ -1085,7 +1234,7 @@ internal static class FeatureEndpoints
               AND r.request_id = @request_id;
             """;
         const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content) RETURNING id, conversation_id, run_id, run_sequence, role, content, created_at";
-        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, request_id, status) VALUES (@id, @owner_user_id, @conversation_id, @request_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name";
+        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, request_id, status) VALUES (@id, @owner_user_id, @conversation_id, @request_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name, provider_model, provider_reasoning_effort";
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
@@ -1187,7 +1336,8 @@ internal static class FeatureEndpoints
     {
         const string sql = """
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                   provider_id, provider_name, provider_model, provider_reasoning_effort
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -1357,11 +1507,13 @@ internal static class FeatureEndpoints
             SET status = 'cancelled', completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)), error = NULL
             WHERE id = @id AND owner_user_id = @owner_user_id AND status IN ('queued', 'running')
             RETURNING id, owner_user_id, conversation_id, status,
-                      created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name;
+                      created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                      provider_id, provider_name, provider_model, provider_reasoning_effort;
             """;
         const string existingSql = """
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_id, provider_name
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                   provider_id, provider_name, provider_model, provider_reasoning_effort
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -1513,7 +1665,9 @@ internal static class FeatureEndpoints
         reader.IsDBNull(offset + 9) ? null : reader.GetInt64(offset + 9),
         reader.IsDBNull(offset + 10) ? null : reader.GetInt64(offset + 10),
         reader.IsDBNull(offset + 11) ? null : reader.GetInt64(offset + 11),
-        reader.GetGuid(offset + 12), reader.GetString(offset + 13));
+        reader.GetGuid(offset + 12), reader.GetString(offset + 13),
+        reader.GetString(offset + 14),
+        reader.IsDBNull(offset + 15) ? null : reader.GetString(offset + 15));
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
@@ -1521,6 +1675,7 @@ internal static class FeatureEndpoints
     private sealed record CreateConversationRequest(string? Title);
     private sealed record CreateMessageRequest(string? Content);
     private sealed record CreateTurnRequest(string? Content, string? RequestId);
+    private sealed record ConversationProviderSelectionRequest(Guid ProviderId, string? Model, string? ReasoningEffort);
     private sealed record ContextEstimateRequest(string? CandidateMessage);
     private sealed record ProviderMutationRequest(string? Name, string? Type, string? BaseUrl, string? Model, int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions);
     private sealed record ReorderProvidersRequest(IReadOnlyList<Guid>? ProviderIds);
@@ -1558,7 +1713,9 @@ internal static class FeatureEndpoints
                 model.IsDefault);
     }
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
-    private sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title, Guid ProviderId, string ProviderName);
+    private sealed record ConversationResponse(
+        Guid Id, Guid OwnerUserId, Guid AgentId, string Title,
+        Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
     private sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Guid RunId, int RunSequence, string Content, DateTime CreatedAt);
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
@@ -1576,7 +1733,9 @@ internal static class FeatureEndpoints
         long? TotalTokens,
         long? CachedPromptTokens,
         Guid ProviderId,
-        string ProviderName);
+        string ProviderName,
+        string ProviderModel,
+        string? ProviderReasoningEffort);
     private sealed record ToolExecutionResponse(
         Guid Id,
         Guid OwnerUserId,

@@ -425,7 +425,21 @@ internal sealed class DatabaseInitializer(
             ON conversations (owner_user_id, agent_id, title, id);
 
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS provider_id uuid;
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS selected_model text;
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS reasoning_effort text;
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS codex_thread_id text;
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversations'::regclass AND conname = 'conversations_provider_selection_check') THEN
+                ALTER TABLE conversations ADD CONSTRAINT conversations_provider_selection_check CHECK (
+                    (selected_model IS NULL OR
+                        (selected_model = btrim(selected_model) AND char_length(selected_model) BETWEEN 1 AND 500)) AND
+                    (reasoning_effort IS NULL OR
+                        (reasoning_effort = btrim(reasoning_effort) AND char_length(reasoning_effort) BETWEEN 1 AND 100)));
+            END IF;
+        END
+        $migration$;
 
         DO $migration$
         DECLARE
@@ -690,6 +704,7 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_base_url text;
         ALTER TABLE runs ALTER COLUMN provider_base_url DROP NOT NULL;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_model text;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_reasoning_effort text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS codex_thread_id text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS codex_turn_id text;
@@ -728,6 +743,9 @@ internal sealed class DatabaseInitializer(
                         AND char_length(provider_base_url) BETWEEN 1 AND 2000)
                      OR (provider_type = 'codex' AND provider_base_url IS NULL)) AND
                     provider_model = btrim(provider_model) AND char_length(provider_model) BETWEEN 1 AND 500 AND
+                    (provider_reasoning_effort IS NULL OR
+                        (provider_reasoning_effort = btrim(provider_reasoning_effort)
+                         AND char_length(provider_reasoning_effort) BETWEEN 1 AND 100)) AND
                     provider_request_timeout_seconds BETWEEN 1 AND 600
                 ) NOT VALID;
 
@@ -2263,6 +2281,11 @@ internal sealed class DatabaseInitializer(
                 SELECT default_chat_provider_id INTO NEW.provider_id
                 FROM provider_defaults WHERE owner_user_id = NEW.owner_user_id;
             END IF;
+            IF NEW.selected_model IS NULL THEN
+                SELECT model INTO NEW.selected_model
+                FROM providers
+                WHERE id = NEW.provider_id AND owner_user_id = NEW.owner_user_id;
+            END IF;
             RETURN NEW;
         END
         $function$ LANGUAGE plpgsql;
@@ -2273,9 +2296,11 @@ internal sealed class DatabaseInitializer(
         CREATE OR REPLACE FUNCTION snapshot_run_provider() RETURNS trigger AS $function$
         BEGIN
             IF NEW.provider_id IS NULL THEN
-                SELECT p.id, p.name, p.type, p.base_url, p.model, p.request_timeout_seconds
+                SELECT p.id, p.name, p.type, p.base_url, c.selected_model,
+                       c.reasoning_effort, p.request_timeout_seconds
                 INTO NEW.provider_id, NEW.provider_name, NEW.provider_type, NEW.provider_base_url,
-                     NEW.provider_model, NEW.provider_request_timeout_seconds
+                     NEW.provider_model, NEW.provider_reasoning_effort,
+                     NEW.provider_request_timeout_seconds
                 FROM conversations c
                 INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
                 WHERE c.id = NEW.conversation_id AND c.owner_user_id = NEW.owner_user_id;

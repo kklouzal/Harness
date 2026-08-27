@@ -179,7 +179,8 @@ public sealed class CodexProviderAdapterTests
                 },
                 delta => { contentDeltas.Add(delta); return ValueTask.CompletedTask; },
                 delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
-                "/workspace"),
+                "/workspace",
+                ReasoningEffort: "high"),
             cancellation.Token);
 
         Assert.Equal("/opt/codex", runtime.LaunchOptions!.FileName);
@@ -187,6 +188,7 @@ public sealed class CodexProviderAdapterTests
         Assert.Equal("/state/codex", runtime.LaunchOptions.Environment!["CODEX_HOME"]);
         Assert.Equal("thread-existing", runtime.Execution!.ThreadId);
         Assert.Equal("gpt-codex", runtime.Execution.Model);
+        Assert.Equal("high", runtime.Execution.ReasoningEffort);
         Assert.Equal("/workspace", runtime.Execution.Cwd);
         var tool = Assert.Single(runtime.Execution.DynamicTools!);
         Assert.Equal("lookup", tool.Name);

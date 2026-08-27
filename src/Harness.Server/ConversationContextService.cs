@@ -60,7 +60,7 @@ internal sealed class ConversationContextService(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+            SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions
             FROM conversations c
             INNER JOIN agents a

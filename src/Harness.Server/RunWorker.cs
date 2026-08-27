@@ -216,7 +216,8 @@ internal sealed class RunWorker(
             FROM candidate
             WHERE r.id = candidate.id
             RETURNING r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name,
-                      r.provider_type, r.provider_base_url, r.provider_model, r.provider_request_timeout_seconds;
+                      r.provider_type, r.provider_base_url, r.provider_model,
+                      r.provider_reasoning_effort, r.provider_request_timeout_seconds;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -227,7 +228,8 @@ internal sealed class RunWorker(
             ? new RunClaim(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
                 reader.GetGuid(3), reader.GetString(4), reader.GetString(5),
                 reader.IsDBNull(6) ? null : new Uri(reader.GetString(6)),
-                reader.GetString(7), TimeSpan.FromSeconds(reader.GetInt32(8)))
+                reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
+                TimeSpan.FromSeconds(reader.GetInt32(9)))
             : null;
     }
 
@@ -610,6 +612,7 @@ internal sealed class RunWorker(
                     provider.Model,
                     providerThreadId,
                     Tools: LlamaCppRequestBuilder.ProviderTurnTools,
+                    ReasoningEffort: claim.ProviderReasoningEffort,
                     ToolCallback: async (call, callbackCancellationToken) =>
                     {
                         await callbackGate.WaitAsync(callbackCancellationToken);
@@ -2119,7 +2122,7 @@ internal sealed class RunWorker(
 
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId,
         Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,
-        string ProviderModel, TimeSpan ProviderRequestTimeout);
+        string ProviderModel, string? ProviderReasoningEffort, TimeSpan ProviderRequestTimeout);
     internal sealed class ProviderCallTimeoutException(Exception innerException) : OperationCanceledException(
         "The provider call timed out before its stream completed.", innerException);
     private sealed class FixedHttpClientFactory(HttpClient client) : IHttpClientFactory

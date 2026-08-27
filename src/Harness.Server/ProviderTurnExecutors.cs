@@ -29,7 +29,8 @@ internal sealed record ProviderTurnRequest(
     string? WorkingDirectory = null,
     int? MaxCompletionTokens = null,
     string ToolChoice = "auto",
-    Action<int>? ResponseProgress = null);
+    Action<int>? ResponseProgress = null,
+    string? ReasoningEffort = null);
 
 internal sealed record ProviderTurnUsage(
     long? PromptTokens,
@@ -67,6 +68,8 @@ internal sealed class OpenAiHttpProviderTurnExecutor(IProviderAdapter adapter) :
         ValidateRequest(provider, request);
         if (request.ProviderThreadId is not null)
             throw new InvalidOperationException($"{ProviderType} does not support durable provider thread IDs.");
+        if (request.ReasoningEffort is not null)
+            throw new InvalidOperationException($"{ProviderType} does not advertise reasoning-effort selection.");
         if (request.MaxCompletionTokens is not > 0)
             throw new InvalidOperationException($"{ProviderType} requires caller-supplied positive completion-token admission.");
 
@@ -179,7 +182,8 @@ internal sealed class CodexProviderAdapter(
                 request.ProviderThreadId,
                 request.WorkingDirectory,
                 request.SelectedModel,
-                DynamicTools: tools),
+                DynamicTools: tools,
+                ReasoningEffort: request.ReasoningEffort),
             request.ToolCallback is null ? null : async (call, token) =>
             {
                 var toolResult = await request.ToolCallback(

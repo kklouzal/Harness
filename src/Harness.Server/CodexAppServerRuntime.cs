@@ -8,7 +8,8 @@ internal sealed record CodexAppServerExecution(
     string? Cwd = null,
     string? Model = null,
     string? ModelProvider = null,
-    IReadOnlyList<CodexAppServerProtocol.DynamicToolSpec>? DynamicTools = null);
+    IReadOnlyList<CodexAppServerProtocol.DynamicToolSpec>? DynamicTools = null,
+    string? ReasoningEffort = null);
 
 internal sealed record CodexAppServerEvent(
     string Kind,
@@ -100,7 +101,7 @@ internal sealed class CodexAppServerRuntime(CodexAppServerClient client) : ICode
                 CodexAppServerProtocol.TurnStartMethod,
                 new CodexAppServerProtocol.TurnStartParams(
                     threadId, [CodexAppServerProtocol.TextUserInput.FromText(execution.Prompt)],
-                    execution.Cwd, execution.Model), remaining, linked.Token);
+                    execution.Cwd, execution.Model, execution.ReasoningEffort), remaining, linked.Token);
             var startedTurn = turnResponse.Turn
                 ?? throw new CodexAppServerProtocolException("Codex app-server turn/start omitted a turn.");
             turnId = RequireId(startedTurn.Id, "turn");
