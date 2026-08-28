@@ -389,6 +389,32 @@ public sealed class MemoryWikiStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task MemoryWriteQueueAcceptsBackslashesAsTextInsteadOfByteaSyntax()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-backslash-{Guid.NewGuid():N}", "Memory Backslash"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "backslash-agent");
+            var queue = new MemoryWriteQueue(connectionString);
+            const string content = @"Windows path C:\Users\agent\project and literal \x-not-hex — 雪";
+
+            var first = await queue.EnqueueAsync(owner.Id, agent, content);
+            var duplicate = await queue.EnqueueAsync(owner.Id, agent, content);
+
+            Assert.Equal(first, duplicate);
+            Assert.Equal(1L, await CandidateCountByScopeContent(
+                connectionString, owner.Id, agent, content));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task MemoryWriteQueueClaimsInOrderAndUsesLeaseSafeCompletion()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -631,20 +657,45 @@ public sealed class MemoryWikiStorePostgreSqlTests
             var columns = reader.GetFieldValue<string[]>(0);
             Assert.Contains("lease_id", columns);
             Assert.Contains("attempts", columns);
+            Assert.Contains("content_hash", columns);
             Assert.Contains("updated_at", columns);
             Assert.True(reader.GetInt64(1) >= 3);
             await reader.CloseAsync();
 
             await using var duplicate = new NpgsqlCommand("""
                 INSERT INTO memory_write_candidates
-                    (id, owner_user_id, agent_id, content)
-                VALUES (gen_random_uuid(), @owner, @agent, 'duplicate');
+                    (id, owner_user_id, agent_id, content, content_hash)
+                VALUES (
+                    gen_random_uuid(), @owner, @agent, 'duplicate',
+                    sha256(convert_to('duplicate', 'UTF8')));
                 """, connection);
             duplicate.Parameters.AddWithValue("owner", owner.Id);
             duplicate.Parameters.AddWithValue("agent", agent);
             var exception = await Assert.ThrowsAsync<PostgresException>(
                 () => duplicate.ExecuteNonQueryAsync());
             Assert.Equal(PostgresErrorCodes.UniqueViolation, exception.SqlState);
+
+            await using (var installLegacyIndex = new NpgsqlCommand("""
+                DROP INDEX memory_write_candidates_active_content_idx;
+                CREATE UNIQUE INDEX memory_write_candidates_active_content_idx
+                    ON memory_write_candidates (
+                        owner_user_id, agent_id, (sha256(content::bytea)))
+                    WHERE status IN ('pending', 'processing');
+                """, connection))
+            {
+                await installLegacyIndex.ExecuteNonQueryAsync();
+            }
+
+            await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, username, displayName));
+            await using var inspectIndex = new NpgsqlCommand("""
+                SELECT pg_get_indexdef(indexrelid)
+                FROM pg_index
+                WHERE indexrelid = to_regclass('memory_write_candidates_active_content_idx');
+                """, connection);
+            var indexDefinition = Assert.IsType<string>(await inspectIndex.ExecuteScalarAsync());
+            Assert.Contains("content_hash", indexDefinition, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("content::bytea", indexDefinition, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {

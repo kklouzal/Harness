@@ -1,4 +1,7 @@
+using System.Security.Cryptography;
+using System.Text;
 using Npgsql;
+using NpgsqlTypes;
 
 internal sealed class MemoryWikiStore
 {
@@ -185,14 +188,15 @@ internal sealed class MemoryWriteQueue
         CancellationToken cancellationToken = default)
     {
         const string sql = """
-            INSERT INTO memory_write_candidates (id, owner_user_id, agent_id, content)
-            SELECT gen_random_uuid(), @owner_user_id, @agent_id, @content
+            INSERT INTO memory_write_candidates (
+                id, owner_user_id, agent_id, content, content_hash)
+            SELECT gen_random_uuid(), @owner_user_id, @agent_id, @content, @content_hash
             FROM agents
             WHERE id = @agent_id AND owner_user_id = @owner_user_id
             ON CONFLICT (
                 owner_user_id,
                 agent_id,
-                (sha256(content::bytea)))
+                content_hash)
                 WHERE status IN ('pending', 'processing')
             DO UPDATE SET id = memory_write_candidates.id
             RETURNING id, created_at, content;
@@ -203,6 +207,9 @@ internal sealed class MemoryWriteQueue
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
         command.Parameters.AddWithValue("content", content);
+        command.Parameters.AddWithValue(
+            "content_hash", NpgsqlDbType.Bytea,
+            SHA256.HashData(Encoding.UTF8.GetBytes(content)));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
             throw new InvalidOperationException("Memory writes are unavailable for this agent.");

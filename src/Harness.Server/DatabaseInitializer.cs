@@ -311,6 +311,7 @@ internal sealed class DatabaseInitializer(
             agent_id uuid NOT NULL,
             content text NOT NULL CHECK (
                 content = btrim(content) AND char_length(content) BETWEEN 1 AND 32768),
+            content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
             status text NOT NULL DEFAULT 'pending'
                 CHECK (status IN ('pending', 'processing', 'failed')),
             attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -331,6 +332,7 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS owner_user_id uuid;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS agent_id uuid;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS content text;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS content_hash bytea;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS status text;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS attempts integer;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS available_at timestamp with time zone;
@@ -340,6 +342,24 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS created_at timestamp with time zone;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS updated_at timestamp with time zone;
 
+        -- The legacy expression index cast text to bytea and rejected ordinary backslashes.
+        -- Drop it before backfilling an explicit UTF-8 SHA-256 column owned by Core.
+        DO $migration$
+        BEGIN
+            IF EXISTS (
+                SELECT 1
+                FROM pg_index
+                WHERE indexrelid = to_regclass('memory_write_candidates_active_content_idx')
+                  AND indexprs IS NOT NULL
+            ) THEN
+                DROP INDEX memory_write_candidates_active_content_idx;
+            END IF;
+        END
+        $migration$;
+
+        UPDATE memory_write_candidates
+        SET content_hash = sha256(convert_to(content, 'UTF8'))
+        WHERE content_hash IS NULL;
         UPDATE memory_write_candidates SET status = 'pending' WHERE status IS NULL;
         UPDATE memory_write_candidates SET attempts = 0 WHERE attempts IS NULL;
         UPDATE memory_write_candidates SET available_at = clock_timestamp() WHERE available_at IS NULL;
@@ -358,6 +378,7 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE memory_write_candidates ALTER COLUMN owner_user_id SET NOT NULL;
         ALTER TABLE memory_write_candidates ALTER COLUMN agent_id SET NOT NULL;
         ALTER TABLE memory_write_candidates ALTER COLUMN content SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN content_hash SET NOT NULL;
         ALTER TABLE memory_write_candidates ALTER COLUMN status SET DEFAULT 'pending';
         ALTER TABLE memory_write_candidates ALTER COLUMN status SET NOT NULL;
         ALTER TABLE memory_write_candidates ALTER COLUMN attempts SET DEFAULT 0;
@@ -396,6 +417,10 @@ internal sealed class DatabaseInitializer(
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_content_check') THEN
                 ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_content_check
                     CHECK (content = btrim(content) AND char_length(content) BETWEEN 1 AND 32768);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_content_hash_check') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_content_hash_check
+                    CHECK (octet_length(content_hash) = 32);
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_attempts_check') THEN
                 ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_attempts_check CHECK (attempts >= 0);
@@ -511,7 +536,7 @@ internal sealed class DatabaseInitializer(
             ON memory_write_candidates (
                 owner_user_id,
                 agent_id,
-                (sha256(content::bytea)))
+                content_hash)
             WHERE status IN ('pending', 'processing');
 
         CREATE TABLE IF NOT EXISTS conversations (
