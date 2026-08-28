@@ -39,6 +39,17 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     internal void PublishReasoning(Guid ownerUserId, Guid conversationId, Guid runId, string text)
         => Publish(ownerUserId, conversationId, runId, text, true);
 
+    internal void PublishProviderProgress(
+        Guid ownerUserId,
+        Guid conversationId,
+        Guid runId,
+        HarnessProviderProgress progress)
+    {
+        ProviderTelemetryContract.ValidateProgress(progress);
+        if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
+            hub.PublishProviderProgress(runId, progress);
+    }
+
     internal void PublishToolCallStarted(
         Guid ownerUserId,
         Guid conversationId,
@@ -130,6 +141,12 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         long Sequence,
         string ProviderCallId,
         string Name);
+    internal sealed record ProviderProgressEvent(
+        Guid ConversationId,
+        Guid RunId,
+        long Sequence,
+        HarnessProviderProgress? Progress,
+        bool Reset);
 
     internal sealed class Subscription : IDisposable
     {
@@ -142,17 +159,20 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             Guid id,
             ChannelReader<DeltaEvent> reader,
             ChannelReader<ToolCallStartedEvent> toolCalls,
+            ChannelReader<ProviderProgressEvent> providerProgress,
             ChannelReader<bool> durableStateChanges)
         {
             _hub = hub;
             _id = id;
             Reader = reader;
             ToolCalls = toolCalls;
+            ProviderProgress = providerProgress;
             DurableStateChanges = durableStateChanges;
         }
 
         internal ChannelReader<DeltaEvent> Reader { get; }
         internal ChannelReader<ToolCallStartedEvent> ToolCalls { get; }
+        internal ChannelReader<ProviderProgressEvent> ProviderProgress { get; }
         internal ChannelReader<bool> DurableStateChanges { get; }
         public void Dispose()
         {
@@ -168,10 +188,12 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         private long _sequence;
         private long _reasoningSequence;
         private long _toolCallSequence;
+        private long _providerProgressSequence;
         private readonly StringBuilder _text = new();
         private readonly StringBuilder _reasoningText = new();
         private readonly Dictionary<string, ToolCallStartedEvent> _toolCallStarts =
             new(StringComparer.Ordinal);
+        private ProviderProgressEvent? _providerProgress;
         private int _textBytes;
         private int _reasoningTextBytes;
         private bool _reasoningStarted;
@@ -191,9 +213,11 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 _sequence = 0;
                 _reasoningSequence = 0;
                 _toolCallSequence = 0;
+                _providerProgressSequence = 0;
                 _text.Clear();
                 _reasoningText.Clear();
                 _toolCallStarts.Clear();
+                _providerProgress = null;
                 _textBytes = 0;
                 _reasoningTextBytes = 0;
                 _reasoningStarted = false;
@@ -229,7 +253,16 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                     FullMode = BoundedChannelFullMode.DropWrite,
                     AllowSynchronousContinuations = false
                 });
-                _subscribers.Add(id, new Subscriber(channel, toolCalls, durableStateChanges));
+                var providerProgress = Channel.CreateBounded<ProviderProgressEvent>(
+                    new BoundedChannelOptions(1)
+                    {
+                        SingleReader = false,
+                        SingleWriter = false,
+                        FullMode = BoundedChannelFullMode.DropOldest,
+                        AllowSynchronousContinuations = false
+                    });
+                _subscribers.Add(id, new Subscriber(
+                    channel, toolCalls, providerProgress, durableStateChanges));
                 if (_runId is Guid runId)
                 {
                     channel.Writer.TryWrite(new DeltaEvent(
@@ -240,9 +273,25 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                             Snapshot(_reasoningText), true, false, true));
                     foreach (var toolCall in _toolCallStarts.Values.OrderBy(call => call.Sequence))
                         toolCalls.Writer.TryWrite(toolCall);
+                    if (_providerProgress is not null)
+                        providerProgress.Writer.TryWrite(_providerProgress);
                 }
                 return new Subscription(
-                    this, id, channel.Reader, toolCalls.Reader, durableStateChanges.Reader);
+                    this, id, channel.Reader, toolCalls.Reader,
+                    providerProgress.Reader, durableStateChanges.Reader);
+            }
+        }
+
+        internal void PublishProviderProgress(Guid runId, HarnessProviderProgress progress)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _runId != runId) return;
+                var item = new ProviderProgressEvent(
+                    key.ConversationId, runId, ++_providerProgressSequence, progress, false);
+                _providerProgress = item;
+                foreach (var subscriber in _subscribers.Values)
+                    subscriber.ProviderProgress.Writer.TryWrite(item);
             }
         }
 
@@ -299,9 +348,11 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 _sequence = 0;
                 _reasoningSequence = 0;
                 _toolCallSequence = 0;
+                _providerProgressSequence = 0;
                 _text.Clear();
                 _reasoningText.Clear();
                 _toolCallStarts.Clear();
+                _providerProgress = null;
                 _textBytes = 0;
                 _reasoningTextBytes = 0;
                 _reasoningStarted = false;
@@ -310,11 +361,15 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 var reasoningReset = hadReasoning
                     ? new DeltaEvent(key.ConversationId, runId, 0, null, true, false, true)
                     : null;
+                var progressReset = new ProviderProgressEvent(
+                    key.ConversationId, runId, 0, null, true);
                 foreach (var subscriber in _subscribers.Values)
                 {
                     while (subscriber.Channel.Reader.TryRead(out _)) { }
+                    while (subscriber.ProviderProgress.Reader.TryRead(out _)) { }
                     WriteReset(subscriber, answerReset);
                     if (reasoningReset is not null) WriteReset(subscriber, reasoningReset);
+                    subscriber.ProviderProgress.Writer.TryWrite(progressReset);
                     subscriber.Dropped = false;
                 }
             }
@@ -365,6 +420,13 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                     ? new DeltaEvent(key.ConversationId, runId, ++_reasoningSequence, null, true, true, true)
                     : null;
                 var answerCompletion = new DeltaEvent(key.ConversationId, runId, ++_sequence, null, true, true);
+                var progressReset = new ProviderProgressEvent(
+                    key.ConversationId, runId, ++_providerProgressSequence, null, true);
+                foreach (var subscriber in _subscribers.Values)
+                {
+                    while (subscriber.ProviderProgress.Reader.TryRead(out _)) { }
+                    subscriber.ProviderProgress.Writer.TryWrite(progressReset);
+                }
                 BroadcastCompletion(
                     reasoningCompletion,
                     answerCompletion,
@@ -374,9 +436,11 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 _sequence = 0;
                 _reasoningSequence = 0;
                 _toolCallSequence = 0;
+                _providerProgressSequence = 0;
                 _text.Clear();
                 _reasoningText.Clear();
                 _toolCallStarts.Clear();
+                _providerProgress = null;
                 _textBytes = 0;
                 _reasoningTextBytes = 0;
                 _reasoningStarted = false;
@@ -437,6 +501,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 {
                     subscriber.Channel.Writer.TryComplete();
                     subscriber.ToolCalls.Writer.TryComplete();
+                    subscriber.ProviderProgress.Writer.TryComplete();
                     subscriber.DurableStateChanges.Writer.TryComplete();
                 }
             }
@@ -453,6 +518,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 {
                     subscriber.Channel.Writer.TryComplete();
                     subscriber.ToolCalls.Writer.TryComplete();
+                    subscriber.ProviderProgress.Writer.TryComplete();
                     subscriber.DurableStateChanges.Writer.TryComplete();
                 }
                 _subscribers.Clear();
@@ -460,6 +526,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 _text.Clear();
                 _reasoningText.Clear();
                 _toolCallStarts.Clear();
+                _providerProgress = null;
                 _textBytes = 0;
                 _reasoningTextBytes = 0;
             }
@@ -468,10 +535,12 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         private sealed class Subscriber(
             Channel<DeltaEvent> channel,
             Channel<ToolCallStartedEvent> toolCalls,
+            Channel<ProviderProgressEvent> providerProgress,
             Channel<bool> durableStateChanges)
         {
             internal Channel<DeltaEvent> Channel { get; } = channel;
             internal Channel<ToolCallStartedEvent> ToolCalls { get; } = toolCalls;
+            internal Channel<ProviderProgressEvent> ProviderProgress { get; } = providerProgress;
             internal Channel<bool> DurableStateChanges { get; } = durableStateChanges;
             internal bool Dropped;
         }

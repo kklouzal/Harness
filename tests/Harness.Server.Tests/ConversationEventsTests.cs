@@ -183,6 +183,33 @@ public sealed class ConversationEventsTests
             Assert.Equal(runId, reset.GetProperty("runId").GetGuid());
             Assert.True(reset.GetProperty("reset").GetBoolean());
 
+            broadcaster.PublishProviderProgress(user.Id, conversation.Id, runId, new(
+                HarnessProviderProgressPhase.InputProcessing, 12, 4, 8, 25.5));
+            var progressFrame = await ReadNamedFrame(
+                reader, "provider-progress", cancellation.Token);
+            Assert.Null(progressFrame.Id);
+            Assert.Equal(conversation.Id,
+                progressFrame.Data.GetProperty("conversationId").GetGuid());
+            Assert.Equal(runId, progressFrame.Data.GetProperty("runId").GetGuid());
+            Assert.Equal("input_processing",
+                progressFrame.Data.GetProperty("phase").GetString());
+            Assert.False(progressFrame.Data.GetProperty("reset").GetBoolean());
+            Assert.Equal(12, progressFrame.Data.GetProperty("totalInputTokens").GetInt64());
+            Assert.Equal(4, progressFrame.Data.GetProperty("cachedInputTokens").GetInt64());
+            Assert.Equal(8, progressFrame.Data.GetProperty("processedInputTokens").GetInt64());
+            Assert.Equal(25.5,
+                progressFrame.Data.GetProperty("elapsedMilliseconds").GetDouble());
+
+            broadcaster.ResetProviderTurn(user.Id, conversation.Id, runId);
+            var providerBoundary = await ReadNamedFrame(
+                reader, "assistant-reset", cancellation.Token);
+            Assert.True(providerBoundary.Data.GetProperty("reset").GetBoolean());
+            var progressReset = await ReadNamedFrame(
+                reader, "provider-progress", cancellation.Token);
+            Assert.True(progressReset.Data.GetProperty("reset").GetBoolean());
+            Assert.Equal(0, progressReset.Data.GetProperty("sequence").GetInt64());
+            Assert.False(progressReset.Data.TryGetProperty("phase", out _));
+
             broadcaster.PublishToolCallStarted(
                 user.Id, conversation.Id, runId,
                 new HarnessToolCallStart("call-live", "exec"));
@@ -234,15 +261,21 @@ public sealed class ConversationEventsTests
             var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
             Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
             broadcaster.Publish(user.Id, conversation.Id, runId, "accumulated");
+            broadcaster.PublishProviderProgress(user.Id, conversation.Id, runId, new(
+                HarnessProviderProgressPhase.InputProcessing, 12, 4, 12, 30));
 
             var first = await OpenStream(client, conversation.Id, null);
             await using var firstStream = first.Stream;
             using var firstReader = new StreamReader(firstStream);
             var firstState = await ReadNamedFrame(firstReader, "conversation-state", first.Cancellation.Token);
             var firstReset = await ReadNamedFrame(firstReader, "assistant-reset", first.Cancellation.Token);
+            var firstProgress = await ReadNamedFrame(
+                firstReader, "provider-progress", first.Cancellation.Token);
             AssertBaselineId(firstState.Id);
             AssertSameEpochAndIncreasing(firstState.Id!, firstReset.Id!);
             Assert.Equal("accumulated", firstReset.Data.GetProperty("text").GetString());
+            Assert.Equal(12,
+                firstProgress.Data.GetProperty("processedInputTokens").GetInt64());
             first.Dispose();
 
             var reconnect = await OpenStream(
@@ -253,11 +286,15 @@ public sealed class ConversationEventsTests
                 reconnectReader, "conversation-state", reconnect.Cancellation.Token);
             var reconnectReset = await ReadNamedFrame(
                 reconnectReader, "assistant-reset", reconnect.Cancellation.Token);
+            var reconnectProgress = await ReadNamedFrame(
+                reconnectReader, "provider-progress", reconnect.Cancellation.Token);
 
             AssertSameEpochAndIncreasing(firstReset.Id!, reconnectState.Id!);
             AssertSameEpochAndIncreasing(reconnectState.Id!, reconnectReset.Id!);
             Assert.Equal(conversation.Id, reconnectState.Data.GetProperty("conversationId").GetGuid());
             Assert.Equal("accumulated", reconnectReset.Data.GetProperty("text").GetString());
+            Assert.Equal(12,
+                reconnectProgress.Data.GetProperty("processedInputTokens").GetInt64());
             reconnect.Dispose();
         }
         finally

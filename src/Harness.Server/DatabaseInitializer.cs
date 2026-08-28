@@ -841,6 +841,7 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS completion_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS total_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS cached_prompt_tokens bigint;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_metrics jsonb;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_id uuid;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_name text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_type text;
@@ -1040,6 +1041,16 @@ internal sealed class DatabaseInitializer(
                 ALTER TABLE runs ADD CONSTRAINT runs_cached_prompt_tokens_check CHECK (
                     cached_prompt_tokens IS NULL OR
                     (cached_prompt_tokens >= 0 AND prompt_tokens IS NOT NULL AND cached_prompt_tokens <= prompt_tokens));
+            END IF;
+        END
+        $migration$;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_provider_metrics_check') THEN
+                ALTER TABLE runs ADD CONSTRAINT runs_provider_metrics_check CHECK (
+                    provider_metrics IS NULL OR
+                    (jsonb_typeof(provider_metrics) = 'object'
+                     AND octet_length(provider_metrics::text) <= 4096));
             END IF;
         END
         $migration$;

@@ -60,6 +60,7 @@ internal static class ConversationEvents
 
             Task<AssistantDeltaBroadcaster.DeltaEvent?>? pendingDelta = null;
             Task<AssistantDeltaBroadcaster.ToolCallStartedEvent?>? pendingToolCall = null;
+            Task<AssistantDeltaBroadcaster.ProviderProgressEvent?>? pendingProviderProgress = null;
             Task<bool>? pendingDurableStateChange = null;
             var heartbeatDelay = Task.Delay(TimeSpan.FromSeconds(HeartbeatIntervalSeconds), cancellationToken);
             while (!cancellationToken.IsCancellationRequested)
@@ -67,10 +68,13 @@ internal static class ConversationEvents
                 pendingDelta ??= ReadDeltaAsync(subscription.Reader, cancellationToken);
                 pendingToolCall ??= ReadToolCallStartedAsync(
                     subscription.ToolCalls, cancellationToken);
+                pendingProviderProgress ??= ReadProviderProgressAsync(
+                    subscription.ProviderProgress, cancellationToken);
                 pendingDurableStateChange ??= ReadDurableStateChangeAsync(
                     subscription.DurableStateChanges, cancellationToken);
                 await Task.WhenAny(
-                    pendingToolCall, pendingDurableStateChange, pendingDelta, heartbeatDelay);
+                    pendingToolCall, pendingProviderProgress,
+                    pendingDurableStateChange, pendingDelta, heartbeatDelay);
 
                 // A provider tool-call start is intentionally transient: publish it before
                 // an authoritative snapshot so the browser can render activity while the
@@ -85,8 +89,20 @@ internal static class ConversationEvents
                     continue;
                 }
 
+                // Reset baselines establish the provider-turn boundary. Deliver them before
+                // separately buffered progress so a reconnect cannot clear a valid replay,
+                // and a new turn cannot inherit the preceding turn's progress.
+                if (pendingDelta.IsCompletedSuccessfully
+                    && pendingDelta.Result is { Reset: true } reset)
+                {
+                    pendingDelta = null;
+                    await WriteDeltaEventAsync(
+                        context.Response, reset, baselineIds, cancellationToken);
+                    continue;
+                }
+
                 // Durable invalidation has its own coalescing channel so a continuous delta
-                // stream cannot starve authoritative state convergence.
+                // or provider-progress stream cannot starve authoritative state convergence.
                 if (pendingDurableStateChange.IsCompleted)
                 {
                     if (!await pendingDurableStateChange) break;
@@ -105,6 +121,16 @@ internal static class ConversationEvents
                             context.Response, currentSerialized, baselineIds.Next(), cancellationToken);
                         serialized = currentSerialized;
                     }
+                    continue;
+                }
+
+                if (pendingProviderProgress.IsCompleted)
+                {
+                    var progress = await pendingProviderProgress;
+                    pendingProviderProgress = null;
+                    if (progress is null) break;
+                    await WriteProviderProgressAsync(
+                        context.Response, progress, cancellationToken);
                     continue;
                 }
 
@@ -192,6 +218,55 @@ internal static class ConversationEvents
             throw new OperationCanceledException(cancellationToken);
     }
 
+    private static async Task WriteProviderProgressAsync(
+        HttpResponse response,
+        AssistantDeltaBroadcaster.ProviderProgressEvent providerProgress,
+        CancellationToken cancellationToken)
+    {
+        byte[] serialized;
+        if (providerProgress.Reset)
+        {
+            if (providerProgress.Progress is not null)
+                throw new InvalidOperationException(
+                    "A provider-progress reset cannot contain progress.");
+            serialized = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                providerProgress.ConversationId,
+                providerProgress.RunId,
+                providerProgress.Sequence,
+                reset = true
+            }, JsonOptions);
+        }
+        else
+        {
+            var progress = ProviderTelemetryContract.ValidateProgress(
+                providerProgress.Progress);
+            serialized = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                providerProgress.ConversationId,
+                providerProgress.RunId,
+                providerProgress.Sequence,
+                reset = false,
+                phase = progress.Phase switch
+                {
+                    HarnessProviderProgressPhase.InputProcessing => "input_processing",
+                    _ => throw new InvalidOperationException(
+                        "Unsupported provider progress phase.")
+                },
+                progress.TotalInputTokens,
+                progress.CachedInputTokens,
+                progress.ProcessedInputTokens,
+                progress.ElapsedMilliseconds
+            }, JsonOptions);
+        }
+        await response.WriteAsync("event: provider-progress\ndata: ", cancellationToken);
+        await response.Body.WriteAsync(serialized, cancellationToken);
+        await response.WriteAsync("\n\n", cancellationToken);
+        var flush = await response.BodyWriter.FlushAsync(cancellationToken);
+        if (flush.IsCanceled || flush.IsCompleted)
+            throw new OperationCanceledException(cancellationToken);
+    }
+
     private static async Task<AssistantDeltaBroadcaster.DeltaEvent?> ReadDeltaAsync(
         ChannelReader<AssistantDeltaBroadcaster.DeltaEvent> reader,
         CancellationToken cancellationToken)
@@ -201,6 +276,15 @@ internal static class ConversationEvents
 
     private static async Task<AssistantDeltaBroadcaster.ToolCallStartedEvent?> ReadToolCallStartedAsync(
         ChannelReader<AssistantDeltaBroadcaster.ToolCallStartedEvent> reader,
+        CancellationToken cancellationToken)
+    {
+        return await reader.WaitToReadAsync(cancellationToken) && reader.TryRead(out var item)
+            ? item
+            : null;
+    }
+
+    private static async Task<AssistantDeltaBroadcaster.ProviderProgressEvent?> ReadProviderProgressAsync(
+        ChannelReader<AssistantDeltaBroadcaster.ProviderProgressEvent> reader,
         CancellationToken cancellationToken)
     {
         return await reader.WaitToReadAsync(cancellationToken) && reader.TryRead(out var item)
@@ -251,11 +335,11 @@ internal static class ConversationEvents
             ORDER BY created_at, id;
 
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort
             FROM (
                 SELECT id, owner_user_id, conversation_id, status,
-                       created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                       created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_metrics,
                        provider_id, provider_name, provider_model, provider_reasoning_effort
                 FROM runs
                 WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
@@ -355,10 +439,12 @@ internal static class ConversationEvents
                 reader.IsDBNull(9) ? null : reader.GetInt64(9),
                 reader.IsDBNull(10) ? null : reader.GetInt64(10),
                 reader.IsDBNull(11) ? null : reader.GetInt64(11),
-                reader.GetGuid(12),
-                reader.GetString(13),
+                ProviderTelemetryContract.DeserializeMetrics(
+                    reader.IsDBNull(12) ? null : reader.GetString(12)),
+                reader.GetGuid(13),
                 reader.GetString(14),
-                reader.IsDBNull(15) ? null : reader.GetString(15)));
+                reader.GetString(15),
+                reader.IsDBNull(16) ? null : reader.GetString(16)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -441,6 +527,7 @@ internal static class ConversationEvents
         long? CompletionTokens,
         long? TotalTokens,
         long? CachedPromptTokens,
+        HarnessProviderMetrics? ProviderMetrics,
         Guid ProviderId,
         string ProviderName,
         string ProviderModel,

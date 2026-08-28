@@ -229,6 +229,122 @@ public sealed class OpenAiChatStreamParserTests
     }
 
     [Fact]
+    public async Task LlamaCppDialectPublishesPromptProgressAndTranslatesFinalTimings()
+    {
+        var progress = new List<HarnessProviderProgress>();
+        var stream =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}],\"prompt_progress\":{\"total\":12,\"cache\":4,\"processed\":4,\"time_ms\":0}}\n\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}],\"prompt_progress\":{\"total\":12,\"cache\":4,\"processed\":12,\"time_ms\":80.5}}\n\n"
+            + Chunk("{\"role\":\"assistant\",\"content\":\"complete\"}", "stop")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15},\"timings\":{\"cache_n\":4,\"prompt_n\":8,\"prompt_ms\":80.5,\"prompt_per_second\":99.4,\"predicted_n\":3,\"predicted_ms\":30.25,\"predicted_per_second\":99.2}}\n\n"
+            + Done;
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+            onProviderProgress: (item, _) =>
+            {
+                progress.Add(item);
+                return ValueTask.CompletedTask;
+            },
+            telemetryDialect: OpenAiChatTelemetryDialect.LlamaCpp);
+
+        Assert.Equal([4L, 12L], progress.Select(item => item.ProcessedInputTokens));
+        Assert.Equal(80.5, progress[1].ElapsedMilliseconds);
+        Assert.Equal(new HarnessProviderMetrics(
+            InputTokens: 12,
+            CachedInputTokens: 4,
+            OutputTokens: 3,
+            InputProcessingMilliseconds: 80.5,
+            GenerationMilliseconds: 30.25,
+            InputTokensPerSecond: 99.4,
+            OutputTokensPerSecond: 99.2), turn.ProviderMetrics);
+    }
+
+    [Fact]
+    public async Task VllmDialectTranslatesFinalPerRequestMetrics()
+    {
+        var stream = Chunk("{\"content\":\"complete\"}", "stop")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15},\"metrics\":{\"time_to_first_token_ms\":85.2,\"generation_time_ms\":1240.5,\"queue_time_ms\":12.3,\"mean_itl_ms\":9.1,\"tokens_per_second\":103.2}}\n\n"
+            + Done;
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+            telemetryDialect: OpenAiChatTelemetryDialect.Vllm,
+            providerLabel: "vLLM");
+
+        Assert.Equal(new HarnessProviderMetrics(
+            TimeToFirstTokenMilliseconds: 85.2,
+            QueueTimeMilliseconds: 12.3,
+            GenerationMilliseconds: 1240.5,
+            MeanInterTokenLatencyMilliseconds: 9.1,
+            OverallOutputTokensPerSecond: 103.2), turn.ProviderMetrics);
+    }
+
+    [Fact]
+    public async Task RejectsRegressingOrProviderIncompatiblePromptProgress()
+    {
+        var first = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"prompt_progress\":{\"total\":12,\"cache\":4,\"processed\":8,\"time_ms\":40}}\n\n";
+        var regressing = first
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"prompt_progress\":{\"total\":12,\"cache\":4,\"processed\":7,\"time_ms\":50}}\n\n";
+
+        var regression = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(regressing)),
+                telemetryDialect: OpenAiChatTelemetryDialect.LlamaCpp));
+        Assert.Contains("regressing prompt progress", regression.Message, StringComparison.Ordinal);
+
+        var wrongDialect = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(first)),
+                telemetryDialect: OpenAiChatTelemetryDialect.Vllm,
+                providerLabel: "vLLM"));
+        Assert.Contains("unsupported prompt progress", wrongDialect.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RejectsPromptProgressAfterGeneratedOutputHasStarted()
+    {
+        var stream = Chunk("{\"content\":\"started\"}")
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"prompt_progress\":{\"total\":12,\"cache\":4,\"processed\":12,\"time_ms\":80}}\n\n";
+
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+                telemetryDialect: OpenAiChatTelemetryDialect.LlamaCpp));
+
+        Assert.Contains("mixed prompt progress with generated output", exception.Message,
+            StringComparison.Ordinal);
+        Assert.Equal("started", exception.PartialTurn.Content);
+    }
+
+    [Fact]
+    public async Task RejectsTelemetryTokenCountsThatCannotRoundTripThroughJsonSafely()
+    {
+        var tooLarge = ProviderTelemetryContract.MaxJsonSafeInteger + 1;
+        var progressStream =
+            $"data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":null}}],\"prompt_progress\":{{\"total\":{tooLarge},\"cache\":0,\"processed\":0,\"time_ms\":0}}}}\n\n";
+        var progressFailure = await Assert.ThrowsAsync<
+            OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(progressStream)),
+                telemetryDialect: OpenAiChatTelemetryDialect.LlamaCpp));
+        Assert.Contains("invalid prompt progress", progressFailure.Message,
+            StringComparison.Ordinal);
+
+        var metricsStream = Chunk("{\"content\":\"complete\"}", "stop")
+            + $"data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}},\"timings\":{{\"cache_n\":{tooLarge},\"prompt_n\":0,\"prompt_ms\":1,\"predicted_n\":1,\"predicted_ms\":1}}}}\n\n"
+            + Done;
+        var metricsFailure = await Assert.ThrowsAsync<
+            OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(metricsStream)),
+                telemetryDialect: OpenAiChatTelemetryDialect.LlamaCpp));
+        Assert.Contains("performance metrics", metricsFailure.Message,
+            StringComparison.Ordinal);
+        Assert.Equal("complete", metricsFailure.PartialTurn.Content);
+    }
+
+    [Fact]
     public async Task PropagatesLengthAsCompletionLimitWithPartialOutputAndUsage()
     {
         var stream = Chunk("{\"reasoning_content\":\"unfinished thought\",\"content\":\"unfinished answer\"}")

@@ -8,16 +8,22 @@ internal static class LlamaCppRequestBuilder
         bool stream,
         int maxCompletionTokens,
         string toolChoice = "auto",
-        IReadOnlyList<HarnessToolDefinition>? tools = null) => SerializeAndBound(new
+        IReadOnlyList<HarnessToolDefinition>? tools = null,
+        bool includePromptProgress = false)
+    {
+        var payload = new Dictionary<string, object?>
         {
-            model,
-            stream,
-            max_tokens = maxCompletionTokens,
-            stream_options = stream ? new { include_usage = true } : null,
-            messages = OpenAiChatMessageTranslator.Translate(messages),
-            tools = ToolDefinitionsFor(tools ?? HarnessToolCatalog.All),
-            tool_choice = ValidateToolChoice(toolChoice)
-        });
+            ["model"] = model,
+            ["stream"] = stream,
+            ["max_tokens"] = maxCompletionTokens,
+            ["stream_options"] = stream ? new { include_usage = true } : null,
+            ["messages"] = OpenAiChatMessageTranslator.Translate(messages),
+            ["tools"] = ToolDefinitionsFor(tools ?? HarnessToolCatalog.All),
+            ["tool_choice"] = ValidateToolChoice(toolChoice)
+        };
+        if (includePromptProgress) payload["return_progress"] = true;
+        return SerializeAndBound(payload);
+    }
 
     internal static byte[] SerializeApplyTemplateRequest(
         IReadOnlyList<HarnessMessage> messages,

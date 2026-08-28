@@ -1,6 +1,13 @@
 using System.Text;
 using System.Text.Json;
 
+internal enum OpenAiChatTelemetryDialect
+{
+    Standard,
+    LlamaCpp,
+    Vllm
+}
+
 internal static class OpenAiChatStreamParser
 {
     internal const int DefaultMaxStreamBytes = 1_048_576;
@@ -18,7 +25,9 @@ internal static class OpenAiChatStreamParser
         Action<int>? onResponseBytes = null,
         int maxStreamBytes = DefaultMaxStreamBytes,
         string providerLabel = "llama.cpp",
-        Func<ProviderToolCallStart, CancellationToken, ValueTask>? onToolCallStarted = null)
+        Func<ProviderToolCallStart, CancellationToken, ValueTask>? onToolCallStarted = null,
+        Func<HarnessProviderProgress, CancellationToken, ValueTask>? onProviderProgress = null,
+        OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStreamBytes);
         var content = new StringBuilder();
@@ -39,7 +48,7 @@ internal static class OpenAiChatStreamParser
                 {
                     if (!state.SawDone && lineBytes.Count != 0)
                     {
-                        await ProcessLine(DecodeLine(lineBytes, providerLabel), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, cancellationToken, providerLabel);
+                        await ProcessLine(DecodeLine(lineBytes, providerLabel), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel);
                     }
                     break;
                 }
@@ -63,7 +72,7 @@ internal static class OpenAiChatStreamParser
                     {
                         var line = DecodeLine(lineBytes, providerLabel);
                         lineBytes.Clear();
-                        await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, cancellationToken, providerLabel);
+                        await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel);
                     }
                     else
                     {
@@ -96,7 +105,8 @@ internal static class OpenAiChatStreamParser
                 _ => throw Protocol(providerLabel, "returned an unsupported finish reason.")
             };
             if (!hasCalls) return new ProviderTurn(
-                content.ToString(), reasoningContent, [], finishReason, state.Usage);
+                content.ToString(), reasoningContent, [], finishReason, state.Usage,
+                state.ProviderMetrics);
 
             var result = new List<ProviderToolCall>(calls.Count);
             var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -108,7 +118,8 @@ internal static class OpenAiChatStreamParser
                 result.Add(new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
             }
             return new ProviderTurn(
-                hasContent ? content.ToString() : null, reasoningContent, result, finishReason, state.Usage);
+                hasContent ? content.ToString() : null, reasoningContent, result, finishReason,
+                state.Usage, state.ProviderMetrics);
         }
         catch (OperationCanceledException exception)
         {
@@ -140,6 +151,8 @@ internal static class OpenAiChatStreamParser
         Func<string, CancellationToken, ValueTask>? onContentDelta,
         Func<string, CancellationToken, ValueTask>? onReasoningDelta,
         Func<ProviderToolCallStart, CancellationToken, ValueTask>? onToolCallStarted,
+        Func<HarnessProviderProgress, CancellationToken, ValueTask>? onProviderProgress,
+        OpenAiChatTelemetryDialect telemetryDialect,
         CancellationToken cancellationToken,
         string providerLabel)
     {
@@ -160,7 +173,9 @@ internal static class OpenAiChatStreamParser
                 state.SawDone = true;
                 return;
             }
-            await ParseChunk(data, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, cancellationToken, providerLabel);
+            await ParseChunk(data, state, content, reasoning, calls, onContentDelta,
+                onReasoningDelta, onToolCallStarted, onProviderProgress,
+                telemetryDialect, cancellationToken, providerLabel);
             return;
         }
 
@@ -183,6 +198,8 @@ internal static class OpenAiChatStreamParser
         Func<string, CancellationToken, ValueTask>? onContentDelta,
         Func<string, CancellationToken, ValueTask>? onReasoningDelta,
         Func<ProviderToolCallStart, CancellationToken, ValueTask>? onToolCallStarted,
+        Func<HarnessProviderProgress, CancellationToken, ValueTask>? onProviderProgress,
+        OpenAiChatTelemetryDialect telemetryDialect,
         CancellationToken cancellationToken,
         string providerLabel)
     {
@@ -200,6 +217,7 @@ internal static class OpenAiChatStreamParser
         using (document)
         {
             var root = document.RootElement;
+            ParseProviderMetrics(root, state, telemetryDialect, providerLabel);
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array
                 || choices.GetArrayLength() > 1)
                 throw Protocol(providerLabel, "returned an invalid streaming choices shape.");
@@ -222,11 +240,28 @@ internal static class OpenAiChatStreamParser
             if (!choice.TryGetProperty("delta", out var delta) || delta.ValueKind != JsonValueKind.Object)
                 throw Protocol(providerLabel, "returned an invalid streaming delta.");
 
+            var isPromptProgress = false;
+            if (root.TryGetProperty("prompt_progress", out var promptProgress))
+            {
+                if (telemetryDialect != OpenAiChatTelemetryDialect.LlamaCpp)
+                    throw Protocol(providerLabel, "returned unsupported prompt progress.");
+                var progress = ParsePromptProgress(promptProgress, state, providerLabel);
+                if (content.Length != 0 || reasoning.Length != 0 || calls.Count != 0
+                    || state.FinishReason is not null || HasOutputDelta(delta)
+                    || !choice.TryGetProperty("finish_reason", out var progressFinish)
+                    || progressFinish.ValueKind != JsonValueKind.Null)
+                    throw Protocol(providerLabel, "mixed prompt progress with generated output.");
+                isPromptProgress = true;
+                if (onProviderProgress is not null)
+                    await onProviderProgress(progress, cancellationToken);
+            }
+
             if (delta.TryGetProperty("role", out var role))
             {
-                if (role.ValueKind != JsonValueKind.String || role.GetString() != "assistant" || state.SawRole)
+                if (role.ValueKind != JsonValueKind.String || role.GetString() != "assistant"
+                    || state.SawRole && !isPromptProgress)
                     throw Protocol(providerLabel, "returned a duplicate or invalid streaming assistant role.");
-                state.SawRole = true;
+                if (!isPromptProgress) state.SawRole = true;
             }
 
             if (delta.TryGetProperty("content", out var contentValue) && contentValue.ValueKind != JsonValueKind.Null)
@@ -280,6 +315,208 @@ internal static class OpenAiChatStreamParser
             if (state.FinishReason is not ("stop" or "tool_calls" or "length")) throw Protocol(providerLabel, "returned an unsupported finish reason.");
             state.SawFinish = true;
         }
+    }
+
+    private static bool HasOutputDelta(JsonElement delta) =>
+        HasNonNullProperty(delta, "content")
+        || HasNonNullProperty(delta, "reasoning_content")
+        || HasNonNullProperty(delta, "reasoning")
+        || delta.TryGetProperty("tool_calls", out _);
+
+    private static bool HasNonNullProperty(JsonElement value, string name) =>
+        value.TryGetProperty(name, out var property)
+        && property.ValueKind != JsonValueKind.Null;
+
+    private static HarnessProviderProgress ParsePromptProgress(
+        JsonElement value,
+        ParserState state,
+        string providerLabel)
+    {
+        if (value.ValueKind != JsonValueKind.Object
+            || !TryReadNonnegativeInt64(value, "total", out var total, providerLabel)
+            || !TryReadNonnegativeInt64(value, "cache", out var cached, providerLabel)
+            || !TryReadNonnegativeInt64(value, "processed", out var processed, providerLabel)
+            || !TryReadNonnegativeDouble(value, "time_ms", out var elapsed, providerLabel))
+            throw Protocol(providerLabel, "returned invalid prompt progress.");
+        HarnessProviderProgress progress;
+        try
+        {
+            progress = ProviderTelemetryContract.ValidateProgress(new(
+                HarnessProviderProgressPhase.InputProcessing,
+                total, cached, processed, elapsed));
+        }
+        catch (ProviderProtocolException exception)
+        {
+            throw Protocol(providerLabel, "returned invalid prompt progress.", exception);
+        }
+        if (state.LastProgress is { } previous
+            && (progress.TotalInputTokens != previous.TotalInputTokens
+                || progress.CachedInputTokens < previous.CachedInputTokens
+                || progress.ProcessedInputTokens < previous.ProcessedInputTokens
+                || progress.ElapsedMilliseconds < previous.ElapsedMilliseconds))
+            throw Protocol(providerLabel, "returned regressing prompt progress.");
+        state.LastProgress = progress;
+        return progress;
+    }
+
+    private static void ParseProviderMetrics(
+        JsonElement root,
+        ParserState state,
+        OpenAiChatTelemetryDialect telemetryDialect,
+        string providerLabel)
+    {
+        HarnessProviderMetrics? metrics = telemetryDialect switch
+        {
+            OpenAiChatTelemetryDialect.LlamaCpp
+                when TryGetUniqueProperty(root, "timings", providerLabel, out var timings) =>
+                ParseLlamaCppMetrics(timings, providerLabel),
+            OpenAiChatTelemetryDialect.Vllm
+                when TryGetUniqueProperty(root, "metrics", providerLabel, out var reported) =>
+                ParseVllmMetrics(reported, providerLabel),
+            _ => null
+        };
+        if (metrics is not null)
+        {
+            try
+            {
+                state.ProviderMetrics = ProviderTelemetryContract.ValidateMetrics(metrics);
+            }
+            catch (ProviderProtocolException exception)
+            {
+                throw Protocol(providerLabel, "returned invalid performance metrics.", exception);
+            }
+        }
+    }
+
+    private static HarnessProviderMetrics? ParseLlamaCppMetrics(
+        JsonElement value,
+        string providerLabel)
+    {
+        if (value.ValueKind != JsonValueKind.Object
+            || !TryReadNonnegativeInt64(value, "cache_n", out var cached, providerLabel)
+            || !TryReadNonnegativeInt64(value, "prompt_n", out var prompt, providerLabel)
+            || !TryReadNonnegativeDouble(value, "prompt_ms", out var promptMilliseconds, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(
+                value, "prompt_per_second", out var promptPerSecond, providerLabel)
+            || !TryReadNonnegativeInt64(value, "predicted_n", out var predicted, providerLabel)
+            || !TryReadNonnegativeDouble(
+                value, "predicted_ms", out var predictedMilliseconds, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(
+                value, "predicted_per_second", out var predictedPerSecond, providerLabel))
+            throw Protocol(providerLabel, "returned invalid performance timings.");
+        long totalInput;
+        try
+        {
+            totalInput = checked(cached + prompt);
+        }
+        catch (OverflowException exception)
+        {
+            throw Protocol(providerLabel, "returned overflowing performance timings.", exception);
+        }
+        if (totalInput == 0 && predicted == 0
+            && promptMilliseconds == 0 && predictedMilliseconds == 0
+            && promptPerSecond is null && predictedPerSecond is null)
+            return null;
+        return new HarnessProviderMetrics(
+            InputTokens: totalInput,
+            CachedInputTokens: cached,
+            OutputTokens: predicted,
+            InputProcessingMilliseconds: promptMilliseconds,
+            GenerationMilliseconds: predictedMilliseconds,
+            InputTokensPerSecond: promptPerSecond,
+            OutputTokensPerSecond: predictedPerSecond);
+    }
+
+    private static HarnessProviderMetrics? ParseVllmMetrics(
+        JsonElement value,
+        string providerLabel)
+    {
+        if (value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind != JsonValueKind.Object
+            || !TryReadOptionalNonnegativeDouble(
+                value, "time_to_first_token_ms", out var timeToFirstToken, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(
+                value, "generation_time_ms", out var generation, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(
+                value, "queue_time_ms", out var queue, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(
+                value, "mean_itl_ms", out var meanInterTokenLatency, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(
+                value, "tokens_per_second", out var tokensPerSecond, providerLabel))
+            throw Protocol(providerLabel, "returned invalid performance metrics.");
+        if (timeToFirstToken is null && generation is null && queue is null
+            && meanInterTokenLatency is null && tokensPerSecond is null)
+            return null;
+        return new HarnessProviderMetrics(
+            TimeToFirstTokenMilliseconds: timeToFirstToken,
+            QueueTimeMilliseconds: queue,
+            GenerationMilliseconds: generation,
+            MeanInterTokenLatencyMilliseconds: meanInterTokenLatency,
+            OverallOutputTokensPerSecond: tokensPerSecond);
+    }
+
+    private static bool TryReadNonnegativeInt64(
+        JsonElement value,
+        string name,
+        out long result,
+        string providerLabel)
+    {
+        result = 0;
+        return TryGetUniqueProperty(value, name, providerLabel, out var property)
+            && property.ValueKind == JsonValueKind.Number
+            && property.TryGetInt64(out result)
+            && result >= 0;
+    }
+
+    private static bool TryReadNonnegativeDouble(
+        JsonElement value,
+        string name,
+        out double result,
+        string providerLabel)
+    {
+        result = 0;
+        return TryGetUniqueProperty(value, name, providerLabel, out var property)
+            && property.ValueKind == JsonValueKind.Number
+            && property.TryGetDouble(out result)
+            && double.IsFinite(result)
+            && result >= 0;
+    }
+
+    private static bool TryReadOptionalNonnegativeDouble(
+        JsonElement value,
+        string name,
+        out double? result,
+        string providerLabel)
+    {
+        result = null;
+        if (!TryGetUniqueProperty(value, name, providerLabel, out var property)) return true;
+        if (property.ValueKind == JsonValueKind.Null) return true;
+        if (property.ValueKind != JsonValueKind.Number
+            || !property.TryGetDouble(out var number)
+            || !double.IsFinite(number)
+            || number < 0)
+            return false;
+        result = number;
+        return true;
+    }
+
+    private static bool TryGetUniqueProperty(
+        JsonElement value,
+        string name,
+        string providerLabel,
+        out JsonElement result)
+    {
+        result = default;
+        var found = false;
+        foreach (var property in value.EnumerateObject())
+        {
+            if (property.Name != name) continue;
+            if (found)
+                throw Protocol(providerLabel, $"returned duplicate '{name}' telemetry.");
+            result = property.Value;
+            found = true;
+        }
+        return found;
     }
 
     private static ProviderUsage ParseUsage(JsonElement usage, string providerLabel)
@@ -390,6 +627,8 @@ internal static class OpenAiChatStreamParser
         internal bool SawRole;
         internal string? FinishReason;
         internal ProviderUsage? Usage;
+        internal HarnessProviderProgress? LastProgress;
+        internal HarnessProviderMetrics? ProviderMetrics;
         internal int ContentBytes;
         internal int ReasoningBytes;
     }
@@ -412,7 +651,8 @@ internal static class OpenAiChatStreamParser
         string? ReasoningContent,
         IReadOnlyList<ProviderToolCall> ToolCalls,
         HarnessFinishReason FinishReason,
-        ProviderUsage? Usage);
+        ProviderUsage? Usage,
+        HarnessProviderMetrics? ProviderMetrics = null);
     internal sealed record PartialProviderTurn(string? Content, string? ReasoningContent);
     internal interface IProviderStreamFailure
     {

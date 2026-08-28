@@ -70,6 +70,13 @@ import {
 } from './memoryWikiState.ts'
 import { messageUsageLabel } from './messageUsage.ts'
 import { conciseTerminalRunStatus } from './runStatus.ts'
+import {
+  isProviderProgress,
+  providerMetricsLabel,
+  providerProgressLabel,
+  type ProviderMetrics,
+  type ProviderProgress,
+} from './providerTelemetry.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
 import { agentDraftIsDirty, agentPromptPreview } from './agentView.ts'
 import {
@@ -210,6 +217,7 @@ type Run = {
   completionTokens: number | null
   totalTokens: number | null
   cachedPromptTokens: number | null
+  providerMetrics: ProviderMetrics | null
   providerId: string
   providerName: string
   providerModel: string
@@ -471,6 +479,7 @@ export function App() {
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
+  const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
@@ -591,6 +600,22 @@ export function App() {
     runs,
   )
   const visibleToolCallStarts = reconcileToolCallStarts(toolCallStarts, toolExecutions, runs)
+  const visibleProviderProgress = providerProgress?.runId === activeRun?.id
+    ? providerProgress
+    : null
+  const hasVisiblePartialReasoning = Boolean(
+    visiblePartialReasoning && !visiblePartialReasoning.suppressed &&
+    visiblePartialReasoning.content.trim().length > 0,
+  )
+  const hasVisiblePartialAssistant = Boolean(
+    visiblePartialAssistant && !visiblePartialAssistant.suppressed &&
+    visiblePartialAssistant.content.trim().length > 0,
+  )
+  const activeToolExecution = activeRun && toolExecutions.some((tool) =>
+    tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))
+  const providerActivityVisible = Boolean(activeRun &&
+    !hasVisiblePartialReasoning && !hasVisiblePartialAssistant &&
+    visibleToolCallStarts.length === 0 && !activeToolExecution)
 
   useEffect(() => {
     if (authenticationPluginType !== authenticationPlugin?.type) {
@@ -1228,6 +1253,7 @@ export function App() {
     setRuns([])
     setToolExecutions([])
     setToolCallStarts([])
+    setProviderProgress(null)
     setExecJobs([])
     setExecJobsConversationId(null)
     setSelectedExecJobId(null)
@@ -1276,6 +1302,7 @@ export function App() {
     setRuns([])
     setToolExecutions([])
     setToolCallStarts([])
+    setProviderProgress(null)
     setExecJobs([])
     setExecJobsConversationId(null)
     setSelectedExecJobId(null)
@@ -1313,6 +1340,10 @@ export function App() {
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
       ))
+      setProviderProgress((current) => current && snapshot.runs.some((run) =>
+        run.id === current.runId && (run.status === 'queued' || run.status === 'running'))
+        ? current
+        : null)
       setExecJobs((current) => merge ? reconcileExecJobs(current, snapshot.execJobs) : snapshot.execJobs)
       setExecJobsConversationId(conversationId)
     }
@@ -1363,7 +1394,11 @@ export function App() {
     })
 
     const resetPartial = () => {
-      if (isCurrentLifecycle()) { setPartialAssistant(null); setPartialReasoning(null) }
+      if (isCurrentLifecycle()) {
+        setPartialAssistant(null)
+        setPartialReasoning(null)
+        setProviderProgress(null)
+      }
     }
     const consumeDelta = (event: MessageEvent, reset: boolean) => {
       let delta: AssistantDelta
@@ -1375,6 +1410,7 @@ export function App() {
       }
       if (delta.conversationId !== conversationId || !isCurrentLifecycle()
           || !Number.isSafeInteger(delta.sequence) || delta.sequence < 0) return
+      setProviderProgress((current) => current?.runId === delta.runId ? null : current)
       if (delta.reasoning)
         setPartialReasoning((partial) => applyAssistantDelta(partial, delta, reset))
       else
@@ -1391,12 +1427,32 @@ export function App() {
         return
       }
       if (!isCurrentLifecycle() || !isToolCallStart(parsed, conversationId)) return
+      setProviderProgress((current) => current?.runId === parsed.runId ? null : current)
       setToolCallStarts((current) => applyToolCallStart(current, parsed))
+    })
+    events.addEventListener('provider-progress', (event) => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse((event as MessageEvent).data)
+      } catch {
+        return
+      }
+      if (!isCurrentLifecycle() || !isProviderProgress(parsed, conversationId)) return
+      if (parsed.reset) {
+        setProviderProgress((current) => current?.runId === parsed.runId ? null : current)
+        return
+      }
+      // Progress sequence numbers restart at each provider-turn boundary. SSE delivery is
+      // ordered, so the most recently received valid report is authoritative.
+      setProviderProgress(parsed)
     })
 
     events.onopen = () => {
       resetPartial()
-      if (isCurrentLifecycle()) setToolCallStarts([])
+      if (isCurrentLifecycle()) {
+        setToolCallStarts([])
+        setProviderProgress(null)
+      }
     }
     events.onerror = () => {
       // EventSource reconnects natively. Clear non-durable text and report only persistent setup failure.
@@ -1772,6 +1828,7 @@ export function App() {
       if (selectedAgentIdRef.current === agentId) {
         setConversations([]); setSelectedConversationId(null); setMessages([]); setReasoningMessages([]); setRuns([])
         setToolExecutions([]); setToolCallStarts([]); setPartialAssistant(null); setPartialReasoning(null)
+        setProviderProgress(null)
       }
     } catch (reason) {
       if (selectedAgentIdRef.current === agentId)
@@ -1823,7 +1880,7 @@ export function App() {
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
         setSelectedConversationId(adjacentConversationId)
         setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setToolCallStarts([])
-        setPartialAssistant(null); setPartialReasoning(null)
+        setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null)
       }
     } catch (reason) {
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId)
@@ -1906,6 +1963,7 @@ export function App() {
         setPartialAssistant((current) => retainPartialAssistantForRun(current, created.run.id))
         setPartialReasoning((current) => retainPartialAssistantForRun(current, created.run.id))
         setToolCallStarts((current) => retainToolCallStartsForRun(current, created.run.id))
+        setProviderProgress((current) => current?.runId === created.run.id ? current : null)
         setMessages((current) => mergeOrdered(current, [created.message]))
         setRuns((current) => mergeOrdered(current, [created.run]))
         setChannelError('mutation', null)
@@ -3154,7 +3212,7 @@ export function App() {
                   </article>
                 ),
               )}
-              {visiblePartialReasoning && !visiblePartialReasoning.suppressed && visiblePartialReasoning.content && (
+              {hasVisiblePartialReasoning && visiblePartialReasoning && (
                 <article className="reasoning-bubble partial-reasoning" aria-label="Reasoning in progress">
                   <details>
                     <summary>Reasoning <span>thinking…</span></summary>
@@ -3162,10 +3220,10 @@ export function App() {
                   </details>
                 </article>
               )}
-              {visiblePartialAssistant && !visiblePartialAssistant.suppressed && visiblePartialAssistant.content && (
+              {hasVisiblePartialAssistant && visiblePartialAssistant && (
                 <article className="partial-assistant" aria-label="Assistant response in progress">
                   <div className="message-header"><strong>assistant</strong><span>responding…</span></div>
-                  <MessageBody content={visiblePartialAssistant.content} kind="plain" />
+                  <MessageBody content={visiblePartialAssistant.content} kind="assistant" />
                 </article>
               )}
               {visibleToolCallStarts.map((toolCall) => (
@@ -3174,6 +3232,16 @@ export function App() {
                   toolCall={toolCall}
                 />
               ))}
+              {providerActivityVisible && activeRun && (
+                <article className="provider-activity" aria-label="Assistant working">
+                  <div className="message-header"><strong>Assistant working…</strong></div>
+                  <p>{activeRun.status === 'queued'
+                    ? 'Waiting to start…'
+                    : visibleProviderProgress
+                      ? providerProgressLabel(visibleProviderProgress)
+                      : 'Waiting for provider output…'}</p>
+                </article>
+              )}
             </div>
           </div>
           {selectedConversation && (
@@ -3210,6 +3278,11 @@ export function App() {
                 {latestRun?.cachedPromptTokens !== null && latestRun?.cachedPromptTokens !== undefined && (
                   <span className="cache-status" role="status">
                     Prompt cache · {latestRun.cachedPromptTokens.toLocaleString()} cached token{latestRun.cachedPromptTokens === 1 ? '' : 's'}
+                  </span>
+                )}
+                {latestRun?.providerMetrics && (
+                  <span className="provider-metrics-status" role="status">
+                    {providerMetricsLabel(latestRun.providerMetrics)}
                   </span>
                 )}
                 {failedQueuedTurn && (

@@ -47,6 +47,7 @@ public sealed class ProviderAdapterCatalogTests
     {
         HttpRequestMessage? observedRequest = null;
         string? observedBody = null;
+        var providerProgress = new List<HarnessProviderProgress>();
         var factory = new RecordingHttpClientFactory(async request =>
         {
             observedRequest = request;
@@ -54,8 +55,9 @@ public sealed class ProviderAdapterCatalogTests
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\",\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n"
-                    + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}}\n\n"
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"prompt_progress\":{\"total\":7,\"cache\":2,\"processed\":4,\"time_ms\":10}}\n\n"
+                    + "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\",\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9},\"timings\":{\"cache_n\":2,\"prompt_n\":5,\"prompt_ms\":15,\"prompt_per_second\":333.3,\"predicted_n\":2,\"predicted_ms\":20,\"predicted_per_second\":100}}\n\n"
                     + "data: [DONE]\n\n",
                     Encoding.UTF8,
                     "text/event-stream")
@@ -78,7 +80,12 @@ public sealed class ProviderAdapterCatalogTests
             MaxCompletionTokens: 123,
             ToolChoice: HarnessToolChoice.Required,
             ContentDeltaCallback: delta => { contentDeltas.Add(delta); return ValueTask.CompletedTask; },
-            ReasoningDeltaCallback: delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; }),
+            ReasoningDeltaCallback: delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
+            ProviderProgressCallback: progress =>
+            {
+                providerProgress.Add(progress);
+                return ValueTask.CompletedTask;
+            }),
             CancellationToken.None);
 
         Assert.Equal(HttpMethod.Post, observedRequest!.Method);
@@ -90,11 +97,14 @@ public sealed class ProviderAdapterCatalogTests
         Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
         Assert.True(payload.RootElement.GetProperty("stream").GetBoolean());
         Assert.True(payload.RootElement.GetProperty("stream_options").GetProperty("include_usage").GetBoolean());
+        Assert.True(payload.RootElement.GetProperty("return_progress").GetBoolean());
         Assert.Equal("think", turn.ReasoningContent);
         Assert.Equal("answer", turn.AssistantContent);
         Assert.Equal(["think"], reasoningDeltas);
         Assert.Equal(["answer"], contentDeltas);
         Assert.Equal(new HarnessTurnUsage(7, 2, null), turn.Usage);
+        Assert.Equal(4, Assert.Single(providerProgress).ProcessedInputTokens);
+        Assert.Equal(15, turn.ProviderMetrics!.InputProcessingMilliseconds);
     }
 
     [Fact]
@@ -128,7 +138,7 @@ public sealed class ProviderAdapterCatalogTests
                 Content = new StringContent(
                     "data: {\"id\":\"chatcmpl-vllm\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":\"inspect \"},\"finish_reason\":null}]}\n\n"
                     + "data: {\"id\":\"chatcmpl-vllm\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"state\",\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n"
-                    + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8}}\n\n"
+                    + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8},\"metrics\":{\"time_to_first_token_ms\":85.2,\"generation_time_ms\":20,\"queue_time_ms\":5,\"mean_itl_ms\":null,\"tokens_per_second\":10.5}}\n\n"
                     + "data: [DONE]\n\n",
                     Encoding.UTF8,
                     "text/event-stream")
@@ -157,10 +167,12 @@ public sealed class ProviderAdapterCatalogTests
         Assert.Equal("selected-model", payload.RootElement.GetProperty("model").GetString());
         Assert.Equal(123, payload.RootElement.GetProperty("max_tokens").GetInt32());
         Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
+        Assert.False(payload.RootElement.TryGetProperty("return_progress", out _));
         Assert.Equal("inspect state", turn.ReasoningContent);
         Assert.Equal(["inspect ", "state"], reasoningDeltas);
         Assert.Equal("answer", turn.AssistantContent);
         Assert.Equal(new HarnessTurnUsage(7, 1, null), turn.Usage);
+        Assert.Equal(85.2, turn.ProviderMetrics!.TimeToFirstTokenMilliseconds);
     }
 
     [Fact]

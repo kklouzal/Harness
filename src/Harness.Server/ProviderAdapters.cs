@@ -214,7 +214,9 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             request.ReasoningDeltaCallback ?? (_ => ValueTask.CompletedTask),
             request.ToolCallStartedCallback ?? (_ => ValueTask.CompletedTask),
             request.ResponseProgress ?? (_ => { }),
-            cancellationToken),
+            cancellationToken,
+            IsVllm ? OpenAiChatTelemetryDialect.Vllm : OpenAiChatTelemetryDialect.LlamaCpp,
+            request.ProviderProgressCallback),
         $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);
 
     private static string ToolChoiceWireValue(HarnessToolChoice choice) => choice switch

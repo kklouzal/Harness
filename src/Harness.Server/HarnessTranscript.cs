@@ -113,7 +113,8 @@ internal sealed record HarnessTurnRequest(
     Action<int>? ResponseProgress = null,
     string? ReasoningEffort = null,
     Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? OrderedToolCallback = null,
-    Func<HarnessToolCallStart, ValueTask>? ToolCallStartedCallback = null);
+    Func<HarnessToolCallStart, ValueTask>? ToolCallStartedCallback = null,
+    Func<HarnessProviderProgress, ValueTask>? ProviderProgressCallback = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,
@@ -138,7 +139,8 @@ internal sealed record HarnessTurnResult(
     IReadOnlyList<HarnessToolCall> ToolCalls,
     HarnessTurnUsage Usage,
     HarnessFinishReason FinishReason,
-    IReadOnlyList<HarnessOutputItem>? OrderedOutput = null);
+    IReadOnlyList<HarnessOutputItem>? OrderedOutput = null,
+    HarnessProviderMetrics? ProviderMetrics = null);
 
 internal sealed record HarnessPartialTurn(string? Content, string? ReasoningContent);
 

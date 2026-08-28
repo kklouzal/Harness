@@ -15,6 +15,17 @@ test('assistant content renders representative CommonMark semantics', () => {
   assert.match(html, /<pre><code class="language-js">alert\(1\)\n<\/code><\/pre>/)
 })
 
+test('streaming assistant presentation normalizes outer blank lines like durable output', () => {
+  const html = renderToStaticMarkup(MessageBody({
+    kind: 'assistant',
+    content: '\n\nWorking through the tools.\n\n',
+  }))
+  assert.equal(
+    html,
+    '<div class="assistant-message-body"><p>Working through the tools.</p></div>',
+  )
+})
+
 test('assistant content renders a GFM pipe table as responsive semantic markup', () => {
   const html = renderToStaticMarkup(MessageBody({
     kind: 'assistant',
@@ -80,7 +91,7 @@ test('wiki content uses the same sanitized Markdown contract as assistant messag
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
 })
 
-test('plain user and partial content remains literal and whitespace-preserving', () => {
+test('plain user and reasoning content remains literal and whitespace-preserving', () => {
   for (const content of ['# User\n- literal', '**streaming** `partial`']) {
     const html = renderToStaticMarkup(MessageBody({ kind: 'plain', content }))
     assert.match(html, /^<p class="plain-message-body">/)

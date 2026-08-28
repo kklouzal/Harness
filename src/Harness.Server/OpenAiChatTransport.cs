@@ -16,7 +16,9 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
         Func<string, ValueTask> onReasoningDelta,
         Func<HarnessToolCallStart, ValueTask> onToolCallStarted,
         Action<int> onResponseBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard,
+        Func<HarnessProviderProgress, ValueTask>? onProviderProgress = null)
     {
         var maxStreamBytes = RunWorker.CalculateProviderStreamByteLimit(maxCompletionTokens);
         var requestBytes = LlamaCppRequestBuilder.SerializeChatRequest(
@@ -25,7 +27,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
             stream: true,
             maxCompletionTokens,
             toolChoice,
-            tools);
+            tools,
+            includePromptProgress: telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp);
 
         using var request = new HttpRequestMessage(
             HttpMethod.Post,
@@ -69,7 +72,11 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
             maxStreamBytes,
             providerLabel,
             (call, _) => onToolCallStarted(
-                new HarnessToolCallStart(call.Id, call.Name)));
+                new HarnessToolCallStart(call.Id, call.Name)),
+            onProviderProgress is null
+                ? null
+                : (progress, _) => onProviderProgress(progress),
+            telemetryDialect);
         var usage = turn.Usage is null
             ? new HarnessTurnUsage(null, null, null)
             : new HarnessTurnUsage(
@@ -84,7 +91,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
             turn.ToolCalls.Select(call =>
                 new HarnessToolCall(call.Id, call.Name, call.ArgumentsJson)).ToArray(),
             usage,
-            turn.FinishReason);
+            turn.FinishReason,
+            ProviderMetrics: turn.ProviderMetrics);
     }
 
     internal async Task<HarnessTextCompletion> CompleteNonStreamingAsync(

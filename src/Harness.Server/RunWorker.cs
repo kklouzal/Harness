@@ -412,6 +412,13 @@ internal sealed class RunWorker(
                                 claim.OwnerUserId, claim.ConversationId, claim.Id, call);
                             return ValueTask.CompletedTask;
                         },
+                        ProviderProgressCallback: progress =>
+                        {
+                            ProviderTelemetryContract.ValidateProgress(progress);
+                            deltaBroadcaster?.PublishProviderProgress(
+                                claim.OwnerUserId, claim.ConversationId, claim.Id, progress);
+                            return ValueTask.CompletedTask;
+                        },
                         ResponseProgress: ResetProviderInactivityDeadline),
                     providerTimeout.Token);
                 requireToolOnNextTurn = false;
@@ -433,7 +440,7 @@ internal sealed class RunWorker(
                 {
                     await AccumulateAndPersistUsageAsync(
                         connectionString, claim, usageAccumulator, exhaustedUsage,
-                        providerLabel, cancellationToken);
+                        null, providerLabel, cancellationToken);
                 }
                 deltaBroadcaster?.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
@@ -451,7 +458,7 @@ internal sealed class RunWorker(
                 allowOrderedOutput: false);
             await AccumulateAndPersistUsageAsync(
                 connectionString, claim, usageAccumulator, turn.Usage,
-                providerLabel, cancellationToken);
+                turn.ProviderMetrics, providerLabel, cancellationToken);
             logger?.LogInformation(
                 "Run {RunId} provider turn finished with reason {FinishReason} and {ToolCallCount} tool calls",
                 claim.Id, turn.FinishReason, turn.ToolCalls.Count);
@@ -531,8 +538,6 @@ internal sealed class RunWorker(
                 cancellationToken);
             toolSequence += acceptedCalls.Length;
             runSequence += acceptedCalls.Length;
-            deltaBroadcaster?.NotifyDurableStateChanged(
-                claim.OwnerUserId, claim.ConversationId);
             if (deltaBroadcaster is not null)
             {
                 foreach (var acceptedCall in acceptedCalls)
@@ -540,6 +545,14 @@ internal sealed class RunWorker(
                         claim.OwnerUserId, claim.ConversationId, claim.Id,
                         acceptedCall.Call.ProviderCallId);
             }
+
+            // The provider turn and every accepted tool request are durable. Clear its
+            // transient output now so the durable assistant message is not duplicated
+            // while Core executes those tools.
+            deltaBroadcaster?.ResetProviderTurn(
+                claim.OwnerUserId, claim.ConversationId, claim.Id);
+            deltaBroadcaster?.NotifyDurableStateChanged(
+                claim.OwnerUserId, claim.ConversationId);
 
             messages.Add(HarnessMessage.Assistant(
                 turn.AssistantContent,
@@ -597,11 +610,6 @@ internal sealed class RunWorker(
                 messages.Add(ToolResultMessage(
                     parsedCall.Call.ProviderCallId, result.Content));
             }
-
-            // The provider-turn transcript and every requested tool execution are durable
-            // before the old ephemeral segment is cleared for the follow-up provider call.
-            deltaBroadcaster?.ResetProviderTurn(
-                claim.OwnerUserId, claim.ConversationId, claim.Id);
         }
     }
 
@@ -720,11 +728,16 @@ internal sealed class RunWorker(
                         precedingOutput);
                     toolSequence++;
                     runSequence += precedingOutput.Length + 1;
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
                     deltaBroadcaster?.AcknowledgeToolCallStarted(
                         claim.OwnerUserId, claim.ConversationId, claim.Id,
                         parsedCall.Call.ProviderCallId);
+                    // The output preceding this native tool call is now durable. Begin a
+                    // fresh transient provider segment so later assistant items cannot be
+                    // appended to the already-rendered pre-tool message.
+                    deltaBroadcaster?.ResetProviderTurn(
+                        claim.OwnerUserId, claim.ConversationId, claim.Id);
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
 
                     if (parsedCall.ArgumentError is not null)
                     {
@@ -785,6 +798,13 @@ internal sealed class RunWorker(
                             deltaBroadcaster?.PublishToolCallStarted(
                                 claim.OwnerUserId, claim.ConversationId, claim.Id, call);
                             return ValueTask.CompletedTask;
+                        },
+                        ProviderProgressCallback: progress =>
+                        {
+                            ProviderTelemetryContract.ValidateProgress(progress);
+                            deltaBroadcaster?.PublishProviderProgress(
+                                claim.OwnerUserId, claim.ConversationId, claim.Id, progress);
+                            return ValueTask.CompletedTask;
                         }),
                     cancellationToken);
             }
@@ -808,7 +828,7 @@ internal sealed class RunWorker(
                 allowOrderedOutput: true);
             await AccumulateAndPersistUsageAsync(
                 connectionString, claim, usageAccumulator, result.Usage,
-                providerDisplayName, cancellationToken);
+                result.ProviderMetrics, providerDisplayName, cancellationToken);
 
             string? nativeTurnId = null;
             if (supportsNativeContinuation)
@@ -2215,16 +2235,22 @@ internal sealed class RunWorker(
     private static async Task PersistUsageAsync(
         string connectionString,
         RunClaim claim,
+        bool updateUsage,
         long? promptTokens,
         long? completionTokens,
         long? cachedPromptTokens,
+        HarnessProviderMetrics? providerMetrics,
         CancellationToken cancellationToken)
     {
         const string sql = """
-            UPDATE runs SET prompt_tokens = @prompt_tokens,
-                completion_tokens = @completion_tokens,
-                total_tokens = CASE WHEN @prompt_tokens IS NULL THEN NULL ELSE @prompt_tokens + @completion_tokens END,
-                cached_prompt_tokens = @cached_prompt_tokens
+            UPDATE runs SET
+                prompt_tokens = CASE WHEN @update_usage THEN @prompt_tokens ELSE prompt_tokens END,
+                completion_tokens = CASE WHEN @update_usage THEN @completion_tokens ELSE completion_tokens END,
+                total_tokens = CASE WHEN NOT @update_usage THEN total_tokens
+                    WHEN @prompt_tokens IS NULL THEN NULL
+                    ELSE @prompt_tokens + @completion_tokens END,
+                cached_prompt_tokens = CASE WHEN @update_usage THEN @cached_prompt_tokens ELSE cached_prompt_tokens END,
+                provider_metrics = @provider_metrics
             WHERE id = @id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running';
             """;
@@ -2234,11 +2260,16 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
+        command.Parameters.AddWithValue("update_usage", updateUsage);
         command.Parameters.AddWithValue("prompt_tokens", NpgsqlDbType.Bigint, (object?)promptTokens ?? DBNull.Value);
         command.Parameters.AddWithValue("completion_tokens", NpgsqlDbType.Bigint, (object?)completionTokens ?? DBNull.Value);
         command.Parameters.AddWithValue("cached_prompt_tokens", NpgsqlDbType.Bigint, (object?)cachedPromptTokens ?? DBNull.Value);
+        command.Parameters.AddWithValue(
+            "provider_metrics", NpgsqlDbType.Jsonb,
+            (object?)ProviderTelemetryContract.SerializeMetrics(providerMetrics) ?? DBNull.Value);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException("Run was no longer active while saving token usage.");
+            throw new InvalidOperationException(
+                "Run was no longer active while saving provider usage and metrics.");
     }
 
     private static async Task AccumulateAndPersistUsageAsync(
@@ -2246,14 +2277,17 @@ internal sealed class RunWorker(
         RunClaim claim,
         RunUsageAccumulator accumulator,
         HarnessTurnUsage usage,
+        HarnessProviderMetrics? providerMetrics,
         string providerDisplayName,
         CancellationToken cancellationToken)
     {
         ValidateProviderUsage(usage, providerDisplayName);
-        RunUsageSnapshot snapshot;
+        ProviderTelemetryContract.ValidateMetrics(providerMetrics);
+        RunUsageSnapshot snapshot = default;
+        bool updateUsage;
         try
         {
-            if (!accumulator.TryAccumulate(usage, out snapshot)) return;
+            updateUsage = accumulator.TryAccumulate(usage, out snapshot);
         }
         catch (OverflowException exception)
         {
@@ -2261,8 +2295,8 @@ internal sealed class RunWorker(
                 $"{providerDisplayName} cumulative token usage overflowed.", exception);
         }
         await PersistUsageAsync(
-            connectionString, claim, snapshot.PromptTokens,
-            snapshot.CompletionTokens, snapshot.CachedPromptTokens,
+            connectionString, claim, updateUsage, snapshot.PromptTokens,
+            snapshot.CompletionTokens, snapshot.CachedPromptTokens, providerMetrics,
             cancellationToken);
     }
 
@@ -2311,6 +2345,7 @@ internal sealed class RunWorker(
         }
         if (result.OrderedOutput is not null)
             ProviderResultContract.ValidateOrderedOutput(result.OrderedOutput);
+        ProviderTelemetryContract.ValidateMetrics(result.ProviderMetrics);
         var hasDeferredCalls = result.ToolCalls.Count != 0;
         if ((hasDeferredCalls && (!allowDeferredToolCalls
                                   || result.FinishReason != HarnessFinishReason.ToolCalls))

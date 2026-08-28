@@ -340,6 +340,54 @@ public sealed class AssistantDeltaBroadcasterTests
     }
 
     [Fact]
+    public async Task ProviderProgressReplaysLatestValueAndIsClearedAtProviderTurnBoundary()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        using var subscription = broadcaster.Subscribe(owner, conversation)!;
+        await subscription.Reader.ReadAsync();
+
+        broadcaster.PublishProviderProgress(owner, conversation, run, new(
+            HarnessProviderProgressPhase.InputProcessing, 12, 4, 6, 10));
+        broadcaster.PublishProviderProgress(owner, conversation, run, new(
+            HarnessProviderProgressPhase.InputProcessing, 12, 4, 12, 20));
+
+        var latest = await subscription.ProviderProgress.ReadAsync();
+        Assert.Equal((2L, 12L, 20D),
+            (latest.Sequence, latest.Progress!.ProcessedInputTokens,
+                latest.Progress.ElapsedMilliseconds));
+        Assert.False(latest.Reset);
+        Assert.False(subscription.ProviderProgress.TryRead(out _));
+
+        using var replay = broadcaster.Subscribe(owner, conversation)!;
+        await replay.Reader.ReadAsync();
+        Assert.Equal(latest, await replay.ProviderProgress.ReadAsync());
+
+        broadcaster.ResetProviderTurn(owner, conversation, run);
+        var reset = await subscription.ProviderProgress.ReadAsync();
+        Assert.True(reset.Reset);
+        Assert.Null(reset.Progress);
+        Assert.Equal(0, reset.Sequence);
+        using var afterReset = broadcaster.Subscribe(owner, conversation)!;
+        await afterReset.Reader.ReadAsync();
+        Assert.False(afterReset.ProviderProgress.TryRead(out _));
+
+        broadcaster.PublishProviderProgress(owner, conversation, run, new(
+            HarnessProviderProgressPhase.InputProcessing, 20, 5, 10, 30));
+        Assert.False((await subscription.ProviderProgress.ReadAsync()).Reset);
+        broadcaster.Complete(owner, conversation, run);
+        var completionReset = await subscription.ProviderProgress.ReadAsync();
+        Assert.True(completionReset.Reset);
+        Assert.Null(completionReset.Progress);
+        Assert.Equal(2, completionReset.Sequence);
+        using var afterCompletion = broadcaster.Subscribe(owner, conversation)!;
+        Assert.False(afterCompletion.ProviderProgress.TryRead(out _));
+    }
+
+    [Fact]
     public void ReplaySnapshotIsBoundedByParserContentLimits()
     {
         using var broadcaster = new AssistantDeltaBroadcaster();

@@ -493,6 +493,95 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task InlineToolCallStartsFreshTransientAssistantSegmentAfterDurablePrecedingOutput()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var toolCompleted = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseTerminalOutput = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var executor = new DelegateTurnExecutor(async (_, request, cancellationToken) =>
+            {
+                await request.ContentDeltaCallback!("\n\nBefore the tool.\n\n");
+                await request.ToolCallStartedCallback!(
+                    new HarnessToolCallStart("inline-boundary", ExecTool.Name));
+                var result = await request.OrderedToolCallback!(new HarnessToolInvocation(
+                    new HarnessToolCall(
+                        "inline-boundary", ExecTool.Name,
+                        JsonSerializer.Serialize(new { command = "true" })),
+                    [new HarnessOutputItem(false, "Before the tool.")]),
+                    cancellationToken);
+                Assert.True(result.Success);
+                toolCompleted.SetResult();
+                await releaseTerminalOutput.Task.WaitAsync(cancellationToken);
+                await request.ContentDeltaCallback!("\n\nAfter the tool.\n\n");
+                return new HarnessTurnResult(
+                    "thread-inline-boundary",
+                    "turn-inline-boundary",
+                    "Before the tool.\nAfter the tool.",
+                    null,
+                    [],
+                    new HarnessTurnUsage(null, null, null),
+                    HarnessFinishReason.Completed,
+                    [new HarnessOutputItem(false, "After the tool.")]);
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException(
+                    "Codex run used the legacy HTTP transport.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            Assert.True(broadcaster.Start(
+                claim.OwnerUserId, claim.ConversationId, claim.Id));
+            using var subscription = broadcaster.Subscribe(
+                claim.OwnerUserId, claim.ConversationId)!;
+            Assert.True((await subscription.Reader.ReadAsync()).Reset);
+
+            var execution = ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(
+                    new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
+                Workspace(fixture), client, claim, broadcaster,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation
+                    | ProviderCapabilities.InlineToolExecution);
+
+            var before = await subscription.Reader.ReadAsync();
+            Assert.Equal((1L, "\n\nBefore the tool.\n\n", false),
+                (before.Sequence, before.Text, before.Reset));
+            await toolCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var boundary = await subscription.Reader.ReadAsync();
+            Assert.Equal((0L, (string?)null, true),
+                (boundary.Sequence, boundary.Text, boundary.Reset));
+
+            releaseTerminalOutput.SetResult();
+            var after = await subscription.Reader.ReadAsync();
+            Assert.Equal((1L, "\n\nAfter the tool.\n\n", false),
+                (after.Sequence, after.Text, after.Reset));
+            await execution;
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT content FROM messages
+                WHERE run_id = @run_id AND role = 'assistant'
+                ORDER BY run_sequence;
+                """, connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            var durable = new List<string>();
+            while (await reader.ReadAsync()) durable.Add(reader.GetString(0));
+            Assert.Equal(["Before the tool.", "After the tool."], durable);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task CodexNativeToolsReuseCoreExecutionAndPersistSequentialTurnGroups()
     {
         var fixture = await CreateFixture();
@@ -1257,6 +1346,50 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(new[] { "First user", "Earlier assistant", "Second user", "Assistant answer" }, state.Messages);
             Assert.Equal(2, state.AssistantCount);
             Assert.Equal(fixture.RunId, state.PersistedAssistantRunId);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ProviderReportedMetricsArePersistedWithoutHarnessInference()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var stream =
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15},\"timings\":{\"cache_n\":4,\"prompt_n\":8,\"prompt_ms\":80.5,\"prompt_per_second\":99.4,\"predicted_n\":3,\"predicted_ms\":30.25,\"predicted_per_second\":99.2}}\n\n"
+                + "data: [DONE]\n\n";
+            using var client = new HttpClient(new StubHandler(_ =>
+                Task.FromResult(Sse(HttpStatusCode.OK, stream))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(
+                    new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService());
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand(
+                "SELECT provider_metrics::text FROM runs WHERE id = @run_id", connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            var persisted = ProviderTelemetryContract.DeserializeMetrics(
+                (string?)await command.ExecuteScalarAsync());
+
+            Assert.Equal(new HarnessProviderMetrics(
+                InputTokens: 12,
+                CachedInputTokens: 4,
+                OutputTokens: 3,
+                InputProcessingMilliseconds: 80.5,
+                GenerationMilliseconds: 30.25,
+                InputTokensPerSecond: 99.4,
+                OutputTokensPerSecond: 99.2), persisted);
         }
         finally
         {
@@ -2127,7 +2260,7 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task ToolLoopResetsEphemeralAssistantStreamBeforeFollowupProviderCall()
+    public async Task ToolLoopResetsEphemeralAssistantStreamAtDurableProviderTurnBoundary()
     {
         var fixture = await CreateFixture();
         try
@@ -2136,7 +2269,7 @@ public sealed class RunWorkerPostgreSqlTests
             var releaseFirstProviderTurn = new TaskCompletionSource(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             var firstProviderTurn = ToolStream(
-                "call_1", "exec", "{\"command\":\"true\",\"background\":false}", assistantContent: "I will inspect it.");
+                "call_1", "exec", "{\"command\":\"sleep 1\",\"background\":false}", assistantContent: "I will inspect it.");
             var firstEventEnd = firstProviderTurn.IndexOf("\n\n", StringComparison.Ordinal) + 2;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
                 ? Sse(HttpStatusCode.OK, new GatedSegmentedStream(
@@ -2165,11 +2298,20 @@ public sealed class RunWorkerPostgreSqlTests
                 (firstDelta.Sequence, firstDelta.Text, firstDelta.Reset, firstDelta.Complete));
 
             releaseFirstProviderTurn.SetResult();
-            await execution;
-
             var providerBoundary = await subscription.Reader.ReadAsync();
             Assert.Equal((0L, (string?)null, true, false),
                 (providerBoundary.Sequence, providerBoundary.Text, providerBoundary.Reset, providerBoundary.Complete));
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand(
+                    "SELECT status FROM tool_executions WHERE run_id = @run_id", connection);
+                command.Parameters.AddWithValue("run_id", fixture.RunId);
+                Assert.Contains((string)(await command.ExecuteScalarAsync())!,
+                    new[] { "pending", "running" });
+            }
+
+            await execution;
             var finalDelta = await subscription.Reader.ReadAsync();
             Assert.Equal((1L, "Final answer", false, false),
                 (finalDelta.Sequence, finalDelta.Text, finalDelta.Reset, finalDelta.Complete));

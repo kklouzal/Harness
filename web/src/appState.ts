@@ -1,3 +1,5 @@
+import { isProviderMetrics, type ProviderMetrics } from './providerTelemetry.ts'
+
 export type ErrorChannel = 'bootstrap' | 'conversation' | 'mutation'
 export type ErrorScope = { agentId?: string; conversationId?: string }
 export type ScopedError = { message: string; scope?: ErrorScope }
@@ -215,6 +217,7 @@ export type SnapshotRun = {
   completionTokens: number | null
   totalTokens: number | null
   cachedPromptTokens: number | null
+  providerMetrics: ProviderMetrics | null
   providerId: string
   providerName: string
   providerModel: string
@@ -365,6 +368,7 @@ export function isConversationState(
     isNullableInteger(run.promptTokens) && isNullableInteger(run.completionTokens) &&
     isNullableInteger(run.totalTokens) &&
     isNullableInteger(run.cachedPromptTokens) &&
+    (run.providerMetrics === null || isProviderMetrics(run.providerMetrics)) &&
     isId(run.providerId) && isId(run.providerName) && isId(run.providerModel) &&
     isNullableString(run.providerReasoningEffort) &&
     ((run.promptTokens === null && run.completionTokens === null && run.totalTokens === null) ||
