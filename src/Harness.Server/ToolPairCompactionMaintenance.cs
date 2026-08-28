@@ -272,9 +272,15 @@ internal sealed class ToolPairCompactionMaintenance(
                    (SELECT id FROM runs
                     WHERE conversation_id = c.id AND owner_user_id = c.owner_user_id
                       AND status = 'running'
-                    ORDER BY started_at, id LIMIT 1)
+                    ORDER BY started_at, id LIMIT 1),
+                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content
             FROM conversations c
             INNER JOIN agents a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
+            LEFT JOIN conversation_compactions cc
+                ON cc.id = c.active_compaction_id
+               AND cc.owner_user_id = c.owner_user_id
+               AND cc.conversation_id = c.id
+               AND cc.status = 'succeeded'
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT id, run_id, run_sequence, role, content, created_at
@@ -306,6 +312,8 @@ internal sealed class ToolPairCompactionMaintenance(
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var systemPrompt = reader.GetString(0);
         var activeRunId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
+        var activeCompaction = reader.IsDBNull(2) ? null : new ActiveConversationCompaction(
+            reader.GetGuid(2), reader.GetString(3), reader.GetGuid(4), reader.GetString(5));
 
         var messages = new List<LoadedMessage>();
         await reader.NextResultAsync(cancellationToken);
@@ -331,6 +339,33 @@ internal sealed class ToolPairCompactionMaintenance(
                 pairSummary, reader.GetGuid(8),
                 reader.IsDBNull(9) ? null : reader.GetGuid(9), reader.GetDateTime(10),
                 reader.GetString(11)));
+        }
+        if (activeCompaction is not null)
+        {
+            var durableMessages = messages.Select(message => new HarnessDurableMessage(
+                message.Id, message.RunId, message.RunSequence, message.Role,
+                message.Content, message.CreatedAt)).ToArray();
+            var durableTools = tools
+                .Where(tool => tool.Status is not ("pending" or "running"))
+                .Select(tool => new HarnessDurableToolExecution(
+                    tool.Id, tool.RunId, tool.RunSequence, tool.ProviderCallId,
+                    tool.ToolName,
+                    tool.PairSummary is null
+                        ? tool.ArgumentsJson
+                        : HarnessTranscript.SummaryDerivedArguments(),
+                    tool.PairSummary ?? tool.ResultContent,
+                    tool.PairSummary is not null,
+                    tool.TurnGroupId,
+                    tool.AssistantMessageId,
+                    tool.CreatedAt))
+                .ToArray();
+            var projected = ConversationCompactionProjection.Apply(
+                durableMessages, durableTools, activeCompaction);
+            var messageIds = projected.Messages.Select(message => message.Id).ToHashSet();
+            var toolIds = projected.Tools.Select(tool => tool.Id).ToHashSet();
+            messages = messages.Where(message => messageIds.Contains(message.Id)).ToList();
+            tools = tools.Where(tool => toolIds.Contains(tool.Id)
+                                        || tool.Status is "pending" or "running").ToList();
         }
         return new LoadedConversation(systemPrompt, contextProvider, activeRunId, messages, tools);
     }

@@ -2448,6 +2448,11 @@ internal sealed class DatabaseInitializer(
             source_digest text NOT NULL
                 CHECK (source_digest ~ '^[0-9a-f]{64}$'),
             output_rendered_tokens bigint CHECK (output_rendered_tokens IS NULL OR output_rendered_tokens >= 0),
+            context_tokens_before bigint CHECK (context_tokens_before IS NULL OR context_tokens_before >= 0),
+            context_tokens_after bigint CHECK (context_tokens_after IS NULL OR context_tokens_after >= 0),
+            context_maximum_tokens bigint CHECK (context_maximum_tokens IS NULL OR context_maximum_tokens > 0),
+            context_usage_unit text NOT NULL DEFAULT 'tokens'
+                CHECK (context_usage_unit IN ('tokens', 'utf8_bytes')),
             model text NOT NULL
                 CHECK (model = btrim(model) AND char_length(model) BETWEEN 1 AND 500),
             content text CHECK (content IS NULL OR char_length(content) <= 100000),
@@ -2480,6 +2485,15 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_configuration jsonb DEFAULT '{}'::jsonb;
         ALTER TABLE conversation_compactions ALTER COLUMN provider_configuration DROP NOT NULL;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_tokens_before bigint
+            CHECK (context_tokens_before IS NULL OR context_tokens_before >= 0);
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_tokens_after bigint
+            CHECK (context_tokens_after IS NULL OR context_tokens_after >= 0);
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_maximum_tokens bigint
+            CHECK (context_maximum_tokens IS NULL OR context_maximum_tokens > 0);
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_usage_unit text
+            NOT NULL DEFAULT 'tokens'
+            CHECK (context_usage_unit IN ('tokens', 'utf8_bytes'));
         DO $migration$
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversation_compactions'::regclass AND conname = 'conversation_compactions_provider_fkey') THEN
@@ -2650,6 +2664,13 @@ internal sealed class DatabaseInitializer(
         AS $function$
         BEGIN
             IF OLD.status = 'succeeded' THEN
+                IF TG_OP = 'DELETE' AND NOT EXISTS (
+                    SELECT 1 FROM conversations c
+                    WHERE c.id = OLD.conversation_id
+                      AND c.owner_user_id = OLD.owner_user_id
+                ) THEN
+                    RETURN OLD;
+                END IF;
                 RAISE EXCEPTION 'successful conversation compactions are immutable'
                     USING ERRCODE = '23000';
             END IF;

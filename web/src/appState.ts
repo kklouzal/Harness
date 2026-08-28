@@ -273,6 +273,29 @@ export type SnapshotExecJob = {
   stdoutPath: string | null
   stderrPath: string | null
 }
+export type SnapshotConversationCompaction = {
+  id: string
+  conversationId: string
+  parentCompactionId: string | null
+  triggerRunId: string | null
+  status: 'pending' | 'succeeded' | 'failed'
+  cutoffKind: 'ordinary_turn' | 'run'
+  cutoffSourceId: string
+  sourceUnitCount: number
+  sourceUsage: number
+  outputUsage: number | null
+  contextUsageBefore: number | null
+  contextUsageAfter: number | null
+  contextUsageMaximum: number | null
+  contextUsageUnit: 'tokens' | 'utf8_bytes'
+  content: string | null
+  error: string | null
+  createdAt: string
+  completedAt: string | null
+  providerName: string
+  providerModel: string
+  active: boolean
+}
 export type ValidConversationState = {
   conversationId: string
   messages: SnapshotMessage[]
@@ -280,6 +303,7 @@ export type ValidConversationState = {
   runs: SnapshotRun[]
   toolExecutions: SnapshotToolExecution[]
   execJobs: SnapshotExecJob[]
+  compactions: SnapshotConversationCompaction[]
 }
 
 const runStatuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
@@ -289,6 +313,7 @@ const toolStatuses = new Set([
 const execJobStatuses = new Set([
   'queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'execution_failed', 'interrupted',
 ])
+const compactionStatuses = new Set(['pending', 'succeeded', 'failed'])
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0
@@ -351,7 +376,7 @@ export function isConversationState(
   if (!isRecord(value) || value.conversationId !== conversationId ||
       !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
       !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
-      !Array.isArray(value.execJobs)) return false
+      !Array.isArray(value.execJobs) || !Array.isArray(value.compactions)) return false
 
   const messagesValid = value.messages.every((message) => isRecord(message) &&
     isId(message.id) && message.conversationId === conversationId &&
@@ -396,7 +421,42 @@ export function isConversationState(
     Number.isSafeInteger(job.stdoutBytes) && job.stdoutBytes >= 0 &&
     typeof job.stderrBytes === 'number' && Number.isSafeInteger(job.stderrBytes) &&
     job.stderrBytes >= 0 && isNullableString(job.stdoutPath) && isNullableString(job.stderrPath))
-  if (!messagesValid || !reasoningValid || !runsValid || !execJobsValid) return false
+  const compactionsValid = value.compactions.every((compaction) => isRecord(compaction) &&
+    isId(compaction.id) && compaction.conversationId === conversationId &&
+    (compaction.parentCompactionId === null || isId(compaction.parentCompactionId)) &&
+    (compaction.triggerRunId === null || isId(compaction.triggerRunId)) &&
+    typeof compaction.status === 'string' && compactionStatuses.has(compaction.status) &&
+    (compaction.cutoffKind === 'ordinary_turn' || compaction.cutoffKind === 'run') &&
+    isId(compaction.cutoffSourceId) &&
+    typeof compaction.sourceUnitCount === 'number' &&
+    Number.isSafeInteger(compaction.sourceUnitCount) && compaction.sourceUnitCount > 0 &&
+    typeof compaction.sourceUsage === 'number' &&
+    Number.isSafeInteger(compaction.sourceUsage) && compaction.sourceUsage >= 0 &&
+    isNullableInteger(compaction.outputUsage) &&
+    isNullableInteger(compaction.contextUsageBefore) &&
+    isNullableInteger(compaction.contextUsageAfter) &&
+    isNullableInteger(compaction.contextUsageMaximum) &&
+    (compaction.contextUsageUnit === 'tokens' || compaction.contextUsageUnit === 'utf8_bytes') &&
+    isNullableString(compaction.content) && isNullableString(compaction.error) &&
+    isTimestamp(compaction.createdAt) && isNullableTimestamp(compaction.completedAt) &&
+    isId(compaction.providerName) && isId(compaction.providerModel) &&
+    typeof compaction.active === 'boolean' &&
+    (compaction.outputUsage === null || compaction.outputUsage >= 0) &&
+    (compaction.contextUsageBefore === null || compaction.contextUsageBefore >= 0) &&
+    (compaction.contextUsageAfter === null || compaction.contextUsageAfter >= 0) &&
+    (compaction.contextUsageMaximum === null || compaction.contextUsageMaximum > 0) &&
+    (compaction.status !== 'pending' ||
+      (compaction.content === null && compaction.error === null && compaction.completedAt === null &&
+       compaction.contextUsageAfter === null && !compaction.active)) &&
+    (compaction.status !== 'succeeded' ||
+      (typeof compaction.content === 'string' &&
+       compaction.error === null && isTimestamp(compaction.completedAt))) &&
+    (compaction.status !== 'failed' ||
+      (compaction.content === null && typeof compaction.error === 'string' &&
+       compaction.error.length > 0 && isTimestamp(compaction.completedAt) && !compaction.active)) &&
+    (!compaction.active || compaction.status === 'succeeded'))
+  if (!messagesValid || !reasoningValid || !runsValid || !execJobsValid || !compactionsValid)
+    return false
 
   const runs = value.runs as SnapshotRun[]
   if (new Set(runs.map((run) => run.ownerUserId)).size > 1) return false

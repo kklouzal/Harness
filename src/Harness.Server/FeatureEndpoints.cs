@@ -22,6 +22,7 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/compactions", ListCompactionsAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/context-estimate", EstimateContextAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/turns", CreateTurnAsync);
@@ -1169,6 +1170,51 @@ internal static class FeatureEndpoints
         return Results.Ok(messages);
     }
 
+    private static async Task<IResult> ListCompactionsAsync(
+        Guid conversationId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT EXISTS (
+                SELECT 1 FROM conversations
+                WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            );
+
+            SELECT cc.id, cc.conversation_id, cc.parent_compaction_id, cc.trigger_run_id,
+                   cc.status, cc.cutoff_kind, cc.cutoff_source_id,
+                   cc.source_unit_count, cc.source_rendered_tokens,
+                   cc.output_rendered_tokens, cc.context_tokens_before,
+                   cc.context_tokens_after, cc.context_maximum_tokens, cc.context_usage_unit,
+                   cc.content, cc.error, cc.created_at, cc.completed_at,
+                   cc.provider_name, cc.provider_model,
+                   cc.id = c.active_compaction_id
+            FROM (
+                SELECT * FROM conversation_compactions
+                WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+                ORDER BY created_at DESC, id DESC LIMIT 50
+            ) cc
+            INNER JOIN conversations c
+                ON c.id = cc.conversation_id AND c.owner_user_id = @owner_user_id
+            ORDER BY cc.created_at, cc.id;
+            """;
+        var compactions = new List<ConversationCompactionResponse>();
+        await using var connection = new NpgsqlConnection(
+            configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return Results.NotFound();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            compactions.Add(ReadCompaction(reader));
+        return Results.Ok(compactions);
+    }
+
     private static async Task<IResult> EstimateContextAsync(
         Guid conversationId,
         ContextEstimateRequest request,
@@ -1928,6 +1974,24 @@ internal static class FeatureEndpoints
         reader.GetString(offset + 16),
         reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17));
 
+    private static ConversationCompactionResponse ReadCompaction(
+        NpgsqlDataReader reader) => new(
+        reader.GetGuid(0), reader.GetGuid(1),
+        reader.IsDBNull(2) ? null : reader.GetGuid(2),
+        reader.IsDBNull(3) ? null : reader.GetGuid(3),
+        reader.GetString(4), reader.GetString(5), reader.GetGuid(6),
+        reader.GetInt64(7), reader.GetInt64(8),
+        reader.IsDBNull(9) ? null : reader.GetInt64(9),
+        reader.IsDBNull(10) ? null : reader.GetInt64(10),
+        reader.IsDBNull(11) ? null : reader.GetInt64(11),
+        reader.IsDBNull(12) ? null : reader.GetInt64(12),
+        reader.GetString(13),
+        reader.IsDBNull(14) ? null : reader.GetString(14),
+        reader.IsDBNull(15) ? null : reader.GetString(15),
+        reader.GetDateTime(16),
+        reader.IsDBNull(17) ? null : reader.GetDateTime(17),
+        reader.GetString(18), reader.GetString(19), reader.GetBoolean(20));
+
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
     private sealed record CreateAgentRequest(string? Name, string? SystemPrompt);
@@ -2032,6 +2096,14 @@ internal static class FeatureEndpoints
         Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort);
     private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
     private sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Guid RunId, int RunSequence, string Content, DateTime CreatedAt);
+    private sealed record ConversationCompactionResponse(
+        Guid Id, Guid ConversationId, Guid? ParentCompactionId, Guid? TriggerRunId,
+        string Status, string CutoffKind, Guid CutoffSourceId,
+        long SourceUnitCount, long SourceUsage, long? OutputUsage,
+        long? ContextUsageBefore, long? ContextUsageAfter, long? ContextUsageMaximum,
+        string ContextUsageUnit,
+        string? Content, string? Error, DateTime CreatedAt, DateTime? CompletedAt,
+        string ProviderName, string ProviderModel, bool Active);
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
     private sealed record RunResponse(
         Guid Id,

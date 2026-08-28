@@ -265,6 +265,9 @@ internal sealed record HarnessDurableToolExecution(
 
 internal static class HarnessTranscript
 {
+    internal const string ConversationSummaryPrefix =
+        "Durable summary of earlier conversation context:\n";
+
     internal static List<HarnessMessage> Create(
         string instruction,
         IEnumerable<(string Role, string Content)> durableMessages,
@@ -439,6 +442,26 @@ internal static class HarnessTranscript
             result.Add(HarnessMessage.User(candidateUserMessage));
         }
 
+        Validate(result);
+        return result;
+    }
+
+    internal static List<HarnessMessage> CreateCompacted(
+        string instruction,
+        string? compactionSummary,
+        IReadOnlyList<HarnessDurableMessage> durableMessages,
+        IReadOnlyList<HarnessDurableToolExecution> durableTools,
+        string? candidateUserMessage = null)
+    {
+        var result = Create(
+            instruction, durableMessages, durableTools, candidateUserMessage);
+        if (compactionSummary is null) return result;
+
+        var summaryContent = ConversationSummaryPrefix + compactionSummary;
+        var aggregateContentBytes = result.Sum(message =>
+            message.Content is null ? 0 : Encoding.UTF8.GetByteCount(message.Content));
+        AddContextContentBytes(ref aggregateContentBytes, summaryContent);
+        result.Insert(1, HarnessMessage.User(summaryContent));
         Validate(result);
         return result;
     }

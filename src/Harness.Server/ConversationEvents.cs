@@ -381,6 +381,23 @@ internal static class ConversationEvents
                 WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
                 ORDER BY created_at DESC, id DESC LIMIT 20
             ) recent_jobs ORDER BY created_at, id;
+
+            SELECT cc.id, cc.conversation_id, cc.parent_compaction_id, cc.trigger_run_id,
+                   cc.status, cc.cutoff_kind, cc.cutoff_source_id,
+                   cc.source_unit_count, cc.source_rendered_tokens,
+                   cc.output_rendered_tokens, cc.context_tokens_before,
+                   cc.context_tokens_after, cc.context_maximum_tokens, cc.context_usage_unit,
+                   cc.content, cc.error, cc.created_at, cc.completed_at,
+                   cc.provider_name, cc.provider_model,
+                   cc.id = c.active_compaction_id
+            FROM (
+                SELECT * FROM conversation_compactions
+                WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+                ORDER BY created_at DESC, id DESC LIMIT 50
+            ) cc
+            INNER JOIN conversations c
+                ON c.id = cc.conversation_id AND c.owner_user_id = @owner_user_id
+            ORDER BY cc.created_at, cc.id;
             """;
 
         var messages = new List<MessageState>(MaxMessages);
@@ -388,6 +405,7 @@ internal static class ConversationEvents
         var runs = new List<RunState>(MaxRuns);
         var tools = new List<ToolExecutionState>();
         var execJobs = new List<ExecJobState>();
+        var compactions = new List<ConversationCompactionState>();
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(
@@ -485,9 +503,31 @@ internal static class ConversationEvents
                 reader.IsDBNull(11) ? null : reader.GetString(11)));
         }
 
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            compactions.Add(new ConversationCompactionState(
+                reader.GetGuid(0), reader.GetGuid(1),
+                reader.IsDBNull(2) ? null : reader.GetGuid(2),
+                reader.IsDBNull(3) ? null : reader.GetGuid(3),
+                reader.GetString(4), reader.GetString(5), reader.GetGuid(6),
+                reader.GetInt64(7), reader.GetInt64(8),
+                reader.IsDBNull(9) ? null : reader.GetInt64(9),
+                reader.IsDBNull(10) ? null : reader.GetInt64(10),
+                reader.IsDBNull(11) ? null : reader.GetInt64(11),
+                reader.IsDBNull(12) ? null : reader.GetInt64(12),
+                reader.GetString(13),
+                reader.IsDBNull(14) ? null : reader.GetString(14),
+                reader.IsDBNull(15) ? null : reader.GetString(15),
+                reader.GetDateTime(16),
+                reader.IsDBNull(17) ? null : reader.GetDateTime(17),
+                reader.GetString(18), reader.GetString(19), reader.GetBoolean(20)));
+        }
+
         await reader.DisposeAsync();
         await transaction.CommitAsync(cancellationToken);
-        return new ConversationStateSnapshot(conversationId, messages, reasoningMessages, runs, tools, execJobs);
+        return new ConversationStateSnapshot(
+            conversationId, messages, reasoningMessages, runs, tools, execJobs, compactions);
     }
 
     private sealed record ConversationStateSnapshot(
@@ -496,7 +536,8 @@ internal static class ConversationEvents
         IReadOnlyList<ReasoningMessageState> ReasoningMessages,
         IReadOnlyList<RunState> Runs,
         IReadOnlyList<ToolExecutionState> ToolExecutions,
-        IReadOnlyList<ExecJobState> ExecJobs);
+        IReadOnlyList<ExecJobState> ExecJobs,
+        IReadOnlyList<ConversationCompactionState> Compactions);
 
     private sealed record MessageState(
         Guid Id,
@@ -558,4 +599,12 @@ internal static class ConversationEvents
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,
         DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,
         string? StdoutPath, string? StderrPath);
+    private sealed record ConversationCompactionState(
+        Guid Id, Guid ConversationId, Guid? ParentCompactionId, Guid? TriggerRunId,
+        string Status, string CutoffKind, Guid CutoffSourceId,
+        long SourceUnitCount, long SourceUsage, long? OutputUsage,
+        long? ContextUsageBefore, long? ContextUsageAfter, long? ContextUsageMaximum,
+        string ContextUsageUnit,
+        string? Content, string? Error, DateTime CreatedAt, DateTime? CompletedAt,
+        string ProviderName, string ProviderModel, bool Active);
 }

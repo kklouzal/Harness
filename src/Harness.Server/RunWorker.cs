@@ -16,6 +16,7 @@ internal sealed class RunWorker(
     MemoryWikiStore memoryWikiStore,
     MemoryWriteQueue memoryWriteQueue,
     ToolPairCompactionMaintenance toolPairCompactionMaintenance,
+    ConversationCompactionMaintenance conversationCompactionMaintenance,
     ExecJobStore execJobStore,
     IExecRuntime execRuntime,
     IRuntimeSettingsAccessor runtimeSettingsAccessor,
@@ -131,7 +132,8 @@ internal sealed class RunWorker(
                     memoryStore, memoryWikiStore, memoryWriteQueue,
                     toolPairCompactionMaintenance, timeProvider.GetUtcNow().UtcDateTime,
                     execJobStore, logger, runtimeSettingsAccessor, providerDisplayName,
-                    providerNativeContinuation, execRuntime);
+                    providerNativeContinuation, execRuntime,
+                    conversationCompactionMaintenance);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -194,21 +196,31 @@ internal sealed class RunWorker(
                   SELECT 1 FROM runs
                   WHERE runs.id = tool_executions.run_id AND runs.status = 'running');
 
-            WITH interrupted AS (
+            WITH interrupted_runs AS (
                 UPDATE runs
                 SET status = 'failed',
                     completed_at = GREATEST(clock_timestamp(), started_at),
                     error = 'Server restarted while this run was executing.'
                 WHERE status = 'running'
                 RETURNING owner_user_id, conversation_id
+            ), cleared_continuations AS (
+                UPDATE conversations c
+                SET provider_continuation_id = NULL,
+                    provider_continuation_fingerprint = NULL
+                FROM interrupted_runs interrupted
+                WHERE c.id = interrupted.conversation_id
+                  AND c.owner_user_id = interrupted.owner_user_id
+                RETURNING c.owner_user_id, c.id AS conversation_id
+            ), interrupted_compactions AS (
+                UPDATE conversation_compactions
+                SET status = 'failed', completed_at = clock_timestamp(),
+                    error = 'Server restarted while context summarization was running; verbatim context was retained.'
+                WHERE status = 'pending'
+                RETURNING owner_user_id, conversation_id
             )
-            UPDATE conversations c
-            SET provider_continuation_id = NULL,
-                provider_continuation_fingerprint = NULL
-            FROM interrupted
-            WHERE c.id = interrupted.conversation_id
-              AND c.owner_user_id = interrupted.owner_user_id
-            RETURNING interrupted.owner_user_id, interrupted.conversation_id;
+            SELECT owner_user_id, conversation_id FROM cleared_continuations
+            UNION
+            SELECT owner_user_id, conversation_id FROM interrupted_compactions;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -284,7 +296,8 @@ internal sealed class RunWorker(
         IRuntimeSettingsAccessor? runtimeSettingsAccessor = null,
         string providerDisplayName = "Provider",
         IProviderNativeContinuationCapability? providerNativeContinuation = null,
-        IExecRuntime? execRuntime = null)
+        IExecRuntime? execRuntime = null,
+        ConversationCompactionMaintenance? conversationCompactionMaintenance = null)
     {
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -304,6 +317,15 @@ internal sealed class RunWorker(
                 claim.ConversationId,
                 provider,
                 maintenanceAsOf ?? DateTime.UtcNow,
+                cancellationToken);
+        }
+        if (conversationCompactionMaintenance is not null)
+        {
+            await conversationCompactionMaintenance.TryMaintainConversationAsync(
+                claim.OwnerUserId,
+                claim.ConversationId,
+                claim.Id,
+                provider,
                 cancellationToken);
         }
         var context = await LoadContextAsync(connectionString, claim, cancellationToken);
@@ -1667,12 +1689,18 @@ internal sealed class RunWorker(
     {
         const string sql = """
             SELECT a.id, a.system_prompt, c.provider_continuation_id,
-                   c.provider_continuation_fingerprint
+                   c.provider_continuation_fingerprint,
+                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
             INNER JOIN agents a
                 ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
+            LEFT JOIN conversation_compactions cc
+                ON cc.id = c.active_compaction_id
+               AND cc.owner_user_id = c.owner_user_id
+               AND cc.conversation_id = c.id
+               AND cc.status = 'succeeded'
             WHERE r.id = @run_id
               AND r.owner_user_id = @owner_user_id
               AND r.conversation_id = @conversation_id
@@ -1720,6 +1748,8 @@ internal sealed class RunWorker(
         var systemPrompt = reader.GetString(1);
         var providerContinuationId = reader.IsDBNull(2) ? null : reader.GetString(2);
         var providerContinuationFingerprint = reader.IsDBNull(3) ? null : reader.GetString(3);
+        var compaction = reader.IsDBNull(4) ? null : new ActiveConversationCompaction(
+            reader.GetGuid(4), reader.GetString(5), reader.GetGuid(6), reader.GetString(7));
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -1754,9 +1784,12 @@ internal sealed class RunWorker(
                 reader.GetDateTime(10)));
         }
 
+        var projected = ConversationCompactionProjection.Apply(
+            durableMessages, durableTools, compaction);
         return new RunContext(
             agentId,
-            HarnessTranscript.Create(systemPrompt, durableMessages, durableTools),
+            HarnessTranscript.CreateCompacted(
+                systemPrompt, compaction?.Content, projected.Messages, projected.Tools),
             durableMessages
                 .Where(message => message.RunId == claim.Id)
                 .Select(message => HarnessMessage.FromStoredText(message.Role, message.Content))

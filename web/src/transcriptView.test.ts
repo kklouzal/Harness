@@ -71,3 +71,25 @@ test('renders a failed run inline after its saved partial output', () => {
   assert.ok(html.indexOf('data-message-id="partial"') < html.indexOf('class="run-failure"'))
   assert.match(html, /<article class="run-failure" role="alert">Provider timed out<\/article>/)
 })
+
+test('renders a compaction boundary after the exact compacted run', () => {
+  const html = renderToStaticMarkup(transcriptNodes(
+    [
+      { id: 'old-user', runId: 'run-old', runSequence: 0, createdAt: '2026-01-01T00:00:00Z' },
+      { id: 'old-answer', runId: 'run-old', runSequence: 2, createdAt: '2026-01-01T00:00:02Z' },
+      { id: 'new-user', runId: 'run-new', runSequence: 0, createdAt: '2026-01-01T00:00:03Z' },
+    ],
+    [{ id: 'old-tool', runId: 'run-old', runSequence: 1, requestedAt: '2026-01-01T00:00:01Z' }],
+    (message) => createElement('article', { 'data-message-id': message.id }),
+    (tool) => createElement('article', { 'data-tool-id': tool.id }),
+    [],
+    () => null,
+    [],
+    () => null,
+    [{ id: 'compact', cutoffKind: 'run', cutoffSourceId: 'run-old', createdAt: '2026-01-01T00:00:02Z' }],
+    (compaction) => createElement('article', { 'data-compaction-id': compaction.id }),
+  ))
+
+  assert.ok(html.indexOf('data-message-id="old-answer"') < html.indexOf('data-compaction-id="compact"'))
+  assert.ok(html.indexOf('data-compaction-id="compact"') < html.indexOf('data-message-id="new-user"'))
+})

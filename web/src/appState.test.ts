@@ -224,6 +224,7 @@ const representativeConversationState = () => ({
     stdoutPath: '/tmp/job-a.stdout',
     stderrPath: '/tmp/job-a.stderr',
   }],
+  compactions: [],
 })
 
 const withMessage = (field: string, value: unknown) => {
@@ -245,6 +246,73 @@ const withExecJob = (field: string, value: unknown) => {
 
 test('conversation-state validation accepts a complete representative payload', () => {
   assert.equal(isConversationState(representativeConversationState(), 'conversation-a'), true)
+})
+
+test('conversation-state validation accepts coherent pending and completed compactions', () => {
+  const state = representativeConversationState()
+  state.compactions = [{
+    id: 'compaction-a',
+    conversationId: 'conversation-a',
+    parentCompactionId: null,
+    triggerRunId: 'run-a',
+    status: 'succeeded',
+    cutoffKind: 'run',
+    cutoffSourceId: 'run-a',
+    sourceUnitCount: 2,
+    sourceUsage: 8_000,
+    outputUsage: 500,
+    contextUsageBefore: 10_000,
+    contextUsageAfter: 2_500,
+    contextUsageMaximum: 12_000,
+    contextUsageUnit: 'tokens',
+    content: 'Durable summary',
+    error: null,
+    createdAt: '2026-01-01T00:00:01Z',
+    completedAt: '2026-01-01T00:00:02Z',
+    providerName: 'Provider A',
+    providerModel: 'model-a',
+    active: true,
+  }]
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+
+  state.compactions[0] = {
+    ...state.compactions[0],
+    status: 'pending',
+    outputUsage: null,
+    contextUsageAfter: null,
+    content: null,
+    completedAt: null,
+    active: false,
+  }
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+
+  state.compactions[0] = {
+    ...state.compactions[0],
+    status: 'succeeded',
+    outputUsage: 500,
+    contextUsageAfter: 2_500,
+    contextUsageMaximum: 1_048_576,
+    contextUsageUnit: 'utf8_bytes',
+    content: 'Durable summary',
+    completedAt: '2026-01-01T00:00:02Z',
+    active: true,
+  }
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+})
+
+test('conversation-state validation rejects contradictory compaction lifecycle state', () => {
+  const state = representativeConversationState()
+  state.compactions = [{
+    id: 'compaction-a', conversationId: 'conversation-a', parentCompactionId: null,
+    triggerRunId: 'run-a', status: 'pending', cutoffKind: 'run', cutoffSourceId: 'run-a',
+    sourceUnitCount: 1, sourceUsage: 10, outputUsage: null,
+    contextUsageBefore: 10, contextUsageAfter: null, contextUsageMaximum: 100,
+    contextUsageUnit: 'tokens',
+    content: 'impossible pending summary', error: null,
+    createdAt: '2026-01-01T00:00:01Z', completedAt: null,
+    providerName: 'Provider A', providerModel: 'model-a', active: false,
+  }]
+  assert.equal(isConversationState(state, 'conversation-a'), false)
 })
 
 test('conversation-state validation rejects malformed exec job metadata', () => {

@@ -36,8 +36,9 @@ internal sealed class ConversationContextService(
                     : $"{providerLabel} context metadata was unavailable.");
         }
 
-        var currentMessages = HarnessTranscript.Create(
+        var currentMessages = HarnessTranscript.CreateCompacted(
             loaded.SystemPrompt,
+            loaded.CompactionSummary,
             loaded.Messages,
             loaded.Tools);
         var currentPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
@@ -46,8 +47,9 @@ internal sealed class ConversationContextService(
         var promptTokens = currentPromptTokens;
         if (candidateUserMessage is not null)
         {
-            var candidateMessages = HarnessTranscript.Create(
+            var candidateMessages = HarnessTranscript.CreateCompacted(
                 loaded.SystemPrompt,
+                loaded.CompactionSummary,
                 loaded.Messages,
                 loaded.Tools,
                 candidateUserMessage);
@@ -72,11 +74,17 @@ internal sealed class ConversationContextService(
         const string sql = """
             SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
-                   p.configuration::text
+                   p.configuration::text,
+                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content
             FROM conversations c
             INNER JOIN agents a
                 ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
             INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+            LEFT JOIN conversation_compactions cc
+                ON cc.id = c.active_compaction_id
+               AND cc.owner_user_id = c.owner_user_id
+               AND cc.conversation_id = c.id
+               AND cc.status = 'succeeded'
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role, m.content, m.created_at
@@ -115,6 +123,8 @@ internal sealed class ConversationContextService(
 
         var systemPrompt = reader.GetString(0);
         var provider = ProviderConfig.Read(reader, 1);
+        var compaction = reader.IsDBNull(12) ? null : new ActiveConversationCompaction(
+            reader.GetGuid(12), reader.GetString(13), reader.GetGuid(14), reader.GetString(15));
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -149,12 +159,14 @@ internal sealed class ConversationContextService(
                 reader.GetDateTime(10)));
         }
 
-        return new(systemPrompt, provider, messages, tools);
+        var projected = ConversationCompactionProjection.Apply(messages, tools, compaction);
+        return new(systemPrompt, provider, compaction?.Content, projected.Messages, projected.Tools);
     }
 
     private sealed record LoadedConversation(
         string SystemPrompt,
         ProviderConfig Provider,
+        string? CompactionSummary,
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools);
 }

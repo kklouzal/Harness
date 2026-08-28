@@ -169,6 +169,7 @@ import {
   type ErrorScope,
   type LiveToolCallStart,
   type RequestGuard,
+  type SnapshotConversationCompaction,
 } from './appState.ts'
 
 type Health = 'checking' | 'ready' | 'unavailable'
@@ -249,6 +250,108 @@ type ToolExecution = {
   requestedAt: string
   startedAt: string | null
   completedAt: string | null
+}
+type ConversationCompaction = SnapshotConversationCompaction
+
+function compactTokenCount(value: number): string {
+  return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
+    .format(value)
+}
+
+function compactByteCount(bytes: number): string {
+  if (bytes < 1_024) return `${bytes.toLocaleString()} B`
+  if (bytes < 1_048_576) return `${(bytes / 1_024).toFixed(bytes < 10_240 ? 1 : 0)} KiB`
+  return `${(bytes / 1_048_576).toFixed(1)} MiB`
+}
+
+function compactionUsage(
+  usage: number | null,
+  maximum: number | null,
+  unit: ConversationCompaction['contextUsageUnit'],
+): string {
+  if (usage === null) return 'usage unavailable'
+  const formatted = unit === 'tokens'
+    ? `${compactTokenCount(usage)} tokens`
+    : `${compactByteCount(usage)} transcript data`
+  if (maximum === null) return formatted
+  const percentage = Math.min(999, usage / maximum * 100)
+  const formattedMaximum = unit === 'tokens'
+    ? `${compactTokenCount(maximum)} tokens`
+    : compactByteCount(maximum)
+  return `${formatted} / ${formattedMaximum} (${percentage.toFixed(1)}%)`
+}
+
+function compactionDuration(compaction: ConversationCompaction): string | null {
+  if (!compaction.completedAt) return null
+  const milliseconds = Date.parse(compaction.completedAt) - Date.parse(compaction.createdAt)
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) return null
+  return milliseconds < 1_000
+    ? `${milliseconds} ms`
+    : `${(milliseconds / 1_000).toFixed(milliseconds < 10_000 ? 1 : 0)} s`
+}
+
+function ConversationCompactionBubble({
+  compaction,
+  boundary = false,
+}: {
+  compaction: ConversationCompaction
+  boundary?: boolean
+}) {
+  const duration = compactionDuration(compaction)
+  const before = compactionUsage(
+    compaction.contextUsageBefore, compaction.contextUsageMaximum,
+    compaction.contextUsageUnit)
+  const after = compactionUsage(
+    compaction.contextUsageAfter, compaction.contextUsageMaximum,
+    compaction.contextUsageUnit)
+  if (compaction.status === 'pending') {
+    return (
+      <article className="compaction-bubble compaction-pending" aria-label="Context summarization in progress" role="status">
+        <div className="message-header"><strong>Summarizing context…</strong><span>{before}</span></div>
+        <p>Condensing {compaction.sourceUnitCount} older conversation {compaction.sourceUnitCount === 1 ? 'segment' : 'segments'} with {compaction.providerName}.</p>
+      </article>
+    )
+  }
+  if (compaction.status === 'failed') {
+    return (
+      <article className="compaction-bubble compaction-failed" aria-label="Context summarization failed" role="alert">
+        <div className="message-header"><strong>Context summarization failed</strong>{duration && <span>{duration}</span>}</div>
+        <p>{compaction.error ?? 'Verbatim context was retained.'}</p>
+      </article>
+    )
+  }
+  if (!boundary) {
+    return (
+      <article className="compaction-bubble compaction-complete" aria-label="Context summarization completed" role="status">
+        <div className="message-header">
+          <strong>Context summarized</strong>
+          <span>{before} → {after}{duration ? ` · ${duration}` : ''}</span>
+        </div>
+        <p>{compaction.sourceUnitCount} older conversation {compaction.sourceUnitCount === 1 ? 'segment was' : 'segments were'} condensed. The inspectable context boundary is now shown in the history.</p>
+      </article>
+    )
+  }
+  return (
+    <article className={`compaction-bubble compaction-complete${compaction.active ? ' active' : ''}`} aria-label="Conversation context boundary">
+      <details>
+        <summary>
+          <strong>{compaction.active ? 'Current context boundary' : 'Earlier context summarization'}</strong>
+          <span>{before} → {after}{duration ? ` · ${duration}` : ''}</span>
+        </summary>
+        <p className="compaction-explanation">
+          {compaction.active
+            ? 'Older history above this line is represented in model context by the summary below. Newer history below remains verbatim.'
+            : 'At this point, older history above was replaced by this summary. A later compaction incorporated it into the current boundary; history below this marker was still verbatim at the time.'}
+        </p>
+        <div className="compaction-summary">
+          <MessageBody content={compaction.content ?? ''} kind="plain" />
+        </div>
+        <p className="compaction-meta">
+          {compaction.sourceUnitCount} {compaction.sourceUnitCount === 1 ? 'segment' : 'segments'} condensed · {compaction.providerName} · {compaction.providerModel}
+        </p>
+      </details>
+    </article>
+  )
 }
 
 function WorkspaceFrame({
@@ -331,6 +434,7 @@ type ConversationState = {
   runs: Run[]
   toolExecutions: ToolExecution[]
   execJobs: ExecJob[]
+  compactions: ConversationCompaction[]
 }
 
 class ApiError extends Error {
@@ -479,6 +583,7 @@ export function App() {
   const [reasoningMessages, setReasoningMessages] = useState<ReasoningMessage[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
+  const [compactions, setCompactions] = useState<ConversationCompaction[]>([])
   const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
@@ -593,7 +698,18 @@ export function App() {
     plugin.type === authenticationPluginType) ?? authenticationPlugins[0]
   const providerFormPlugin = providerPlugins.find((plugin) => plugin.type === providerForm.type)
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
+  const pendingCompaction = compactions.find((compaction) => compaction.status === 'pending') ?? null
+  const successfulCompactions = compactions.filter((compaction) => compaction.status === 'succeeded')
+  const completedCompactionForActiveRun = activeRun
+    ? [...successfulCompactions].reverse().find((compaction) =>
+        compaction.triggerRunId === activeRun.id) ?? null
+    : null
+  const latestCompaction = compactions.length > 0 ? compactions[compactions.length - 1] : null
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+  const latestFailedCompaction = latestCompaction?.status === 'failed'
+    && latestCompaction.triggerRunId === (activeRun?.id ?? latestRun?.id)
+    ? latestCompaction
+    : null
   const visiblePartialAssistant = reconcilePartialAssistant(partialAssistant, messages, runs)
   const visiblePartialReasoning = reconcilePartialAssistant(
     partialReasoning,
@@ -616,7 +732,7 @@ export function App() {
     tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))
   const providerActivityVisible = Boolean(activeRun &&
     !hasVisiblePartialReasoning && !hasVisiblePartialAssistant &&
-    visibleToolCallStarts.length === 0 && !activeToolExecution)
+    visibleToolCallStarts.length === 0 && !activeToolExecution && !pendingCompaction)
 
   useEffect(() => {
     if (authenticationPluginType !== authenticationPlugin?.type) {
@@ -632,7 +748,7 @@ export function App() {
     : []
   const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
-  const durableContextRevision = `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}`
+  const durableContextRevision = `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}`
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
   const contextEstimateIsCurrent = contextEstimateSubjectMatches(
     contextEstimateIdentity,
@@ -1253,6 +1369,7 @@ export function App() {
     setReasoningMessages([])
     setRuns([])
     setToolExecutions([])
+    setCompactions([])
     setToolCallStarts([])
     setProviderProgress(null)
     setExecJobs([])
@@ -1302,6 +1419,7 @@ export function App() {
     setReasoningMessages([])
     setRuns([])
     setToolExecutions([])
+    setCompactions([])
     setToolCallStarts([])
     setProviderProgress(null)
     setExecJobs([])
@@ -1338,6 +1456,9 @@ export function App() {
             snapshot.toolExecutions.map((tool) => ({ ...tool, createdAt: tool.requestedAt })),
           ).map(({ createdAt: _createdAt, ...tool }) => tool)
         : snapshot.toolExecutions)
+      setCompactions((current) => merge
+        ? mergeOrdered(current, snapshot.compactions)
+        : snapshot.compactions)
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
       ))
@@ -1462,7 +1583,7 @@ export function App() {
 
     const loadInitialState = async () => {
       try {
-        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs] = await Promise.all([
+        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions] = await Promise.all([
           api<Message[]>(`/api/conversations/${conversationId}/messages`, {
             signal: controller.signal,
           }),
@@ -1478,6 +1599,9 @@ export function App() {
           api<ExecJob[]>(execJobsPath(conversationId), {
             signal: controller.signal,
           }),
+          api<ConversationCompaction[]>(`/api/conversations/${conversationId}/compactions`, {
+            signal: controller.signal,
+          }),
         ])
         if (isCurrentLifecycle()) {
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
@@ -1486,6 +1610,7 @@ export function App() {
           setReasoningMessages(loadedReasoning)
           setRuns(loadedRuns)
           setToolExecutions(loadedTools)
+          setCompactions(loadedCompactions)
           setExecJobs(loadedExecJobs)
           setExecJobsConversationId(conversationId)
           if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
@@ -1828,7 +1953,7 @@ export function App() {
       })
       if (selectedAgentIdRef.current === agentId) {
         setConversations([]); setSelectedConversationId(null); setMessages([]); setReasoningMessages([]); setRuns([])
-        setToolExecutions([]); setToolCallStarts([]); setPartialAssistant(null); setPartialReasoning(null)
+        setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setPartialAssistant(null); setPartialReasoning(null)
         setProviderProgress(null)
       }
     } catch (reason) {
@@ -1880,7 +2005,7 @@ export function App() {
         setConversations((current) => current.filter((item) => item.id !== conversationId))
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
         setSelectedConversationId(adjacentConversationId)
-        setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setToolCallStarts([])
+        setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([])
         setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null)
       }
     } catch (reason) {
@@ -3212,6 +3337,10 @@ export function App() {
                     <p className="plain-message-body">{run.error ?? 'The run failed before it completed.'}</p>
                   </article>
                 ),
+                successfulCompactions,
+                (compaction) => (
+                  <ConversationCompactionBubble compaction={compaction} boundary />
+                ),
               )}
               {hasVisiblePartialReasoning && visiblePartialReasoning && (
                 <article className="reasoning-bubble partial-reasoning" aria-label="Reasoning in progress">
@@ -3233,6 +3362,15 @@ export function App() {
                   toolCall={toolCall}
                 />
               ))}
+              {pendingCompaction && (
+                <ConversationCompactionBubble compaction={pendingCompaction} />
+              )}
+              {!pendingCompaction && completedCompactionForActiveRun && (
+                <ConversationCompactionBubble compaction={completedCompactionForActiveRun} />
+              )}
+              {!pendingCompaction && latestFailedCompaction && (
+                <ConversationCompactionBubble compaction={latestFailedCompaction} />
+              )}
               {providerActivityVisible && activeRun && (
                 <article className="provider-activity" aria-label="Assistant working">
                   <div className="message-header"><strong>Assistant working…</strong></div>

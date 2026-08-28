@@ -18,6 +18,12 @@ export type SequencedFailedRun = {
   completedAt: string | null
   error: string | null
 }
+export type SequencedCompaction = {
+  id: string
+  cutoffKind: 'ordinary_turn' | 'run'
+  cutoffSourceId: string
+  createdAt: string
+}
 
 export type TranscriptItem<Message, Tool> =
   | { kind: 'message'; message: Message }
@@ -75,4 +81,53 @@ export function orderedTranscriptItemsWithReasoning<
       : item.kind === 'tool' ? item.tool.requestedAt : item.kind === 'message' ? item.message.createdAt : item.reasoning.createdAt
     return Date.parse(at(left)) - Date.parse(at(right))
   })
+}
+
+export function insertCompactionBoundaries<
+  Message extends SequencedMessage & { id: string },
+  Tool extends SequencedTool & { id: string },
+  Reasoning extends SequencedReasoning & { id: string },
+  FailedRun extends SequencedFailedRun,
+  Compaction extends SequencedCompaction,
+>(
+  items: Array<
+    TranscriptItem<Message, Tool>
+    | { kind: 'reasoning'; reasoning: Reasoning }
+    | { kind: 'failure'; run: FailedRun }
+  >,
+  compactions: Compaction[],
+): Array<
+  TranscriptItem<Message, Tool>
+  | { kind: 'reasoning'; reasoning: Reasoning }
+  | { kind: 'failure'; run: FailedRun }
+  | { kind: 'compaction'; compaction: Compaction }
+> {
+  const result: Array<
+    TranscriptItem<Message, Tool>
+    | { kind: 'reasoning'; reasoning: Reasoning }
+    | { kind: 'failure'; run: FailedRun }
+    | { kind: 'compaction'; compaction: Compaction }
+  > = [...items]
+  const runId = (item: (typeof result)[number]): string | null => item.kind === 'message'
+    ? item.message.runId
+    : item.kind === 'tool' ? item.tool.runId
+      : item.kind === 'reasoning' ? item.reasoning.runId
+        : item.kind === 'failure' ? item.run.id : null
+  for (const compaction of [...compactions].sort((left, right) =>
+    Date.parse(right.createdAt) - Date.parse(left.createdAt) ||
+    right.id.localeCompare(left.id))) {
+    let anchor = -1
+    for (let index = result.length - 1; index >= 0; index -= 1) {
+      const item = result[index]
+      if (compaction.cutoffKind === 'run'
+        ? runId(item) === compaction.cutoffSourceId
+        : item.kind === 'message' && item.message.id === compaction.cutoffSourceId) {
+        anchor = index
+        break
+      }
+    }
+    if (anchor >= 0)
+      result.splice(anchor + 1, 0, { kind: 'compaction', compaction })
+  }
+  return result
 }

@@ -436,6 +436,20 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .messages article.partial-assistant { border-style: dashed; border-color: #46cdb3; background: #102d27; }
 .messages article.provider-activity { border-style: dashed; border-color: #39786c; background: #10241f; }
 .messages article.provider-activity p { margin: 0; color: var(--color-muted-strong); font-size: 0.78rem; overflow-wrap: anywhere; }
+.messages article.compaction-bubble { margin-block: 0.8rem; border-color: #3d6682; background: #111f2b; box-shadow: inset 0.22rem 0 #60a5fa; }
+.messages article.compaction-bubble.compaction-pending { border-style: dashed; }
+.messages article.compaction-bubble.compaction-failed { border-color: #be123c; background: #32121c; box-shadow: inset 0.22rem 0 #fb7185; }
+.messages article.compaction-bubble.compaction-complete { border-radius: 0.35rem; }
+.messages article.compaction-bubble.compaction-complete.active { border-color: #2f8d7c; background: #102722; box-shadow: inset 0.22rem 0 #5eead4; }
+.compaction-bubble p { margin: 0; color: var(--color-muted-strong); font-size: 0.76rem; line-height: 1.45; overflow-wrap: anywhere; }
+.compaction-bubble details > summary { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-4); color: #93c5fd; cursor: pointer; font-size: 0.76rem; }
+.compaction-bubble.active details > summary { color: #99f6e4; }
+.compaction-bubble details > summary span { color: var(--color-muted); font-size: 0.7rem; font-weight: 500; text-align: right; }
+.compaction-bubble details[open] > summary { margin-bottom: 0.65rem; }
+.compaction-bubble .compaction-explanation { padding-bottom: 0.55rem; border-bottom: 1px solid var(--color-border); }
+.compaction-bubble .compaction-summary { max-height: 22rem; margin-top: 0.6rem; padding: 0.65rem; overflow: auto; border-radius: 0.35rem; color: var(--color-text-soft); background: var(--color-canvas-deep); }
+.compaction-bubble .compaction-summary .plain-message-body { font-size: 0.76rem; }
+.compaction-bubble .compaction-meta { margin-top: 0.55rem; color: var(--color-muted); font-size: 0.68rem; }
 .messages article.run-failure { border-color: #be123c; background: #32121c; box-shadow: inset 0.22rem 0 #fb7185; }
 .messages article.run-failure .message-header strong { color: #fda4af; text-transform: uppercase; }
 .messages article.reasoning-bubble { border-color: #514b6b; background: #1b1926; }

@@ -241,6 +241,31 @@ public sealed class HarnessTranscriptTests
             HarnessTranscript.Create("system", messages, tools));
     }
 
+    [Fact]
+    public void CompactedTranscriptPlacesDurableSummaryBeforeTheVerbatimSuffix()
+    {
+        var runId = Guid.NewGuid();
+        var messages = new[]
+        {
+            Message(runId, 0, "user", "new question"),
+            Message(runId, 1, "assistant", "new answer")
+        };
+
+        var transcript = HarnessTranscript.CreateCompacted(
+            "stable policy", "Older requirements and decisions.", messages, []);
+
+        Assert.Equal(
+            [HarnessMessageKind.Instruction, HarnessMessageKind.User,
+             HarnessMessageKind.User, HarnessMessageKind.Assistant],
+            transcript.Select(message => message.Kind));
+        Assert.Equal("stable policy", transcript[0].Content);
+        Assert.Equal(
+            HarnessTranscript.ConversationSummaryPrefix + "Older requirements and decisions.",
+            transcript[1].Content);
+        Assert.Equal("new question", transcript[2].Content);
+        Assert.Equal("new answer", transcript[3].Content);
+    }
+
     private static HarnessDurableMessage Message(
         Guid runId,
         int sequence,
