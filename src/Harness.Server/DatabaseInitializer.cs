@@ -832,6 +832,10 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS runs_owner_conversation_order_idx
             ON runs (owner_user_id, conversation_id, created_at, id);
 
+        CREATE INDEX IF NOT EXISTS runs_queued_claim_order_idx
+            ON runs (created_at, id)
+            WHERE status = 'queued';
+
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_id text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS prompt_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS completion_tokens bigint;

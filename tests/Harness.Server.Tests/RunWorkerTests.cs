@@ -351,6 +351,32 @@ public sealed class RunWorkerWakeSignalTests
 public sealed class RunWorkerPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task InitializationCreatesQueueClaimOrderIndex()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT pg_get_indexdef(indexrelid), pg_get_expr(indpred, indrelid)
+                FROM pg_index
+                WHERE indexrelid = 'runs_queued_claim_order_idx'::regclass;
+                """, connection);
+            await using var reader = await command.ExecuteReaderAsync();
+
+            Assert.True(await reader.ReadAsync());
+            Assert.Contains("(created_at, id)", reader.GetString(0), StringComparison.Ordinal);
+            Assert.Equal("(status = 'queued'::text)", reader.GetString(1));
+            Assert.False(await reader.ReadAsync());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task InlineTextRunsPersistNativeIdsUsageAndResumeConversationThread()
     {
         var fixture = await CreateFixture();
