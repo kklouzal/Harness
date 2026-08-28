@@ -87,6 +87,19 @@ internal static class OpenAiChatStreamParser
             if (!state.SawFinish) throw Protocol(providerLabel, "stream ended without a finish reason.");
             if (frame.Length != 0) throw Protocol(providerLabel, "returned an unterminated SSE frame.");
 
+            // llama.cpp reports cache hits in its native timings even when its OpenAI
+            // usage details omit cached_tokens.  Normalize that provider extension before
+            // every terminal path so completion-limit failures retain the same neutral cache
+            // telemetry as successful turns.
+            if (telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp
+                && state.Usage is { CachedPromptTokens: null } usage
+                && state.ProviderMetrics?.CachedInputTokens is long cachedPromptTokens)
+            {
+                if (cachedPromptTokens > usage.PromptTokens)
+                    throw Protocol(providerLabel, "returned invalid cached token usage.");
+                state.Usage = usage with { CachedPromptTokens = cachedPromptTokens };
+            }
+
             if (state.FinishReason == "length")
                 throw new ProviderCompletionLimitException(providerLabel, Partial(content, reasoning), state.Usage);
 

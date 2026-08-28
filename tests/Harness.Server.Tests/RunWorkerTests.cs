@@ -1092,7 +1092,7 @@ public sealed class RunWorkerPostgreSqlTests
             const string stream =
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"unfinished thought\",\"content\":\"unfinished answer\"},\"finish_reason\":null}]}\n\n"
                 + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
-                + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4096,\"total_tokens\":4108,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n"
+                + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4096,\"total_tokens\":4108},\"timings\":{\"cache_n\":3,\"prompt_n\":9,\"prompt_ms\":20,\"predicted_n\":4096,\"predicted_ms\":1000}}\n\n"
                 + "data: [DONE]\n\n";
             string? requestBody = null;
             using var client = new HttpClient(new StubHandler(async request =>

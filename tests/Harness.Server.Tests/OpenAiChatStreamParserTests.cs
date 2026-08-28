@@ -402,6 +402,25 @@ public sealed class OpenAiChatStreamParserTests
     }
 
     [Fact]
+    public async Task LlamaCppCompletionLimitRetainsNativeCacheHitTelemetry()
+    {
+        var stream = Chunk("{\"content\":\"unfinished answer\"}")
+            + Chunk("{}", "length")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4096,\"total_tokens\":4108},\"timings\":{\"cache_n\":7,\"prompt_n\":5,\"prompt_ms\":10,\"predicted_n\":4096,\"predicted_ms\":1000}}\n\n"
+            + Done;
+
+        var exception = await Assert.ThrowsAsync<
+            OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+                telemetryDialect: OpenAiChatTelemetryDialect.LlamaCpp));
+
+        Assert.Equal(
+            new OpenAiChatStreamParser.ProviderUsage(12, 4096, 4108, 7),
+            exception.Usage);
+    }
+
+    [Fact]
     public async Task UnknownFinishReasonRemainsAProtocolFailure()
     {
         var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>

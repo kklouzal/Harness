@@ -271,7 +271,7 @@ public sealed class CodexProviderAdapterTests
     }
 
     [Fact]
-    public async Task ContinuationScopeIsStableOnlyForTheSameAuthenticatedRuntimeIdentity()
+    public async Task IdentifiedAccountContinuationScopeSurvivesRuntimeRestart()
     {
         var accountService = new MutableAccountService
         {
@@ -293,9 +293,55 @@ public sealed class CodexProviderAdapterTests
 
         accountService.Status = accountService.Status with { RuntimeIdentity = "runtime-b" };
         var restarted = await adapter.GetContinuationScopeAsync(provider, CancellationToken.None);
-        Assert.NotEqual(first, restarted);
+        Assert.Equal(first, restarted);
+
+        accountService.Status = accountService.Status with { PlanType = "pro" };
+        Assert.Equal(first,
+            await adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
+
+        accountService.Status = accountService.Status with { Email = "OWNER@example.test" };
+        Assert.NotEqual(first,
+            await adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
+
+        accountService.Status = accountService.Status with { Email = "other@example.test" };
+        Assert.NotEqual(first,
+            await adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
+
+        accountService.Status = accountService.Status with
+        {
+            Email = "owner@example.test",
+            UsesCodexManagedCredentials = false
+        };
+        Assert.NotEqual(first,
+            await adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
 
         accountService.Status = new CodexAccountStatus(null, null, null, null, true, "runtime-b");
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
+            adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task UnidentifiedAuthenticatedAccountContinuationScopeRemainsRuntimeBound()
+    {
+        var accountService = new MutableAccountService
+        {
+            Status = new CodexAccountStatus(
+                "apiKey", null, null, false, false, "runtime-a")
+        };
+        var adapter = new CodexProviderAdapter(
+            new RecordingRuntime(),
+            new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"),
+            accountService);
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "Codex API key", ProviderTypes.Codex,
+            null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
+
+        var first = await adapter.GetContinuationScopeAsync(provider, CancellationToken.None);
+        accountService.Status = accountService.Status with { RuntimeIdentity = "runtime-b" };
+        Assert.NotEqual(first,
+            await adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
+
+        accountService.Status = accountService.Status with { RuntimeIdentity = null };
         await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
             adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
     }

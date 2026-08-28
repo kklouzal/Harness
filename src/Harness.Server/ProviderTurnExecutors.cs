@@ -161,12 +161,25 @@ internal sealed class CodexProviderAdapter(
             "Codex native-continuation scope is unavailable.", cancellationToken);
         if (!account.IsAuthenticated())
             throw new ProviderUnavailableException("Codex authentication is required.");
+        // A persisted Codex thread retains its session ID across app-server restarts, and
+        // Codex uses that session ID as its Responses prompt-cache key.  Keep an identified
+        // account's scope stable across those restarts.  Authentication modes that expose no
+        // durable account identifier remain process-scoped so changing an opaque credential
+        // can never attach a previous account's native thread.
+        var email = string.IsNullOrWhiteSpace(account.Email)
+            ? null
+            : account.Email;
+        var runtimeIdentity = email is null ? account.RuntimeIdentity : null;
+        if (email is null && string.IsNullOrWhiteSpace(runtimeIdentity))
+            throw new ProviderUnavailableException(
+                "Codex native-continuation scope is unavailable.");
         var identity = JsonSerializer.SerializeToUtf8Bytes(new
         {
+            ScopeVersion = 2,
             account.Type,
-            account.Email,
+            Email = email,
             account.UsesCodexManagedCredentials,
-            account.RuntimeIdentity
+            RuntimeIdentity = runtimeIdentity
         });
         return Convert.ToHexString(SHA256.HashData(identity)).ToLowerInvariant();
     }

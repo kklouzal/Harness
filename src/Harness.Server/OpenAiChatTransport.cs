@@ -79,16 +79,12 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
                 ? null
                 : (progress, _) => onProviderProgress(progress),
             telemetryDialect);
-        var cachedPromptTokens = turn.Usage?.CachedPromptTokens
-            ?? (telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp
-                ? turn.ProviderMetrics?.CachedInputTokens
-                : null);
         var usage = turn.Usage is null
             ? new HarnessTurnUsage(null, null, null)
             : new HarnessTurnUsage(
                 turn.Usage.PromptTokens,
                 turn.Usage.CompletionTokens,
-                cachedPromptTokens,
+                turn.Usage.CachedPromptTokens,
                 turn.Usage.CacheWritePromptTokens);
         return new HarnessTurnResult(
             null,
