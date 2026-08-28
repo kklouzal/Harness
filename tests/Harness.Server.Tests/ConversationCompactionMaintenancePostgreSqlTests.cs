@@ -154,9 +154,99 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task MaintenanceSelectsTheLargestWholePrefixTheCompactionProviderCanAdmit()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"conversation-capacity-{Guid.NewGuid():N}", "Capacity owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+
+        try
+        {
+            var registry = new ProviderRegistryStore(configuration);
+            var contextProvider = Assert.IsType<ProviderConfig>(
+                await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var compactionProviderId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var configure = new NpgsqlCommand("""
+                    INSERT INTO providers (
+                        id, owner_user_id, name, type, base_url, model,
+                        request_timeout_seconds, enabled, display_order, configuration)
+                    VALUES (
+                        @id, @owner, 'Capacity-limited compactor', @type, @base_url,
+                        'small-summary-model', 120, TRUE, 100, @configuration::jsonb);
+                    UPDATE provider_defaults
+                    SET default_compaction_provider_id = @id
+                    WHERE owner_user_id = @owner;
+                    """, connection);
+                configure.Parameters.AddWithValue("id", compactionProviderId);
+                configure.Parameters.AddWithValue("owner", owner.Id);
+                configure.Parameters.AddWithValue("type", contextProvider.Type);
+                configure.Parameters.AddWithValue(
+                    "base_url", (object?)contextProvider.BaseUrl?.AbsoluteUri ?? DBNull.Value);
+                configure.Parameters.AddWithValue(
+                    "configuration", contextProvider.ConfigurationJson);
+                await configure.ExecuteNonQueryAsync();
+            }
+
+            var plugin = new ExactCompactionPlugin(
+                contextProvider.Type,
+                compactionProviderId,
+                limitedContextMaximum: 125,
+                contextMaximum: 400);
+            var adapters = new ProviderAdapterCatalog([plugin]);
+            var policy = new CompactionPolicySettings(30, 10, 16);
+            var compactionService = new ProviderCompactionService(
+                policy, registry, new CurrentIdentity(owner), adapters);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var maintenance = new ConversationCompactionMaintenance(
+                configuration, policy, adapters, compactionService, broadcaster,
+                NullLogger<ConversationCompactionMaintenance>.Instance);
+            var (conversationId, runId) = await InsertConversationHistoryAsync(
+                connectionString, owner.Id, new string('s', 1_600));
+
+            await maintenance.TryMaintainConversationAsync(
+                owner.Id, conversationId, runId, contextProvider, CancellationToken.None);
+
+            await using var verifyConnection = new NpgsqlConnection(connectionString);
+            await verifyConnection.OpenAsync();
+            await using var verify = new NpgsqlCommand("""
+                SELECT status, source_unit_count, provider_id,
+                       source_rendered_tokens, output_rendered_tokens,
+                       context_tokens_before, context_tokens_after
+                FROM conversation_compactions
+                WHERE owner_user_id = @owner AND conversation_id = @conversation;
+                """, verifyConnection);
+            verify.Parameters.AddWithValue("owner", owner.Id);
+            verify.Parameters.AddWithValue("conversation", conversationId);
+            await using var reader = await verify.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("succeeded", reader.GetString(0));
+            Assert.Equal(1, reader.GetInt64(1));
+            Assert.Equal(compactionProviderId, reader.GetGuid(2));
+            var sourceUsage = reader.GetInt64(3);
+            var outputUsage = reader.GetInt64(4);
+            var beforeUsage = reader.GetInt64(5);
+            var afterUsage = reader.GetInt64(6);
+            Assert.True(outputUsage * 10 <= sourceUsage * 9);
+            Assert.True(beforeUsage > afterUsage);
+            Assert.False(afterUsage * 10 <= beforeUsage * 9);
+            Assert.Contains("answer one", plugin.LastCompletionSource, StringComparison.Ordinal);
+            Assert.DoesNotContain("answer two", plugin.LastCompletionSource, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     private static async Task<(Guid ConversationId, Guid RunId)> InsertConversationHistoryAsync(
         string connectionString,
-        Guid ownerId)
+        Guid ownerId,
+        string systemPrompt = "Follow the durable requirements.")
     {
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
@@ -167,7 +257,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
             INSERT INTO agents (id, owner_user_id, name, system_prompt)
-            VALUES (@agent, @owner, 'Compaction agent', 'Follow the durable requirements.');
+            VALUES (@agent, @owner, 'Compaction agent', @system_prompt);
             INSERT INTO conversations (
                 id, owner_user_id, agent_id, title,
                 provider_continuation_id, provider_continuation_fingerprint)
@@ -193,17 +283,23 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("run", runId);
         command.Parameters.AddWithValue("old", oldContent);
+        command.Parameters.AddWithValue("system_prompt", systemPrompt);
         await command.ExecuteNonQueryAsync();
         return (conversationId, runId);
     }
 
-    private sealed class ExactCompactionPlugin(string providerType) :
+    private sealed class ExactCompactionPlugin(
+        string providerType,
+        Guid? limitedProviderId = null,
+        int limitedContextMaximum = 200,
+        int contextMaximum = 200) :
         IProviderPlugin,
         IProviderPromptMetricsCapability,
         IProviderTextCompletionCapability
     {
         internal const int ContextMaximum = 200;
         internal const string Summary = "Older requirements and implementation decisions were preserved.";
+        internal string? LastCompletionSource { get; private set; }
 
         public ProviderPluginDescriptor Descriptor { get; } = new(
             providerType,
@@ -214,7 +310,11 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         public Task<ProviderMetadata> GetMetadataAsync(
             ProviderConfig provider,
             CancellationToken cancellationToken) => Task.FromResult(new ProviderMetadata(
-                new ProviderContextCapability(ProviderContextState.Available, ContextMaximum),
+                new ProviderContextCapability(
+                    ProviderContextState.Available,
+                    provider.Id == limitedProviderId
+                        ? limitedContextMaximum
+                        : contextMaximum),
                 new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)));
 
         public Task<ProviderMetadata> GetOrchestrationMetadataAsync(
@@ -242,6 +342,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             CancellationToken cancellationToken)
         {
             var prompt = Count(messages);
+            LastCompletionSource = messages.Last().Content;
             const int completion = 6;
             return Task.FromResult(new HarnessTextCompletion(
                 Summary,

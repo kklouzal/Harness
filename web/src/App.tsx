@@ -274,7 +274,7 @@ function compactionUsage(
     ? `${compactTokenCount(usage)} tokens`
     : `${compactByteCount(usage)} transcript data`
   if (maximum === null) return formatted
-  const percentage = Math.min(999, usage / maximum * 100)
+  const percentage = usage / maximum * 100
   const formattedMaximum = unit === 'tokens'
     ? `${compactTokenCount(maximum)} tokens`
     : compactByteCount(maximum)
@@ -315,7 +315,10 @@ function ConversationCompactionBubble({
   if (compaction.status === 'failed') {
     return (
       <article className="compaction-bubble compaction-failed" aria-label="Context summarization failed" role="alert">
-        <div className="message-header"><strong>Context summarization failed</strong>{duration && <span>{duration}</span>}</div>
+        <div className="message-header">
+          <strong>Context summarization failed</strong>
+          <span>{before}{duration ? ` · ${duration}` : ''}</span>
+        </div>
         <p>{compaction.error ?? 'Verbatim context was retained.'}</p>
       </article>
     )
@@ -340,8 +343,8 @@ function ConversationCompactionBubble({
         </summary>
         <p className="compaction-explanation">
           {compaction.active
-            ? 'Older history above this line is represented in model context by the summary below. Newer history below remains verbatim.'
-            : 'At this point, older history above was replaced by this summary. A later compaction incorporated it into the current boundary; history below this marker was still verbatim at the time.'}
+            ? 'Older model-context messages and tool interactions above this line are represented by the summary below. Newer context below remains verbatim.'
+            : 'At this point, older model-context messages and tool interactions above were replaced by this summary. A later compaction incorporated it into the current boundary; context below this marker was still verbatim at the time.'}
         </p>
         <div className="compaction-summary">
           <MessageBody content={compaction.content ?? ''} kind="plain" />

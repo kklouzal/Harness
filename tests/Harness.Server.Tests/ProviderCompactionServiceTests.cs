@@ -243,7 +243,7 @@ public sealed class ProviderCompactionServiceTests
             request.Path == "/compact/v1/chat/completions");
         using var body = JsonDocument.Parse(completionRequest.Body!);
         Assert.Equal(
-            ProviderCompactionService.MaxToolPairCompletionTokens,
+            ProviderCompactionService.MaxSummaryCompletionTokens,
             body.RootElement.GetProperty("max_tokens").GetInt32());
     }
 

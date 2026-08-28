@@ -115,19 +115,32 @@ internal sealed class ConversationCompactionMaintenance(
                 ConversationCompactionPlanner.EffectiveProtectedSuffix(
                     configuredProtectedSuffix, contextMaximum));
             if (cut is null) return;
-            var compactedKeys = cut.Prefix
-                .Select(unit => (unit.Kind, unit.Id))
-                .ToHashSet();
-            var compactedGroups = groups
-                .Where(group => compactedKeys.Contains((group.Kind, group.SourceId)))
+            var compactableGroups = groups.Take(cut.Prefix.Count).ToArray();
+            if (!compactableGroups.Select(group => (group.Kind, group.SourceId))
+                    .SequenceEqual(cut.Prefix.Select(unit => (unit.Kind, unit.Id))))
+                throw new InvalidOperationException(
+                    "Conversation compaction groups did not match the planned prefix.");
+
+            var compactionProvider = await compactionService.ResolveProviderAsync(cancellationToken);
+            var compactionAdmission = await compactionService
+                .GetConversationSummaryAdmissionAsync(
+                    compactionProvider, cancellationToken);
+            var preparedPrefix = await PrepareLargestPrefixAsync(
+                loaded.ActiveCompaction?.Content,
+                compactableGroups,
+                compactionProvider,
+                compactionAdmission,
+                cancellationToken);
+            if (preparedPrefix is null) return;
+            var compactedGroups = compactableGroups
+                .Take(preparedPrefix.GroupCount)
                 .ToArray();
-            if (compactedGroups.Length == 0) return;
 
             var sourceMessages = compactedGroups.SelectMany(group => group.Messages).ToArray();
             var sourceTools = compactedGroups.SelectMany(group => group.Tools).ToArray();
-            var summaryMessages = HarnessTranscript.Create("", sourceMessages, sourceTools);
-            var compactionProvider = await compactionService.ResolveProviderAsync(cancellationToken);
             var cutoffGroup = compactedGroups[^1];
+            var sourceUsage = SumUsage(
+                cut.Prefix.Take(preparedPrefix.GroupCount));
             pendingId = Guid.NewGuid();
             var sourceDigest = DigestSource(
                 loaded.ActiveCompaction, sourceMessages, sourceTools);
@@ -139,7 +152,7 @@ internal sealed class ConversationCompactionMaintenance(
                 triggerRunId,
                 cutoffGroup,
                 compactedGroups.Length,
-                cut.PrefixRenderedTokens,
+                sourceUsage,
                 sourceDigest,
                 currentUsage,
                 contextMaximum,
@@ -148,11 +161,8 @@ internal sealed class ConversationCompactionMaintenance(
                 cancellationToken);
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
 
-            var summary = await compactionService.SummarizeConversationAsync(
-                compactionProvider,
-                new ConversationSummarySource(
-                    loaded.ActiveCompaction?.Content, summaryMessages),
-                cancellationToken);
+            var summary = await compactionService.SummarizePreparedConversationAsync(
+                compactionProvider, preparedPrefix.Summary, cancellationToken);
             var nextCompaction = new ActiveConversationCompaction(
                 pendingId.Value, cutoffGroup.Kind, cutoffGroup.SourceId, summary);
             var nextProjected = ConversationCompactionProjection.Apply(
@@ -167,18 +177,28 @@ internal sealed class ConversationCompactionMaintenance(
                     await promptMetrics!.CountPromptTokensAsync(
                         contextProvider, nextTranscript, cancellationToken))
                 : MeasureUtf8(nextTranscript);
-            var summaryOnlyUsage = hasExactMetrics
-                ? ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics!.CountPromptTokensAsync(
-                        contextProvider,
-                        HarnessTranscript.Create(
-                            "", [("user", HarnessTranscript.ConversationSummaryPrefix + summary)]),
-                        cancellationToken))
-                : MeasureUtf8(HarnessTranscript.Create(
-                    "", [("user", HarnessTranscript.ConversationSummaryPrefix + summary)]));
-            var summaryUsage = Math.Max(0, summaryOnlyUsage - baseline);
-            if (!ToolPairCompactionMaintenance.ProvidesUsefulSavings(
-                    currentUsage, afterUsage))
+            async Task<int> MeasureSummaryUsageAsync(string content)
+            {
+                var summaryOnlyUsage = hasExactMetrics
+                    ? ProviderResultContract.ValidatePromptTokenCount(
+                        await promptMetrics!.CountPromptTokensAsync(
+                            contextProvider,
+                            HarnessTranscript.Create(
+                                "", [("user", HarnessTranscript.ConversationSummaryPrefix + content)]),
+                            cancellationToken))
+                    : MeasureUtf8(HarnessTranscript.Create(
+                        "", [("user", HarnessTranscript.ConversationSummaryPrefix + content)]));
+                return Math.Max(0, summaryOnlyUsage - baseline);
+            }
+
+            var summaryUsage = await MeasureSummaryUsageAsync(summary);
+            var priorSummaryUsage = loaded.ActiveCompaction is null
+                ? 0
+                : await MeasureSummaryUsageAsync(loaded.ActiveCompaction.Content);
+            var replacedUsage = checked(sourceUsage + priorSummaryUsage);
+            if (afterUsage >= currentUsage
+                || !ToolPairCompactionMaintenance.ProvidesUsefulSavings(
+                    replacedUsage, summaryUsage))
                 throw new CompactionProviderUnavailableException(
                     "Conversation summary did not reduce context enough.");
 
@@ -450,6 +470,59 @@ internal sealed class ConversationCompactionMaintenance(
         }
     }
 
+    private async Task<PreparedPrefix?> PrepareLargestPrefixAsync(
+        string? priorSummary,
+        IReadOnlyList<ConversationHistoryGroup> groups,
+        ProviderConfig provider,
+        ConversationSummaryAdmission admission,
+        CancellationToken cancellationToken)
+    {
+        if (groups.Count == 0) return null;
+
+        async Task<PreparedConversationSummary?> TryPrepareAsync(int groupCount)
+        {
+            var selected = groups.Take(groupCount).ToArray();
+            var transcript = HarnessTranscript.Create(
+                "",
+                selected.SelectMany(group => group.Messages).ToArray(),
+                selected.SelectMany(group => group.Tools).ToArray());
+            return await compactionService.TryPrepareConversationAsync(
+                provider,
+                new ConversationSummarySource(priorSummary, transcript),
+                admission,
+                cancellationToken);
+        }
+
+        var full = await TryPrepareAsync(groups.Count);
+        if (full is not null) return new PreparedPrefix(groups.Count, full);
+
+        var lower = 1;
+        var upper = groups.Count - 1;
+        PreparedPrefix? best = null;
+        while (lower <= upper)
+        {
+            var candidateCount = lower + (upper - lower) / 2;
+            var candidate = await TryPrepareAsync(candidateCount);
+            if (candidate is null)
+            {
+                upper = candidateCount - 1;
+            }
+            else
+            {
+                best = new PreparedPrefix(candidateCount, candidate);
+                lower = candidateCount + 1;
+            }
+        }
+        return best;
+    }
+
+    private static int SumUsage(IEnumerable<ContextUnit> units)
+    {
+        var total = 0;
+        foreach (var unit in units) total = checked(total + unit.RenderedTokens);
+        return total;
+    }
+
     private static string DigestSource(
         ActiveConversationCompaction? active,
         IReadOnlyList<HarnessDurableMessage> messages,
@@ -460,13 +533,24 @@ internal sealed class ConversationCompactionMaintenance(
             parent = active is null ? null : new { active.Id, active.Content },
             messages = messages.Select(message => new
             {
-                message.Id, message.RunId, message.RunSequence, message.Role, message.Content
+                message.Id,
+                message.RunId,
+                message.RunSequence,
+                message.Role,
+                message.Content
             }),
             tools = tools.Select(tool => new
             {
-                tool.Id, tool.RunId, tool.RunSequence, tool.CallId, tool.ToolName,
-                tool.ArgumentsJson, tool.ResultContent, tool.IsSummary,
-                tool.TurnGroupId, tool.AssistantMessageId
+                tool.Id,
+                tool.RunId,
+                tool.RunSequence,
+                tool.CallId,
+                tool.ToolName,
+                tool.ArgumentsJson,
+                tool.ResultContent,
+                tool.IsSummary,
+                tool.TurnGroupId,
+                tool.AssistantMessageId
             })
         });
         return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -501,4 +585,8 @@ internal sealed class ConversationCompactionMaintenance(
         ActiveConversationCompaction? ActiveCompaction,
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools);
+
+    private sealed record PreparedPrefix(
+        int GroupCount,
+        PreparedConversationSummary Summary);
 }
