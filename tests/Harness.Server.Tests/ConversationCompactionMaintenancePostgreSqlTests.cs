@@ -357,6 +357,97 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task NextMaintenanceBoundsAnUpgradedArchiveOnlySummary()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"legacy-slot-maintenance-{Guid.NewGuid():N}", "Legacy slot owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var registry = new ProviderRegistryStore(configuration);
+            var provider = Assert.IsType<ProviderConfig>(
+                await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 1_000);
+            var adapters = new ProviderAdapterCatalog([plugin]);
+            var policy = new CompactionPolicySettings(1, 10, 16);
+            var compactionService = new ProviderCompactionService(
+                policy, registry, new CurrentIdentity(owner), adapters);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var maintenance = new ConversationCompactionMaintenance(
+                configuration, policy, new StaticRuntimeSettingsAccessor(16), adapters,
+                compactionService, broadcaster,
+                NullLogger<ConversationCompactionMaintenance>.Instance);
+            var (conversationId, runId) = await InsertConversationHistoryAsync(
+                connectionString, owner.Id);
+            var legacyCompactionId = Guid.NewGuid();
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var seed = new NpgsqlCommand("""
+                    WITH cutoff AS (
+                        SELECT id, created_at
+                        FROM messages
+                        WHERE owner_user_id = @owner AND conversation_id = @conversation
+                          AND run_id IS NULL AND role = 'assistant'
+                        ORDER BY created_at, id
+                        LIMIT 1
+                    )
+                    INSERT INTO conversation_compactions (
+                        id, owner_user_id, conversation_id, status,
+                        cutoff_kind, cutoff_source_id, cutoff_created_at,
+                        source_unit_count, source_rendered_tokens, source_digest,
+                        output_rendered_tokens, model, content, recent_content, completed_at)
+                    SELECT @compaction, @owner, @conversation, 'succeeded',
+                           'ordinary_turn', cutoff.id, cutoff.created_at,
+                           1, 20, repeat('b', 64), 10, 'legacy-summary-model',
+                           'Legacy single-slot summary.', '', clock_timestamp()
+                    FROM cutoff;
+                    UPDATE conversations
+                    SET active_compaction_id = @compaction
+                    WHERE id = @conversation AND owner_user_id = @owner;
+                    """, connection);
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversationId);
+                seed.Parameters.AddWithValue("compaction", legacyCompactionId);
+                Assert.Equal(2, await seed.ExecuteNonQueryAsync());
+            }
+
+            await maintenance.TryMaintainConversationAsync(
+                owner.Id, conversationId, runId, provider, CancellationToken.None);
+
+            Assert.Equal(2, plugin.CompletionSources.Count);
+            Assert.Contains("OLDER ARCHIVE SUMMARY:\nLegacy single-slot summary.",
+                plugin.CompletionSources[0], StringComparison.Ordinal);
+            Assert.Contains("within 4096 characters", plugin.CompletionSources[0],
+                StringComparison.Ordinal);
+            Assert.Contains("NEW VERBATIM CONTEXT TO SUMMARIZE", plugin.CompletionSources[1],
+                StringComparison.Ordinal);
+
+            await using var verifyConnection = new NpgsqlConnection(connectionString);
+            await verifyConnection.OpenAsync();
+            await using var verify = new NpgsqlCommand("""
+                SELECT cc.parent_compaction_id, cc.content, cc.recent_content
+                FROM conversations c
+                INNER JOIN conversation_compactions cc ON cc.id = c.active_compaction_id
+                WHERE c.id = @conversation AND c.owner_user_id = @owner;
+                """, verifyConnection);
+            verify.Parameters.AddWithValue("conversation", conversationId);
+            verify.Parameters.AddWithValue("owner", owner.Id);
+            await using var reader = await verify.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(legacyCompactionId, reader.GetGuid(0));
+            Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(1));
+            Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ToolPairMaintenanceCountsTheActiveConversationSummary()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

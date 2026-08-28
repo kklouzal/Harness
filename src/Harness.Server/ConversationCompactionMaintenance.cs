@@ -141,7 +141,9 @@ internal sealed class ConversationCompactionMaintenance(
             if (preparedPrefix is null) return;
             PreparedConversationSummary? preparedArchive = null;
             var preservedArchive = loaded.ActiveCompaction?.ArchiveContent ?? "";
-            if (loaded.ActiveCompaction is { RecentContent.Length: > 0 } active)
+            if (loaded.ActiveCompaction is { } active
+                && (!string.IsNullOrWhiteSpace(active.ArchiveContent)
+                    || !string.IsNullOrWhiteSpace(active.RecentContent)))
             {
                 preparedArchive = await compactionService.TryPrepareArchiveConversationAsync(
                     compactionProvider,
