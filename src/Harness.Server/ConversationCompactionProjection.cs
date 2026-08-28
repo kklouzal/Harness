@@ -2,7 +2,8 @@ internal sealed record ActiveConversationCompaction(
     Guid Id,
     string CutoffKind,
     Guid CutoffSourceId,
-    string Content);
+    string ArchiveContent,
+    string RecentContent = "");
 
 internal sealed record ConversationHistoryGroup(
     string Kind,

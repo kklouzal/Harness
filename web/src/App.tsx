@@ -84,6 +84,7 @@ import {
   tokensFromPercentage,
   validateExecTimeoutSeconds,
   validateReservedCompletionTokens,
+  validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
 import {
   ExecJobsInspector,
@@ -188,6 +189,8 @@ type RuntimeSettings = {
   reservedCompletionTokens: number
   foregroundExecTimeoutSeconds: number
   backgroundExecTimeoutSeconds: number
+  archiveSummaryTargetCharacters: number
+  recentSummaryTargetCharacters: number
   revision: number
 }
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
@@ -304,6 +307,9 @@ function ConversationCompactionBubble({
   const after = compactionUsage(
     compaction.contextUsageAfter, compaction.contextUsageMaximum,
     compaction.contextUsageUnit)
+  const usageSummary = compaction.contextUsageAfter === null
+    ? `${before} · current estimate refreshes after compaction`
+    : `${before} → ${after}`
   if (compaction.status === 'pending') {
     return (
       <article className="compaction-bubble compaction-pending" aria-label="Context summarization in progress" role="status">
@@ -328,7 +334,7 @@ function ConversationCompactionBubble({
       <article className="compaction-bubble compaction-complete" aria-label="Context summarization completed" role="status">
         <div className="message-header">
           <strong>Context summarized</strong>
-          <span>{before} → {after}{duration ? ` · ${duration}` : ''}</span>
+          <span>{usageSummary}{duration ? ` · ${duration}` : ''}</span>
         </div>
         <p>{compaction.sourceUnitCount} older conversation {compaction.sourceUnitCount === 1 ? 'segment was' : 'segments were'} condensed. The inspectable context boundary is now shown in the history.</p>
       </article>
@@ -339,16 +345,21 @@ function ConversationCompactionBubble({
       <details>
         <summary>
           <strong>{compaction.active ? 'Current context boundary' : 'Earlier context summarization'}</strong>
-          <span>{before} → {after}{duration ? ` · ${duration}` : ''}</span>
+          <span>{usageSummary}{duration ? ` · ${duration}` : ''}</span>
         </summary>
         <p className="compaction-explanation">
           {compaction.active
             ? 'Older model-context messages and tool interactions above this line are represented by the summary below. Newer context below remains verbatim.'
             : 'At this point, older model-context messages and tool interactions above were replaced by this summary. A later compaction incorporated it into the current boundary; context below this marker was still verbatim at the time.'}
         </p>
-        <div className="compaction-summary">
-          <MessageBody content={compaction.content ?? ''} kind="plain" />
-        </div>
+        {compaction.archiveContent && <div className="compaction-summary">
+          <strong>Archive summary</strong>
+          <MessageBody content={compaction.archiveContent} kind="plain" />
+        </div>}
+        {compaction.recentContent && <div className="compaction-summary">
+          <strong>Recent summary</strong>
+          <MessageBody content={compaction.recentContent} kind="plain" />
+        </div>}
         <p className="compaction-meta">
           {compaction.sourceUnitCount} {compaction.sourceUnitCount === 1 ? 'segment' : 'segments'} condensed · {compaction.providerName} · {compaction.providerModel}
         </p>
@@ -530,6 +541,8 @@ export function App() {
   const [settingsPercentage, setSettingsPercentage] = useState('')
   const [settingsForegroundExecSeconds, setSettingsForegroundExecSeconds] = useState('')
   const [settingsBackgroundExecSeconds, setSettingsBackgroundExecSeconds] = useState('')
+  const [settingsArchiveSummaryCharacters, setSettingsArchiveSummaryCharacters] = useState('')
+  const [settingsRecentSummaryCharacters, setSettingsRecentSummaryCharacters] = useState('')
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
@@ -2216,6 +2229,8 @@ export function App() {
       setSettingsTokens(String(loaded.reservedCompletionTokens))
       setSettingsForegroundExecSeconds(String(loaded.foregroundExecTimeoutSeconds))
       setSettingsBackgroundExecSeconds(String(loaded.backgroundExecTimeoutSeconds))
+      setSettingsArchiveSummaryCharacters(String(loaded.archiveSummaryTargetCharacters))
+      setSettingsRecentSummaryCharacters(String(loaded.recentSummaryTargetCharacters))
       const percentage = reservePercentage(loaded.reservedCompletionTokens, providerStatus?.contextMaximum ?? null)
       setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, ''))
     } catch (error) {
@@ -2275,6 +2290,11 @@ export function App() {
     const validation = validateReservedCompletionTokens(tokens, providerStatus?.contextMaximum ?? null)
       ?? validateExecTimeoutSeconds(Number(settingsForegroundExecSeconds), 'foreground')
       ?? validateExecTimeoutSeconds(Number(settingsBackgroundExecSeconds), 'background')
+      ?? validateSummaryTargetCharacters(Number(settingsArchiveSummaryCharacters), 'archive')
+      ?? validateSummaryTargetCharacters(Number(settingsRecentSummaryCharacters), 'recent')
+      ?? (Number(settingsRecentSummaryCharacters) < Number(settingsArchiveSummaryCharacters)
+        ? 'The recent summary target must be greater than or equal to the archive target.'
+        : null)
     if (validation) { setSettingsError(validation); return }
     setSettingsSaving(true)
     setSettingsError(null)
@@ -2284,13 +2304,17 @@ export function App() {
         reservedCompletionTokens: tokens,
         foregroundExecTimeoutSeconds: Number(settingsForegroundExecSeconds),
         backgroundExecTimeoutSeconds: Number(settingsBackgroundExecSeconds),
+        archiveSummaryTargetCharacters: Number(settingsArchiveSummaryCharacters),
+        recentSummaryTargetCharacters: Number(settingsRecentSummaryCharacters),
         expectedRevision: runtimeSettings.revision,
       }, 'PUT'))
       setRuntimeSettings(saved)
       setSettingsTokens(String(saved.reservedCompletionTokens))
       setSettingsForegroundExecSeconds(String(saved.foregroundExecTimeoutSeconds))
       setSettingsBackgroundExecSeconds(String(saved.backgroundExecTimeoutSeconds))
-      setSettingsStatus('Saved. New provider calls and exec commands will use these runtime settings.')
+      setSettingsArchiveSummaryCharacters(String(saved.archiveSummaryTargetCharacters))
+      setSettingsRecentSummaryCharacters(String(saved.recentSummaryTargetCharacters))
+      setSettingsStatus('Saved. New provider calls, context summaries, and exec commands will use these runtime settings.')
       const status = await api<ProviderStatus>('/api/provider/status')
       setProviderStatus(status)
     } catch (error) {
@@ -2977,6 +3001,15 @@ export function App() {
                 <input id="settings-reserve-tokens" min="1" max="131072" step="1" type="number" value={settingsTokens} onChange={(event) => { setSettingsTokens(event.target.value); setSettingsStatus(null); const percentage = reservePercentage(Number(event.target.value), providerStatus?.contextMaximum ?? null); setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, '')) }} />
                 <p className="settings-conversion"><strong>{Number(settingsTokens || 0).toLocaleString()} tokens</strong>{providerStatus?.contextMaximum ? ` of ${providerStatus.contextMaximum.toLocaleString()} (${reservePercentage(Number(settingsTokens), providerStatus.contextMaximum)?.toFixed(2)}%)` : ' · live percentage unavailable'}</p>
                 <fieldset className="settings-timeouts">
+                  <legend>Conversation summary slots</legend>
+                  <label htmlFor="settings-archive-summary-characters">Archive summary target</label>
+                  <div className="settings-input-suffix"><input id="settings-archive-summary-characters" min="512" max="32768" step="1" type="number" value={settingsArchiveSummaryCharacters} onChange={(event) => { setSettingsArchiveSummaryCharacters(event.target.value); setSettingsStatus(null) }} /><span>chars</span></div>
+                  <small>Older summaries roll into this bounded slot. Default: 4,096 characters.</small>
+                  <label htmlFor="settings-recent-summary-characters">Recent summary target</label>
+                  <div className="settings-input-suffix"><input id="settings-recent-summary-characters" min="512" max="32768" step="1" type="number" value={settingsRecentSummaryCharacters} onChange={(event) => { setSettingsRecentSummaryCharacters(event.target.value); setSettingsStatus(null) }} /><span>chars</span></div>
+                  <small>Newly compacted verbatim context enters this slot. Default: 8,192 characters. Each target permits up to 15% model spill before trimming.</small>
+                </fieldset>
+                <fieldset className="settings-timeouts">
                   <legend>Native exec runtime limits</legend>
                   <label htmlFor="settings-foreground-exec-seconds">Foreground command limit</label>
                   <div className="settings-input-suffix"><input id="settings-foreground-exec-seconds" min="1" max="86400" step="1" type="number" value={settingsForegroundExecSeconds} onChange={(event) => { setSettingsForegroundExecSeconds(event.target.value); setSettingsStatus(null) }} /><span>sec</span></div>
@@ -2989,7 +3022,10 @@ export function App() {
                 <button disabled={settingsSaving
                   || validateReservedCompletionTokens(Number(settingsTokens), providerStatus?.contextMaximum ?? null) !== null
                   || validateExecTimeoutSeconds(Number(settingsForegroundExecSeconds), 'foreground') !== null
-                  || validateExecTimeoutSeconds(Number(settingsBackgroundExecSeconds), 'background') !== null} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
+                  || validateExecTimeoutSeconds(Number(settingsBackgroundExecSeconds), 'background') !== null
+                  || validateSummaryTargetCharacters(Number(settingsArchiveSummaryCharacters), 'archive') !== null
+                  || validateSummaryTargetCharacters(Number(settingsRecentSummaryCharacters), 'recent') !== null
+                  || Number(settingsRecentSummaryCharacters) < Number(settingsArchiveSummaryCharacters)} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
               </>}
                 </form>
               </section>

@@ -27,6 +27,17 @@ public sealed class RuntimeSettingsTests
             RuntimeSettingsStore.ValidateBackgroundExecTimeoutSeconds(604_801));
     }
 
+    [Fact]
+    public void SummaryTargetValidationUsesTheDurableCharacterBounds()
+    {
+        RuntimeSettingsStore.ValidateSummaryTargetCharacters(512);
+        RuntimeSettingsStore.ValidateSummaryTargetCharacters(32_768);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            RuntimeSettingsStore.ValidateSummaryTargetCharacters(511));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            RuntimeSettingsStore.ValidateSummaryTargetCharacters(32_769));
+    }
+
     [PostgreSqlFact]
     public async Task SettingsRoundTripPersistsAndRejectsStaleRevision()
     {
@@ -36,17 +47,21 @@ public sealed class RuntimeSettingsTests
         var store = new RuntimeSettingsStore(configuration, new RuntimeSettingsDefaults(4096));
         var original = await store.GetAsync();
         var value = original.ReservedCompletionTokens == 2048 ? 2049 : 2048;
-        var updated = await store.UpdateAsync(value, 1200, 7200, original.Revision);
+        var updated = await store.UpdateAsync(value, 1200, 7200, 2048, 4096, original.Revision);
         Assert.NotNull(updated);
         var persisted = await store.GetAsync();
         Assert.Equal(value, persisted.ReservedCompletionTokens);
         Assert.Equal(1200, persisted.ForegroundExecTimeoutSeconds);
         Assert.Equal(7200, persisted.BackgroundExecTimeoutSeconds);
-        Assert.Null(await store.UpdateAsync(value + 1, 1201, 7201, original.Revision));
+        Assert.Equal(2048, persisted.ArchiveSummaryTargetCharacters);
+        Assert.Equal(4096, persisted.RecentSummaryTargetCharacters);
+        Assert.Null(await store.UpdateAsync(value + 1, 1201, 7201, 4096, 8192, original.Revision));
         Assert.NotNull(await store.UpdateAsync(
             original.ReservedCompletionTokens,
             original.ForegroundExecTimeoutSeconds,
             original.BackgroundExecTimeoutSeconds,
+            original.ArchiveSummaryTargetCharacters,
+            original.RecentSummaryTargetCharacters,
             updated!.Revision));
     }
 
@@ -62,11 +77,17 @@ public sealed class RuntimeSettingsTests
                     CHECK (foreground_exec_timeout_seconds BETWEEN 1 AND 86400),
                 background_exec_timeout_seconds integer NOT NULL DEFAULT 3600
                     CHECK (background_exec_timeout_seconds BETWEEN 1 AND 604800),
+                archive_summary_target_characters integer NOT NULL DEFAULT 4096
+                    CHECK (archive_summary_target_characters BETWEEN 512 AND 32768),
+                recent_summary_target_characters integer NOT NULL DEFAULT 8192
+                    CHECK (recent_summary_target_characters BETWEEN 512 AND 32768),
                 revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
                 updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
             );
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer NOT NULL DEFAULT 900;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer NOT NULL DEFAULT 3600;
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS archive_summary_target_characters integer NOT NULL DEFAULT 4096;
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS recent_summary_target_characters integer NOT NULL DEFAULT 8192;
             """, connection);
         await command.ExecuteNonQueryAsync();
     }

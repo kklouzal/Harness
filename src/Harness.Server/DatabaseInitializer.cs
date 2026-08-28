@@ -25,20 +25,39 @@ internal sealed class DatabaseInitializer(
             background_exec_timeout_seconds integer NOT NULL DEFAULT 3600
                 CONSTRAINT runtime_settings_background_exec_timeout_check
                 CHECK (background_exec_timeout_seconds BETWEEN 1 AND 604800),
+            archive_summary_target_characters integer NOT NULL DEFAULT 4096
+                CONSTRAINT runtime_settings_archive_summary_target_characters_check
+                CHECK (archive_summary_target_characters BETWEEN 512 AND 32768),
+            recent_summary_target_characters integer NOT NULL DEFAULT 8192
+                CONSTRAINT runtime_settings_recent_summary_target_characters_check
+                CHECK (recent_summary_target_characters BETWEEN 512 AND 32768),
             revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
 
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer;
+        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS archive_summary_target_characters integer;
+        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS recent_summary_target_characters integer;
         UPDATE runtime_settings
         SET foreground_exec_timeout_seconds = COALESCE(foreground_exec_timeout_seconds, 900),
-            background_exec_timeout_seconds = COALESCE(background_exec_timeout_seconds, 3600)
-        WHERE foreground_exec_timeout_seconds IS NULL OR background_exec_timeout_seconds IS NULL;
+            background_exec_timeout_seconds = COALESCE(background_exec_timeout_seconds, 3600),
+            archive_summary_target_characters = COALESCE(
+                archive_summary_target_characters, @default_archive_summary_target_characters),
+            recent_summary_target_characters = COALESCE(
+                recent_summary_target_characters, @default_recent_summary_target_characters)
+        WHERE foreground_exec_timeout_seconds IS NULL
+           OR background_exec_timeout_seconds IS NULL
+           OR archive_summary_target_characters IS NULL
+           OR recent_summary_target_characters IS NULL;
         ALTER TABLE runtime_settings ALTER COLUMN foreground_exec_timeout_seconds SET DEFAULT 900;
         ALTER TABLE runtime_settings ALTER COLUMN foreground_exec_timeout_seconds SET NOT NULL;
         ALTER TABLE runtime_settings ALTER COLUMN background_exec_timeout_seconds SET DEFAULT 3600;
         ALTER TABLE runtime_settings ALTER COLUMN background_exec_timeout_seconds SET NOT NULL;
+        ALTER TABLE runtime_settings ALTER COLUMN archive_summary_target_characters SET DEFAULT 4096;
+        ALTER TABLE runtime_settings ALTER COLUMN archive_summary_target_characters SET NOT NULL;
+        ALTER TABLE runtime_settings ALTER COLUMN recent_summary_target_characters SET DEFAULT 8192;
+        ALTER TABLE runtime_settings ALTER COLUMN recent_summary_target_characters SET NOT NULL;
         DO $$ BEGIN
             ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_foreground_exec_timeout_check
                 CHECK (foreground_exec_timeout_seconds BETWEEN 1 AND 86400);
@@ -47,13 +66,27 @@ internal sealed class DatabaseInitializer(
             ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_background_exec_timeout_check
                 CHECK (background_exec_timeout_seconds BETWEEN 1 AND 604800);
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_archive_summary_target_characters_check
+                CHECK (archive_summary_target_characters BETWEEN 512 AND 32768);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_recent_summary_target_characters_check
+                CHECK (recent_summary_target_characters BETWEEN 512 AND 32768);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_summary_target_order_check
+                CHECK (recent_summary_target_characters >= archive_summary_target_characters);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
         INSERT INTO runtime_settings (
             singleton, reserved_completion_tokens,
-            foreground_exec_timeout_seconds, background_exec_timeout_seconds)
+            foreground_exec_timeout_seconds, background_exec_timeout_seconds,
+            archive_summary_target_characters, recent_summary_target_characters)
         VALUES (
             TRUE, @default_reserved_completion_tokens,
-            @default_foreground_exec_timeout_seconds, @default_background_exec_timeout_seconds)
+            @default_foreground_exec_timeout_seconds, @default_background_exec_timeout_seconds,
+            @default_archive_summary_target_characters, @default_recent_summary_target_characters)
         ON CONFLICT (singleton) DO NOTHING;
 
         CREATE TABLE IF NOT EXISTS providers (
@@ -2456,6 +2489,7 @@ internal sealed class DatabaseInitializer(
             model text NOT NULL
                 CHECK (model = btrim(model) AND char_length(model) BETWEEN 1 AND 500),
             content text CHECK (content IS NULL OR char_length(content) <= 100000),
+            recent_content text CHECK (recent_content IS NULL OR char_length(recent_content) <= 100000),
             error text CHECK (error IS NULL OR char_length(error) <= 1000),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             completed_at timestamp with time zone,
@@ -2466,15 +2500,34 @@ internal sealed class DatabaseInitializer(
                 REFERENCES conversation_compactions (id, owner_user_id, conversation_id),
             FOREIGN KEY (trigger_run_id, owner_user_id, conversation_id)
                 REFERENCES runs (id, owner_user_id, conversation_id),
-            CHECK (
-                (status = 'pending' AND completed_at IS NULL AND content IS NULL
+            CONSTRAINT conversation_compactions_lifecycle_check CHECK (
+                (status = 'pending' AND completed_at IS NULL AND content IS NULL AND recent_content IS NULL
                     AND output_rendered_tokens IS NULL AND error IS NULL) OR
-                (status = 'succeeded' AND completed_at IS NOT NULL AND content IS NOT NULL
+                (status = 'succeeded' AND completed_at IS NOT NULL AND content IS NOT NULL AND recent_content IS NOT NULL
                     AND output_rendered_tokens IS NOT NULL AND error IS NULL) OR
-                (status = 'failed' AND completed_at IS NOT NULL AND content IS NULL
+                (status = 'failed' AND completed_at IS NOT NULL AND content IS NULL AND recent_content IS NULL
                     AND output_rendered_tokens IS NULL AND error IS NOT NULL)
             )
         );
+
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS recent_content text
+            CHECK (recent_content IS NULL OR char_length(recent_content) <= 100000);
+        DROP TRIGGER IF EXISTS conversation_compactions_success_immutable
+            ON conversation_compactions;
+        UPDATE conversation_compactions
+        SET recent_content = ''
+        WHERE status = 'succeeded' AND recent_content IS NULL;
+        DO $$ BEGIN
+            ALTER TABLE conversation_compactions
+                ADD CONSTRAINT conversation_compactions_lifecycle_check CHECK (
+                    (status = 'pending' AND completed_at IS NULL AND content IS NULL AND recent_content IS NULL
+                        AND output_rendered_tokens IS NULL AND error IS NULL) OR
+                    (status = 'succeeded' AND completed_at IS NOT NULL AND content IS NOT NULL AND recent_content IS NOT NULL
+                        AND output_rendered_tokens IS NOT NULL AND error IS NULL) OR
+                    (status = 'failed' AND completed_at IS NOT NULL AND content IS NULL AND recent_content IS NULL
+                        AND output_rendered_tokens IS NULL AND error IS NOT NULL)
+                );
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_id uuid;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_name text;
@@ -2845,15 +2898,22 @@ internal sealed class DatabaseInitializer(
         command.Parameters.AddWithValue("id", Guid.NewGuid());
         command.Parameters.AddWithValue("identity_key", identityKey);
         command.Parameters.AddWithValue("display_name", displayName);
+        var runtimeDefaults = RuntimeSettingsDefaults.FromConfiguration(configuration);
         command.Parameters.AddWithValue(
             "default_reserved_completion_tokens",
-            RuntimeSettingsDefaults.FromConfiguration(configuration).ReservedCompletionTokens);
+            runtimeDefaults.ReservedCompletionTokens);
         command.Parameters.AddWithValue(
             "default_foreground_exec_timeout_seconds",
             RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds);
         command.Parameters.AddWithValue(
             "default_background_exec_timeout_seconds",
-            RuntimeSettingsDefaults.FromConfiguration(configuration).BackgroundExecTimeoutSeconds);
+            runtimeDefaults.BackgroundExecTimeoutSeconds);
+        command.Parameters.AddWithValue(
+            "default_archive_summary_target_characters",
+            runtimeDefaults.ArchiveSummaryTargetCharacters);
+        command.Parameters.AddWithValue(
+            "default_recent_summary_target_characters",
+            runtimeDefaults.RecentSummaryTargetCharacters);
         command.Parameters.AddWithValue(
             "legacy_tool_output_preview_marker", LegacyToolOutputPreviewMarker);
 

@@ -1690,7 +1690,7 @@ internal sealed class RunWorker(
         const string sql = """
             SELECT a.id, a.system_prompt, c.provider_continuation_id,
                    c.provider_continuation_fingerprint,
-                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content
+                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -1749,7 +1749,8 @@ internal sealed class RunWorker(
         var providerContinuationId = reader.IsDBNull(2) ? null : reader.GetString(2);
         var providerContinuationFingerprint = reader.IsDBNull(3) ? null : reader.GetString(3);
         var compaction = reader.IsDBNull(4) ? null : new ActiveConversationCompaction(
-            reader.GetGuid(4), reader.GetString(5), reader.GetGuid(6), reader.GetString(7));
+            reader.GetGuid(4), reader.GetString(5), reader.GetGuid(6),
+            reader.GetString(7), reader.GetString(8));
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -1789,7 +1790,8 @@ internal sealed class RunWorker(
         return new RunContext(
             agentId,
             HarnessTranscript.CreateCompacted(
-                systemPrompt, compaction?.Content, projected.Messages, projected.Tools),
+                systemPrompt, compaction?.ArchiveContent, compaction?.RecentContent,
+                projected.Messages, projected.Tools),
             durableMessages
                 .Where(message => message.RunId == claim.Id)
                 .Select(message => HarnessMessage.FromStoredText(message.Role, message.Content))

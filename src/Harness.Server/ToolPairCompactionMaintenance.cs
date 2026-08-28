@@ -273,7 +273,7 @@ internal sealed class ToolPairCompactionMaintenance(
                     WHERE conversation_id = c.id AND owner_user_id = c.owner_user_id
                       AND status = 'running'
                     ORDER BY started_at, id LIMIT 1),
-                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content
+                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content
             FROM conversations c
             INNER JOIN agents a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
             LEFT JOIN conversation_compactions cc
@@ -313,7 +313,8 @@ internal sealed class ToolPairCompactionMaintenance(
         var systemPrompt = reader.GetString(0);
         var activeRunId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
         var activeCompaction = reader.IsDBNull(2) ? null : new ActiveConversationCompaction(
-            reader.GetGuid(2), reader.GetString(3), reader.GetGuid(4), reader.GetString(5));
+            reader.GetGuid(2), reader.GetString(3), reader.GetGuid(4),
+            reader.GetString(5), reader.GetString(6));
 
         var messages = new List<LoadedMessage>();
         await reader.NextResultAsync(cancellationToken);
@@ -368,7 +369,8 @@ internal sealed class ToolPairCompactionMaintenance(
                                         || tool.Status is "pending" or "running").ToList();
         }
         return new LoadedConversation(
-            systemPrompt, activeCompaction?.Content, contextProvider, activeRunId, messages, tools);
+            systemPrompt, activeCompaction?.ArchiveContent, activeCompaction?.RecentContent,
+            contextProvider, activeRunId, messages, tools);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
@@ -483,7 +485,8 @@ internal sealed class ToolPairCompactionMaintenance(
     private static IReadOnlyList<HarnessMessage> OccupancyBaseTranscript(
         LoadedConversation loaded) => HarnessTranscript.CreateCompacted(
             loaded.SystemPrompt,
-            loaded.CompactionSummary,
+            loaded.ArchiveSummary,
+            loaded.RecentSummary,
             [],
             []);
 
@@ -508,7 +511,8 @@ internal sealed class ToolPairCompactionMaintenance(
     };
 
     private sealed record LoadedConversation(
-        string SystemPrompt, string? CompactionSummary, ProviderConfig Provider, Guid? ActiveRunId,
+        string SystemPrompt, string? ArchiveSummary, string? RecentSummary,
+        ProviderConfig Provider, Guid? ActiveRunId,
         IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools);
     private sealed record LoadedMessage(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);

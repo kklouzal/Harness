@@ -3,6 +3,8 @@ export const MAX_RESERVED_COMPLETION_TOKENS = 131_072
 export const MIN_EXEC_TIMEOUT_SECONDS = 1
 export const MAX_FOREGROUND_EXEC_TIMEOUT_SECONDS = 86_400
 export const MAX_BACKGROUND_EXEC_TIMEOUT_SECONDS = 604_800
+export const MIN_SUMMARY_TARGET_CHARACTERS = 512
+export const MAX_SUMMARY_TARGET_CHARACTERS = 32_768
 
 export function reservePercentage(tokens: number, contextMaximum: number | null): number | null {
   if (!Number.isInteger(tokens) || tokens < 0 || !contextMaximum || contextMaximum <= 0) return null
@@ -33,6 +35,16 @@ export function validateExecTimeoutSeconds(
     : MAX_BACKGROUND_EXEC_TIMEOUT_SECONDS
   if (!Number.isInteger(seconds) || seconds < MIN_EXEC_TIMEOUT_SECONDS || seconds > maximum) {
     return `Enter whole seconds for the ${kind} exec limit from ${MIN_EXEC_TIMEOUT_SECONDS.toLocaleString()} to ${maximum.toLocaleString()}.`
+  }
+  return null
+}
+
+export function validateSummaryTargetCharacters(
+  characters: number,
+  kind: 'archive' | 'recent',
+): string | null {
+  if (!Number.isInteger(characters) || characters < MIN_SUMMARY_TARGET_CHARACTERS || characters > MAX_SUMMARY_TARGET_CHARACTERS) {
+    return `Enter whole characters for the ${kind} summary target from ${MIN_SUMMARY_TARGET_CHARACTERS.toLocaleString()} to ${MAX_SUMMARY_TARGET_CHARACTERS.toLocaleString()}.`
   }
   return null
 }

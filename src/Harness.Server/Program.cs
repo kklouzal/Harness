@@ -193,6 +193,18 @@ app.MapPut("/api/settings", async (
     {
         return Results.BadRequest(new { error = "Background exec timeout seconds must be from 1 to 604800." });
     }
+    if (!RuntimeSettingsDefaults.IsValidSummaryTargetCharacters(request.ArchiveSummaryTargetCharacters))
+    {
+        return Results.BadRequest(new { error = "Archive summary target characters must be from 512 to 32768." });
+    }
+    if (!RuntimeSettingsDefaults.IsValidSummaryTargetCharacters(request.RecentSummaryTargetCharacters))
+    {
+        return Results.BadRequest(new { error = "Recent summary target characters must be from 512 to 32768." });
+    }
+    if (request.RecentSummaryTargetCharacters < request.ArchiveSummaryTargetCharacters)
+    {
+        return Results.BadRequest(new { error = "Recent summary target characters must be greater than or equal to the archive target." });
+    }
     if (request.ExpectedRevision < 0)
     {
         return Results.BadRequest(new { error = "Expected revision must be non-negative." });
@@ -236,6 +248,8 @@ app.MapPut("/api/settings", async (
         request.ReservedCompletionTokens,
         request.ForegroundExecTimeoutSeconds,
         request.BackgroundExecTimeoutSeconds,
+        request.ArchiveSummaryTargetCharacters,
+        request.RecentSummaryTargetCharacters,
         request.ExpectedRevision,
         cancellationToken);
     return updated is null
@@ -253,6 +267,8 @@ internal sealed record UpdateRuntimeSettingsRequest(
     int ReservedCompletionTokens,
     int ForegroundExecTimeoutSeconds,
     int BackgroundExecTimeoutSeconds,
+    int ArchiveSummaryTargetCharacters,
+    int RecentSummaryTargetCharacters,
     long ExpectedRevision);
 
 public partial class Program;

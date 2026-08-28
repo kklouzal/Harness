@@ -288,7 +288,8 @@ export type SnapshotConversationCompaction = {
   contextUsageAfter: number | null
   contextUsageMaximum: number | null
   contextUsageUnit: 'tokens' | 'utf8_bytes'
-  content: string | null
+  archiveContent: string | null
+  recentContent: string | null
   error: string | null
   createdAt: string
   completedAt: string | null
@@ -437,7 +438,8 @@ export function isConversationState(
     isNullableInteger(compaction.contextUsageAfter) &&
     isNullableInteger(compaction.contextUsageMaximum) &&
     (compaction.contextUsageUnit === 'tokens' || compaction.contextUsageUnit === 'utf8_bytes') &&
-    isNullableString(compaction.content) && isNullableString(compaction.error) &&
+    isNullableString(compaction.archiveContent) && isNullableString(compaction.recentContent) &&
+    isNullableString(compaction.error) &&
     isTimestamp(compaction.createdAt) && isNullableTimestamp(compaction.completedAt) &&
     isId(compaction.providerName) && isId(compaction.providerModel) &&
     typeof compaction.active === 'boolean' &&
@@ -446,13 +448,15 @@ export function isConversationState(
     (compaction.contextUsageAfter === null || compaction.contextUsageAfter >= 0) &&
     (compaction.contextUsageMaximum === null || compaction.contextUsageMaximum > 0) &&
     (compaction.status !== 'pending' ||
-      (compaction.content === null && compaction.error === null && compaction.completedAt === null &&
+      (compaction.archiveContent === null && compaction.recentContent === null &&
+       compaction.error === null && compaction.completedAt === null &&
        compaction.contextUsageAfter === null && !compaction.active)) &&
     (compaction.status !== 'succeeded' ||
-      (typeof compaction.content === 'string' &&
+      (typeof compaction.archiveContent === 'string' && typeof compaction.recentContent === 'string' &&
        compaction.error === null && isTimestamp(compaction.completedAt))) &&
     (compaction.status !== 'failed' ||
-      (compaction.content === null && typeof compaction.error === 'string' &&
+      (compaction.archiveContent === null && compaction.recentContent === null &&
+       typeof compaction.error === 'string' &&
        compaction.error.length > 0 && isTimestamp(compaction.completedAt) && !compaction.active)) &&
     (!compaction.active || compaction.status === 'succeeded'))
   if (!messagesValid || !reasoningValid || !runsValid || !execJobsValid || !compactionsValid)

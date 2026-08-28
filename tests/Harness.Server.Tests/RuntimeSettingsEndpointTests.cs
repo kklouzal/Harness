@@ -35,12 +35,17 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 8192,
             foregroundExecTimeoutSeconds = 1200,
             backgroundExecTimeoutSeconds = 7200,
+            archiveSummaryTargetCharacters = 2048,
+            recentSummaryTargetCharacters = 4096,
             expectedRevision = 0
         });
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(0, handler.RequestCount);
-        Assert.Equal(8192, (await response.Content.ReadFromJsonAsync<RuntimeSettings>())?.ReservedCompletionTokens);
+        var saved = await response.Content.ReadFromJsonAsync<RuntimeSettings>();
+        Assert.Equal(8192, saved?.ReservedCompletionTokens);
+        Assert.Equal(2048, saved?.ArchiveSummaryTargetCharacters);
+        Assert.Equal(4096, saved?.RecentSummaryTargetCharacters);
     }
 
     [Fact]
@@ -51,24 +56,32 @@ public sealed class RuntimeSettingsEndpointTests
         await using var factory = new SettingsFactory(store, handler);
         using var client = factory.CreateClient();
 
-        Assert.Equal(new RuntimeSettings(4096, 900, 3600, 0), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
+        Assert.Equal(new RuntimeSettings(4096, 900, 3600, 4096, 8192, 0),
+            await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
 
         using var update = await client.PutAsJsonAsync("/api/settings", new
         {
             reservedCompletionTokens = 1024,
             foregroundExecTimeoutSeconds = 1200,
             backgroundExecTimeoutSeconds = 7200,
+            archiveSummaryTargetCharacters = 2048,
+            recentSummaryTargetCharacters = 4096,
             expectedRevision = 0
         });
         Assert.Equal(HttpStatusCode.OK, update.StatusCode);
-        Assert.Equal(new RuntimeSettings(1024, 1200, 7200, 1), await update.Content.ReadFromJsonAsync<RuntimeSettings>());
-        Assert.Equal(new RuntimeSettings(1024, 1200, 7200, 1), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
+        var updated = await update.Content.ReadFromJsonAsync<RuntimeSettings>();
+        Assert.Equal(1024, updated?.ReservedCompletionTokens);
+        Assert.Equal(2048, updated?.ArchiveSummaryTargetCharacters);
+        Assert.Equal(4096, updated?.RecentSummaryTargetCharacters);
+        Assert.Equal(updated, await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
 
         using var stale = await client.PutAsJsonAsync("/api/settings", new
         {
             reservedCompletionTokens = 2048,
             foregroundExecTimeoutSeconds = 1200,
             backgroundExecTimeoutSeconds = 7200,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192,
             expectedRevision = 0
         });
         Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
@@ -81,10 +94,12 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 5000,
             foregroundExecTimeoutSeconds = 1200,
             backgroundExecTimeoutSeconds = 7200,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192,
             expectedRevision = 1
         });
         Assert.Equal(HttpStatusCode.BadRequest, impossible.StatusCode);
-        Assert.Equal(new RuntimeSettings(1024, 1200, 7200, 1), await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
+        Assert.Equal(updated, await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
         Assert.NotEmpty(handler.Requests);
         Assert.All(handler.Requests, request =>
             Assert.StartsWith("http://durable-provider.invalid/current/", request.AbsoluteUri, StringComparison.Ordinal));
@@ -102,6 +117,8 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 0,
             foregroundExecTimeoutSeconds = 900,
             backgroundExecTimeoutSeconds = 3600,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192,
             expectedRevision = 0
         });
 
@@ -128,11 +145,42 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 4096,
             foregroundExecTimeoutSeconds = foregroundSeconds,
             backgroundExecTimeoutSeconds = backgroundSeconds,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192,
             expectedRevision = 0
         });
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Equal(expectedError, (await response.Content.ReadFromJsonAsync<SettingsErrorResponse>())?.Error);
+        Assert.Equal(0, handler.RequestCount);
+    }
+
+    [Theory]
+    [InlineData(511, 8192, "Archive summary target characters must be from 512 to 32768.")]
+    [InlineData(4096, 32769, "Recent summary target characters must be from 512 to 32768.")]
+    [InlineData(8192, 4096, "Recent summary target characters must be greater than or equal to the archive target.")]
+    public async Task PutRejectsSummaryTargetBoundsBeforeProviderLookup(
+        int archiveCharacters,
+        int recentCharacters,
+        string expectedError)
+    {
+        var handler = new MetadataHandler();
+        await using var factory = new SettingsFactory(new MemoryRuntimeSettingsStore(), handler);
+        using var client = factory.CreateClient();
+
+        using var response = await client.PutAsJsonAsync("/api/settings", new
+        {
+            reservedCompletionTokens = 4096,
+            foregroundExecTimeoutSeconds = 900,
+            backgroundExecTimeoutSeconds = 3600,
+            archiveSummaryTargetCharacters = archiveCharacters,
+            recentSummaryTargetCharacters = recentCharacters,
+            expectedRevision = 0
+        });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(expectedError,
+            (await response.Content.ReadFromJsonAsync<SettingsErrorResponse>())?.Error);
         Assert.Equal(0, handler.RequestCount);
     }
 
@@ -199,7 +247,7 @@ public sealed class RuntimeSettingsEndpointTests
 
     private sealed class MemoryRuntimeSettingsStore : IRuntimeSettingsStore
     {
-        private RuntimeSettings _value = new(4096, 900, 3600, 0);
+        private RuntimeSettings _value = new(4096, 900, 3600, 4096, 8192, 0);
 
         public Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default) => Task.FromResult(_value);
 
@@ -207,6 +255,8 @@ public sealed class RuntimeSettingsEndpointTests
             int reservedCompletionTokens,
             int foregroundExecTimeoutSeconds,
             int backgroundExecTimeoutSeconds,
+            int archiveSummaryTargetCharacters,
+            int recentSummaryTargetCharacters,
             long expectedRevision,
             CancellationToken cancellationToken = default)
         {
@@ -215,6 +265,8 @@ public sealed class RuntimeSettingsEndpointTests
                 reservedCompletionTokens,
                 foregroundExecTimeoutSeconds,
                 backgroundExecTimeoutSeconds,
+                archiveSummaryTargetCharacters,
+                recentSummaryTargetCharacters,
                 expectedRevision + 1);
             return Task.FromResult<RuntimeSettings?>(_value);
         }

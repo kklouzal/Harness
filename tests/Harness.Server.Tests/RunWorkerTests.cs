@@ -62,6 +62,8 @@ public sealed class LlamaCppSettingsTests
 
         Assert.Equal(4096, RuntimeSettingsDefaults.FromConfiguration(empty).ReservedCompletionTokens);
         Assert.Equal(2048, RuntimeSettingsDefaults.FromConfiguration(configured).ReservedCompletionTokens);
+        Assert.Equal(4096, RuntimeSettingsDefaults.FromConfiguration(empty).ArchiveSummaryTargetCharacters);
+        Assert.Equal(8192, RuntimeSettingsDefaults.FromConfiguration(empty).RecentSummaryTargetCharacters);
     }
 
     [Theory]

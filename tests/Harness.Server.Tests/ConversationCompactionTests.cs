@@ -841,7 +841,8 @@ public sealed class ConversationCompactionPostgreSqlTests
     private static async Task CompleteSucceeded(NpgsqlConnection connection, Guid id) =>
         await Execute(connection, """
             UPDATE conversation_compactions
-            SET status = 'succeeded', content = 'summary', output_rendered_tokens = 10,
+            SET status = 'succeeded', content = 'summary', recent_content = '',
+                output_rendered_tokens = 10,
                 completed_at = clock_timestamp()
             WHERE id = @id
             """, id);

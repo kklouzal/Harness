@@ -265,7 +265,8 @@ test('conversation-state validation accepts coherent pending and completed compa
     contextUsageAfter: 2_500,
     contextUsageMaximum: 12_000,
     contextUsageUnit: 'tokens',
-    content: 'Durable summary',
+    archiveContent: 'Durable archive',
+    recentContent: 'Durable recent summary',
     error: null,
     createdAt: '2026-01-01T00:00:01Z',
     completedAt: '2026-01-01T00:00:02Z',
@@ -280,7 +281,8 @@ test('conversation-state validation accepts coherent pending and completed compa
     status: 'pending',
     outputUsage: null,
     contextUsageAfter: null,
-    content: null,
+    archiveContent: null,
+    recentContent: null,
     completedAt: null,
     active: false,
   }
@@ -293,7 +295,8 @@ test('conversation-state validation accepts coherent pending and completed compa
     contextUsageAfter: 2_500,
     contextUsageMaximum: 1_048_576,
     contextUsageUnit: 'utf8_bytes',
-    content: 'Durable summary',
+    archiveContent: 'Durable archive',
+    recentContent: 'Durable recent summary',
     completedAt: '2026-01-01T00:00:02Z',
     active: true,
   }
@@ -308,7 +311,7 @@ test('conversation-state validation rejects contradictory compaction lifecycle s
     sourceUnitCount: 1, sourceUsage: 10, outputUsage: null,
     contextUsageBefore: 10, contextUsageAfter: null, contextUsageMaximum: 100,
     contextUsageUnit: 'tokens',
-    content: 'impossible pending summary', error: null,
+    archiveContent: 'impossible pending summary', recentContent: null, error: null,
     createdAt: '2026-01-01T00:00:01Z', completedAt: null,
     providerName: 'Provider A', providerModel: 'model-a', active: false,
   }]

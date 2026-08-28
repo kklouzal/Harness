@@ -5,12 +5,16 @@ internal sealed record RuntimeSettings(
     int ReservedCompletionTokens,
     int ForegroundExecTimeoutSeconds,
     int BackgroundExecTimeoutSeconds,
+    int ArchiveSummaryTargetCharacters,
+    int RecentSummaryTargetCharacters,
     long Revision);
 
 internal sealed record RuntimeSettingsDefaults(
     int ReservedCompletionTokens,
     int ForegroundExecTimeoutSeconds = 900,
-    int BackgroundExecTimeoutSeconds = 3_600)
+    int BackgroundExecTimeoutSeconds = 3_600,
+    int ArchiveSummaryTargetCharacters = 4_096,
+    int RecentSummaryTargetCharacters = 8_192)
 {
     internal const int MinimumReservedCompletionTokens = 1;
     internal const int MaximumReservedCompletionTokens = 131_072;
@@ -20,6 +24,10 @@ internal sealed record RuntimeSettingsDefaults(
     internal const int MaximumBackgroundExecTimeoutSeconds = 604_800;
     internal const int DefaultForegroundExecTimeoutSeconds = 900;
     internal const int DefaultBackgroundExecTimeoutSeconds = 3_600;
+    internal const int MinimumSummaryTargetCharacters = 512;
+    internal const int MaximumSummaryTargetCharacters = 32_768;
+    internal const int DefaultArchiveSummaryTargetCharacters = 4_096;
+    internal const int DefaultRecentSummaryTargetCharacters = 8_192;
 
     internal static RuntimeSettingsDefaults FromConfiguration(IConfiguration configuration)
     {
@@ -33,7 +41,25 @@ internal sealed record RuntimeSettingsDefaults(
                 "Configuration 'LlamaCpp:ReservedCompletionTokens' must be an integer from 1 to 131072.");
         }
 
-        return new RuntimeSettingsDefaults(reservedCompletionTokens);
+        var archiveCharacters = ReadSummaryTargetCharacters(
+            configuration,
+            "Compaction:ArchiveSummaryTargetCharacters",
+            DefaultArchiveSummaryTargetCharacters);
+        var recentCharacters = ReadSummaryTargetCharacters(
+            configuration,
+            "Compaction:RecentSummaryTargetCharacters",
+            DefaultRecentSummaryTargetCharacters);
+        if (recentCharacters < archiveCharacters)
+        {
+            throw new InvalidOperationException(
+                "Configuration 'Compaction:RecentSummaryTargetCharacters' must be greater than or equal to " +
+                "'Compaction:ArchiveSummaryTargetCharacters'.");
+        }
+
+        return new RuntimeSettingsDefaults(
+            reservedCompletionTokens,
+            ArchiveSummaryTargetCharacters: archiveCharacters,
+            RecentSummaryTargetCharacters: recentCharacters);
     }
 
     internal static bool IsValidReservedCompletionTokens(int value) =>
@@ -44,6 +70,25 @@ internal sealed record RuntimeSettingsDefaults(
 
     internal static bool IsValidBackgroundExecTimeoutSeconds(int value) =>
         value is >= MinimumExecTimeoutSeconds and <= MaximumBackgroundExecTimeoutSeconds;
+
+    internal static bool IsValidSummaryTargetCharacters(int value) =>
+        value is >= MinimumSummaryTargetCharacters and <= MaximumSummaryTargetCharacters;
+
+    private static int ReadSummaryTargetCharacters(
+        IConfiguration configuration,
+        string key,
+        int defaultValue)
+    {
+        var configured = configuration[key]
+            ?? defaultValue.ToString(CultureInfo.InvariantCulture);
+        if (!int.TryParse(configured, out var value) || !IsValidSummaryTargetCharacters(value))
+        {
+            throw new InvalidOperationException(
+                $"Configuration '{key}' must be an integer from {MinimumSummaryTargetCharacters} " +
+                $"to {MaximumSummaryTargetCharacters}.");
+        }
+        return value;
+    }
 }
 
 internal interface IRuntimeSettingsAccessor
@@ -57,6 +102,8 @@ internal interface IRuntimeSettingsStore : IRuntimeSettingsAccessor
         int reservedCompletionTokens,
         int foregroundExecTimeoutSeconds,
         int backgroundExecTimeoutSeconds,
+        int archiveSummaryTargetCharacters,
+        int recentSummaryTargetCharacters,
         long expectedRevision,
         CancellationToken cancellationToken = default);
 }
@@ -71,14 +118,17 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         const string sql = """
             INSERT INTO runtime_settings (
                 singleton, reserved_completion_tokens,
-                foreground_exec_timeout_seconds, background_exec_timeout_seconds)
+                foreground_exec_timeout_seconds, background_exec_timeout_seconds,
+                archive_summary_target_characters, recent_summary_target_characters)
             VALUES (
                 TRUE, @default_reserved_completion_tokens,
-                @default_foreground_exec_timeout_seconds, @default_background_exec_timeout_seconds)
+                @default_foreground_exec_timeout_seconds, @default_background_exec_timeout_seconds,
+                @default_archive_summary_target_characters, @default_recent_summary_target_characters)
             ON CONFLICT (singleton) DO NOTHING;
 
             SELECT reserved_completion_tokens, foreground_exec_timeout_seconds,
-                   background_exec_timeout_seconds, revision
+                   background_exec_timeout_seconds, archive_summary_target_characters,
+                   recent_summary_target_characters, revision
             FROM runtime_settings
             WHERE singleton = TRUE;
             """;
@@ -89,6 +139,8 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         command.Parameters.AddWithValue("default_reserved_completion_tokens", defaults.ReservedCompletionTokens);
         command.Parameters.AddWithValue("default_foreground_exec_timeout_seconds", defaults.ForegroundExecTimeoutSeconds);
         command.Parameters.AddWithValue("default_background_exec_timeout_seconds", defaults.BackgroundExecTimeoutSeconds);
+        command.Parameters.AddWithValue("default_archive_summary_target_characters", defaults.ArchiveSummaryTargetCharacters);
+        command.Parameters.AddWithValue("default_recent_summary_target_characters", defaults.RecentSummaryTargetCharacters);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -101,22 +153,31 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         int reservedCompletionTokens,
         int foregroundExecTimeoutSeconds,
         int backgroundExecTimeoutSeconds,
+        int archiveSummaryTargetCharacters,
+        int recentSummaryTargetCharacters,
         long expectedRevision,
         CancellationToken cancellationToken = default)
     {
         ValidateReservedCompletionTokens(reservedCompletionTokens);
         ValidateForegroundExecTimeoutSeconds(foregroundExecTimeoutSeconds);
         ValidateBackgroundExecTimeoutSeconds(backgroundExecTimeoutSeconds);
+        ValidateSummaryTargetCharacters(archiveSummaryTargetCharacters);
+        ValidateSummaryTargetCharacters(recentSummaryTargetCharacters);
+        if (recentSummaryTargetCharacters < archiveSummaryTargetCharacters)
+            throw new ArgumentException("The recent summary target must not be smaller than the archive target.");
         const string sql = """
             UPDATE runtime_settings
             SET reserved_completion_tokens = @reserved_completion_tokens,
                 foreground_exec_timeout_seconds = @foreground_exec_timeout_seconds,
                 background_exec_timeout_seconds = @background_exec_timeout_seconds,
+                archive_summary_target_characters = @archive_summary_target_characters,
+                recent_summary_target_characters = @recent_summary_target_characters,
                 revision = revision + 1,
                 updated_at = clock_timestamp()
             WHERE singleton = TRUE AND revision = @expected_revision
             RETURNING reserved_completion_tokens, foreground_exec_timeout_seconds,
-                      background_exec_timeout_seconds, revision;
+                      background_exec_timeout_seconds, archive_summary_target_characters,
+                      recent_summary_target_characters, revision;
             """;
 
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -125,6 +186,8 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         command.Parameters.AddWithValue("reserved_completion_tokens", reservedCompletionTokens);
         command.Parameters.AddWithValue("foreground_exec_timeout_seconds", foregroundExecTimeoutSeconds);
         command.Parameters.AddWithValue("background_exec_timeout_seconds", backgroundExecTimeoutSeconds);
+        command.Parameters.AddWithValue("archive_summary_target_characters", archiveSummaryTargetCharacters);
+        command.Parameters.AddWithValue("recent_summary_target_characters", recentSummaryTargetCharacters);
         command.Parameters.AddWithValue("expected_revision", expectedRevision);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
@@ -152,6 +215,13 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
             throw new ArgumentOutOfRangeException(nameof(value));
     }
 
+    internal static void ValidateSummaryTargetCharacters(int value)
+    {
+        if (!RuntimeSettingsDefaults.IsValidSummaryTargetCharacters(value))
+            throw new ArgumentOutOfRangeException(nameof(value));
+    }
+
     private static RuntimeSettings Read(NpgsqlDataReader reader) => new(
-        reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt64(3));
+        reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2),
+        reader.GetInt32(3), reader.GetInt32(4), reader.GetInt64(5));
 }

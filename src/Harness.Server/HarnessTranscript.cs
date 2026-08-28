@@ -265,8 +265,10 @@ internal sealed record HarnessDurableToolExecution(
 
 internal static class HarnessTranscript
 {
-    internal const string ConversationSummaryPrefix =
-        "Durable summary of earlier conversation context:\n";
+    internal const string ArchivedConversationSummaryPrefix =
+        "Durable archive summary of the oldest conversation context:\n";
+    internal const string RecentConversationSummaryPrefix =
+        "Durable summary of more recent compacted conversation context:\n";
 
     internal static List<HarnessMessage> Create(
         string instruction,
@@ -448,20 +450,29 @@ internal static class HarnessTranscript
 
     internal static List<HarnessMessage> CreateCompacted(
         string instruction,
-        string? compactionSummary,
+        string? archiveSummary,
+        string? recentSummary,
         IReadOnlyList<HarnessDurableMessage> durableMessages,
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
         string? candidateUserMessage = null)
     {
         var result = Create(
             instruction, durableMessages, durableTools, candidateUserMessage);
-        if (compactionSummary is null) return result;
-
-        var summaryContent = ConversationSummaryPrefix + compactionSummary;
         var aggregateContentBytes = result.Sum(message =>
             message.Content is null ? 0 : Encoding.UTF8.GetByteCount(message.Content));
-        AddContextContentBytes(ref aggregateContentBytes, summaryContent);
-        result.Insert(1, HarnessMessage.User(summaryContent));
+        var insertAt = 1;
+        if (!string.IsNullOrWhiteSpace(archiveSummary))
+        {
+            var archiveContent = ArchivedConversationSummaryPrefix + archiveSummary;
+            AddContextContentBytes(ref aggregateContentBytes, archiveContent);
+            result.Insert(insertAt++, HarnessMessage.User(archiveContent));
+        }
+        if (!string.IsNullOrWhiteSpace(recentSummary))
+        {
+            var recentContent = RecentConversationSummaryPrefix + recentSummary;
+            AddContextContentBytes(ref aggregateContentBytes, recentContent);
+            result.Insert(insertAt, HarnessMessage.User(recentContent));
+        }
         Validate(result);
         return result;
     }

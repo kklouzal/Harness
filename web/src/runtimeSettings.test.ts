@@ -5,6 +5,7 @@ import {
   tokensFromPercentage,
   validateExecTimeoutSeconds,
   validateReservedCompletionTokens,
+  validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
 
 test('reserve conversion follows live provider context', () => {
@@ -26,4 +27,11 @@ test('reserve validation rejects server bounds and impossible live values', () =
   assert.match(validateReservedCompletionTokens(100, 100)!, /less than/)
   assert.match(validateReservedCompletionTokens(131073, null)!, /whole-token/)
   assert.equal(validateReservedCompletionTokens(99, 100), null)
+})
+
+test('summary character targets use the durable server bounds', () => {
+  assert.match(validateSummaryTargetCharacters(511, 'archive')!, /512/)
+  assert.equal(validateSummaryTargetCharacters(4_096, 'archive'), null)
+  assert.equal(validateSummaryTargetCharacters(8_192, 'recent'), null)
+  assert.match(validateSummaryTargetCharacters(32_769, 'recent')!, /32,768/)
 })

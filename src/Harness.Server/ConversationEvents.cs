@@ -387,7 +387,7 @@ internal static class ConversationEvents
                    cc.source_unit_count, cc.source_rendered_tokens,
                    cc.output_rendered_tokens, cc.context_tokens_before,
                    cc.context_tokens_after, cc.context_maximum_tokens, cc.context_usage_unit,
-                   cc.content, cc.error, cc.created_at, cc.completed_at,
+                   cc.content, cc.recent_content, cc.error, cc.created_at, cc.completed_at,
                    cc.provider_name, cc.provider_model,
                    cc.id = c.active_compaction_id
             FROM (
@@ -526,9 +526,10 @@ internal static class ConversationEvents
                 reader.GetString(13),
                 reader.IsDBNull(14) ? null : reader.GetString(14),
                 reader.IsDBNull(15) ? null : reader.GetString(15),
-                reader.GetDateTime(16),
-                reader.IsDBNull(17) ? null : reader.GetDateTime(17),
-                reader.GetString(18), reader.GetString(19), reader.GetBoolean(20)));
+                reader.IsDBNull(16) ? null : reader.GetString(16),
+                reader.GetDateTime(17),
+                reader.IsDBNull(18) ? null : reader.GetDateTime(18),
+                reader.GetString(19), reader.GetString(20), reader.GetBoolean(21)));
         }
 
         await reader.DisposeAsync();
@@ -612,6 +613,7 @@ internal static class ConversationEvents
         long SourceUnitCount, long SourceUsage, long? OutputUsage,
         long? ContextUsageBefore, long? ContextUsageAfter, long? ContextUsageMaximum,
         string ContextUsageUnit,
-        string? Content, string? Error, DateTime CreatedAt, DateTime? CompletedAt,
+        string? ArchiveContent, string? RecentContent, string? Error,
+        DateTime CreatedAt, DateTime? CompletedAt,
         string ProviderName, string ProviderModel, bool Active);
 }

@@ -38,7 +38,8 @@ internal sealed class ConversationContextService(
 
         var currentMessages = HarnessTranscript.CreateCompacted(
             loaded.SystemPrompt,
-            loaded.CompactionSummary,
+            loaded.ArchiveSummary,
+            loaded.RecentSummary,
             loaded.Messages,
             loaded.Tools);
         var currentPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
@@ -49,7 +50,8 @@ internal sealed class ConversationContextService(
         {
             var candidateMessages = HarnessTranscript.CreateCompacted(
                 loaded.SystemPrompt,
-                loaded.CompactionSummary,
+                loaded.ArchiveSummary,
+                loaded.RecentSummary,
                 loaded.Messages,
                 loaded.Tools,
                 candidateUserMessage);
@@ -75,7 +77,7 @@ internal sealed class ConversationContextService(
             SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
                    p.configuration::text,
-                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content
+                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content
             FROM conversations c
             INNER JOIN agents a
                 ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
@@ -124,7 +126,8 @@ internal sealed class ConversationContextService(
         var systemPrompt = reader.GetString(0);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = reader.IsDBNull(12) ? null : new ActiveConversationCompaction(
-            reader.GetGuid(12), reader.GetString(13), reader.GetGuid(14), reader.GetString(15));
+            reader.GetGuid(12), reader.GetString(13), reader.GetGuid(14),
+            reader.GetString(15), reader.GetString(16));
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -160,13 +163,16 @@ internal sealed class ConversationContextService(
         }
 
         var projected = ConversationCompactionProjection.Apply(messages, tools, compaction);
-        return new(systemPrompt, provider, compaction?.Content, projected.Messages, projected.Tools);
+        return new(
+            systemPrompt, provider, compaction?.ArchiveContent, compaction?.RecentContent,
+            projected.Messages, projected.Tools);
     }
 
     private sealed record LoadedConversation(
         string SystemPrompt,
         ProviderConfig Provider,
-        string? CompactionSummary,
+        string? ArchiveSummary,
+        string? RecentSummary,
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools);
 }

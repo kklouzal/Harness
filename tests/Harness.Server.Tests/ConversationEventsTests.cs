@@ -688,11 +688,11 @@ public sealed class ConversationEventsTests
                 source_unit_count, source_rendered_tokens, source_digest,
                 output_rendered_tokens, context_tokens_before, context_tokens_after,
                 context_maximum_tokens, context_usage_unit, model, content,
-                created_at, completed_at)
+                recent_content, created_at, completed_at)
             VALUES (@active, @owner, @conversation, 'succeeded',
                     'ordinary_turn', @cutoff, clock_timestamp() - interval '2 hours',
                     1, 100, repeat('a', 64), 20, 150, 70, 200, 'tokens',
-                    'summary-model', 'Durable active summary.',
+                    'summary-model', 'Durable active summary.', '',
                     clock_timestamp() - interval '1 hour',
                     clock_timestamp() - interval '1 hour');
             UPDATE conversations

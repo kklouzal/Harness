@@ -143,6 +143,10 @@ spec:
               value: "32768"
             - name: Compaction__ReservedCompletionTokens
               value: "1024"
+            - name: Compaction__ArchiveSummaryTargetCharacters
+              value: "4096"
+            - name: Compaction__RecentSummaryTargetCharacters
+              value: "8192"
             - name: Embeddings__BaseUrl
               value: http://192.168.1.250:18081/
             - name: Embeddings__Model

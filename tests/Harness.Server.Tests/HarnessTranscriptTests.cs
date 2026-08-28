@@ -253,18 +253,34 @@ public sealed class HarnessTranscriptTests
         };
 
         var transcript = HarnessTranscript.CreateCompacted(
-            "stable policy", "Older requirements and decisions.", messages, []);
+            "stable policy", "Old archive.", "Recent requirements and decisions.", messages, []);
 
         Assert.Equal(
-            [HarnessMessageKind.Instruction, HarnessMessageKind.User,
+            [HarnessMessageKind.Instruction, HarnessMessageKind.User, HarnessMessageKind.User,
              HarnessMessageKind.User, HarnessMessageKind.Assistant],
             transcript.Select(message => message.Kind));
         Assert.Equal("stable policy", transcript[0].Content);
         Assert.Equal(
-            HarnessTranscript.ConversationSummaryPrefix + "Older requirements and decisions.",
+            HarnessTranscript.ArchivedConversationSummaryPrefix + "Old archive.",
             transcript[1].Content);
-        Assert.Equal("new question", transcript[2].Content);
-        Assert.Equal("new answer", transcript[3].Content);
+        Assert.Equal(
+            HarnessTranscript.RecentConversationSummaryPrefix + "Recent requirements and decisions.",
+            transcript[2].Content);
+        Assert.Equal("new question", transcript[3].Content);
+        Assert.Equal("new answer", transcript[4].Content);
+    }
+
+    [Fact]
+    public void FirstCompactionOmitsTheEmptyArchiveSlot()
+    {
+        var transcript = HarnessTranscript.CreateCompacted(
+            "stable policy", "", "First recent summary.", [], []);
+
+        Assert.Equal(2, transcript.Count);
+        Assert.Equal(HarnessMessageKind.Instruction, transcript[0].Kind);
+        Assert.Equal(
+            HarnessTranscript.RecentConversationSummaryPrefix + "First recent summary.",
+            transcript[1].Content);
     }
 
     [Fact]
