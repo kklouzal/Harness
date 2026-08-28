@@ -246,6 +246,28 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
+    public void WritableSystemExecutionRejectsMissingAndUntrustedLaunchers()
+    {
+        var launcher = Path.Combine(_workspace, "launcher");
+        File.WriteAllText(launcher, "placeholder");
+        var previous = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
+        try
+        {
+            Environment.SetEnvironmentVariable("HARNESS_EXEC_LAUNCHER", null);
+            Assert.Throws<InvalidOperationException>(() =>
+                ExecSandbox.BuildStartInfo(_workspace, "printf blocked", writableSystem: true));
+
+            Environment.SetEnvironmentVariable("HARNESS_EXEC_LAUNCHER", launcher);
+            Assert.Throws<InvalidOperationException>(() =>
+                ExecSandbox.BuildStartInfo(_workspace, "printf blocked", writableSystem: true));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HARNESS_EXEC_LAUNCHER", previous);
+        }
+    }
+
+    [Fact]
     public async Task ExecuteUsesExactControlledBashEnvironmentWithoutSourcingFiles()
     {
         var toolsBin = Path.Combine(_workspace, ".tools", "bin");
@@ -271,7 +293,7 @@ public sealed class ExecToolTests : IDisposable
             Environment.SetEnvironmentVariable("ENV", env);
             Environment.SetEnvironmentVariable("HARNESS_EXEC_UNEXPECTED", "inherited");
             var result = await ExecTool.ExecuteAsync(
-                "printf '%s\\n' \"$SHELL\" \"$PATH\" \"$HOME\" \"$LANG\" \"$LC_ALL\" \"$TMPDIR\"; " +
+                "printf '%s\\n' \"$SHELL\" \"$PATH\" \"$HOME\" \"$LANG\" \"$LC_ALL\" \"$DEBIAN_FRONTEND\" \"$TMPDIR\"; " +
                 "umask; printf '%s\\n' \"${SOURCED_BASH_ENV-unset}\" \"${SOURCED_ENV-unset}\" \"${HARNESS_EXEC_UNEXPECTED-unset}\"; " +
                 "shopt -q login_shell; printf 'login=%s interactive=%s tool=' \"$?\" \"$([[ $- == *i* ]]; echo $?)\"; workspace-tool",
                 _workspace);
@@ -285,8 +307,9 @@ public sealed class ExecToolTests : IDisposable
                     Path.Combine(_workspace, ".home"),
                     "C.UTF-8",
                     "C.UTF-8",
+                    "noninteractive",
                     Path.Combine(_workspace, ".tmp"),
-                    "0022",
+                    "0002",
                     "unset",
                     "unset",
                     "unset",

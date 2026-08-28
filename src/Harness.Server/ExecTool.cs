@@ -24,7 +24,7 @@ internal static class ExecTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Execute one Bash command in this agent's persistent workspace with a fixed environment and 022 umask.",
+        "Execute one Bash command in this agent's persistent workspace with a fixed environment and 002 umask.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -237,7 +237,8 @@ internal static class ExecTool
         string workingDirectory,
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default,
-        Guid? executionId = null)
+        Guid? executionId = null,
+        bool writableSystem = false)
     {
         var outputDirectory = $"{OutputRoot}/{(executionId ?? Guid.NewGuid()):N}";
         using var stdout = new BoundedUtf8Capture(
@@ -253,7 +254,7 @@ internal static class ExecTool
         {
             using var process = new Process
             {
-                StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command),
+                StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command, writableSystem),
                 EnableRaisingEvents = true
             };
             ApplyEnvironment(process.StartInfo, workingDirectory);
@@ -289,6 +290,12 @@ internal static class ExecTool
                     stdout, stderr);
             }
             catch (OperationCanceledException)
+            {
+                await TerminateProcessGroupAsync(processGroupId);
+                await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+                throw;
+            }
+            catch
             {
                 await TerminateProcessGroupAsync(processGroupId);
                 await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
@@ -346,8 +353,9 @@ internal static class ExecTool
             home = "$WORKSPACE/.home",
             lang = "C.UTF-8",
             lc_all = "C.UTF-8",
+            debian_frontend = "noninteractive",
             tmpdir = "$WORKSPACE/.tmp",
-            umask = "022",
+            umask = "002",
             sourced_files = false
         },
         error = result.Error
@@ -366,6 +374,7 @@ internal static class ExecTool
         startInfo.Environment["HOME"] = home;
         startInfo.Environment["LANG"] = "C.UTF-8";
         startInfo.Environment["LC_ALL"] = "C.UTF-8";
+        startInfo.Environment["DEBIAN_FRONTEND"] = "noninteractive";
         startInfo.Environment["TMPDIR"] = temporary;
     }
 
@@ -417,7 +426,7 @@ internal static class ExecTool
             stderrResult.SpillError);
     }
 
-    private static async Task TerminateProcessGroupAsync(int processGroupId)
+    internal static async Task TerminateProcessGroupAsync(int processGroupId)
     {
         SignalProcessGroup(processGroupId, SigTerm);
         if (await WaitForProcessGroupExitAsync(processGroupId, ProcessGroupShutdownGrace))
@@ -449,7 +458,7 @@ internal static class ExecTool
         return GetLiveProcessGroupMembers(processGroupId).Count == 0;
     }
 
-    private static async Task FinishReadersBestEffortAsync(Process process, Task stdoutTask, Task stderrTask)
+    internal static async Task FinishReadersBestEffortAsync(Process process, Task stdoutTask, Task stderrTask)
     {
         var readers = Task.WhenAll(stdoutTask, stderrTask);
         if (await Task.WhenAny(readers, Task.Delay(ReaderShutdownGrace)) == readers)
@@ -480,7 +489,7 @@ internal static class ExecTool
         catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
     }
 
-    private static List<int> GetLiveProcessGroupMembers(int processGroupId)
+    internal static List<int> GetLiveProcessGroupMembers(int processGroupId)
     {
         var members = new List<int>();
         foreach (var processDirectory in Directory.EnumerateDirectories("/proc"))

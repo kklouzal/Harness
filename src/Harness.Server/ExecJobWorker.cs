@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Runtime.InteropServices;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -10,6 +8,7 @@ internal sealed class ExecJobWorker(
     ExecJobCancellationCoordinator cancellationCoordinator,
     DatabaseInitializationReadiness readiness,
     AssistantDeltaBroadcaster deltaBroadcaster,
+    IExecRuntime execRuntime,
     ILogger<ExecJobWorker> logger) : BackgroundService
 {
     internal const int MaxConcurrency = 2;
@@ -104,44 +103,20 @@ internal sealed class ExecJobWorker(
             var unlimited = timeoutOverride is null && timeoutSeconds == -1;
             appliedTimeout = timeoutOverride ?? (unlimited ? default : TimeSpan.FromSeconds(timeoutSeconds!.Value));
             timeoutWasApplied = !unlimited;
-            using var timeout = timeoutWasApplied ? new CancellationTokenSource(appliedTimeout) : null;
-            using var linked = timeout is null
-                ? CancellationTokenSource.CreateLinkedTokenSource(jobToken)
-                : CancellationTokenSource.CreateLinkedTokenSource(jobToken, timeout.Token);
             var workspace = workspaceSettings.EnsureAgentWorkspace(claim.AgentId);
             _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
             stdoutPath = Path.Combine(workspace, stdoutRelative);
             stderrPath = Path.Combine(workspace, stderrRelative);
-            using var process = new Process
-            {
-                StartInfo = ExecSandbox.BuildStartInfo(workspace, claim.Command)
-            };
-            ExecTool.ApplyEnvironment(process.StartInfo, workspace);
-            linked.Token.ThrowIfCancellationRequested();
-            process.Start(); process.StandardInput.Close();
-            await using var stdout = new FileStream(stdoutPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 8192, true);
-            await using var stderr = new FileStream(stderrPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 8192, true);
-            var copies = Task.WhenAll(
-                process.StandardOutput.BaseStream.CopyToAsync(stdout),
-                process.StandardError.BaseStream.CopyToAsync(stderr));
-            try
-            {
-                await process.WaitForExitAsync(linked.Token);
-                await copies.WaitAsync(linked.Token);
-                exitCode = process.ExitCode; status = exitCode == 0 ? "succeeded" : "failed";
-            }
-            catch (OperationCanceledException)
-            {
-                KillGroup(process.Id);
-                await DrainAfterTerminationAsync(process, copies);
-                if (hostToken.IsCancellationRequested) { status = "interrupted"; error = "Server stopped while this background command was executing."; }
-                else if (jobToken.IsCancellationRequested) { status = "cancelled"; error = "Background command was cancelled."; }
-                else
-                {
-                    status = "timed_out";
-                    error = $"Background command exceeded the configured {ExecTool.FormatTimeout(appliedTimeout)} timeout.";
-                }
-            }
+            var result = await execRuntime.ExecuteToFilesAsync(
+                claim.AgentId,
+                claim.Command,
+                stdoutRelative,
+                stderrRelative,
+                timeoutWasApplied ? appliedTimeout : null,
+                jobToken);
+            status = result.Status;
+            exitCode = result.ExitCode;
+            error = result.Error;
         }
         catch (OperationCanceledException) when (hostToken.IsCancellationRequested)
         {
@@ -150,11 +125,6 @@ internal sealed class ExecJobWorker(
         catch (OperationCanceledException) when (jobToken.IsCancellationRequested)
         {
             status = "cancelled"; error = "Background command was cancelled.";
-        }
-        catch (OperationCanceledException) when (timeoutWasApplied)
-        {
-            status = "timed_out";
-            error = $"Background command exceeded the configured {ExecTool.FormatTimeout(appliedTimeout)} timeout.";
         }
         catch (Exception exception)
         {
@@ -207,20 +177,6 @@ internal sealed class ExecJobWorker(
     }
 
     private static string Bound(string value, int length) => value.Length <= length ? value : value[..length];
-    private static async Task DrainAfterTerminationAsync(Process process, Task copies)
-    {
-        using var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        try
-        {
-            await process.WaitForExitAsync(drainTimeout.Token);
-            await copies.WaitAsync(drainTimeout.Token);
-        }
-        catch (OperationCanceledException) when (drainTimeout.IsCancellationRequested) { }
-        catch (IOException) { }
-        catch (ObjectDisposedException) { }
-    }
-    private static void KillGroup(int id) { if (id > 0) { _ = kill(-id, 15); Thread.Sleep(100); _ = kill(-id, 9); } }
-    [DllImport("libc", SetLastError = true)] private static extern int kill(int pid, int sig);
     internal sealed record JobClaim(
         Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command,
         string TimeoutPolicy, int TimeoutSeconds);

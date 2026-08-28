@@ -17,6 +17,7 @@ internal sealed class RunWorker(
     MemoryWriteQueue memoryWriteQueue,
     ToolPairCompactionMaintenance toolPairCompactionMaintenance,
     ExecJobStore execJobStore,
+    IExecRuntime execRuntime,
     IRuntimeSettingsAccessor runtimeSettingsAccessor,
     TimeProvider timeProvider,
     ILogger<RunWorker> logger) : BackgroundService
@@ -130,7 +131,7 @@ internal sealed class RunWorker(
                     memoryStore, memoryWikiStore, memoryWriteQueue,
                     toolPairCompactionMaintenance, timeProvider.GetUtcNow().UtcDateTime,
                     execJobStore, logger, runtimeSettingsAccessor, providerDisplayName,
-                    providerNativeContinuation);
+                    providerNativeContinuation, execRuntime);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -282,7 +283,8 @@ internal sealed class RunWorker(
         ILogger<RunWorker>? logger = null,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor = null,
         string providerDisplayName = "Provider",
-        IProviderNativeContinuationCapability? providerNativeContinuation = null)
+        IProviderNativeContinuationCapability? providerNativeContinuation = null,
+        IExecRuntime? execRuntime = null)
     {
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -327,7 +329,8 @@ internal sealed class RunWorker(
                 (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0,
                 continuationScope,
                 providerPromptMetrics,
-                providerDisplayName);
+                providerDisplayName,
+                execRuntime);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -568,7 +571,8 @@ internal sealed class RunWorker(
                 memoryStore,
                 memoryWikiStore,
                 memoryWriteQueue,
-                deltaBroadcaster);
+                deltaBroadcaster,
+                execRuntime);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -631,7 +635,8 @@ internal sealed class RunWorker(
         bool supportsNativeContinuation,
         string? continuationScope,
         IProviderPromptMetricsCapability? providerPromptMetrics,
-        string providerDisplayName)
+        string providerDisplayName,
+        IExecRuntime? execRuntime)
     {
         var continuationId = supportsNativeContinuation
             ? context.ProviderContinuationId
@@ -675,7 +680,8 @@ internal sealed class RunWorker(
             memoryStore,
             memoryWikiStore,
             memoryWriteQueue,
-            deltaBroadcaster);
+            deltaBroadcaster,
+            execRuntime);
         while (true)
         {
             int? maxCompletionTokens = null;
@@ -1032,12 +1038,20 @@ internal sealed class RunWorker(
                         ? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds
                         : (await context.RuntimeSettingsAccessor.GetAsync(cancellationToken))
                             .ForegroundExecTimeoutSeconds);
-                var result = await ExecTool.ExecuteAsync(
-                    call.Command,
-                    context.Workspace,
-                    TimeSpan.FromSeconds(timeoutSeconds),
-                    cancellationToken: cancellationToken,
-                    executionId: call.ExecutionId);
+                var timeout = TimeSpan.FromSeconds(timeoutSeconds);
+                var result = context.ExecRuntime is null
+                    ? await ExecTool.ExecuteAsync(
+                        call.Command,
+                        context.Workspace,
+                        timeout,
+                        cancellationToken: cancellationToken,
+                        executionId: call.ExecutionId)
+                    : await context.ExecRuntime.ExecuteAsync(
+                        context.AgentId,
+                        call.Command,
+                        timeout,
+                        call.ExecutionId,
+                        cancellationToken);
                 content = ProviderToolResultContent(result);
                 EnsureProviderToolResultBound(content);
                 await PersistToolCompletedAsync(
@@ -2493,5 +2507,6 @@ internal sealed class RunWorker(
         MemoryStore? MemoryStore,
         MemoryWikiStore? MemoryWikiStore,
         MemoryWriteQueue? MemoryWriteQueue,
-        AssistantDeltaBroadcaster? DeltaBroadcaster);
+        AssistantDeltaBroadcaster? DeltaBroadcaster,
+        IExecRuntime? ExecRuntime);
 }

@@ -1500,6 +1500,7 @@ public sealed class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var workspaceSettings = Workspace(fixture);
+            var execRuntime = new RecordingExecRuntime(workspaceSettings);
 
             await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
@@ -1507,7 +1508,8 @@ public sealed class RunWorkerPostgreSqlTests
                 workspaceSettings,
                 client,
                 claim,
-                providerContextService: CreateProviderContextService());
+                providerContextService: CreateProviderContextService(),
+                execRuntime: execRuntime);
 
             Assert.Equal(2, requests.Count);
             var followup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
@@ -1530,6 +1532,8 @@ public sealed class RunWorkerPostgreSqlTests
                 payload.RootElement.GetProperty("stdout").GetString()!.Trim());
             Assert.Equal("persistent", await File.ReadAllTextAsync(
                 Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.AgentId), "state.txt")));
+            Assert.Equal(1, execRuntime.CallCount);
+            Assert.Equal(fixture.AgentId, execRuntime.AgentId);
 
             var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
             Assert.Equal(fixture.AgentId, execution.AgentId);
@@ -1763,7 +1767,7 @@ public sealed class RunWorkerPostgreSqlTests
                 payload.RootElement.GetProperty("environment").GetProperty("shell").GetString());
             Assert.Equal("$WORKSPACE/.home",
                 payload.RootElement.GetProperty("environment").GetProperty("home").GetString());
-            Assert.Equal("022",
+            Assert.Equal("002",
                 payload.RootElement.GetProperty("environment").GetProperty("umask").GetString());
             Assert.False(payload.RootElement.GetProperty("environment").GetProperty("sourced_files").GetBoolean());
             var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
@@ -4039,7 +4043,8 @@ public sealed class RunWorkerPostgreSqlTests
         IProviderTurnExecutor? providerTurnExecutor = null,
         IProviderPromptMetricsCapability? providerPromptMetrics = null,
         ProviderCapabilities providerCapabilities = ProviderCapabilities.None,
-        string? providerDisplayName = null)
+        string? providerDisplayName = null,
+        IExecRuntime? execRuntime = null)
     {
         ProviderPluginDescriptor? descriptor = null;
         if (providerTurnExecutor is null)
@@ -4074,7 +4079,40 @@ public sealed class RunWorkerPostgreSqlTests
             providerPromptMetrics, providerCapabilities, deltaBroadcaster,
             cancellationToken, memoryStore, memoryWikiStore, memoryWriteQueue,
             toolPairCompactionMaintenance, maintenanceAsOf, execJobStore, logger,
-            runtimeSettingsAccessor, providerDisplayName, nativeContinuation);
+            runtimeSettingsAccessor, providerDisplayName, nativeContinuation,
+            execRuntime);
+    }
+
+    private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
+    {
+        public int CallCount { get; private set; }
+        public Guid AgentId { get; private set; }
+
+        public Task<ExecTool.ExecResult> ExecuteAsync(
+            Guid agentId,
+            string command,
+            TimeSpan timeout,
+            Guid executionId,
+            CancellationToken cancellationToken)
+        {
+            CallCount++;
+            AgentId = agentId;
+            return ExecTool.ExecuteAsync(
+                command,
+                workspaces.EnsureAgentWorkspace(agentId),
+                timeout,
+                cancellationToken,
+                executionId);
+        }
+
+        public Task<ExecFileResult> ExecuteToFilesAsync(
+            Guid agentId,
+            string command,
+            string stdoutRelativePath,
+            string stderrRelativePath,
+            TimeSpan? timeout,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
     }
 
     private sealed class StaticNativeContinuationCapability :

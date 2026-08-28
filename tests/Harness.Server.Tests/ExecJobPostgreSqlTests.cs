@@ -382,6 +382,7 @@ public sealed class ExecJobPostgreSqlTests
         return new ExecJobWorker(
             PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
             workspace, wake, cancellations, readiness, broadcaster,
+            new TestExecRuntime(workspace),
             NullLogger<ExecJobWorker>.Instance);
     }
 
@@ -390,6 +391,38 @@ public sealed class ExecJobPostgreSqlTests
         var root = Path.Combine(Path.GetTempPath(), "harness-exec-job-tests", fixture.RunId.ToString("N"));
         Directory.CreateDirectory(root);
         return new WorkspaceSettings(root);
+    }
+
+    private sealed class TestExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
+    {
+        public Task<ExecTool.ExecResult> ExecuteAsync(
+            Guid agentId,
+            string command,
+            TimeSpan timeout,
+            Guid executionId,
+            CancellationToken cancellationToken) =>
+            ExecTool.ExecuteAsync(
+                command,
+                workspaces.EnsureAgentWorkspace(agentId),
+                timeout,
+                cancellationToken,
+                executionId);
+
+        public Task<ExecFileResult> ExecuteToFilesAsync(
+            Guid agentId,
+            string command,
+            string stdoutRelativePath,
+            string stderrRelativePath,
+            TimeSpan? timeout,
+            CancellationToken cancellationToken) =>
+            ExecFileExecution.ExecuteAsync(
+                command,
+                workspaces.EnsureAgentWorkspace(agentId),
+                stdoutRelativePath,
+                stderrRelativePath,
+                timeout,
+                cancellationToken,
+                writableSystem: false);
     }
 
     private static async Task<JobState> ReadOnlyJob(string connectionString)

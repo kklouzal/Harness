@@ -1,0 +1,419 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+
+internal interface IExecRuntime
+{
+    Task<ExecTool.ExecResult> ExecuteAsync(
+        Guid agentId,
+        string command,
+        TimeSpan timeout,
+        Guid executionId,
+        CancellationToken cancellationToken);
+
+    Task<ExecFileResult> ExecuteToFilesAsync(
+        Guid agentId,
+        string command,
+        string stdoutRelativePath,
+        string stderrRelativePath,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken);
+}
+
+internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
+{
+    internal const string DefaultSocketPath = "/run/harness-exec/runtime.sock";
+    internal const string DefaultTokenPath = "/run/harness-exec/token";
+    private readonly HttpClient _client;
+    private readonly string _tokenPath;
+    private readonly SemaphoreSlim _tokenGate = new(1, 1);
+    private volatile bool _tokenLoaded;
+
+    public ExecRuntimeClient(IConfiguration configuration)
+    {
+        var socketPath = configuration["ExecutionRuntime:SocketPath"] ?? DefaultSocketPath;
+        if (!Path.IsPathFullyQualified(socketPath))
+            throw new InvalidOperationException("Execution runtime socket path must be absolute.");
+        var tokenPath = configuration["ExecutionRuntime:TokenPath"] ?? DefaultTokenPath;
+        if (!Path.IsPathFullyQualified(tokenPath))
+            throw new InvalidOperationException("Execution runtime token path must be absolute.");
+        _tokenPath = tokenPath;
+
+        var handler = new SocketsHttpHandler
+        {
+            ConnectCallback = async (_, cancellationToken) =>
+            {
+                var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+                try
+                {
+                    await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), cancellationToken);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            }
+        };
+        _client = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://harness-exec-runtime/"),
+            Timeout = System.Threading.Timeout.InfiniteTimeSpan,
+            MaxResponseContentBufferSize = 1_048_576
+        };
+    }
+
+    public Task<ExecTool.ExecResult> ExecuteAsync(
+        Guid agentId,
+        string command,
+        TimeSpan timeout,
+        Guid executionId,
+        CancellationToken cancellationToken) =>
+        PostAsync<ExecTool.ExecResult>(new ExecRuntimeRequest(
+            agentId,
+            command,
+            checked((int)Math.Ceiling(timeout.TotalSeconds)),
+            executionId,
+            null,
+            null), cancellationToken);
+
+    public Task<ExecFileResult> ExecuteToFilesAsync(
+        Guid agentId,
+        string command,
+        string stdoutRelativePath,
+        string stderrRelativePath,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken) =>
+        PostAsync<ExecFileResult>(new ExecRuntimeRequest(
+            agentId,
+            command,
+            timeout is null ? null : checked((int)Math.Ceiling(timeout.Value.TotalSeconds)),
+            null,
+            stdoutRelativePath,
+            stderrRelativePath), cancellationToken);
+
+    private async Task<T> PostAsync<T>(ExecRuntimeRequest request, CancellationToken cancellationToken)
+    {
+        await WaitUntilAvailableAsync(cancellationToken);
+        using var response = await _client.PostAsJsonAsync("v1/execute", request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            var detail = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (detail.Length > ExecTool.MaxErrorLength) detail = detail[..ExecTool.MaxErrorLength];
+            throw new InvalidOperationException(
+                $"Execution runtime returned HTTP {(int)response.StatusCode}: {detail}");
+        }
+
+        return await response.Content.ReadFromJsonAsync<T>(cancellationToken)
+               ?? throw new InvalidOperationException("Execution runtime returned an empty response.");
+    }
+
+    private async Task WaitUntilAvailableAsync(CancellationToken cancellationToken)
+    {
+        await EnsureTokenAsync(cancellationToken);
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var response = await _client.GetAsync("health/live", cancellationToken);
+                if (response.IsSuccessStatusCode) return;
+                throw new InvalidOperationException(
+                    $"Execution runtime health check returned HTTP {(int)response.StatusCode}.");
+            }
+            catch (HttpRequestException) when (attempt < 40)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
+            }
+        }
+    }
+
+    private async Task EnsureTokenAsync(CancellationToken cancellationToken)
+    {
+        if (_tokenLoaded) return;
+        await _tokenGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_tokenLoaded) return;
+            var token = File.ReadAllText(_tokenPath).Trim();
+            if (token.Length < 32)
+                throw new InvalidOperationException("Execution runtime control token is invalid.");
+            _client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            _tokenLoaded = true;
+        }
+        finally
+        {
+            _tokenGate.Release();
+        }
+    }
+
+    public void Dispose()
+    {
+        _client.Dispose();
+        _tokenGate.Dispose();
+    }
+}
+
+internal static class ExecRuntimeHost
+{
+    internal const string InvocationArgument = "--harness-exec-runtime";
+    internal const string DefaultWorkspaceRoot = "/workspaces";
+
+    internal static async Task RunAsync(string[] args)
+    {
+        var socketPath = Environment.GetEnvironmentVariable("HARNESS_EXEC_RUNTIME_SOCKET")
+                         ?? ExecRuntimeClient.DefaultSocketPath;
+        var workspaceRoot = Environment.GetEnvironmentVariable("HARNESS_EXEC_WORKSPACE_ROOT")
+                            ?? DefaultWorkspaceRoot;
+        var tokenPath = Environment.GetEnvironmentVariable("HARNESS_EXEC_CONTROL_FILE")
+                        ?? ExecRuntimeClient.DefaultTokenPath;
+        var launcherPath = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
+        if (!Path.IsPathFullyQualified(socketPath) || !Path.IsPathFullyQualified(workspaceRoot))
+            throw new InvalidOperationException("Execution runtime paths must be absolute.");
+        if (!string.Equals(
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot)),
+                DefaultWorkspaceRoot,
+                StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                $"Execution runtime workspace root must be '{DefaultWorkspaceRoot}'.");
+        if (!string.Equals(Path.GetFullPath(socketPath), ExecRuntimeClient.DefaultSocketPath, StringComparison.Ordinal)
+            || !string.Equals(Path.GetFullPath(tokenPath), ExecRuntimeClient.DefaultTokenPath, StringComparison.Ordinal))
+            throw new InvalidOperationException("Execution runtime control paths do not match the isolated image layout.");
+        if (!string.Equals(launcherPath, ExecSandbox.TrustedLauncherPath, StringComparison.Ordinal)
+            || !File.Exists(ExecSandbox.TrustedLauncherPath))
+            throw new InvalidOperationException("Execution runtime trusted launcher is unavailable.");
+        var controlToken = File.ReadAllText(tokenPath).Trim();
+        if (controlToken.Length < 32)
+            throw new InvalidOperationException("Execution runtime control token is invalid.");
+        var expectedAuthorization = Encoding.UTF8.GetBytes($"Bearer {controlToken}");
+
+        Directory.CreateDirectory(Path.GetDirectoryName(socketPath)!);
+        if (File.Exists(socketPath)) File.Delete(socketPath);
+        var workspaces = new WorkspaceSettings(Path.TrimEndingDirectorySeparator(
+            Path.GetFullPath(workspaceRoot)));
+
+        var builder = WebApplication.CreateSlimBuilder(args[1..]);
+        builder.WebHost.ConfigureKestrel(options =>
+            options.ListenUnixSocket(socketPath, listen => listen.Protocols = HttpProtocols.Http1));
+        var app = builder.Build();
+        app.Use(async (context, next) =>
+        {
+            if (!context.Request.Headers.TryGetValue("Authorization", out var authorization))
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
+            }
+            var suppliedAuthorization = Encoding.UTF8.GetBytes(authorization.ToString());
+            if (suppliedAuthorization.Length != expectedAuthorization.Length
+                || !CryptographicOperations.FixedTimeEquals(
+                    suppliedAuthorization, expectedAuthorization))
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
+            }
+            await next(context);
+        });
+        app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
+        app.MapPost("/v1/execute", async (
+            ExecRuntimeRequest request,
+            HttpContext context) =>
+        {
+            try
+            {
+                Validate(request);
+                var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
+                if (request.StdoutRelativePath is null)
+                {
+                    var result = await ExecTool.ExecuteAsync(
+                        request.Command,
+                        workspace,
+                        TimeSpan.FromSeconds(request.TimeoutSeconds!.Value),
+                        context.RequestAborted,
+                        request.ExecutionId,
+                        writableSystem: true);
+                    return Results.Ok(result);
+                }
+
+                var fileResult = await ExecFileExecution.ExecuteAsync(
+                    request.Command,
+                    workspace,
+                    request.StdoutRelativePath,
+                    request.StderrRelativePath!,
+                    request.TimeoutSeconds is null
+                        ? null
+                        : TimeSpan.FromSeconds(request.TimeoutSeconds.Value),
+                    context.RequestAborted,
+                    writableSystem: true);
+                return Results.Ok(fileResult);
+            }
+            catch (ArgumentException exception)
+            {
+                return Results.BadRequest(new { error = exception.Message });
+            }
+        });
+
+        await app.StartAsync();
+#pragma warning disable CA1416
+        File.SetUnixFileMode(socketPath,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite |
+            UnixFileMode.GroupRead | UnixFileMode.GroupWrite);
+#pragma warning restore CA1416
+        await app.WaitForShutdownAsync();
+    }
+
+    private static void Validate(ExecRuntimeRequest request)
+    {
+        if (request.AgentId == Guid.Empty)
+            throw new ArgumentException("Agent ID is required.");
+        if (string.IsNullOrWhiteSpace(request.Command) || request.Command.Length > ExecTool.MaxCommandLength)
+            throw new ArgumentException("Command is missing or exceeds the supported length.");
+        if (request.TimeoutSeconds is <= 0 or > RuntimeSettingsDefaults.MaximumBackgroundExecTimeoutSeconds)
+            throw new ArgumentException("Execution timeout is outside the supported range.");
+
+        var foreground = request.StdoutRelativePath is null && request.StderrRelativePath is null;
+        if (foreground)
+        {
+            if (request.ExecutionId is null || request.ExecutionId == Guid.Empty
+                || request.TimeoutSeconds is null
+                || !RuntimeSettingsDefaults.IsValidForegroundExecTimeoutSeconds(
+                    request.TimeoutSeconds.Value))
+                throw new ArgumentException("Foreground execution metadata is incomplete.");
+            return;
+        }
+
+        if (request.ExecutionId is not null
+            || request.StdoutRelativePath is null
+            || request.StderrRelativePath is null)
+            throw new ArgumentException("File execution metadata is incomplete.");
+    }
+}
+
+internal sealed record ExecRuntimeRequest(
+    Guid AgentId,
+    string Command,
+    int? TimeoutSeconds,
+    Guid? ExecutionId,
+    string? StdoutRelativePath,
+    string? StderrRelativePath);
+
+internal sealed record ExecFileResult(
+    string Status,
+    int? ExitCode,
+    string? Error,
+    long StdoutBytes,
+    long StderrBytes);
+
+internal static class ExecFileExecution
+{
+    internal static async Task<ExecFileResult> ExecuteAsync(
+        string command,
+        string workspace,
+        string stdoutRelativePath,
+        string stderrRelativePath,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken,
+        bool writableSystem)
+    {
+        var stdoutPath = ResolveOutputPath(workspace, stdoutRelativePath);
+        var stderrPath = ResolveOutputPath(workspace, stderrRelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(stdoutPath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(stderrPath)!);
+
+        await using var stdout = new FileStream(
+            stdoutPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 8192, useAsync: true);
+        await using var stderr = new FileStream(
+            stderrPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 8192, useAsync: true);
+        using var process = new Process
+        {
+            StartInfo = ExecSandbox.BuildStartInfo(workspace, command, writableSystem),
+            EnableRaisingEvents = true
+        };
+        ExecTool.ApplyEnvironment(process.StartInfo, workspace);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!process.Start())
+            return new ExecFileResult("execution_failed", null, "Process could not be started.", 0, 0);
+        var processGroupId = process.Id;
+        process.StandardInput.Close();
+        var stdoutTask = process.StandardOutput.BaseStream.CopyToAsync(stdout);
+        var stderrTask = process.StandardError.BaseStream.CopyToAsync(stderr);
+        using var timeoutSource = timeout is null ? null : new CancellationTokenSource(timeout.Value);
+        using var linked = timeoutSource is null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
+
+        try
+        {
+            await process.WaitForExitAsync(linked.Token);
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(linked.Token);
+        }
+        catch (OperationCanceledException) when (
+            timeoutSource?.IsCancellationRequested == true && !cancellationToken.IsCancellationRequested)
+        {
+            await ExecTool.TerminateProcessGroupAsync(processGroupId);
+            await ExecTool.FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+            await stdout.FlushAsync(CancellationToken.None);
+            await stderr.FlushAsync(CancellationToken.None);
+            return Result(
+                "timed_out",
+                null,
+                $"Background command exceeded the configured {ExecTool.FormatTimeout(timeout!.Value)} timeout.",
+                stdout,
+                stderr);
+        }
+        catch (OperationCanceledException)
+        {
+            await ExecTool.TerminateProcessGroupAsync(processGroupId);
+            await ExecTool.FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+            throw;
+        }
+        catch
+        {
+            await ExecTool.TerminateProcessGroupAsync(processGroupId);
+            await ExecTool.FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+            throw;
+        }
+
+        if (ExecTool.GetLiveProcessGroupMembers(processGroupId).Count > 0)
+        {
+            await ExecTool.TerminateProcessGroupAsync(processGroupId);
+            return Result(
+                "execution_failed",
+                null,
+                "Command left background processes running; Harness terminated them.",
+                stdout,
+                stderr);
+        }
+
+        return Result(
+            process.ExitCode == 0 ? "succeeded" : "failed",
+            process.ExitCode,
+            null,
+            stdout,
+            stderr);
+    }
+
+    private static ExecFileResult Result(
+        string status,
+        int? exitCode,
+        string? error,
+        FileStream stdout,
+        FileStream stderr) =>
+        new(status, exitCode, error, stdout.Length, stderr.Length);
+
+    private static string ResolveOutputPath(string workspace, string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathFullyQualified(relativePath))
+            throw new ArgumentException("Execution output path must be workspace-relative.");
+        var fullPath = Path.GetFullPath(Path.Combine(workspace, relativePath));
+        var prefix = Path.TrimEndingDirectorySeparator(workspace) + Path.DirectorySeparatorChar;
+        if (!fullPath.StartsWith(prefix, StringComparison.Ordinal))
+            throw new ArgumentException("Execution output path escaped the workspace.");
+        return fullPath;
+    }
+}

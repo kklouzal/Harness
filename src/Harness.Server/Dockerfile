@@ -23,6 +23,44 @@ RUN apt-get update \
     && test "$(/usr/local/bin/codex --version)" = "codex-cli ${CODEX_VERSION}" \
     && rm -rf /tmp/codex.tar.gz "$CODEX_BINARY" /var/lib/apt/lists/*
 
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS exec-runtime
+WORKDIR /app
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        build-essential \
+        ca-certificates \
+        curl \
+        fd-find \
+        file \
+        git \
+        jq \
+        less \
+        openssh-client \
+        pkg-config \
+        ripgrep \
+        tree \
+        unzip \
+        xz-utils \
+        zip \
+    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
+    && printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
+    && chmod 0755 /usr/sbin/policy-rc.d \
+    && printf 'Dpkg::Use-Pty "0";\n' > /etc/apt/apt.conf.d/99harness-no-pty \
+    && rm -rf /var/lib/apt/lists/*
+COPY src/Harness.ExecLauncher/launcher.c /tmp/harness-exec-launcher.c
+RUN gcc -O2 -Wall -Wextra -Werror -static -s \
+        -o /app/harness-exec-launcher /tmp/harness-exec-launcher.c \
+    && rm /tmp/harness-exec-launcher.c
+RUN mkdir -p /workspaces /run/harness-exec
+COPY --from=build /app .
+ENV HARNESS_EXEC_WORKSPACE_ROOT=/workspaces
+ENV HARNESS_EXEC_RUNTIME_SOCKET=/run/harness-exec/runtime.sock
+ENV HARNESS_EXEC_CONTROL_FILE=/run/harness-exec/token
+ENV HARNESS_EXEC_LAUNCHER=/app/harness-exec-launcher
+ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-exec-runtime"]
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
 COPY --from=build /app .

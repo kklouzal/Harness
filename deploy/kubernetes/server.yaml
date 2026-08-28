@@ -42,6 +42,12 @@ spec:
               chmod 0750 /var/lib/harness/workspaces
               chown 1654:1654 /var/lib/harness/codex
               chmod 0700 /var/lib/harness/codex
+              chown 0:1654 /run/harness-exec
+              chmod 0770 /run/harness-exec
+              umask 0027
+              dd if=/dev/urandom bs=32 count=1 status=none | base64 > /run/harness-exec/token
+              chown 0:1654 /run/harness-exec/token
+              chmod 0640 /run/harness-exec/token
               chmod 1777 /tmp
           resources:
             requests:
@@ -71,6 +77,8 @@ spec:
               mountPath: /var/lib/harness/codex
             - name: temporary-files
               mountPath: /tmp
+            - name: exec-control
+              mountPath: /run/harness-exec
       containers:
         - name: server
           image: harness-server:f955cab
@@ -145,6 +153,10 @@ spec:
               value: "120"
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
+            - name: ExecutionRuntime__SocketPath
+              value: /run/harness-exec/runtime.sock
+            - name: ExecutionRuntime__TokenPath
+              value: /run/harness-exec/token
             - name: CODEX_HOME
               value: /var/lib/harness/codex
             - name: Codex__ExecutablePath
@@ -198,6 +210,68 @@ spec:
               mountPath: /var/lib/harness/codex
             - name: temporary-files
               mountPath: /tmp
+            - name: exec-control
+              mountPath: /run/harness-exec
+        - name: exec-runtime
+          image: harness-exec-runtime:f955cab
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HARNESS_EXEC_WORKSPACE_ROOT
+              value: /workspaces
+            - name: HARNESS_EXEC_RUNTIME_SOCKET
+              value: /run/harness-exec/runtime.sock
+            - name: HARNESS_EXEC_CONTROL_FILE
+              value: /run/harness-exec/token
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test -S /run/harness-exec/runtime.sock
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test -S /run/harness-exec/runtime.sock
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - CHOWN
+                - DAC_OVERRIDE
+                - FOWNER
+                - SETFCAP
+                - SETGID
+                - SETUID
+            readOnlyRootFilesystem: false
+            runAsGroup: 1654
+            runAsNonRoot: false
+            runAsUser: 0
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: workspaces
+              mountPath: /workspaces
+            - name: exec-control
+              mountPath: /run/harness-exec
       securityContext:
         fsGroup: 1654
         fsGroupChangePolicy: OnRootMismatch
@@ -213,6 +287,10 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Gi
+        - name: exec-control
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
 ---
 apiVersion: v1
 kind: Service

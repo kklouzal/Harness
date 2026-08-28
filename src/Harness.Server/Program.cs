@@ -5,6 +5,11 @@ if (args.Length > 0 && args[0] == ExecSandbox.InvocationArgument)
     Environment.ExitCode = ExecSandbox.Run(args);
     return;
 }
+if (args.Length > 0 && args[0] == ExecRuntimeHost.InvocationArgument)
+{
+    await ExecRuntimeHost.RunAsync(args);
+    return;
+}
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddApiErrors();
@@ -65,6 +70,7 @@ builder.Services.AddHostedService<RunWorker>();
 builder.Services.AddSingleton<ExecJobWakeSignal>();
 builder.Services.AddSingleton<ExecJobCancellationCoordinator>();
 builder.Services.AddSingleton<ExecJobStore>();
+builder.Services.AddSingleton<IExecRuntime, ExecRuntimeClient>();
 builder.Services.AddHostedService<ExecJobWorker>();
 
 var app = builder.Build();

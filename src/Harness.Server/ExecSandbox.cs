@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 internal static class ExecSandbox
 {
     internal const string InvocationArgument = "--harness-exec-sandbox";
+    internal const string TrustedLauncherPath = "/app/harness-exec-launcher";
 
     private const string SetsidPath = "/usr/bin/setsid";
     private const int OPath = 0x200000;
@@ -35,25 +36,34 @@ internal static class ExecSandbox
     private const ulong Refer = 1UL << 13;
     private const ulong Truncate = 1UL << 14;
     private const ulong IoctlDevice = 1UL << 15;
+    private const ulong ScopeSignal = 1UL << 1;
 
     private const ulong ReadOnly = ReadFile | ReadDirectory;
     private const ulong ReadExecute = ReadOnly | Execute;
 
-    internal static ProcessStartInfo BuildStartInfo(string workingDirectory, string command)
+    internal static ProcessStartInfo BuildStartInfo(
+        string workingDirectory,
+        string command,
+        bool writableSystem = false)
     {
+        if (writableSystem)
+        {
+            var launcher = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
+            if (!string.Equals(launcher, TrustedLauncherPath, StringComparison.Ordinal)
+                || !File.Exists(TrustedLauncherPath))
+                throw new InvalidOperationException(
+                    "Writable-system execution requires the trusted static launcher.");
+            var runtimeStartInfo = BaseStartInfo(workingDirectory, TrustedLauncherPath);
+            runtimeStartInfo.ArgumentList.Add(workingDirectory);
+            runtimeStartInfo.ArgumentList.Add("umask 002\n" + command);
+            return runtimeStartInfo;
+        }
+
         var assemblyPath = typeof(ExecSandbox).Assembly.Location;
         if (string.IsNullOrWhiteSpace(assemblyPath) || !Path.IsPathFullyQualified(assemblyPath))
             throw new InvalidOperationException("Harness server assembly path is unavailable for sandboxed execution.");
 
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = ResolveDotnetHost(),
-            WorkingDirectory = workingDirectory,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
+        var startInfo = BaseStartInfo(workingDirectory, ResolveDotnetHost());
         startInfo.ArgumentList.Add(assemblyPath);
         startInfo.ArgumentList.Add(InvocationArgument);
         startInfo.ArgumentList.Add(workingDirectory);
@@ -62,7 +72,7 @@ internal static class ExecSandbox
         startInfo.ArgumentList.Add("--noprofile");
         startInfo.ArgumentList.Add("--norc");
         startInfo.ArgumentList.Add("-c");
-        startInfo.ArgumentList.Add("umask 022\n" + command);
+        startInfo.ArgumentList.Add("umask 002\n" + command);
         return startInfo;
     }
 
@@ -92,6 +102,16 @@ internal static class ExecSandbox
         }
     }
 
+    private static ProcessStartInfo BaseStartInfo(string workingDirectory, string executable) => new()
+    {
+        FileName = executable,
+        WorkingDirectory = workingDirectory,
+        RedirectStandardInput = true,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        UseShellExecute = false
+    };
+
     private static void ApplyLandlock(string workspace)
     {
         var abi = checked((int)SyscallCreateRuleset(IntPtr.Zero, 0, LandlockCreateRulesetVersion));
@@ -105,10 +125,16 @@ internal static class ExecSandbox
         if (abi >= 3) handled |= Truncate;
         if (abi >= 5) handled |= IoctlDevice;
 
-        var rulesetAttribute = new RulesetAttribute { HandledAccessFileSystem = handled };
+        var rulesetAttribute = new RulesetAttribute
+        {
+            HandledAccessFileSystem = handled,
+            Scoped = abi >= 6 ? ScopeSignal : 0
+        };
         var ruleset = checked((int)SyscallCreateRuleset(
             ref rulesetAttribute,
-            (nuint)Marshal.SizeOf<RulesetAttribute>(),
+            abi >= 6
+                ? (nuint)Marshal.SizeOf<RulesetAttribute>()
+                : (nuint)sizeof(ulong),
             0));
         if (ruleset < 0)
             ThrowLastError("Landlock ruleset creation failed");
@@ -217,6 +243,8 @@ internal static class ExecSandbox
     private struct RulesetAttribute
     {
         internal ulong HandledAccessFileSystem;
+        private ulong _handledAccessNetwork;
+        internal ulong Scoped;
     }
 
     [StructLayout(LayoutKind.Sequential)]
