@@ -1,6 +1,8 @@
 using System.Text.Json;
 
-internal static class LlamaCppRequestBuilder
+internal readonly record struct OpenAiCompatibleCacheOptions(bool? CachePrompt = null);
+
+internal static class OpenAiCompatibleRequestBuilder
 {
     internal static byte[] SerializeChatRequest(
         string model,
@@ -9,7 +11,8 @@ internal static class LlamaCppRequestBuilder
         int maxCompletionTokens,
         string toolChoice = "auto",
         IReadOnlyList<HarnessToolDefinition>? tools = null,
-        bool includePromptProgress = false)
+        bool includePromptProgress = false,
+        OpenAiCompatibleCacheOptions cacheOptions = default)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -22,6 +25,8 @@ internal static class LlamaCppRequestBuilder
             ["tool_choice"] = ValidateToolChoice(toolChoice)
         };
         if (includePromptProgress) payload["return_progress"] = true;
+        if (cacheOptions.CachePrompt is bool cachePrompt)
+            payload["cache_prompt"] = cachePrompt;
         return SerializeAndBound(payload);
     }
 
@@ -53,7 +58,8 @@ internal static class LlamaCppRequestBuilder
         string model,
         IReadOnlyList<HarnessMessage> messages,
         int maxCompletionTokens,
-        double? temperature = null)
+        double? temperature = null,
+        OpenAiCompatibleCacheOptions cacheOptions = default)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -63,6 +69,8 @@ internal static class LlamaCppRequestBuilder
             ["messages"] = OpenAiChatMessageTranslator.Translate(messages)
         };
         if (temperature is not null) payload["temperature"] = temperature.Value;
+        if (cacheOptions.CachePrompt is bool cachePrompt)
+            payload["cache_prompt"] = cachePrompt;
         return SerializeAndBound(payload);
     }
 

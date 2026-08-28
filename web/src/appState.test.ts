@@ -183,6 +183,7 @@ const representativeConversationState = () => ({
     completionTokens: 2,
     totalTokens: 12,
     cachedPromptTokens: 4,
+    cacheWritePromptTokens: 2,
     providerMetrics: null,
     providerId: 'provider-a',
     providerName: 'Provider A',
@@ -361,6 +362,9 @@ test('conversation-state validation rejects malformed run status and error field
   assert.equal(isConversationState(withRun('providerModel', null), 'conversation-a'), false)
   assert.equal(isConversationState(withRun('providerReasoningEffort', ['high']), 'conversation-a'), false)
   assert.equal(isConversationState(withRun('providerMetrics', {}), 'conversation-a'), false)
+  assert.equal(isConversationState(withRun('cacheWritePromptTokens', -1), 'conversation-a'), false)
+  assert.equal(isConversationState(withRun('cacheWritePromptTokens', 11), 'conversation-a'), false)
+  assert.equal(isConversationState(withRun('cacheWritePromptTokens', '2'), 'conversation-a'), false)
   assert.equal(isConversationState(withRun('providerMetrics', {
     inputTokens: null,
     cachedInputTokens: 1,

@@ -249,6 +249,28 @@ public sealed class CodexProviderAdapterTests
     }
 
     [Fact]
+    public async Task AdapterPreservesCodexCacheReadAndWriteUsageInNeutralTurnResult()
+    {
+        var runtime = new RecordingRuntime(
+            usage: new HarnessTurnUsage(200, 12, 160, 20));
+        var adapter = new CodexProviderAdapter(
+            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "Codex subscription", ProviderTypes.Codex,
+            null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
+
+        var result = await adapter.ExecuteTurnAsync(
+            provider,
+            new HarnessTurnRequest(
+                [HarnessMessage.User("answer")],
+                provider.Model,
+                PromptCaching: HarnessPromptCaching.PreferReuse),
+            CancellationToken.None);
+
+        Assert.Equal(new HarnessTurnUsage(200, 12, 160, 20), result.Usage);
+    }
+
+    [Fact]
     public async Task ContinuationScopeIsStableOnlyForTheSameAuthenticatedRuntimeIdentity()
     {
         var accountService = new MutableAccountService
@@ -278,7 +300,9 @@ public sealed class CodexProviderAdapterTests
             adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
     }
 
-    private sealed class RecordingRuntime(JsonElement? arguments = null) : ICodexAppServerRuntime
+    private sealed class RecordingRuntime(
+        JsonElement? arguments = null,
+        HarnessTurnUsage? usage = null) : ICodexAppServerRuntime
     {
         internal CodexAppServerLaunchOptions? LaunchOptions { get; private set; }
         internal CodexAppServerExecution? Execution { get; private set; }
@@ -310,7 +334,8 @@ public sealed class CodexProviderAdapterTests
             if (onReasoningDelta is not null) await onReasoningDelta("consider");
             if (onContentDelta is not null) await onContentDelta("answer");
             return new(
-                "thread-existing", "turn-native-1", "completed", "answer", "consider", []);
+                "thread-existing", "turn-native-1", "completed", "answer", "consider", [],
+                Usage: usage);
         }
     }
 

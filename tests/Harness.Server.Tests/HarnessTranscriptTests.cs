@@ -65,7 +65,7 @@ public sealed class HarnessTranscriptTests
             new("lookup", "Find a value", schema.RootElement.Clone())
         ];
 
-        using var openAi = JsonDocument.Parse(LlamaCppRequestBuilder.SerializeChatRequest(
+        using var openAi = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
             "model", transcript, stream: true, maxCompletionTokens: 128, "auto", tools));
         var wireMessages = openAi.RootElement.GetProperty("messages");
         Assert.Equal(
@@ -96,6 +96,44 @@ public sealed class HarnessTranscriptTests
         Assert.Equal("lookup", codex.HistoryItems[2].GetProperty("name").GetString());
         Assert.Equal("call-1", codex.HistoryItems[3].GetProperty("call_id").GetString());
         Assert.Equal("found", codex.HistoryItems[3].GetProperty("output").GetString());
+    }
+
+    [Fact]
+    public void AppendingConversationHistoryPreservesTheStableInstructionHistoryAndToolPrefix()
+    {
+        var stable = new[]
+        {
+            HarnessMessage.Instruction("unchanging policy"),
+            HarnessMessage.User("first question"),
+            HarnessMessage.Assistant("first answer")
+        };
+        var extended = stable.Concat([
+            HarnessMessage.User("second question")
+        ]).ToArray();
+
+        var stableMessages = OpenAiChatMessageTranslator.Translate(stable);
+        var extendedMessages = OpenAiChatMessageTranslator.Translate(extended);
+        Assert.Equal(stableMessages.Length + 1, extendedMessages.Length);
+        for (var index = 0; index < stableMessages.Length; index++)
+        {
+            Assert.Equal(
+                JsonSerializer.Serialize(stableMessages[index]),
+                JsonSerializer.Serialize(extendedMessages[index]));
+        }
+
+        using var firstRequest = JsonDocument.Parse(
+            OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+                "model", stable, true, 100,
+                cacheOptions: new(CachePrompt: true)));
+        using var secondRequest = JsonDocument.Parse(
+            OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+                "model", extended, true, 100,
+                cacheOptions: new(CachePrompt: true)));
+        Assert.Equal(
+            firstRequest.RootElement.GetProperty("tools").GetRawText(),
+            secondRequest.RootElement.GetProperty("tools").GetRawText());
+        Assert.True(firstRequest.RootElement.GetProperty("cache_prompt").GetBoolean());
+        Assert.True(secondRequest.RootElement.GetProperty("cache_prompt").GetBoolean());
     }
 
     [Fact]

@@ -18,17 +18,19 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
         Action<int> onResponseBytes,
         CancellationToken cancellationToken,
         OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard,
-        Func<HarnessProviderProgress, ValueTask>? onProviderProgress = null)
+        Func<HarnessProviderProgress, ValueTask>? onProviderProgress = null,
+        OpenAiCompatibleCacheOptions cacheOptions = default)
     {
         var maxStreamBytes = RunWorker.CalculateProviderStreamByteLimit(maxCompletionTokens);
-        var requestBytes = LlamaCppRequestBuilder.SerializeChatRequest(
+        var requestBytes = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
             provider.Model,
             messages,
             stream: true,
             maxCompletionTokens,
             toolChoice,
             tools,
-            includePromptProgress: telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp);
+            includePromptProgress: telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp,
+            cacheOptions: cacheOptions);
 
         using var request = new HttpRequestMessage(
             HttpMethod.Post,
@@ -77,12 +79,17 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
                 ? null
                 : (progress, _) => onProviderProgress(progress),
             telemetryDialect);
+        var cachedPromptTokens = turn.Usage?.CachedPromptTokens
+            ?? (telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp
+                ? turn.ProviderMetrics?.CachedInputTokens
+                : null);
         var usage = turn.Usage is null
             ? new HarnessTurnUsage(null, null, null)
             : new HarnessTurnUsage(
                 turn.Usage.PromptTokens,
                 turn.Usage.CompletionTokens,
-                turn.Usage.CachedPromptTokens);
+                cachedPromptTokens,
+                turn.Usage.CacheWritePromptTokens);
         return new HarnessTurnResult(
             null,
             null,
@@ -102,11 +109,12 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
         int maxCompletionTokens,
         double? temperature,
         int maxResponseBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        OpenAiCompatibleCacheOptions cacheOptions = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
-        var requestBytes = LlamaCppRequestBuilder.SerializePlainChatRequest(
-            provider.Model, messages, maxCompletionTokens, temperature);
+        var requestBytes = OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            provider.Model, messages, maxCompletionTokens, temperature, cacheOptions);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         using var request = new HttpRequestMessage(

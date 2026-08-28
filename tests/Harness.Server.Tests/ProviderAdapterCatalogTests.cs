@@ -85,7 +85,8 @@ public sealed class ProviderAdapterCatalogTests
             {
                 providerProgress.Add(progress);
                 return ValueTask.CompletedTask;
-            }),
+            },
+            PromptCaching: HarnessPromptCaching.PreferReuse),
             CancellationToken.None);
 
         Assert.Equal(HttpMethod.Post, observedRequest!.Method);
@@ -98,11 +99,12 @@ public sealed class ProviderAdapterCatalogTests
         Assert.True(payload.RootElement.GetProperty("stream").GetBoolean());
         Assert.True(payload.RootElement.GetProperty("stream_options").GetProperty("include_usage").GetBoolean());
         Assert.True(payload.RootElement.GetProperty("return_progress").GetBoolean());
+        Assert.True(payload.RootElement.GetProperty("cache_prompt").GetBoolean());
         Assert.Equal("think", turn.ReasoningContent);
         Assert.Equal("answer", turn.AssistantContent);
         Assert.Equal(["think"], reasoningDeltas);
         Assert.Equal(["answer"], contentDeltas);
-        Assert.Equal(new HarnessTurnUsage(7, 2, null), turn.Usage);
+        Assert.Equal(new HarnessTurnUsage(7, 2, 2), turn.Usage);
         Assert.Equal(4, Assert.Single(providerProgress).ProcessedInputTokens);
         Assert.Equal(15, turn.ProviderMetrics!.InputProcessingMilliseconds);
     }
@@ -159,7 +161,8 @@ public sealed class ProviderAdapterCatalogTests
             MaxCompletionTokens: 123,
             ToolChoice: HarnessToolChoice.Required,
             ContentDeltaCallback: _ => ValueTask.CompletedTask,
-            ReasoningDeltaCallback: delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; }),
+            ReasoningDeltaCallback: delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
+            PromptCaching: HarnessPromptCaching.PreferReuse),
             CancellationToken.None);
 
         Assert.Equal("/prefix/v1/chat/completions", observedRequest!.RequestUri!.AbsolutePath);
@@ -168,6 +171,7 @@ public sealed class ProviderAdapterCatalogTests
         Assert.Equal(123, payload.RootElement.GetProperty("max_tokens").GetInt32());
         Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
         Assert.False(payload.RootElement.TryGetProperty("return_progress", out _));
+        Assert.False(payload.RootElement.TryGetProperty("cache_prompt", out _));
         Assert.Equal("inspect state", turn.ReasoningContent);
         Assert.Equal(["inspect ", "state"], reasoningDeltas);
         Assert.Equal("answer", turn.AssistantContent);
@@ -226,6 +230,50 @@ public sealed class ProviderAdapterCatalogTests
         Assert.Equal(3, countPayload.RootElement.GetProperty("messages").GetArrayLength());
         Assert.Equal("auto", countPayload.RootElement.GetProperty("tool_choice").GetString());
         Assert.True(countPayload.RootElement.GetProperty("tools").GetArrayLength() > 0);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task NonStreamingCompletionTranslatesNeutralCacheIntentWithoutCrossProviderFields(
+        bool useVllm,
+        bool expectLlamaCachePrompt)
+    {
+        string? observedBody = null;
+        var factory = new RecordingHttpClientFactory(async request =>
+        {
+            observedBody = await request.Content!.ReadAsStringAsync();
+            return Json("""
+                {"choices":[{"index":0,"message":{"role":"assistant","content":"summary"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}
+                """);
+        });
+        OpenAiCompatibleProviderAdapter adapter = useVllm
+            ? new VllmProviderAdapter(
+                CreateContextService(), new ProviderStatusProbe(factory),
+                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory))
+            : new LlamaCppProviderAdapter(
+                CreateContextService(), new ProviderStatusProbe(factory),
+                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), useVllm ? "vLLM" : "llama.cpp",
+            useVllm ? ProviderTypes.Vllm : ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/prefix/"), "selected-model",
+            TimeSpan.FromSeconds(30), true, 0);
+
+        var completion = await adapter.CompleteNonStreamingAsync(
+            provider,
+            [HarnessMessage.Instruction("stable"), HarnessMessage.User("summarize")],
+            128,
+            0,
+            4096,
+            HarnessPromptCaching.PreferReuse,
+            CancellationToken.None);
+
+        Assert.Equal("summary", completion.Content);
+        using var payload = JsonDocument.Parse(observedBody!);
+        Assert.Equal(expectLlamaCachePrompt,
+            payload.RootElement.TryGetProperty("cache_prompt", out var cachePrompt));
+        if (expectLlamaCachePrompt) Assert.True(cachePrompt.GetBoolean());
     }
 
     [Fact]

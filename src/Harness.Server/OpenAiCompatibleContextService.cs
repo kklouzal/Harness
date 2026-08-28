@@ -163,7 +163,7 @@ internal sealed class OpenAiCompatibleContextService
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
-            var requestBytes = LlamaCppRequestBuilder.SerializeVllmTokenizeRequest(
+            var requestBytes = OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
                 provider.Model, messages, toolChoice);
             using var document = await SendJsonAsync(
                 settings,
@@ -465,7 +465,7 @@ internal sealed class OpenAiCompatibleContextService
         string toolChoice,
         CancellationToken cancellationToken)
     {
-        var requestBytes = LlamaCppRequestBuilder.SerializeApplyTemplateRequest(messages, toolChoice);
+        var requestBytes = OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, toolChoice);
         using var document = await SendJsonAsync(
             provider,
             HttpMethod.Post,

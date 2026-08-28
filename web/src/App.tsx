@@ -217,6 +217,7 @@ type Run = {
   completionTokens: number | null
   totalTokens: number | null
   cachedPromptTokens: number | null
+  cacheWritePromptTokens: number | null
   providerMetrics: ProviderMetrics | null
   providerId: string
   providerName: string
@@ -3278,6 +3279,11 @@ export function App() {
                 {latestRun?.cachedPromptTokens !== null && latestRun?.cachedPromptTokens !== undefined && (
                   <span className="cache-status" role="status">
                     Prompt cache · {latestRun.cachedPromptTokens.toLocaleString()} cached token{latestRun.cachedPromptTokens === 1 ? '' : 's'}
+                  </span>
+                )}
+                {latestRun?.cacheWritePromptTokens !== null && latestRun?.cacheWritePromptTokens !== undefined && (
+                  <span className="status-detail">
+                    Prompt cache · {latestRun.cacheWritePromptTokens.toLocaleString()} written token{latestRun.cacheWritePromptTokens === 1 ? '' : 's'}
                   </span>
                 )}
                 {latestRun?.providerMetrics && (

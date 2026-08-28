@@ -68,7 +68,8 @@ internal sealed record CodexAppServerResult(
     string AssistantText,
     string ReasoningText,
     IReadOnlyList<CodexAppServerEvent> Events,
-    IReadOnlyList<CodexAppServerOutputItem>? OrderedOutput = null);
+    IReadOnlyList<CodexAppServerOutputItem>? OrderedOutput = null,
+    HarnessTurnUsage? Usage = null);
 
 internal interface ICodexAppServerRuntime
 {
@@ -284,6 +285,7 @@ internal sealed class CodexAppServerRuntime(
         string? activeReasoningItemId = null;
         var terminal = false;
         long terminalSequence = 0;
+        HarnessTurnUsage? usage = null;
 
         using var pendingWaits = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Task<SequencedNotification> notificationWait =
@@ -412,6 +414,16 @@ internal sealed class CodexAppServerRuntime(
                                     RetainEvent(events, new(notification.Method, threadId, turnId, itemId));
                                     break;
                                 }
+                            case CodexAppServerProtocol.ThreadTokenUsageUpdatedMethod:
+                                {
+                                    var updated = Deserialize<CodexAppServerProtocol.ThreadTokenUsageUpdatedNotification>(
+                                        notification.Params, notification.Method);
+                                    ValidateScope(updated.ThreadId, updated.TurnId, threadId, turnId);
+                                    ValidateTokenUsage(updated.TokenUsage.Total, "total");
+                                    var latest = ValidateTokenUsage(updated.TokenUsage.Last, "last");
+                                    usage = AccumulateUsage(usage, latest);
+                                    break;
+                                }
                             case CodexAppServerProtocol.TurnCompletedMethod:
                                 {
                                     var completedTurn = Deserialize<CodexAppServerProtocol.TurnCompletedNotification>(notification.Params, notification.Method);
@@ -463,7 +475,8 @@ internal sealed class CodexAppServerRuntime(
                         assistant.ToString(),
                         reasoning.ToString(),
                         events,
-                        pendingOutput.ToArray());
+                        pendingOutput.ToArray(),
+                        usage);
                 }
                 if (requestWait.IsCompleted)
                 {
@@ -699,6 +712,57 @@ internal sealed class CodexAppServerRuntime(
         catch (JsonException exception)
         {
             throw new CodexAppServerProtocolException($"Codex app-server sent invalid '{method}' parameters.", exception);
+        }
+    }
+
+    private static CodexAppServerProtocol.TokenUsageBreakdown ValidateTokenUsage(
+        CodexAppServerProtocol.TokenUsageBreakdown? usage,
+        string label)
+    {
+        long expectedTotal;
+        try
+        {
+            expectedTotal = usage is null
+                ? -1
+                : checked(usage.InputTokens + usage.OutputTokens);
+        }
+        catch (OverflowException exception)
+        {
+            throw new CodexAppServerProtocolException(
+                $"Codex app-server returned overflowing {label} token usage.", exception);
+        }
+        if (usage is null
+            || usage.InputTokens < 0
+            || usage.CachedInputTokens < 0
+            || usage.CacheWriteInputTokens < 0
+            || usage.OutputTokens < 0
+            || usage.ReasoningOutputTokens < 0
+            || usage.TotalTokens < 0
+            || usage.CachedInputTokens > usage.InputTokens
+            || usage.CacheWriteInputTokens > usage.InputTokens
+            || usage.ReasoningOutputTokens > usage.OutputTokens
+            || usage.TotalTokens != expectedTotal)
+            throw new CodexAppServerProtocolException(
+                $"Codex app-server returned invalid {label} token usage.");
+        return usage;
+    }
+
+    private static HarnessTurnUsage AccumulateUsage(
+        HarnessTurnUsage? accumulated,
+        CodexAppServerProtocol.TokenUsageBreakdown latest)
+    {
+        try
+        {
+            return new(
+                checked((accumulated?.PromptTokens ?? 0) + latest.InputTokens),
+                checked((accumulated?.CompletionTokens ?? 0) + latest.OutputTokens),
+                checked((accumulated?.CachedPromptTokens ?? 0) + latest.CachedInputTokens),
+                checked((accumulated?.CacheWritePromptTokens ?? 0) + latest.CacheWriteInputTokens));
+        }
+        catch (OverflowException exception)
+        {
+            throw new CodexAppServerProtocolException(
+                "Codex app-server cumulative token usage overflowed.", exception);
         }
     }
 

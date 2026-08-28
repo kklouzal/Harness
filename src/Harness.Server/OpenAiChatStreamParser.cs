@@ -531,6 +531,7 @@ internal static class OpenAiChatStreamParser
         catch (OverflowException exception) { throw Protocol(providerLabel, "returned overflowing token usage.", exception); }
         if (total != expected) throw Protocol(providerLabel, "returned inconsistent token usage.");
         long? cachedPrompt = null;
+        long? cacheWritePrompt = null;
         if (usage.TryGetProperty("prompt_tokens_details", out var details)
             && details.ValueKind is not JsonValueKind.Null)
         {
@@ -539,8 +540,15 @@ internal static class OpenAiChatStreamParser
                 || cached > prompt)
                 throw Protocol(providerLabel, "returned invalid cached token usage.");
             cachedPrompt = cached;
+            if (details.TryGetProperty("cache_write_tokens", out _))
+            {
+                if (!TryReadTokenCount(details, "cache_write_tokens", out var cacheWrite)
+                    || cacheWrite > prompt)
+                    throw Protocol(providerLabel, "returned invalid cache-write token usage.");
+                cacheWritePrompt = cacheWrite;
+            }
         }
-        return new ProviderUsage(prompt, completion, total, cachedPrompt);
+        return new ProviderUsage(prompt, completion, total, cachedPrompt, cacheWritePrompt);
     }
 
     private static bool TryReadTokenCount(JsonElement usage, string name, out long value)
@@ -704,13 +712,18 @@ internal static class OpenAiChatStreamParser
             new(PartialTurn.Content, PartialTurn.ReasoningContent);
         HarnessTurnUsage? IHarnessCompletionLimitFailure.Usage => Usage is null
             ? null
-            : new(Usage.PromptTokens, Usage.CompletionTokens, Usage.CachedPromptTokens);
+            : new(
+                Usage.PromptTokens,
+                Usage.CompletionTokens,
+                Usage.CachedPromptTokens,
+                Usage.CacheWritePromptTokens);
     }
     internal sealed record ProviderUsage(
         long PromptTokens,
         long CompletionTokens,
         long TotalTokens,
-        long? CachedPromptTokens = null);
+        long? CachedPromptTokens = null,
+        long? CacheWritePromptTokens = null);
     internal sealed record ProviderToolCall(string Id, string Name, string ArgumentsJson);
     internal sealed record ProviderToolCallStart(string Id, string Name);
 }

@@ -113,6 +113,22 @@ public sealed class RunWorkerFailureTextTests
         RunWorker.ValidateProviderUsage(new HarnessTurnUsage(5, 2, 3));
     }
 
+    [Theory]
+    [InlineData(null, null, 1L)]
+    [InlineData(5L, 1L, -1L)]
+    [InlineData(5L, 1L, 6L)]
+    public void ProviderCacheWriteUsageMustBeNonnegativeAndBoundedByPromptUsage(
+        long? promptTokens,
+        long? completionTokens,
+        long? cacheWritePromptTokens)
+    {
+        Assert.Throws<ProviderProtocolException>(() => RunWorker.ValidateProviderUsage(
+            new HarnessTurnUsage(
+                promptTokens, completionTokens, CachedPromptTokens: null,
+                CacheWritePromptTokens: cacheWritePromptTokens)));
+        RunWorker.ValidateProviderUsage(new HarnessTurnUsage(5, 1, null, 2));
+    }
+
     [Fact]
     public void ProviderTurnEnvelopeMustMatchTheAdvertisedExecutionMode()
     {
@@ -396,7 +412,7 @@ public sealed class RunWorkerPostgreSqlTests
                     turns == 1 ? "Codex reasoning" : null,
                     [],
                     turns == 1
-                        ? new HarnessTurnUsage(5, 2, 1)
+                        ? new HarnessTurnUsage(5, 2, 1, 2)
                         : new HarnessTurnUsage(7, 3, null),
                     HarnessFinishReason.Completed));
             });
@@ -448,7 +464,8 @@ public sealed class RunWorkerPostgreSqlTests
             await using var query = new NpgsqlCommand("""
                 SELECT provider_continuation_id FROM conversations WHERE id = @conversation;
                 SELECT status, provider_continuation_id, provider_native_turn_id,
-                       prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens
+                       prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                       cache_write_prompt_tokens
                 FROM runs WHERE id IN (@first_run, @second_run) ORDER BY id = @second_run;
                 SELECT content FROM reasoning_messages WHERE run_id = @first_run;
                 """, verify);
@@ -472,6 +489,7 @@ public sealed class RunWorkerPostgreSqlTests
                     Assert.Equal(2, reader.GetInt64(4));
                     Assert.Equal(7, reader.GetInt64(5));
                     Assert.Equal(1, reader.GetInt64(6));
+                    Assert.Equal(2, reader.GetInt64(7));
                 }
                 else
                 {
@@ -479,6 +497,7 @@ public sealed class RunWorkerPostgreSqlTests
                     Assert.Equal(3, reader.GetInt64(4));
                     Assert.Equal(10, reader.GetInt64(5));
                     Assert.True(reader.IsDBNull(6));
+                    Assert.True(reader.IsDBNull(7));
                 }
             }
             Assert.Equal(["turn-native-1", "turn-native-2"], observedTurns.Order());
@@ -1495,8 +1514,8 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
                 return requests.Count == 1
-                    ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"printf persistent > state.txt; pwd\",\"background\":false}", 10, 2, 4))
-                    : Sse(HttpStatusCode.OK, TextStream("Workspace ready", 7, 3, 3));
+                    ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"printf persistent > state.txt; pwd\",\"background\":false}", 10, 2, 4, cacheWritePromptTokens: 2))
+                    : Sse(HttpStatusCode.OK, TextStream("Workspace ready", 7, 3, 3, cacheWritePromptTokens: 1));
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var workspaceSettings = Workspace(fixture);
@@ -1545,6 +1564,7 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Contains("Workspace ready", state.Messages);
             Assert.Equal((17L, 5L, 22L), (state.PromptTokens, state.CompletionTokens, state.TotalTokens));
             Assert.Equal(7, state.CachedPromptTokens);
+            Assert.Equal(3, state.CacheWritePromptTokens);
             foreach (var request in requests) request.Dispose();
         }
         finally
@@ -4202,7 +4222,9 @@ public sealed class RunWorkerPostgreSqlTests
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
-            SELECT status, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens FROM runs WHERE id = @run_id;
+            SELECT status, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                   cache_write_prompt_tokens
+            FROM runs WHERE id = @run_id;
             SELECT role, content, run_id FROM messages WHERE conversation_id = @conversation_id ORDER BY created_at, id;
             """, connection);
         command.Parameters.AddWithValue("run_id", runId);
@@ -4214,6 +4236,7 @@ public sealed class RunWorkerPostgreSqlTests
         long? completionTokens = reader.IsDBNull(2) ? null : reader.GetInt64(2);
         long? totalTokens = reader.IsDBNull(3) ? null : reader.GetInt64(3);
         long? cachedPromptTokens = reader.IsDBNull(4) ? null : reader.GetInt64(4);
+        long? cacheWritePromptTokens = reader.IsDBNull(5) ? null : reader.GetInt64(5);
         await reader.NextResultAsync();
         var messages = new List<string>();
         var assistants = 0;
@@ -4227,7 +4250,9 @@ public sealed class RunWorkerPostgreSqlTests
             }
             messages.Add(reader.GetString(1));
         }
-        return new State(status, messages.ToArray(), assistants, persistedAssistantRunId, promptTokens, completionTokens, totalTokens, cachedPromptTokens);
+        return new State(status, messages.ToArray(), assistants, persistedAssistantRunId,
+            promptTokens, completionTokens, totalTokens, cachedPromptTokens,
+            cacheWritePromptTokens);
     }
 
     private static async Task AddOversizeContext(string connectionString, Guid conversationId)
@@ -4472,25 +4497,25 @@ public sealed class RunWorkerPostgreSqlTests
         }
     }
 
-    private static string TextStream(string content, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null, string? reasoningContent = null) =>
+    private static string TextStream(string content, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null, string? reasoningContent = null, long? cacheWritePromptTokens = null) =>
         "data: " + JsonSerializer.Serialize(new
         {
             choices = new[] { new { index = 0, delta = new { role = "assistant", reasoning_content = reasoningContent, content }, finish_reason = (string?)null } }
         }) + "\n\n"
         + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
-        + UsageChunk(promptTokens, completionTokens, cachedPromptTokens)
+        + UsageChunk(promptTokens, completionTokens, cachedPromptTokens, cacheWritePromptTokens)
         + "data: [DONE]\n\n";
 
-    private static string ToolStream(string id, string name, string arguments, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null, string? assistantContent = null, string? reasoningContent = null) =>
+    private static string ToolStream(string id, string name, string arguments, long? promptTokens = null, long? completionTokens = null, long? cachedPromptTokens = null, string? assistantContent = null, string? reasoningContent = null, long? cacheWritePromptTokens = null) =>
         "data: " + JsonSerializer.Serialize(new
         {
             choices = new[] { new { index = 0, delta = new { role = "assistant", reasoning_content = reasoningContent, content = assistantContent, tool_calls = new[] { new { index = 0, id, type = "function", function = new { name, arguments } } } }, finish_reason = (string?)null } }
         }) + "\n\n"
         + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
-        + UsageChunk(promptTokens, completionTokens, cachedPromptTokens)
+        + UsageChunk(promptTokens, completionTokens, cachedPromptTokens, cacheWritePromptTokens)
         + "data: [DONE]\n\n";
 
-    private static string UsageChunk(long? promptTokens, long? completionTokens, long? cachedPromptTokens = null) =>
+    private static string UsageChunk(long? promptTokens, long? completionTokens, long? cachedPromptTokens = null, long? cacheWritePromptTokens = null) =>
         promptTokens is null || completionTokens is null ? "" :
         "data: " + JsonSerializer.Serialize(new
         {
@@ -4500,7 +4525,15 @@ public sealed class RunWorkerPostgreSqlTests
                 prompt_tokens = promptTokens,
                 completion_tokens = completionTokens,
                 total_tokens = promptTokens + completionTokens,
-                prompt_tokens_details = cachedPromptTokens is null ? null : new { cached_tokens = cachedPromptTokens }
+                prompt_tokens_details = cachedPromptTokens is null
+                    ? null
+                    : cacheWritePromptTokens is null
+                        ? (object)new { cached_tokens = cachedPromptTokens }
+                        : new
+                        {
+                            cached_tokens = cachedPromptTokens,
+                            cache_write_tokens = cacheWritePromptTokens
+                        }
             }
         }) + "\n\n";
 
@@ -4523,7 +4556,9 @@ public sealed class RunWorkerPostgreSqlTests
     };
 
     private sealed record Fixture(string ConnectionString, Guid UserId, Guid AgentId, Guid ConversationId, Guid RunId);
-    private sealed record State(string Status, string[] Messages, int AssistantCount, Guid? PersistedAssistantRunId, long? PromptTokens, long? CompletionTokens, long? TotalTokens, long? CachedPromptTokens);
+    private sealed record State(string Status, string[] Messages, int AssistantCount,
+        Guid? PersistedAssistantRunId, long? PromptTokens, long? CompletionTokens,
+        long? TotalTokens, long? CachedPromptTokens, long? CacheWritePromptTokens);
     private sealed record ToolState(
         Guid AgentId,
         string ProviderCallId,

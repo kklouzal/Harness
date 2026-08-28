@@ -489,10 +489,10 @@ public sealed class OpenAiCompatibleContextServiceTests
     {
         var messages = HarnessTranscript.Create("system", []);
         using var generation = JsonDocument.Parse(
-            LlamaCppRequestBuilder.SerializeChatRequest(
+            OpenAiCompatibleRequestBuilder.SerializeChatRequest(
                 "selected", messages, stream: true, maxCompletionTokens: 512));
         using var template = JsonDocument.Parse(
-            LlamaCppRequestBuilder.SerializeApplyTemplateRequest(messages));
+            OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages));
 
         Assert.Equal(
             generation.RootElement.GetProperty("tools").GetRawText(),

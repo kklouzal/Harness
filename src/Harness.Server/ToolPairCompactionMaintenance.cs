@@ -225,8 +225,9 @@ internal sealed class ToolPairCompactionMaintenance(
                 continue;
             }
 
-            if (await PersistSummaryAsync(
-                    ownerUserId, conversationId, tool.Id, summary, asOf, cancellationToken))
+            if (await PersistSummaryAndInvalidateContinuationAsync(
+                    _connectionString, ownerUserId, conversationId, tool.Id, summary, asOf,
+                    cancellationToken))
                 currentTokens = Math.Max(0, currentTokens - (rawCost - summarizedCost));
         }
 
@@ -334,25 +335,34 @@ internal sealed class ToolPairCompactionMaintenance(
         return new LoadedConversation(systemPrompt, contextProvider, activeRunId, messages, tools);
     }
 
-    private async Task<bool> PersistSummaryAsync(
+    internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
+        string connectionString,
         Guid ownerUserId, Guid conversationId, Guid toolId, string summary, DateTime asOf,
         CancellationToken cancellationToken)
     {
         const string sql = """
-            UPDATE tool_executions
-            SET provider_pair_summary = @summary,
-                provider_pair_summarized_at = @as_of,
-                provider_pair_compacted_at = @as_of
-            WHERE id = @id AND owner_user_id = @owner_user_id
-              AND conversation_id = @conversation_id
-              AND status NOT IN ('pending', 'running')
-              AND provider_arguments_json IS NOT NULL
-              AND provider_result_content IS NOT NULL
-              AND provider_pair_summary IS NULL
-              AND provider_pair_summarized_at IS NULL
-              AND provider_pair_compacted_at IS NULL;
+            WITH compacted AS (
+                UPDATE tool_executions
+                SET provider_pair_summary = @summary,
+                    provider_pair_summarized_at = @as_of,
+                    provider_pair_compacted_at = @as_of
+                WHERE id = @id AND owner_user_id = @owner_user_id
+                  AND conversation_id = @conversation_id
+                  AND status NOT IN ('pending', 'running')
+                  AND provider_arguments_json IS NOT NULL
+                  AND provider_result_content IS NOT NULL
+                  AND provider_pair_summary IS NULL
+                  AND provider_pair_summarized_at IS NULL
+                  AND provider_pair_compacted_at IS NULL
+                RETURNING 1
+            )
+            UPDATE conversations
+            SET provider_continuation_id = NULL,
+                provider_continuation_fingerprint = NULL
+            WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+              AND EXISTS (SELECT 1 FROM compacted);
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
+        await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("summary", summary);

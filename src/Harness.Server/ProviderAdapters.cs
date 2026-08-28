@@ -79,7 +79,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     IOpenAiCompatibleToolChat,
     IProviderModelCatalogCapability, IProviderEmbeddingCapability,
     IProviderStreamingChatCapability, IProviderRequiredToolChoiceCapability,
-    IProviderDeferredToolExecutionCapability
+    IProviderDeferredToolExecutionCapability,
+    IProviderPromptCachingCapability
 {
     internal static readonly IReadOnlyList<ProviderConfigurationFieldDescriptor> ConfigurationFields =
     [
@@ -101,6 +102,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     public abstract ProviderPluginDescriptor Descriptor { get; }
     public string ProviderType => Descriptor.Type;
     protected abstract bool IsVllm { get; }
+    protected abstract OpenAiCompatibleCacheOptions CacheOptionsFor(
+        HarnessPromptCaching promptCaching);
     public IProviderTurnExecutor TurnExecutor =>
         new OpenAiHttpProviderTurnExecutor(ProviderType, this);
 
@@ -193,10 +196,12 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         int maxCompletionTokens,
         double? temperature,
         int maxResponseBytes,
+        HarnessPromptCaching promptCaching,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
         () => chatTransport.CompleteNonStreamingAsync(
             provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
-            maxResponseBytes, cancellationToken),
+            maxResponseBytes, cancellationToken,
+            CacheOptionsFor(promptCaching)),
         $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
 
     public async Task<HarnessTurnResult> CompleteChatAsync(
@@ -216,7 +221,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             request.ResponseProgress ?? (_ => { }),
             cancellationToken,
             IsVllm ? OpenAiChatTelemetryDialect.Vllm : OpenAiChatTelemetryDialect.LlamaCpp,
-            request.ProviderProgressCallback),
+            request.ProviderProgressCallback,
+            CacheOptionsFor(request.PromptCaching)),
         $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);
 
     private static string ToolChoiceWireValue(HarnessToolChoice choice) => choice switch
@@ -242,11 +248,17 @@ internal sealed class LlamaCppProviderAdapter(
         ProviderCapabilities.RequiredToolChoice |
         ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
         ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
-        ProviderCapabilities.Health,
+        ProviderCapabilities.Health | ProviderCapabilities.PromptCaching,
         OpenAiCompatibleProviderAdapter.ConfigurationFields);
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     protected override bool IsVllm => false;
+    protected override OpenAiCompatibleCacheOptions CacheOptionsFor(
+        HarnessPromptCaching promptCaching) => promptCaching switch
+        {
+            HarnessPromptCaching.PreferReuse => new(CachePrompt: true),
+            _ => throw new ArgumentOutOfRangeException(nameof(promptCaching))
+        };
 }
 
 internal sealed class VllmProviderAdapter(
@@ -264,11 +276,19 @@ internal sealed class VllmProviderAdapter(
         ProviderCapabilities.RequiredToolChoice |
         ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
         ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
-        ProviderCapabilities.Health,
+        ProviderCapabilities.Health | ProviderCapabilities.PromptCaching,
         OpenAiCompatibleProviderAdapter.ConfigurationFields);
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     protected override bool IsVllm => true;
+    protected override OpenAiCompatibleCacheOptions CacheOptionsFor(
+        HarnessPromptCaching promptCaching) => promptCaching switch
+        {
+            // vLLM's automatic prefix cache is an engine setting and has no enable/disable
+            // field in its OpenAI-compatible request. Do not send llama.cpp extensions.
+            HarnessPromptCaching.PreferReuse => new(),
+            _ => throw new ArgumentOutOfRangeException(nameof(promptCaching))
+        };
 }
 
 internal sealed class ProviderAdapterCatalog
@@ -367,6 +387,7 @@ internal sealed class ProviderAdapterCatalog
         ValidateCapability<IProviderNativeContinuationCapability>(plugin, descriptor, ProviderCapabilities.NativeContinuation);
         ValidateCapability<IProviderDeferredToolExecutionCapability>(plugin, descriptor, ProviderCapabilities.DeferredToolExecution);
         ValidateCapability<IProviderInlineToolExecutionCapability>(plugin, descriptor, ProviderCapabilities.InlineToolExecution);
+        ValidateCapability<IProviderPromptCachingCapability>(plugin, descriptor, ProviderCapabilities.PromptCaching);
         ValidateCapability<IProviderAuthenticationCapability>(plugin, descriptor, ProviderCapabilities.Authentication);
         ValidateCapability<IProviderInteractiveAuthenticationCapability>(
             plugin, descriptor, ProviderCapabilities.InteractiveAuthentication);

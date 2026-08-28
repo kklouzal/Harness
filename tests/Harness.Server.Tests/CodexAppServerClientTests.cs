@@ -1118,6 +1118,55 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
+    public async Task RuntimeAccumulatesPerResponseCodexCacheUsageForTheActiveTurn()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var thread = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, thread, new { thread = new { id = "thread-usage" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new { id = "turn-usage", status = "inProgress", items = Array.Empty<object>() }
+            });
+            await WriteUsageAsync(process,
+                total: new { inputTokens = 100, cachedInputTokens = 40, cacheWriteInputTokens = 20, outputTokens = 5, reasoningOutputTokens = 2, totalTokens = 105 },
+                last: new { inputTokens = 100, cachedInputTokens = 40, cacheWriteInputTokens = 20, outputTokens = 5, reasoningOutputTokens = 2, totalTokens = 105 });
+            await WriteUsageAsync(process,
+                total: new { inputTokens = 170, cachedInputTokens = 90, cacheWriteInputTokens = 20, outputTokens = 8, reasoningOutputTokens = 3, totalTokens = 178 },
+                last: new { inputTokens = 70, cachedInputTokens = 50, outputTokens = 3, reasoningOutputTokens = 1, totalTokens = 73 });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "turn/completed",
+                @params = new
+                {
+                    threadId = "thread-usage",
+                    turn = new { id = "turn-usage", status = "completed", items = Array.Empty<object>() }
+                }
+            });
+
+            async Task WriteUsageAsync(FakeProcess target, object total, object last) =>
+                await target.WriteServerMessageAsync(new
+                {
+                    method = "thread/tokenUsage/updated",
+                    @params = new
+                    {
+                        threadId = "thread-usage",
+                        turnId = "turn-usage",
+                        tokenUsage = new { total, last, modelContextWindow = 258400 }
+                    }
+                });
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var result = await runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal(new HarnessTurnUsage(170, 8, 90, 20), result.Usage);
+    }
+
+    [Fact]
     public async Task AccountAndRuntimeShareTheSameAuthenticatedHarnessProcess()
     {
         var factory = InitializedFactory(async process =>

@@ -223,9 +223,9 @@ public sealed class OpenAiChatStreamParserTests
     public async Task AcceptsAdditionalTerminalUsageMetadata()
     {
         var turn = await Parse(Chunk("{\"content\":\"complete\"}", "stop")
-            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":7}}}\n\n" + Done);
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":7,\"cache_write_tokens\":2}}}\n\n" + Done);
 
-        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(12, 3, 15, 7), turn.Usage);
+        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(12, 3, 15, 7, 2), turn.Usage);
     }
 
     [Fact]
@@ -383,6 +383,19 @@ public sealed class OpenAiChatStreamParserTests
             + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":"
             + cached + "}}}\n\n" + Done,
             "cached token usage");
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("13")]
+    [InlineData("1.5")]
+    [InlineData("\"2\"")]
+    public async Task RejectsInvalidCacheWritePromptUsage(string cacheWrite)
+    {
+        await Reject(Chunk("{\"content\":\"complete\"}", "stop")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":7,\"cache_write_tokens\":"
+            + cacheWrite + "}}}\n\n" + Done,
+            "cache-write token usage");
     }
 
     [Fact]

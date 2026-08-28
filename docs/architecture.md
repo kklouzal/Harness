@@ -66,6 +66,12 @@ Transient assistant deltas use the same bounded process-local broadcaster, which
 
 The system does not use browser or periodic server-side PostgreSQL polling for active state, WebSockets, LISTEN/NOTIFY, Redis, a message broker, event sourcing, or a permanent token-event journal.
 
+## Prompt caching
+
+Core owns one provider-neutral `PreferReuse` intent plus the invariants that make it useful: the instruction remains first, the read-only ordered tool catalog remains stable, structured history retains exact sequence, and new turns append. Adapters own the translation. llama.cpp emits `cache_prompt: true`; vLLM relies on engine-managed Automatic Prefix Caching and receives no unsupported field; Codex relies on its persisted native thread and app-server-managed Responses requests. Deliberate tool-pair compaction changes the reusable prefix only from the first rewritten pair onward and atomically invalidates any native continuation, forcing reconstruction from the newly canonical Core transcript. Provider cache contents remain ephemeral and are never treated as Harness state.
+
+Run usage preserves optional cache-read and cache-write token counts independently from timing telemetry. llama.cpp supplies reads through OpenAI usage details or `timings.cache_n`, vLLM through optional prompt-token details, and Codex through typed `thread/tokenUsage/updated` notifications accumulated across the model responses within one turn. PostgreSQL validates those counts against prompt totals, REST/SSE project them without provider-shaped fields, and the UI displays only reported values.
+
 ## Deployment and observability
 
 The current deployment baseline is the three-service Docker Compose stack: backend, NGINX-hosted frontend/reverse proxy, and PostgreSQL. The backend uses structured .NET logging. Kubernetes, clustering, microservices, custom RPC, and OpenTelemetry export are not implemented architecture commitments.

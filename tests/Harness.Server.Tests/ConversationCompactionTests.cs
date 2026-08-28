@@ -486,6 +486,78 @@ public sealed class ConversationCompactionPlannerTests
 public sealed class ConversationCompactionPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task PersistingToolPairSummaryAtomicallyInvalidatesNativeContinuation()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"tool-pair-continuation-{Guid.NewGuid():N}", "Owner"));
+
+        try
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            var conversation = await InsertConversation(connection, owner.Id, "Owner agent");
+            var run = await InsertRun(connection, owner.Id, conversation);
+            var tool = Guid.NewGuid();
+            var compactedAt = new DateTime(2026, 8, 28, 12, 0, 0, DateTimeKind.Utc);
+            await using (var setup = new NpgsqlCommand("""
+                UPDATE conversations
+                SET provider_continuation_id = 'thread-before-compaction',
+                    provider_continuation_fingerprint = repeat('a', 64)
+                WHERE id = @conversation;
+
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, provider_turn_id, provider_tool_name,
+                    provider_arguments_json, provider_result_content, command, status,
+                    stdout, stderr, exit_code, requested_at, started_at, completed_at)
+                SELECT @tool, @owner, c.agent_id, c.id, @run, 1, 1,
+                       'call-before-compaction', @turn, 'exec', '{}', 'raw result', 'true',
+                       'succeeded', '', '', 0, @at, @at, @at
+                FROM conversations c WHERE c.id = @conversation;
+                """, connection))
+            {
+                setup.Parameters.AddWithValue("conversation", conversation);
+                setup.Parameters.AddWithValue("tool", tool);
+                setup.Parameters.AddWithValue("owner", owner.Id);
+                setup.Parameters.AddWithValue("run", run);
+                setup.Parameters.AddWithValue("turn", Guid.NewGuid());
+                setup.Parameters.AddWithValue("at", compactedAt.AddMinutes(-1));
+                await setup.ExecuteNonQueryAsync();
+            }
+
+            Assert.True(await ToolPairCompactionMaintenance
+                .PersistSummaryAndInvalidateContinuationAsync(
+                    connectionString, owner.Id, conversation, tool, "compact summary",
+                    compactedAt, CancellationToken.None));
+            Assert.False(await ToolPairCompactionMaintenance
+                .PersistSummaryAndInvalidateContinuationAsync(
+                    connectionString, owner.Id, conversation, tool, "replacement",
+                    compactedAt.AddMinutes(1), CancellationToken.None));
+
+            await using var check = new NpgsqlCommand("""
+                SELECT c.provider_continuation_id, c.provider_continuation_fingerprint,
+                       te.provider_pair_summary, te.provider_pair_compacted_at
+                FROM conversations c
+                INNER JOIN tool_executions te ON te.conversation_id = c.id
+                WHERE c.id = @conversation AND te.id = @tool;
+                """, connection);
+            check.Parameters.AddWithValue("conversation", conversation);
+            check.Parameters.AddWithValue("tool", tool);
+            await using var reader = await check.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.True(reader.IsDBNull(0));
+            Assert.True(reader.IsDBNull(1));
+            Assert.Equal("compact summary", reader.GetString(2));
+            Assert.Equal(compactedAt, reader.GetDateTime(3));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ToolPairLifecycleMigrationBackfillsOnceAndRetiresAtExactBoundaryIdempotently()
     {
         var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;

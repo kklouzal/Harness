@@ -176,7 +176,7 @@ internal sealed class MemoryCuratorWorker(
         var completion = ProviderResultContract.ValidateTextCompletion(
             await completionAdapter.CompleteNonStreamingAsync(
                 provider, messages, MaxCompletionTokens, 0, MaxResponseBytes,
-                cancellationToken),
+                HarnessPromptCaching.PreferReuse, cancellationToken),
             MaxResponseBytes);
         return ReadCompletionContent(completion);
     }

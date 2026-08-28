@@ -11,6 +11,7 @@ internal static class CodexAppServerProtocol
     internal const string TurnStartMethod = "turn/start";
     internal const string TurnInterruptMethod = "turn/interrupt";
     internal const string TurnCompletedMethod = "turn/completed";
+    internal const string ThreadTokenUsageUpdatedMethod = "thread/tokenUsage/updated";
     internal const string AgentMessageDeltaMethod = "item/agentMessage/delta";
     internal const string ReasoningTextDeltaMethod = "item/reasoning/textDelta";
     internal const string ReasoningSummaryTextDeltaMethod = "item/reasoning/summaryTextDelta";
@@ -182,6 +183,24 @@ internal static class CodexAppServerProtocol
     internal sealed record TurnCompletedNotification(
         [property: JsonPropertyName("threadId")] string ThreadId,
         [property: JsonPropertyName("turn")] Turn Turn);
+
+    internal sealed record TokenUsageBreakdown(
+        [property: JsonPropertyName("inputTokens")] long InputTokens,
+        [property: JsonPropertyName("cachedInputTokens")] long CachedInputTokens,
+        [property: JsonPropertyName("cacheWriteInputTokens")] long CacheWriteInputTokens,
+        [property: JsonPropertyName("outputTokens")] long OutputTokens,
+        [property: JsonPropertyName("reasoningOutputTokens")] long ReasoningOutputTokens,
+        [property: JsonPropertyName("totalTokens")] long TotalTokens);
+
+    internal sealed record ThreadTokenUsage(
+        [property: JsonPropertyName("total")] TokenUsageBreakdown Total,
+        [property: JsonPropertyName("last")] TokenUsageBreakdown Last,
+        [property: JsonPropertyName("modelContextWindow")] long? ModelContextWindow);
+
+    internal sealed record ThreadTokenUsageUpdatedNotification(
+        [property: JsonPropertyName("threadId")] string ThreadId,
+        [property: JsonPropertyName("turnId")] string TurnId,
+        [property: JsonPropertyName("tokenUsage")] ThreadTokenUsage TokenUsage);
 
     internal sealed record ScopedDeltaNotification(
         [property: JsonPropertyName("threadId")] string ThreadId,

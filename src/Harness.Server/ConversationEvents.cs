@@ -335,11 +335,11 @@ internal static class ConversationEvents
             ORDER BY created_at, id;
 
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_metrics,
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort
             FROM (
                 SELECT id, owner_user_id, conversation_id, status,
-                       created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_metrics,
+                       created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                        provider_id, provider_name, provider_model, provider_reasoning_effort
                 FROM runs
                 WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
@@ -439,12 +439,13 @@ internal static class ConversationEvents
                 reader.IsDBNull(9) ? null : reader.GetInt64(9),
                 reader.IsDBNull(10) ? null : reader.GetInt64(10),
                 reader.IsDBNull(11) ? null : reader.GetInt64(11),
+                reader.IsDBNull(12) ? null : reader.GetInt64(12),
                 ProviderTelemetryContract.DeserializeMetrics(
-                    reader.IsDBNull(12) ? null : reader.GetString(12)),
-                reader.GetGuid(13),
-                reader.GetString(14),
+                    reader.IsDBNull(13) ? null : reader.GetString(13)),
+                reader.GetGuid(14),
                 reader.GetString(15),
-                reader.IsDBNull(16) ? null : reader.GetString(16)));
+                reader.GetString(16),
+                reader.IsDBNull(17) ? null : reader.GetString(17)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -527,6 +528,7 @@ internal static class ConversationEvents
         long? CompletionTokens,
         long? TotalTokens,
         long? CachedPromptTokens,
+        long? CacheWritePromptTokens,
         HarnessProviderMetrics? ProviderMetrics,
         Guid ProviderId,
         string ProviderName,

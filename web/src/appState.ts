@@ -217,6 +217,7 @@ export type SnapshotRun = {
   completionTokens: number | null
   totalTokens: number | null
   cachedPromptTokens: number | null
+  cacheWritePromptTokens: number | null
   providerMetrics: ProviderMetrics | null
   providerId: string
   providerName: string
@@ -368,6 +369,7 @@ export function isConversationState(
     isNullableInteger(run.promptTokens) && isNullableInteger(run.completionTokens) &&
     isNullableInteger(run.totalTokens) &&
     isNullableInteger(run.cachedPromptTokens) &&
+    isNullableInteger(run.cacheWritePromptTokens) &&
     (run.providerMetrics === null || isProviderMetrics(run.providerMetrics)) &&
     isId(run.providerId) && isId(run.providerName) && isId(run.providerModel) &&
     isNullableString(run.providerReasoningEffort) &&
@@ -377,7 +379,10 @@ export function isConversationState(
        run.totalTokens === run.promptTokens + run.completionTokens)) &&
     (run.cachedPromptTokens === null ||
       (typeof run.cachedPromptTokens === 'number' && run.cachedPromptTokens >= 0 &&
-       typeof run.promptTokens === 'number' && run.cachedPromptTokens <= run.promptTokens)))
+       typeof run.promptTokens === 'number' && run.cachedPromptTokens <= run.promptTokens)) &&
+    (run.cacheWritePromptTokens === null ||
+      (typeof run.cacheWritePromptTokens === 'number' && run.cacheWritePromptTokens >= 0 &&
+       typeof run.promptTokens === 'number' && run.cacheWritePromptTokens <= run.promptTokens)))
   const reasoningValid = value.reasoningMessages.every((message) => isRecord(message) &&
     isId(message.id) && message.conversationId === conversationId && isId(message.runId) &&
     typeof message.runSequence === 'number' && Number.isInteger(message.runSequence) &&

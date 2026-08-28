@@ -24,6 +24,12 @@ public sealed class ProviderCapabilityTests
             ProviderCapabilities.RequiredToolChoice));
         Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.InteractiveAuthentication));
+        Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(
+            ProviderCapabilities.PromptCaching));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(
+            ProviderCapabilities.PromptCaching));
+        Assert.True(VllmProviderAdapter.PluginDescriptor.Supports(
+            ProviderCapabilities.PromptCaching));
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.DeferredToolExecution));
         Assert.False(LlamaCppProviderAdapter.PluginDescriptor.Supports(
@@ -480,6 +486,7 @@ public sealed class ProviderCapabilityTests
             int maxCompletionTokens,
             double? temperature,
             int maxResponseBytes,
+            HarnessPromptCaching promptCaching,
             CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 }

@@ -422,7 +422,8 @@ internal sealed class RunWorker(
                                 claim.OwnerUserId, claim.ConversationId, claim.Id, progress);
                             return ValueTask.CompletedTask;
                         },
-                        ResponseProgress: ResetProviderInactivityDeadline),
+                        ResponseProgress: ResetProviderInactivityDeadline,
+                        PromptCaching: HarnessPromptCaching.PreferReuse),
                     providerTimeout.Token);
                 requireToolOnNextTurn = false;
             }
@@ -811,7 +812,8 @@ internal sealed class RunWorker(
                             deltaBroadcaster?.PublishProviderProgress(
                                 claim.OwnerUserId, claim.ConversationId, claim.Id, progress);
                             return ValueTask.CompletedTask;
-                        }),
+                        },
+                        PromptCaching: HarnessPromptCaching.PreferReuse),
                     cancellationToken);
             }
             catch (Exception exception) when (
@@ -2253,6 +2255,7 @@ internal sealed class RunWorker(
         long? promptTokens,
         long? completionTokens,
         long? cachedPromptTokens,
+        long? cacheWritePromptTokens,
         HarnessProviderMetrics? providerMetrics,
         CancellationToken cancellationToken)
     {
@@ -2264,6 +2267,7 @@ internal sealed class RunWorker(
                     WHEN @prompt_tokens IS NULL THEN NULL
                     ELSE @prompt_tokens + @completion_tokens END,
                 cached_prompt_tokens = CASE WHEN @update_usage THEN @cached_prompt_tokens ELSE cached_prompt_tokens END,
+                cache_write_prompt_tokens = CASE WHEN @update_usage THEN @cache_write_prompt_tokens ELSE cache_write_prompt_tokens END,
                 provider_metrics = @provider_metrics
             WHERE id = @id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running';
@@ -2278,6 +2282,7 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("prompt_tokens", NpgsqlDbType.Bigint, (object?)promptTokens ?? DBNull.Value);
         command.Parameters.AddWithValue("completion_tokens", NpgsqlDbType.Bigint, (object?)completionTokens ?? DBNull.Value);
         command.Parameters.AddWithValue("cached_prompt_tokens", NpgsqlDbType.Bigint, (object?)cachedPromptTokens ?? DBNull.Value);
+        command.Parameters.AddWithValue("cache_write_prompt_tokens", NpgsqlDbType.Bigint, (object?)cacheWritePromptTokens ?? DBNull.Value);
         command.Parameters.AddWithValue(
             "provider_metrics", NpgsqlDbType.Jsonb,
             (object?)ProviderTelemetryContract.SerializeMetrics(providerMetrics) ?? DBNull.Value);
@@ -2310,7 +2315,8 @@ internal sealed class RunWorker(
         }
         await PersistUsageAsync(
             connectionString, claim, updateUsage, snapshot.PromptTokens,
-            snapshot.CompletionTokens, snapshot.CachedPromptTokens, providerMetrics,
+            snapshot.CompletionTokens, snapshot.CachedPromptTokens,
+            snapshot.CacheWritePromptTokens, providerMetrics,
             cancellationToken);
     }
 
@@ -2323,9 +2329,13 @@ internal sealed class RunWorker(
             || usage.PromptTokens is < 0
             || usage.CompletionTokens is < 0
             || usage.CachedPromptTokens is < 0
+            || usage.CacheWritePromptTokens is < 0
             || (usage.CachedPromptTokens.HasValue && !usage.PromptTokens.HasValue)
+            || (usage.CacheWritePromptTokens.HasValue && !usage.PromptTokens.HasValue)
             || (usage.CachedPromptTokens is long cached
-                && usage.PromptTokens is long prompt && cached > prompt))
+                && usage.PromptTokens is long prompt && cached > prompt)
+            || (usage.CacheWritePromptTokens is long cacheWrite
+                && usage.PromptTokens is long promptForWrite && cacheWrite > promptForWrite))
             throw new ProviderProtocolException(
                 $"{providerDisplayName} returned invalid token usage.");
     }
@@ -2423,8 +2433,10 @@ internal sealed class RunWorker(
         private long promptTokens;
         private long completionTokens;
         private long cachedPromptTokens;
+        private long cacheWritePromptTokens;
         private bool usageKnown = true;
         private bool cachedUsageKnown = true;
+        private bool cacheWriteUsageKnown = true;
 
         internal bool TryAccumulate(HarnessTurnUsage usage, out RunUsageSnapshot snapshot)
         {
@@ -2437,7 +2449,7 @@ internal sealed class RunWorker(
                 || usage.CompletionTokens is not long completion)
             {
                 usageKnown = false;
-                snapshot = new(null, null, null);
+                snapshot = new(null, null, null, null);
                 return true;
             }
             promptTokens = checked(promptTokens + prompt);
@@ -2447,10 +2459,15 @@ internal sealed class RunWorker(
                 cachedPromptTokens = checked(cachedPromptTokens + cached);
             else
                 cachedUsageKnown = false;
+            if (cacheWriteUsageKnown && usage.CacheWritePromptTokens is long cacheWrite)
+                cacheWritePromptTokens = checked(cacheWritePromptTokens + cacheWrite);
+            else
+                cacheWriteUsageKnown = false;
             snapshot = new(
                 promptTokens,
                 completionTokens,
-                cachedUsageKnown ? cachedPromptTokens : null);
+                cachedUsageKnown ? cachedPromptTokens : null,
+                cacheWriteUsageKnown ? cacheWritePromptTokens : null);
             return true;
         }
     }
@@ -2458,7 +2475,8 @@ internal sealed class RunWorker(
     private readonly record struct RunUsageSnapshot(
         long? PromptTokens,
         long? CompletionTokens,
-        long? CachedPromptTokens);
+        long? CachedPromptTokens,
+        long? CacheWritePromptTokens);
     internal static List<HarnessMessage> SelectNativeTurnMessages(
         IReadOnlyList<HarnessMessage> durableTranscript,
         IReadOnlyList<HarnessMessage> currentRunMessages,

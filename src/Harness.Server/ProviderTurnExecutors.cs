@@ -37,6 +37,7 @@ internal sealed class CodexProviderAdapter(
     IProviderReasoningEffortSelectionCapability,
     IProviderNativeContinuationCapability,
     IProviderInlineToolExecutionCapability,
+    IProviderPromptCachingCapability,
     IProviderAuthenticationCapability,
     IProviderInteractiveAuthenticationCapability
 {
@@ -50,7 +51,8 @@ internal sealed class CodexProviderAdapter(
         ProviderCapabilities.ReasoningEffortSelection | ProviderCapabilities.NativeContinuation |
         ProviderCapabilities.ModelCatalog | ProviderCapabilities.Health |
         ProviderCapabilities.Authentication |
-        ProviderCapabilities.InteractiveAuthentication,
+        ProviderCapabilities.InteractiveAuthentication |
+        ProviderCapabilities.PromptCaching,
         []);
 
     public string ProviderType => ProviderTypes.Codex;
@@ -360,7 +362,7 @@ internal sealed class CodexProviderAdapter(
             result.AssistantText,
             result.ReasoningText,
             [],
-            new HarnessTurnUsage(null, null, null),
+            result.Usage ?? new HarnessTurnUsage(null, null, null),
             result.Status == "completed"
                 ? HarnessFinishReason.Completed
                 : throw new CodexAppServerProtocolException(
@@ -388,6 +390,9 @@ internal sealed class CodexProviderAdapter(
         if (request.ToolChoice == HarnessToolChoice.Required)
             throw new UnsupportedProviderCapabilityException(
                 ProviderTypes.Codex, nameof(ProviderCapabilities.RequiredToolChoice));
+        if (!Enum.IsDefined(request.PromptCaching))
+            throw new ArgumentOutOfRangeException(nameof(request),
+                "Prompt-caching intent is invalid.");
     }
 }
 

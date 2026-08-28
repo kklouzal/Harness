@@ -1387,7 +1387,7 @@ internal static class FeatureEndpoints
             );
 
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_metrics,
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort
             FROM runs
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
@@ -1451,7 +1451,7 @@ internal static class FeatureEndpoints
             SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at,
                    r.id, r.owner_user_id, r.conversation_id, r.status,
                    r.created_at, r.started_at, r.completed_at, r.error,
-                   r.prompt_tokens, r.completion_tokens, r.total_tokens, r.cached_prompt_tokens, r.provider_metrics,
+                   r.prompt_tokens, r.completion_tokens, r.total_tokens, r.cached_prompt_tokens, r.cache_write_prompt_tokens, r.provider_metrics,
                    r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort
             FROM runs r
             INNER JOIN messages m
@@ -1464,7 +1464,7 @@ internal static class FeatureEndpoints
               AND r.request_id = @request_id;
             """;
         const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content) RETURNING id, conversation_id, run_id, run_sequence, role, content, created_at";
-        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, request_id, status) VALUES (@id, @owner_user_id, @conversation_id, @request_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_metrics, provider_id, provider_name, provider_model, provider_reasoning_effort";
+        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, request_id, status) VALUES (@id, @owner_user_id, @conversation_id, @request_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics, provider_id, provider_name, provider_model, provider_reasoning_effort";
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
@@ -1572,7 +1572,7 @@ internal static class FeatureEndpoints
     {
         const string sql = """
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_metrics,
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
@@ -1762,13 +1762,13 @@ internal static class FeatureEndpoints
             )
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error,
-                   prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_metrics,
+                   prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort
             FROM cancelled;
             """;
         const string existingSql = """
             SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, provider_metrics,
+                   created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
@@ -1921,11 +1921,12 @@ internal static class FeatureEndpoints
         reader.IsDBNull(offset + 9) ? null : reader.GetInt64(offset + 9),
         reader.IsDBNull(offset + 10) ? null : reader.GetInt64(offset + 10),
         reader.IsDBNull(offset + 11) ? null : reader.GetInt64(offset + 11),
+        reader.IsDBNull(offset + 12) ? null : reader.GetInt64(offset + 12),
         ProviderTelemetryContract.DeserializeMetrics(
-            reader.IsDBNull(offset + 12) ? null : reader.GetString(offset + 12)),
-        reader.GetGuid(offset + 13), reader.GetString(offset + 14),
-        reader.GetString(offset + 15),
-        reader.IsDBNull(offset + 16) ? null : reader.GetString(offset + 16));
+            reader.IsDBNull(offset + 13) ? null : reader.GetString(offset + 13)),
+        reader.GetGuid(offset + 14), reader.GetString(offset + 15),
+        reader.GetString(offset + 16),
+        reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17));
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
@@ -2045,6 +2046,7 @@ internal static class FeatureEndpoints
         long? CompletionTokens,
         long? TotalTokens,
         long? CachedPromptTokens,
+        long? CacheWritePromptTokens,
         HarnessProviderMetrics? ProviderMetrics,
         Guid ProviderId,
         string ProviderName,

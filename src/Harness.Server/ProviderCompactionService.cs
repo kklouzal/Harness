@@ -109,7 +109,8 @@ internal sealed class ProviderCompactionService
             var response = ProviderResultContract.ValidateTextCompletion(
                 await completionAdapter.CompleteNonStreamingAsync(
                     provider, messages, requestedCompletionTokens, null,
-                    MaxProviderResponseBytes, cancellationToken),
+                    MaxProviderResponseBytes, HarnessPromptCaching.PreferReuse,
+                    cancellationToken),
                 MaxProviderResponseBytes);
             return ParseCompletion(response, promptTokens, requestedCompletionTokens);
         }

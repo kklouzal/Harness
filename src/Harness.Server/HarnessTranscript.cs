@@ -16,6 +16,11 @@ internal enum HarnessToolChoice
     Required
 }
 
+internal enum HarnessPromptCaching
+{
+    PreferReuse
+}
+
 internal enum HarnessFinishReason
 {
     Completed,
@@ -53,8 +58,9 @@ internal sealed record HarnessToolDefinition(
 
 internal static class HarnessToolCatalog
 {
-    internal static readonly IReadOnlyList<HarnessToolDefinition> All =
-    [
+    internal static readonly IReadOnlyList<HarnessToolDefinition> All = Array.AsReadOnly(
+    new HarnessToolDefinition[]
+    {
         ExecTool.ToolDefinition,
         ExecStatusTool.ToolDefinition,
         ExecCancelTool.ToolDefinition,
@@ -64,7 +70,7 @@ internal static class HarnessToolCatalog
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
         MemoryTools.WriteToolDefinition
-    ];
+    });
 
     internal static string ContinuationFingerprint(
         ProviderConfig provider,
@@ -114,12 +120,14 @@ internal sealed record HarnessTurnRequest(
     string? ReasoningEffort = null,
     Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? OrderedToolCallback = null,
     Func<HarnessToolCallStart, ValueTask>? ToolCallStartedCallback = null,
-    Func<HarnessProviderProgress, ValueTask>? ProviderProgressCallback = null);
+    Func<HarnessProviderProgress, ValueTask>? ProviderProgressCallback = null,
+    HarnessPromptCaching PromptCaching = HarnessPromptCaching.PreferReuse);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,
     long? CompletionTokens,
-    long? CachedPromptTokens);
+    long? CachedPromptTokens,
+    long? CacheWritePromptTokens = null);
 
 internal sealed record HarnessTextUsage(
     int PromptTokens,

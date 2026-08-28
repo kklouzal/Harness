@@ -24,7 +24,8 @@ internal enum ProviderCapabilities
     Authentication = 1 << 11,
     DeferredToolExecution = 1 << 12,
     InlineToolExecution = 1 << 13,
-    InteractiveAuthentication = 1 << 14
+    InteractiveAuthentication = 1 << 14,
+    PromptCaching = 1 << 15
 }
 
 internal sealed record ProviderPluginDescriptor(
@@ -48,7 +49,8 @@ internal sealed record ProviderPluginDescriptor(
         ProviderCapabilities.Authentication |
         ProviderCapabilities.DeferredToolExecution |
         ProviderCapabilities.InlineToolExecution |
-        ProviderCapabilities.InteractiveAuthentication;
+        ProviderCapabilities.InteractiveAuthentication |
+        ProviderCapabilities.PromptCaching;
 
     public IReadOnlyList<string> CapabilityNames => CapabilityNamesFor(Capabilities);
 
@@ -141,6 +143,7 @@ internal interface IProviderNativeContinuationCapability
 }
 internal interface IProviderDeferredToolExecutionCapability;
 internal interface IProviderInlineToolExecutionCapability;
+internal interface IProviderPromptCachingCapability;
 
 internal sealed record ProviderAuthenticationStatus(
     bool Authenticated,
@@ -277,6 +280,7 @@ internal interface IProviderTextCompletionCapability
         int maxCompletionTokens,
         double? temperature,
         int maxResponseBytes,
+        HarnessPromptCaching promptCaching,
         CancellationToken cancellationToken);
 }
 
