@@ -163,6 +163,9 @@ public sealed class ProviderCapabilityTests
             ProviderResultContract.ValidateToolCall(
                 new HarnessToolCall(" call", "tool", "{}")));
         Assert.Throws<ProviderProtocolException>(() =>
+            ProviderResultContract.ValidateToolCallStart(
+                new HarnessToolCallStart("call", " tool")));
+        Assert.Throws<ProviderProtocolException>(() =>
             ProviderResultContract.ValidateOrderedOutput([
                 new HarnessOutputItem(false,
                     new string('a', HarnessProviderLimits.MaxAssistantContentBytes + 1))

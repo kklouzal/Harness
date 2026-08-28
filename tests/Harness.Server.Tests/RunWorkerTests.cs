@@ -2204,6 +2204,9 @@ public sealed class RunWorkerPostgreSqlTests
                 claim,
                 broadcaster,
                 providerContextService: CreateProviderContextService());
+            var started = await subscription.ToolCalls.ReadAsync();
+            Assert.Equal((claim.Id, "call_1", "exec"),
+                (started.RunId, started.ProviderCallId, started.Name));
             // ExecuteAsync publishes the terminal convergence notification after the
             // successful transaction, so mirror that orchestration boundary here.
             broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);

@@ -903,6 +903,7 @@ public sealed class FeatureEndpointTests
                 first =>
                 {
                     Assert.Equal(1, first.Sequence);
+                    Assert.Equal("exec", first.ProviderToolName);
                     Assert.Equal("printf hello", first.Command);
                     Assert.Equal("succeeded", first.Status);
                     Assert.Equal("hello", first.Stdout);
@@ -911,6 +912,7 @@ public sealed class FeatureEndpointTests
                 second =>
                 {
                     Assert.Equal(2, second.Sequence);
+                    Assert.Equal("read_file", second.ProviderToolName);
                     Assert.Equal("failed", second.Status);
                     Assert.Equal(7, second.ExitCode);
                 });
@@ -1162,12 +1164,17 @@ public sealed class FeatureEndpointTests
         await using var command = new NpgsqlCommand("""
             INSERT INTO tool_executions (
                 id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
-                provider_call_id, command, status, stdout, stderr, exit_code, completed_at)
+                provider_call_id, provider_turn_id, provider_tool_name, provider_arguments_json,
+                command, status, stdout, stderr, exit_code, completed_at)
             VALUES
                 (@first, @owner, @agent, @conversation, @run, 1, 1,
-                 'call_a', 'printf hello', 'succeeded', 'hello', '', 0, clock_timestamp() + interval '1 millisecond'),
+                 'call_a', @provider_turn, 'exec', '{}',
+                 'printf hello', 'succeeded', 'hello', '', 0,
+                 clock_timestamp() + interval '1 millisecond'),
                 (@second, @owner, @agent, @conversation, @run, 2, 2,
-                 'call_b', 'exit 7', 'failed', '', '', 7, clock_timestamp() + interval '1 millisecond');
+                 'call_b', @provider_turn, 'read_file', '{}',
+                 'exit 7', 'failed', '', '', 7,
+                 clock_timestamp() + interval '1 millisecond');
             """, connection);
         command.Parameters.AddWithValue("first", Guid.NewGuid());
         command.Parameters.AddWithValue("second", Guid.NewGuid());
@@ -1175,6 +1182,7 @@ public sealed class FeatureEndpointTests
         command.Parameters.AddWithValue("agent", conversation.AgentId);
         command.Parameters.AddWithValue("conversation", conversation.Id);
         command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("provider_turn", Guid.NewGuid());
         await command.ExecuteNonQueryAsync();
     }
 

@@ -212,6 +212,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             request.Tools ?? [],
             request.ContentDeltaCallback ?? (_ => ValueTask.CompletedTask),
             request.ReasoningDeltaCallback ?? (_ => ValueTask.CompletedTask),
+            request.ToolCallStartedCallback ?? (_ => ValueTask.CompletedTask),
             request.ResponseProgress ?? (_ => { }),
             cancellationToken),
         $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);

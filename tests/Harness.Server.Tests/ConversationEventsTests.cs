@@ -109,6 +109,10 @@ public sealed class ConversationEventsTests
                 [fixture.OlderRunId, fixture.ActiveRunId, fixture.ActiveRunId],
                 initial.GetProperty("toolExecutions").EnumerateArray()
                     .Select(tool => tool.GetProperty("runId").GetGuid()).ToArray());
+            Assert.Equal(
+                ["exec", "read_file", "write_memory"],
+                initial.GetProperty("toolExecutions").EnumerateArray()
+                    .Select(tool => tool.GetProperty("providerToolName").GetString()!).ToArray());
 
             var newMessageId = await PersistUpdate(connectionString, conversation.Id, fixture.ActiveRunId);
             factory.Services.GetRequiredService<AssistantDeltaBroadcaster>()
@@ -178,6 +182,20 @@ public sealed class ConversationEventsTests
             AssertBaselineId(resetFrame.Id);
             Assert.Equal(runId, reset.GetProperty("runId").GetGuid());
             Assert.True(reset.GetProperty("reset").GetBoolean());
+
+            broadcaster.PublishToolCallStarted(
+                user.Id, conversation.Id, runId,
+                new HarnessToolCallStart("call-live", "exec"));
+            var toolFrame = await ReadNamedFrame(
+                reader, "tool-call-started", cancellation.Token);
+            Assert.Null(toolFrame.Id);
+            Assert.Equal(conversation.Id,
+                toolFrame.Data.GetProperty("conversationId").GetGuid());
+            Assert.Equal(runId, toolFrame.Data.GetProperty("runId").GetGuid());
+            Assert.Equal(1, toolFrame.Data.GetProperty("sequence").GetInt64());
+            Assert.Equal("call-live",
+                toolFrame.Data.GetProperty("providerCallId").GetString());
+            Assert.Equal("exec", toolFrame.Data.GetProperty("name").GetString());
 
             broadcaster.Publish(user.Id, conversation.Id, runId, "partial");
             var deltaFrame = await ReadNamedFrame(reader, "assistant-delta", cancellation.Token);
@@ -629,15 +647,20 @@ public sealed class ConversationEventsTests
 
             INSERT INTO tool_executions (
                 id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
-                provider_call_id, command, status, stdout, stderr, exit_code, started_at, completed_at)
+                provider_call_id, provider_turn_id, provider_tool_name, provider_arguments_json,
+                command, status, stdout, stderr, exit_code, started_at, completed_at)
             VALUES
                 (@older_tool, @owner, @agent, @conversation, @older_run, 1, 1,
-                 'call_old', 'printf old', 'succeeded', 'old', '', 0,
+                 'call_old', @older_provider_turn, 'exec', '{}',
+                 'printf old', 'succeeded', 'old', '', 0,
                  '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00'),
                 (@second_tool, @owner, @agent, @conversation, @latest_run, 2, 2,
-                 'call_2', 'exit 7', 'running', '', '', NULL, '2026-01-01 00:00:07+00', NULL),
+                 'call_2', @active_provider_turn, 'write_memory', '{}',
+                 'exit 7', 'running', '', '', NULL,
+                 '2026-01-01 00:00:07+00', NULL),
                 (@first_tool, @owner, @agent, @conversation, @latest_run, 1, 1,
-                 'call_1', 'printf hello', 'succeeded', 'hello', '', 0,
+                 'call_1', @active_provider_turn, 'read_file', '{}',
+                 'printf hello', 'succeeded', 'hello', '', 0,
                  '2026-01-01 00:00:06+00', '2026-01-01 00:00:06+00');
             """, connection);
         command.Parameters.AddWithValue("first_message", firstMessageId);
@@ -655,6 +678,8 @@ public sealed class ConversationEventsTests
         command.Parameters.AddWithValue("older_tool", Guid.NewGuid());
         command.Parameters.AddWithValue("first_tool", Guid.NewGuid());
         command.Parameters.AddWithValue("second_tool", Guid.NewGuid());
+        command.Parameters.AddWithValue("older_provider_turn", Guid.NewGuid());
+        command.Parameters.AddWithValue("active_provider_turn", Guid.NewGuid());
         await command.ExecuteNonQueryAsync();
 
         await using var providerCommand = new NpgsqlCommand("""

@@ -12,14 +12,18 @@ export const emptyErrors = (): ErrorChannels => ({
 export const toolBubblePresentation = (tool: {
   status: string
   exitCode: number | null
+  providerToolName: string | null
   command: string | null
-}) => ({
-  ariaLabel: `exec tool ${tool.status}`,
-  open: tool.status !== 'succeeded',
-  summary: `exec · ${tool.status}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${
-    tool.command ? ` · ${tool.command}` : ''
-  }`,
-})
+}) => {
+  const name = tool.providerToolName ?? 'exec'
+  return {
+    ariaLabel: `${name} tool ${tool.status}`,
+    open: tool.status !== 'succeeded',
+    summary: `${name} · ${tool.status}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${
+      tool.command ? ` · ${tool.command}` : ''
+    }`,
+  }
+}
 
 export function setErrorChannel(
   current: ErrorChannels,
@@ -233,6 +237,7 @@ export type SnapshotToolExecution = {
   sequence: number
   runSequence: number
   providerCallId: string
+  providerToolName: string | null
   command: string | null
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
   stdout: string
@@ -242,6 +247,13 @@ export type SnapshotToolExecution = {
   requestedAt: string
   startedAt: string | null
   completedAt: string | null
+}
+export type LiveToolCallStart = {
+  conversationId: string
+  runId: string
+  sequence: number
+  providerCallId: string
+  name: string
 }
 export type SnapshotExecJob = {
   id: string
@@ -284,6 +296,49 @@ const isNullableTimestamp = (value: unknown): value is string | null =>
   value === null || isTimestamp(value)
 const isNullableInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isInteger(value))
+
+export function isToolCallStart(
+  value: unknown,
+  conversationId: string,
+): value is LiveToolCallStart {
+  return isRecord(value) && value.conversationId === conversationId &&
+    isId(value.runId) && typeof value.sequence === 'number' &&
+    Number.isSafeInteger(value.sequence) && value.sequence > 0 &&
+    isId(value.providerCallId) && isId(value.name)
+}
+
+export function applyToolCallStart(
+  current: LiveToolCallStart[],
+  started: LiveToolCallStart,
+): LiveToolCallStart[] {
+  const existing = current.find((item) =>
+    item.runId === started.runId && item.providerCallId === started.providerCallId)
+  if (existing) return current
+  return [...current, started].sort((left, right) =>
+    left.sequence - right.sequence ||
+    left.providerCallId.localeCompare(right.providerCallId))
+}
+
+export function retainToolCallStartsForRun(
+  current: readonly LiveToolCallStart[],
+  runId: string,
+): LiveToolCallStart[] {
+  return current.filter((started) => started.runId === runId)
+}
+
+export function reconcileToolCallStarts(
+  current: readonly LiveToolCallStart[],
+  tools: readonly Pick<SnapshotToolExecution, 'runId' | 'providerCallId'>[],
+  runs: readonly Pick<SnapshotRun, 'id' | 'status'>[],
+): LiveToolCallStart[] {
+  const durable = new Set(tools.map((tool) => `${tool.runId}\0${tool.providerCallId}`))
+  const activeRuns = new Set(runs
+    .filter((run) => run.status === 'queued' || run.status === 'running')
+    .map((run) => run.id))
+  return current.filter((started) =>
+    activeRuns.has(started.runId) &&
+    !durable.has(`${started.runId}\0${started.providerCallId}`))
+}
 
 export function isConversationState(
   value: unknown,
@@ -344,7 +399,9 @@ export function isConversationState(
         !isId(tool.runId) ||
         typeof tool.sequence !== 'number' || !Number.isInteger(tool.sequence) ||
         typeof tool.runSequence !== 'number' || !Number.isInteger(tool.runSequence) || tool.runSequence < 0 ||
-        !isId(tool.providerCallId) || !isNullableString(tool.command) ||
+        !isId(tool.providerCallId) ||
+        !(tool.providerToolName === null || isId(tool.providerToolName)) ||
+        !isNullableString(tool.command) ||
         typeof tool.status !== 'string' || !toolStatuses.has(tool.status) ||
         typeof tool.stdout !== 'string' || typeof tool.stderr !== 'string' ||
         !isNullableString(tool.error) || !isNullableInteger(tool.exitCode) ||

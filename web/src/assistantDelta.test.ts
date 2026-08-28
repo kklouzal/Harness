@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   applyAssistantDelta,
   reconcilePartialAssistant,
+  retainPartialAssistantForRun,
   type AssistantDelta,
   type PartialAssistant,
 } from './assistantDelta.ts'
@@ -14,6 +15,15 @@ const event = (sequence: number, text: string | null, reset = false, complete = 
   text,
   reset,
   complete,
+})
+
+test('a fast partial survives the later creation response for its run only', () => {
+  const partial: PartialAssistant = {
+    runId: 'run-new', sequence: 1, content: 'working', suppressed: false,
+  }
+  assert.strictEqual(retainPartialAssistantForRun(partial, 'run-new'), partial)
+  assert.equal(retainPartialAssistantForRun(partial, 'run-other'), null)
+  assert.equal(retainPartialAssistantForRun(null, 'run-new'), null)
 })
 
 test('a mid-run reset suppresses later suffixes', () => {

@@ -405,6 +405,13 @@ internal sealed class RunWorker(
                         },
                         MaxCompletionTokens: maxCompletionTokens,
                         ToolChoice: toolChoice,
+                        ToolCallStartedCallback: call =>
+                        {
+                            ProviderResultContract.ValidateToolCallStart(call);
+                            deltaBroadcaster?.PublishToolCallStarted(
+                                claim.OwnerUserId, claim.ConversationId, claim.Id, call);
+                            return ValueTask.CompletedTask;
+                        },
                         ResponseProgress: ResetProviderInactivityDeadline),
                     providerTimeout.Token);
                 requireToolOnNextTurn = false;
@@ -526,6 +533,13 @@ internal sealed class RunWorker(
             runSequence += acceptedCalls.Length;
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
+            if (deltaBroadcaster is not null)
+            {
+                foreach (var acceptedCall in acceptedCalls)
+                    deltaBroadcaster.AcknowledgeToolCallStarted(
+                        claim.OwnerUserId, claim.ConversationId, claim.Id,
+                        acceptedCall.Call.ProviderCallId);
+            }
 
             messages.Add(HarnessMessage.Assistant(
                 turn.AssistantContent,
@@ -708,6 +722,9 @@ internal sealed class RunWorker(
                     runSequence += precedingOutput.Length + 1;
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
+                    deltaBroadcaster?.AcknowledgeToolCallStarted(
+                        claim.OwnerUserId, claim.ConversationId, claim.Id,
+                        parsedCall.Call.ProviderCallId);
 
                     if (parsedCall.ArgumentError is not null)
                     {
@@ -761,7 +778,14 @@ internal sealed class RunWorker(
                         return ValueTask.CompletedTask;
                     },
                         MaxCompletionTokens: maxCompletionTokens,
-                        WorkingDirectory: workspace),
+                        WorkingDirectory: workspace,
+                        ToolCallStartedCallback: call =>
+                        {
+                            ProviderResultContract.ValidateToolCallStart(call);
+                            deltaBroadcaster?.PublishToolCallStarted(
+                                claim.OwnerUserId, claim.ConversationId, claim.Id, call);
+                            return ValueTask.CompletedTask;
+                        }),
                     cancellationToken);
             }
             catch (Exception exception) when (

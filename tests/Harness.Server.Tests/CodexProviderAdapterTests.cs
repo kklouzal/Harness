@@ -152,6 +152,7 @@ public sealed class CodexProviderAdapterTests
             null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
         var contentDeltas = new List<string>();
         var reasoningDeltas = new List<string>();
+        var toolLifecycle = new List<string>();
         HarnessToolCall? observedCall = null;
         using var cancellation = new CancellationTokenSource();
 
@@ -165,13 +166,19 @@ public sealed class CodexProviderAdapterTests
                 (call, token) =>
                 {
                     Assert.Equal(cancellation.Token, token);
+                    toolLifecycle.Add("executed");
                     observedCall = call;
                     return Task.FromResult(new HarnessToolResult("tool-ok", true));
                 },
                 delta => { contentDeltas.Add(delta); return ValueTask.CompletedTask; },
                 delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
                 "/workspace",
-                ReasoningEffort: "high"),
+                ReasoningEffort: "high",
+                ToolCallStartedCallback: call =>
+                {
+                    toolLifecycle.Add($"started:{call.CallId}:{call.Name}");
+                    return ValueTask.CompletedTask;
+                }),
             cancellation.Token);
 
         Assert.Equal("/opt/codex", runtime.LaunchOptions!.FileName);
@@ -197,6 +204,7 @@ public sealed class CodexProviderAdapterTests
         Assert.Equal("needle", observedArguments.RootElement.GetProperty("q").GetString());
         Assert.Equal("tool-ok", runtime.ToolResponse!.ContentItems.Single().Text);
         Assert.True(runtime.ToolResponse.Success);
+        Assert.Equal(["started:call-native-1:lookup", "executed"], toolLifecycle);
         Assert.Equal(["answer"], contentDeltas);
         Assert.Equal(["consider"], reasoningDeltas);
         Assert.Equal("thread-existing", result.ContinuationId);

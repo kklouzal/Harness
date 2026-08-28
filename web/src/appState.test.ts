@@ -3,11 +3,15 @@ import test from 'node:test'
 import {
   acquireRequest,
   adjacentConversationIdAfterDelete,
+  applyToolCallStart,
   conversationDeletionConfirmationMatches,
   conversationSelectionMatches,
   emptyErrors,
   initialConversationLoad,
   isConversationState,
+  isToolCallStart,
+  reconcileToolCallStarts,
+  retainToolCallStartsForRun,
   reconcileConversationResource,
   releaseRequest,
   relevantError,
@@ -193,6 +197,7 @@ const representativeConversationState = () => ({
     sequence: 0,
     runSequence: 1,
     providerCallId: 'call-a',
+    providerToolName: 'exec',
     command: 'printf ok',
     status: 'succeeded',
     stdout: 'ok',
@@ -267,16 +272,77 @@ test('conversation-state validation accepts a pending tool with a request time b
   assert.equal(isConversationState(state, 'conversation-a'), true)
 })
 
-test('tool bubble presentation renders pending, running, and failed lifecycle states', () => {
-  assert.deepEqual(toolBubblePresentation({ status: 'pending', exitCode: null, command: 'pwd' }), {
-    ariaLabel: 'exec tool pending', open: true, summary: 'exec · pending · pwd',
+test('tool bubble presentation retains provider-neutral names across durable lifecycle states', () => {
+  assert.deepEqual(toolBubblePresentation({
+    status: 'pending', exitCode: null, providerToolName: 'read_file', command: 'notes.md',
+  }), {
+    ariaLabel: 'read_file tool pending', open: true, summary: 'read_file · pending · notes.md',
   })
-  assert.deepEqual(toolBubblePresentation({ status: 'running', exitCode: null, command: 'pwd' }), {
+  assert.deepEqual(toolBubblePresentation({
+    status: 'running', exitCode: null, providerToolName: 'exec', command: 'pwd',
+  }), {
     ariaLabel: 'exec tool running', open: true, summary: 'exec · running · pwd',
   })
-  assert.deepEqual(toolBubblePresentation({ status: 'failed', exitCode: 7, command: 'exit 7' }), {
+  assert.deepEqual(toolBubblePresentation({
+    status: 'failed', exitCode: 7, providerToolName: null, command: 'exit 7',
+  }), {
     ariaLabel: 'exec tool failed', open: true, summary: 'exec · failed · exit 7 · exit 7',
   })
+})
+
+test('tool-call start events validate, deduplicate, and remain in provider order', () => {
+  const second = {
+    conversationId: 'conversation-a', runId: 'run-a', sequence: 2,
+    providerCallId: 'call-b', name: 'read_file',
+  }
+  const first = {
+    conversationId: 'conversation-a', runId: 'run-a', sequence: 1,
+    providerCallId: 'call-a', name: 'exec',
+  }
+  assert.equal(isToolCallStart(first, 'conversation-a'), true)
+  assert.equal(isToolCallStart({ ...first, sequence: 0 }, 'conversation-a'), false)
+  assert.equal(isToolCallStart({ ...first, sequence: 1.5 }, 'conversation-a'), false)
+  assert.equal(isToolCallStart({ ...first, name: '' }, 'conversation-a'), false)
+
+  let starts = applyToolCallStart([], second)
+  starts = applyToolCallStart(starts, first)
+  const deduplicated = applyToolCallStart(starts, { ...first, name: 'ignored duplicate' })
+  assert.strictEqual(deduplicated, starts)
+  assert.deepEqual(starts.map((item) => item.providerCallId), ['call-a', 'call-b'])
+})
+
+test('durable tool state replaces its provisional bubble and terminal runs clear stale starts', () => {
+  const starts = [{
+    conversationId: 'conversation-a', runId: 'run-a', sequence: 1,
+    providerCallId: 'call-a', name: 'exec',
+  }, {
+    conversationId: 'conversation-a', runId: 'run-a', sequence: 2,
+    providerCallId: 'call-b', name: 'read_file',
+  }]
+  assert.deepEqual(reconcileToolCallStarts(
+    starts,
+    [{ runId: 'run-a', providerCallId: 'call-a' }],
+    [{ id: 'run-a', status: 'running' }],
+  ).map((item) => item.providerCallId), ['call-b'])
+  assert.deepEqual(reconcileToolCallStarts(
+    starts,
+    [],
+    [{ id: 'run-a', status: 'succeeded' }],
+  ), [])
+})
+
+test('a fast tool start survives the later creation response for its run only', () => {
+  const starts = [{
+    conversationId: 'conversation-a', runId: 'run-new', sequence: 1,
+    providerCallId: 'call-new', name: 'read_file',
+  }, {
+    conversationId: 'conversation-a', runId: 'run-stale', sequence: 1,
+    providerCallId: 'call-stale', name: 'exec',
+  }]
+  assert.deepEqual(
+    retainToolCallStartsForRun(starts, 'run-new'),
+    [starts[0]],
+  )
 })
 
 test('conversation-state validation rejects malformed rendered message fields', () => {
@@ -297,6 +363,8 @@ test('conversation-state validation rejects malformed run status and error field
 
 test('conversation-state validation rejects malformed rendered tool fields', () => {
   assert.equal(isConversationState(withTool('runSequence', -1), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('providerToolName', ''), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('providerToolName', { value: 'exec' }), 'conversation-a'), false)
   assert.equal(isConversationState(withTool('requestedAt', undefined), 'conversation-a'), false)
   assert.equal(isConversationState(withTool('requestedAt', 'not-a-date'), 'conversation-a'), false)
   assert.equal(isConversationState(withTool('startedAt', 42), 'conversation-a'), false)

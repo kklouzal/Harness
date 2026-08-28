@@ -59,14 +59,31 @@ internal static class ConversationEvents
             await WriteStateEventAsync(context.Response, serialized, baselineIds.Next(), cancellationToken);
 
             Task<AssistantDeltaBroadcaster.DeltaEvent?>? pendingDelta = null;
+            Task<AssistantDeltaBroadcaster.ToolCallStartedEvent?>? pendingToolCall = null;
             Task<bool>? pendingDurableStateChange = null;
             var heartbeatDelay = Task.Delay(TimeSpan.FromSeconds(HeartbeatIntervalSeconds), cancellationToken);
             while (!cancellationToken.IsCancellationRequested)
             {
                 pendingDelta ??= ReadDeltaAsync(subscription.Reader, cancellationToken);
+                pendingToolCall ??= ReadToolCallStartedAsync(
+                    subscription.ToolCalls, cancellationToken);
                 pendingDurableStateChange ??= ReadDurableStateChangeAsync(
                     subscription.DurableStateChanges, cancellationToken);
-                await Task.WhenAny(pendingDurableStateChange, pendingDelta, heartbeatDelay);
+                await Task.WhenAny(
+                    pendingToolCall, pendingDurableStateChange, pendingDelta, heartbeatDelay);
+
+                // A provider tool-call start is intentionally transient: publish it before
+                // an authoritative snapshot so the browser can render activity while the
+                // provider is still streaming arguments. The durable execution replaces it.
+                if (pendingToolCall.IsCompleted)
+                {
+                    var toolCall = await pendingToolCall;
+                    pendingToolCall = null;
+                    if (toolCall is null) break;
+                    await WriteToolCallStartedAsync(
+                        context.Response, toolCall, cancellationToken);
+                    continue;
+                }
 
                 // Durable invalidation has its own coalescing channel so a continuous delta
                 // stream cannot starve authoritative state convergence.
@@ -161,11 +178,34 @@ internal static class ConversationEvents
         if (flush.IsCanceled || flush.IsCompleted) throw new OperationCanceledException(cancellationToken);
     }
 
+    private static async Task WriteToolCallStartedAsync(
+        HttpResponse response,
+        AssistantDeltaBroadcaster.ToolCallStartedEvent toolCall,
+        CancellationToken cancellationToken)
+    {
+        var serialized = JsonSerializer.SerializeToUtf8Bytes(toolCall, JsonOptions);
+        await response.WriteAsync("event: tool-call-started\ndata: ", cancellationToken);
+        await response.Body.WriteAsync(serialized, cancellationToken);
+        await response.WriteAsync("\n\n", cancellationToken);
+        var flush = await response.BodyWriter.FlushAsync(cancellationToken);
+        if (flush.IsCanceled || flush.IsCompleted)
+            throw new OperationCanceledException(cancellationToken);
+    }
+
     private static async Task<AssistantDeltaBroadcaster.DeltaEvent?> ReadDeltaAsync(
         ChannelReader<AssistantDeltaBroadcaster.DeltaEvent> reader,
         CancellationToken cancellationToken)
     {
         return await reader.WaitToReadAsync(cancellationToken) && reader.TryRead(out var item) ? item : null;
+    }
+
+    private static async Task<AssistantDeltaBroadcaster.ToolCallStartedEvent?> ReadToolCallStartedAsync(
+        ChannelReader<AssistantDeltaBroadcaster.ToolCallStartedEvent> reader,
+        CancellationToken cancellationToken)
+    {
+        return await reader.WaitToReadAsync(cancellationToken) && reader.TryRead(out var item)
+            ? item
+            : null;
     }
 
     private static async Task<bool> ReadDurableStateChangeAsync(
@@ -225,7 +265,8 @@ internal static class ConversationEvents
             ORDER BY created_at, id;
 
             SELECT te.id, te.owner_user_id, te.agent_id, te.conversation_id, te.run_id,
-                   te.sequence, te.run_sequence, te.provider_call_id, te.command, te.status,
+                   te.sequence, te.run_sequence, te.provider_call_id, te.provider_tool_name,
+                   te.command, te.status,
                    te.stdout, te.stderr, te.error, te.exit_code, te.requested_at, te.started_at, te.completed_at
             FROM (
                 SELECT id, created_at
@@ -236,7 +277,8 @@ internal static class ConversationEvents
             ) recent_runs
             CROSS JOIN LATERAL (
                 SELECT id, owner_user_id, agent_id, conversation_id, run_id,
-                       sequence, run_sequence, provider_call_id, command, status, stdout, stderr,
+                       sequence, run_sequence, provider_call_id, provider_tool_name,
+                       command, status, stdout, stderr,
                        error, exit_code, requested_at, started_at, completed_at
                 FROM tool_executions
                 WHERE run_id = recent_runs.id
@@ -332,14 +374,15 @@ internal static class ConversationEvents
                 reader.GetInt32(6),
                 reader.GetString(7),
                 reader.IsDBNull(8) ? null : reader.GetString(8),
-                reader.GetString(9),
+                reader.IsDBNull(9) ? null : reader.GetString(9),
                 reader.GetString(10),
                 reader.GetString(11),
-                reader.IsDBNull(12) ? null : reader.GetString(12),
-                reader.IsDBNull(13) ? null : reader.GetInt32(13),
-                reader.GetDateTime(14),
-                reader.IsDBNull(15) ? null : reader.GetDateTime(15),
-                reader.IsDBNull(16) ? null : reader.GetDateTime(16)));
+                reader.GetString(12),
+                reader.IsDBNull(13) ? null : reader.GetString(13),
+                reader.IsDBNull(14) ? null : reader.GetInt32(14),
+                reader.GetDateTime(15),
+                reader.IsDBNull(16) ? null : reader.GetDateTime(16),
+                reader.IsDBNull(17) ? null : reader.GetDateTime(17)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -412,6 +455,7 @@ internal static class ConversationEvents
         int Sequence,
         int RunSequence,
         string ProviderCallId,
+        string? ProviderToolName,
         string? Command,
         string Status,
         string Stdout,

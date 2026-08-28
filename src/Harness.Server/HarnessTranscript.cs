@@ -28,6 +28,10 @@ internal sealed record HarnessToolCall(
     string Name,
     string ArgumentsJson);
 
+internal sealed record HarnessToolCallStart(
+    string CallId,
+    string Name);
+
 internal static class HarnessProviderLimits
 {
     internal const int MaxToolCallIdLength = 200;
@@ -108,7 +112,8 @@ internal sealed record HarnessTurnRequest(
     HarnessToolChoice ToolChoice = HarnessToolChoice.Auto,
     Action<int>? ResponseProgress = null,
     string? ReasoningEffort = null,
-    Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? OrderedToolCallback = null);
+    Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? OrderedToolCallback = null,
+    Func<HarnessToolCallStart, ValueTask>? ToolCallStartedCallback = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,

@@ -35,6 +35,13 @@ export function reconcilePartialAssistant(
   ) ? null : partial
 }
 
+export function retainPartialAssistantForRun(
+  partial: PartialAssistant | null,
+  runId: string,
+): PartialAssistant | null {
+  return partial?.runId === runId ? partial : null
+}
+
 export function applyAssistantDelta(
   current: PartialAssistant | null,
   delta: AssistantDelta,

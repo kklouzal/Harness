@@ -14,6 +14,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
         IReadOnlyList<HarnessToolDefinition> tools,
         Func<string, ValueTask> onContentDelta,
         Func<string, ValueTask> onReasoningDelta,
+        Func<HarnessToolCallStart, ValueTask> onToolCallStarted,
         Action<int> onResponseBytes,
         CancellationToken cancellationToken)
     {
@@ -66,7 +67,9 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
             cancellationToken,
             onResponseBytes,
             maxStreamBytes,
-            providerLabel);
+            providerLabel,
+            (call, _) => onToolCallStarted(
+                new HarnessToolCallStart(call.Id, call.Name)));
         var usage = turn.Usage is null
             ? new HarnessTurnUsage(null, null, null)
             : new HarnessTurnUsage(

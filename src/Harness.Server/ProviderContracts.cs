@@ -205,6 +205,16 @@ internal static class ProviderResultContract
         return call;
     }
 
+    internal static HarnessToolCallStart ValidateToolCallStart(HarnessToolCallStart? call)
+    {
+        if (call is null
+            || !ValidText(call.CallId, HarnessProviderLimits.MaxToolCallIdLength)
+            || !ValidText(call.Name, HarnessProviderLimits.MaxToolNameLength))
+            throw new ProviderProtocolException(
+                "Provider returned an invalid tool-call start notification.");
+        return call;
+    }
+
     internal static IReadOnlyList<HarnessOutputItem> ValidateOrderedOutput(
         IReadOnlyList<HarnessOutputItem>? output)
     {

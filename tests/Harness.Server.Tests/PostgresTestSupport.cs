@@ -124,6 +124,7 @@ internal sealed record ToolExecutionResponse(
     int Sequence,
     int RunSequence,
     string ProviderCallId,
+    string? ProviderToolName,
     string? Command,
     string Status,
     string Stdout,

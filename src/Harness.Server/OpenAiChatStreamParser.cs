@@ -17,7 +17,8 @@ internal static class OpenAiChatStreamParser
         CancellationToken cancellationToken = default,
         Action<int>? onResponseBytes = null,
         int maxStreamBytes = DefaultMaxStreamBytes,
-        string providerLabel = "llama.cpp")
+        string providerLabel = "llama.cpp",
+        Func<ProviderToolCallStart, CancellationToken, ValueTask>? onToolCallStarted = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStreamBytes);
         var content = new StringBuilder();
@@ -38,7 +39,7 @@ internal static class OpenAiChatStreamParser
                 {
                     if (!state.SawDone && lineBytes.Count != 0)
                     {
-                        await ProcessLine(DecodeLine(lineBytes, providerLabel), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken, providerLabel);
+                        await ProcessLine(DecodeLine(lineBytes, providerLabel), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, cancellationToken, providerLabel);
                     }
                     break;
                 }
@@ -62,7 +63,7 @@ internal static class OpenAiChatStreamParser
                     {
                         var line = DecodeLine(lineBytes, providerLabel);
                         lineBytes.Clear();
-                        await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken, providerLabel);
+                        await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, cancellationToken, providerLabel);
                     }
                     else
                     {
@@ -138,6 +139,7 @@ internal static class OpenAiChatStreamParser
         List<ToolCallBuilder> calls,
         Func<string, CancellationToken, ValueTask>? onContentDelta,
         Func<string, CancellationToken, ValueTask>? onReasoningDelta,
+        Func<ProviderToolCallStart, CancellationToken, ValueTask>? onToolCallStarted,
         CancellationToken cancellationToken,
         string providerLabel)
     {
@@ -158,7 +160,7 @@ internal static class OpenAiChatStreamParser
                 state.SawDone = true;
                 return;
             }
-            await ParseChunk(data, state, content, reasoning, calls, onContentDelta, onReasoningDelta, cancellationToken, providerLabel);
+            await ParseChunk(data, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, cancellationToken, providerLabel);
             return;
         }
 
@@ -180,6 +182,7 @@ internal static class OpenAiChatStreamParser
         List<ToolCallBuilder> calls,
         Func<string, CancellationToken, ValueTask>? onContentDelta,
         Func<string, CancellationToken, ValueTask>? onReasoningDelta,
+        Func<ProviderToolCallStart, CancellationToken, ValueTask>? onToolCallStarted,
         CancellationToken cancellationToken,
         string providerLabel)
     {
@@ -263,7 +266,12 @@ internal static class OpenAiChatStreamParser
             {
                 if (toolCalls.ValueKind != JsonValueKind.Array || toolCalls.GetArrayLength() == 0)
                     throw Protocol(providerLabel, "returned an invalid streaming tool_calls delta.");
-                foreach (var item in toolCalls.EnumerateArray()) ParseToolCallDelta(item, calls, providerLabel);
+                foreach (var item in toolCalls.EnumerateArray())
+                {
+                    var started = ParseToolCallDelta(item, calls, providerLabel);
+                    if (started is not null && onToolCallStarted is not null)
+                        await onToolCallStarted(started, cancellationToken);
+                }
             }
 
             if (!choice.TryGetProperty("finish_reason", out var finish) || finish.ValueKind == JsonValueKind.Null) return;
@@ -305,7 +313,10 @@ internal static class OpenAiChatStreamParser
             && token.TryGetInt64(out value) && value >= 0;
     }
 
-    private static void ParseToolCallDelta(JsonElement item, List<ToolCallBuilder> calls, string providerLabel)
+    private static ProviderToolCallStart? ParseToolCallDelta(
+        JsonElement item,
+        List<ToolCallBuilder> calls,
+        string providerLabel)
     {
         if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("index", out var indexValue)
             || indexValue.ValueKind != JsonValueKind.Number || !indexValue.TryGetInt32(out var index) || index < 0)
@@ -334,11 +345,18 @@ internal static class OpenAiChatStreamParser
             {
                 if (arguments.ValueKind != JsonValueKind.String) throw Protocol(providerLabel, "returned invalid tool arguments.");
                 var fragment = arguments.GetString()!;
-                if (Encoding.UTF8.GetByteCount(call.Arguments.ToString()) + Encoding.UTF8.GetByteCount(fragment) > MaxToolArgumentsBytes)
+                var fragmentBytes = Encoding.UTF8.GetByteCount(fragment);
+                if (fragmentBytes > MaxToolArgumentsBytes - call.ArgumentBytes)
                     throw Protocol(providerLabel, $"tool arguments exceeded the {MaxToolArgumentsBytes}-byte limit.");
                 call.Arguments.Append(fragment);
+                call.ArgumentBytes += fragmentBytes;
             }
         }
+
+        if (call.StartPublished || call.Id is null || call.Type != "function" || call.Name is null)
+            return null;
+        call.StartPublished = true;
+        return new ProviderToolCallStart(call.Id, call.Name);
     }
 
     private static string ReadBoundedString(
@@ -381,6 +399,8 @@ internal static class OpenAiChatStreamParser
         internal string? Id;
         internal string? Type;
         internal string? Name;
+        internal bool StartPublished;
+        internal int ArgumentBytes;
         internal StringBuilder Arguments { get; } = new();
     }
 
@@ -452,4 +472,5 @@ internal static class OpenAiChatStreamParser
         long TotalTokens,
         long? CachedPromptTokens = null);
     internal sealed record ProviderToolCall(string Id, string Name, string ArgumentsJson);
+    internal sealed record ProviderToolCallStart(string Id, string Name);
 }

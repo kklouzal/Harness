@@ -2,6 +2,7 @@ import { FormEvent, KeyboardEvent, ReactNode, useEffect, useLayoutEffect, useRef
 import {
   applyAssistantDelta,
   reconcilePartialAssistant,
+  retainPartialAssistantForRun,
   type AssistantDelta,
   type PartialAssistant,
 } from './assistantDelta.ts'
@@ -138,11 +139,15 @@ import {
 import {
   acquireRequest,
   adjacentConversationIdAfterDelete,
+  applyToolCallStart,
   conversationDeletionConfirmationMatches,
   conversationSelectionMatches,
   emptyErrors,
   initialConversationLoad,
   isConversationState,
+  isToolCallStart,
+  reconcileToolCallStarts,
+  retainToolCallStartsForRun,
   reconcileConversationResource,
   releaseRequest,
   relevantError,
@@ -155,6 +160,7 @@ import {
   type ErrorChannel,
   type ErrorChannels,
   type ErrorScope,
+  type LiveToolCallStart,
   type RequestGuard,
 } from './appState.ts'
 
@@ -224,6 +230,7 @@ type ToolExecution = {
   sequence: number
   runSequence: number
   providerCallId: string
+  providerToolName: string | null
   command: string | null
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
   stdout: string
@@ -294,6 +301,16 @@ function ToolBubble({ tool }: { tool: ToolExecution }) {
         {tool.stdout && <pre><strong>stdout</strong>{'\n'}{tool.stdout}</pre>}
         {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
         {tool.error && <p className="tool-error">{tool.error}</p>}
+      </details>
+    </article>
+  )
+}
+
+function ToolCallStartedBubble({ toolCall }: { toolCall: LiveToolCallStart }) {
+  return (
+    <article className="tool-bubble tool-call-started" aria-label={`${toolCall.name} tool preparing`}>
+      <details open>
+        <summary><code>{toolCall.name}</code> · preparing…</summary>
       </details>
     </article>
   )
@@ -453,6 +470,7 @@ export function App() {
   const [reasoningMessages, setReasoningMessages] = useState<ReasoningMessage[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
+  const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
@@ -572,6 +590,7 @@ export function App() {
     reasoningMessages.map((message) => ({ role: 'assistant' as const, runId: message.runId })),
     runs,
   )
+  const visibleToolCallStarts = reconcileToolCallStarts(toolCallStarts, toolExecutions, runs)
 
   useEffect(() => {
     if (authenticationPluginType !== authenticationPlugin?.type) {
@@ -1208,6 +1227,7 @@ export function App() {
     setReasoningMessages([])
     setRuns([])
     setToolExecutions([])
+    setToolCallStarts([])
     setExecJobs([])
     setExecJobsConversationId(null)
     setSelectedExecJobId(null)
@@ -1255,6 +1275,7 @@ export function App() {
     setReasoningMessages([])
     setRuns([])
     setToolExecutions([])
+    setToolCallStarts([])
     setExecJobs([])
     setExecJobsConversationId(null)
     setSelectedExecJobId(null)
@@ -1289,6 +1310,9 @@ export function App() {
             snapshot.toolExecutions.map((tool) => ({ ...tool, createdAt: tool.requestedAt })),
           ).map(({ createdAt: _createdAt, ...tool }) => tool)
         : snapshot.toolExecutions)
+      setToolCallStarts((current) => reconcileToolCallStarts(
+        current, snapshot.toolExecutions, snapshot.runs,
+      ))
       setExecJobs((current) => merge ? reconcileExecJobs(current, snapshot.execJobs) : snapshot.execJobs)
       setExecJobsConversationId(conversationId)
     }
@@ -1357,9 +1381,23 @@ export function App() {
         setPartialAssistant((partial) => applyAssistantDelta(partial, delta, reset))
     }
     events.addEventListener('assistant-delta', (event) => consumeDelta(event as MessageEvent, false))
-    events.addEventListener('assistant-reset', (event) => consumeDelta(event as MessageEvent, true))
+    events.addEventListener('assistant-reset', (event) =>
+      consumeDelta(event as MessageEvent, true))
+    events.addEventListener('tool-call-started', (event) => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse((event as MessageEvent).data)
+      } catch {
+        return
+      }
+      if (!isCurrentLifecycle() || !isToolCallStart(parsed, conversationId)) return
+      setToolCallStarts((current) => applyToolCallStart(current, parsed))
+    })
 
-    events.onopen = () => resetPartial()
+    events.onopen = () => {
+      resetPartial()
+      if (isCurrentLifecycle()) setToolCallStarts([])
+    }
     events.onerror = () => {
       // EventSource reconnects natively. Clear non-durable text and report only persistent setup failure.
       resetPartial()
@@ -1534,6 +1572,7 @@ export function App() {
     conversationReloadingRef.current = true
     setPartialAssistant(null)
     setPartialReasoning(null)
+    setToolCallStarts([])
     setConversationReload((current) => current + 1)
   }
 
@@ -1732,7 +1771,7 @@ export function App() {
       })
       if (selectedAgentIdRef.current === agentId) {
         setConversations([]); setSelectedConversationId(null); setMessages([]); setReasoningMessages([]); setRuns([])
-        setToolExecutions([]); setPartialAssistant(null); setPartialReasoning(null)
+        setToolExecutions([]); setToolCallStarts([]); setPartialAssistant(null); setPartialReasoning(null)
       }
     } catch (reason) {
       if (selectedAgentIdRef.current === agentId)
@@ -1783,7 +1822,7 @@ export function App() {
         setConversations((current) => current.filter((item) => item.id !== conversationId))
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
         setSelectedConversationId(adjacentConversationId)
-        setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([])
+        setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setToolCallStarts([])
         setPartialAssistant(null); setPartialReasoning(null)
       }
     } catch (reason) {
@@ -1862,8 +1901,11 @@ export function App() {
       }))
       if (selectedConversationIdRef.current === conversationId) {
         forceMessagesScrollToBottom()
-        setPartialAssistant(null)
-        setPartialReasoning(null)
+        // A fast provider can stream before this creation response returns. Preserve
+        // live state already received for this run while discarding unrelated residue.
+        setPartialAssistant((current) => retainPartialAssistantForRun(current, created.run.id))
+        setPartialReasoning((current) => retainPartialAssistantForRun(current, created.run.id))
+        setToolCallStarts((current) => retainToolCallStartsForRun(current, created.run.id))
         setMessages((current) => mergeOrdered(current, [created.message]))
         setRuns((current) => mergeOrdered(current, [created.run]))
         setChannelError('mutation', null)
@@ -2392,6 +2434,7 @@ export function App() {
       if (selectedConversationIdRef.current === conversationId) {
         setPartialAssistant(null)
         setPartialReasoning(null)
+        setToolCallStarts((current) => current.filter((item) => item.runId !== runId))
         setRuns((current) => mergeOrdered(current, [cancelled]))
       }
     } catch (reason) {
@@ -3073,6 +3116,7 @@ export function App() {
               {selectedConversation && loadingMessages && <p className="muted">Loading messages…</p>}
               {selectedConversation && !loadingMessages && messages.length === 0
                 && reasoningMessages.length === 0 && toolExecutions.length === 0
+                && visibleToolCallStarts.length === 0
                 && <p className="muted">No messages yet.</p>}
               {transcriptNodes(
                 messages,
@@ -3124,6 +3168,12 @@ export function App() {
                   <MessageBody content={visiblePartialAssistant.content} kind="plain" />
                 </article>
               )}
+              {visibleToolCallStarts.map((toolCall) => (
+                <ToolCallStartedBubble
+                  key={`${toolCall.runId}:${toolCall.providerCallId}`}
+                  toolCall={toolCall}
+                />
+              ))}
             </div>
           </div>
           {selectedConversation && (

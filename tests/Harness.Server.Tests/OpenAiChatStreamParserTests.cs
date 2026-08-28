@@ -126,6 +126,52 @@ public sealed class OpenAiChatStreamParserTests
             second => { Assert.Equal("c2", second.Id); Assert.Equal("{\"command\":\"two\"}", second.ArgumentsJson); });
     }
 
+    [Fact]
+    public async Task PublishesToolCallStartBeforeArgumentsAndStreamFinish()
+    {
+        var prefix = Encoding.UTF8.GetBytes(Chunk(
+            "{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call-live\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"command\\\":\"}}]}"));
+        var started = new TaskCompletionSource<OpenAiChatStreamParser.ProviderToolCallStart>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var parsing = OpenAiChatStreamParser.ParseAsync(
+            new PrefixThenBlockingStream(prefix),
+            cancellationToken: cancellation.Token,
+            onToolCallStarted: (call, _) =>
+            {
+                started.TrySetResult(call);
+                return ValueTask.CompletedTask;
+            });
+
+        var notification = await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(new("call-live", "exec"), notification);
+        Assert.False(parsing.IsCompleted);
+
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamCanceledException>(
+            async () => await parsing);
+    }
+
+    [Fact]
+    public async Task PublishesEachToolCallStartOnlyOnceAcrossArgumentFragments()
+    {
+        var starts = new List<OpenAiChatStreamParser.ProviderToolCallStart>();
+        var stream =
+            Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\"}}]}")
+            + Chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]}", "tool_calls")
+            + Done;
+
+        await OpenAiChatStreamParser.ParseAsync(
+            new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+            onToolCallStarted: (call, _) =>
+            {
+                starts.Add(call);
+                return ValueTask.CompletedTask;
+            });
+
+        Assert.Equal([new("c1", "exec")], starts);
+    }
+
     [Theory]
     [InlineData("data: nope\n\ndata: [DONE]\n\n", "invalid JSON")]
     [InlineData("data: {\"choices\":[]}\n\ndata: [DONE]\n\n", "choices shape")]

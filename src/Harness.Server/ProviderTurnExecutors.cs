@@ -300,6 +300,9 @@ internal sealed class CodexProviderAdapter(
             CodexAppServerProtocol.DynamicToolCallParams call,
             CancellationToken token)
         {
+            if (request.ToolCallStartedCallback is not null)
+                await request.ToolCallStartedCallback(
+                    new HarnessToolCallStart(call.CallId, call.Tool));
             var toolResult = await request.ToolCallback!(
                 new HarnessToolCall(call.CallId, call.Tool, call.Arguments.GetRawText()),
                 token);
@@ -315,6 +318,9 @@ internal sealed class CodexProviderAdapter(
             IReadOnlyList<CodexAppServerOutputItem> precedingOutput,
             CancellationToken token)
         {
+            if (request.ToolCallStartedCallback is not null)
+                await request.ToolCallStartedCallback(
+                    new HarnessToolCallStart(call.CallId, call.Tool));
             var toolResult = await request.OrderedToolCallback!(
                 new HarnessToolInvocation(
                     new HarnessToolCall(call.CallId, call.Tool, call.Arguments.GetRawText()),

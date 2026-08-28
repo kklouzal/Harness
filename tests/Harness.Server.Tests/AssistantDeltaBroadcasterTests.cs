@@ -225,6 +225,57 @@ public sealed class AssistantDeltaBroadcasterTests
     }
 
     [Fact]
+    public async Task ToolCallStartsAreImmediateDeduplicatedAndReplayedWithinProviderTurn()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        using var subscription = broadcaster.Subscribe(owner, conversation)!;
+        await subscription.Reader.ReadAsync();
+
+        var call = new HarnessToolCallStart("call-live", "exec");
+        broadcaster.PublishToolCallStarted(owner, conversation, run, call);
+        broadcaster.PublishToolCallStarted(owner, conversation, run, call);
+        var started = await subscription.ToolCalls.ReadAsync();
+        Assert.Equal((conversation, run, 1L, "call-live", "exec"),
+            (started.ConversationId, started.RunId, started.Sequence,
+                started.ProviderCallId, started.Name));
+        Assert.False(subscription.ToolCalls.TryRead(out _));
+
+        using var replay = broadcaster.Subscribe(owner, conversation)!;
+        await replay.Reader.ReadAsync();
+        Assert.Equal(started, await replay.ToolCalls.ReadAsync());
+        broadcaster.AcknowledgeToolCallStarted(owner, conversation, run, call.CallId);
+        using var afterAcceptance = broadcaster.Subscribe(owner, conversation)!;
+        await afterAcceptance.Reader.ReadAsync();
+        Assert.False(afterAcceptance.ToolCalls.TryRead(out _));
+
+        broadcaster.ResetProviderTurn(owner, conversation, run);
+        Assert.False(subscription.ToolCalls.TryRead(out _));
+        broadcaster.PublishToolCallStarted(owner, conversation, run, call);
+        Assert.Equal(1, (await subscription.ToolCalls.ReadAsync()).Sequence);
+    }
+
+    [Fact]
+    public async Task ReconnectReplaysActiveToolStartsInProviderOrder()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        broadcaster.PublishToolCallStarted(
+            owner, conversation, run, new HarnessToolCallStart("call-1", "read_file"));
+        broadcaster.PublishToolCallStarted(
+            owner, conversation, run, new HarnessToolCallStart("call-2", "exec"));
+
+        using var replay = broadcaster.Subscribe(owner, conversation)!;
+        await replay.Reader.ReadAsync();
+        var first = await replay.ToolCalls.ReadAsync();
+        var second = await replay.ToolCalls.ReadAsync();
+        Assert.Equal((1L, "call-1"), (first.Sequence, first.ProviderCallId));
+        Assert.Equal((2L, "call-2"), (second.Sequence, second.ProviderCallId));
+    }
+
+    [Fact]
     public async Task ReconnectReplaysBothAccumulatedStreamsAndThenAppendsWithoutDuplication()
     {
         using var broadcaster = new AssistantDeltaBroadcaster();

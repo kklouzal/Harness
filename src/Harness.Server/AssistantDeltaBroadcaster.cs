@@ -39,6 +39,27 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     internal void PublishReasoning(Guid ownerUserId, Guid conversationId, Guid runId, string text)
         => Publish(ownerUserId, conversationId, runId, text, true);
 
+    internal void PublishToolCallStarted(
+        Guid ownerUserId,
+        Guid conversationId,
+        Guid runId,
+        HarnessToolCallStart call)
+    {
+        ArgumentNullException.ThrowIfNull(call);
+        if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
+            hub.PublishToolCallStarted(runId, call);
+    }
+
+    internal void AcknowledgeToolCallStarted(
+        Guid ownerUserId,
+        Guid conversationId,
+        Guid runId,
+        string providerCallId)
+    {
+        if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
+            hub.AcknowledgeToolCallStarted(runId, providerCallId);
+    }
+
     private void Publish(Guid ownerUserId, Guid conversationId, Guid runId, string text, bool reasoning)
     {
         if (string.IsNullOrEmpty(text)) return;
@@ -103,6 +124,12 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     }
 
     internal sealed record DeltaEvent(Guid ConversationId, Guid RunId, long Sequence, string? Text, bool Reset, bool Complete, bool Reasoning = false);
+    internal sealed record ToolCallStartedEvent(
+        Guid ConversationId,
+        Guid RunId,
+        long Sequence,
+        string ProviderCallId,
+        string Name);
 
     internal sealed class Subscription : IDisposable
     {
@@ -114,15 +141,18 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             Hub hub,
             Guid id,
             ChannelReader<DeltaEvent> reader,
+            ChannelReader<ToolCallStartedEvent> toolCalls,
             ChannelReader<bool> durableStateChanges)
         {
             _hub = hub;
             _id = id;
             Reader = reader;
+            ToolCalls = toolCalls;
             DurableStateChanges = durableStateChanges;
         }
 
         internal ChannelReader<DeltaEvent> Reader { get; }
+        internal ChannelReader<ToolCallStartedEvent> ToolCalls { get; }
         internal ChannelReader<bool> DurableStateChanges { get; }
         public void Dispose()
         {
@@ -137,8 +167,11 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         private Guid? _runId;
         private long _sequence;
         private long _reasoningSequence;
+        private long _toolCallSequence;
         private readonly StringBuilder _text = new();
         private readonly StringBuilder _reasoningText = new();
+        private readonly Dictionary<string, ToolCallStartedEvent> _toolCallStarts =
+            new(StringComparer.Ordinal);
         private int _textBytes;
         private int _reasoningTextBytes;
         private bool _reasoningStarted;
@@ -157,8 +190,10 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 _runId = runId;
                 _sequence = 0;
                 _reasoningSequence = 0;
+                _toolCallSequence = 0;
                 _text.Clear();
                 _reasoningText.Clear();
+                _toolCallStarts.Clear();
                 _textBytes = 0;
                 _reasoningTextBytes = 0;
                 _reasoningStarted = false;
@@ -187,7 +222,14 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                     FullMode = BoundedChannelFullMode.DropWrite,
                     AllowSynchronousContinuations = false
                 });
-                _subscribers.Add(id, new Subscriber(channel, durableStateChanges));
+                var toolCalls = Channel.CreateBounded<ToolCallStartedEvent>(new BoundedChannelOptions(SubscriberCapacity)
+                {
+                    SingleReader = false,
+                    SingleWriter = false,
+                    FullMode = BoundedChannelFullMode.DropWrite,
+                    AllowSynchronousContinuations = false
+                });
+                _subscribers.Add(id, new Subscriber(channel, toolCalls, durableStateChanges));
                 if (_runId is Guid runId)
                 {
                     channel.Writer.TryWrite(new DeltaEvent(
@@ -196,8 +238,45 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                         channel.Writer.TryWrite(new DeltaEvent(
                             key.ConversationId, runId, _reasoningSequence,
                             Snapshot(_reasoningText), true, false, true));
+                    foreach (var toolCall in _toolCallStarts.Values.OrderBy(call => call.Sequence))
+                        toolCalls.Writer.TryWrite(toolCall);
                 }
-                return new Subscription(this, id, channel.Reader, durableStateChanges.Reader);
+                return new Subscription(
+                    this, id, channel.Reader, toolCalls.Reader, durableStateChanges.Reader);
+            }
+        }
+
+        internal void PublishToolCallStarted(Guid runId, HarnessToolCallStart call)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _runId != runId) return;
+                if (_toolCallStarts.TryGetValue(call.CallId, out var existing))
+                {
+                    if (existing.Name != call.Name)
+                        throw new InvalidOperationException(
+                            "Provider changed an active tool-call start notification.");
+                    return;
+                }
+                // This is best-effort activity UI, not the durable tool ledger. Bound retained
+                // previews per active provider turn; the PostgreSQL snapshot remains complete.
+                if (_toolCallStarts.Count >= SubscriberCapacity) return;
+
+                var started = new ToolCallStartedEvent(
+                    key.ConversationId, runId, ++_toolCallSequence,
+                    call.CallId, call.Name);
+                _toolCallStarts.Add(call.CallId, started);
+                foreach (var subscriber in _subscribers.Values)
+                    subscriber.ToolCalls.Writer.TryWrite(started);
+            }
+        }
+
+        internal void AcknowledgeToolCallStarted(Guid runId, string providerCallId)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _runId != runId) return;
+                _toolCallStarts.Remove(providerCallId);
             }
         }
 
@@ -219,8 +298,10 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 var hadReasoning = _reasoningStarted;
                 _sequence = 0;
                 _reasoningSequence = 0;
+                _toolCallSequence = 0;
                 _text.Clear();
                 _reasoningText.Clear();
+                _toolCallStarts.Clear();
                 _textBytes = 0;
                 _reasoningTextBytes = 0;
                 _reasoningStarted = false;
@@ -292,8 +373,10 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 _runId = null;
                 _sequence = 0;
                 _reasoningSequence = 0;
+                _toolCallSequence = 0;
                 _text.Clear();
                 _reasoningText.Clear();
+                _toolCallStarts.Clear();
                 _textBytes = 0;
                 _reasoningTextBytes = 0;
                 _reasoningStarted = false;
@@ -353,6 +436,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 if (_subscribers.Remove(id, out var subscriber))
                 {
                     subscriber.Channel.Writer.TryComplete();
+                    subscriber.ToolCalls.Writer.TryComplete();
                     subscriber.DurableStateChanges.Writer.TryComplete();
                 }
             }
@@ -368,20 +452,26 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 foreach (var subscriber in _subscribers.Values)
                 {
                     subscriber.Channel.Writer.TryComplete();
+                    subscriber.ToolCalls.Writer.TryComplete();
                     subscriber.DurableStateChanges.Writer.TryComplete();
                 }
                 _subscribers.Clear();
                 _runId = null;
                 _text.Clear();
                 _reasoningText.Clear();
+                _toolCallStarts.Clear();
                 _textBytes = 0;
                 _reasoningTextBytes = 0;
             }
         }
 
-        private sealed class Subscriber(Channel<DeltaEvent> channel, Channel<bool> durableStateChanges)
+        private sealed class Subscriber(
+            Channel<DeltaEvent> channel,
+            Channel<ToolCallStartedEvent> toolCalls,
+            Channel<bool> durableStateChanges)
         {
             internal Channel<DeltaEvent> Channel { get; } = channel;
+            internal Channel<ToolCallStartedEvent> ToolCalls { get; } = toolCalls;
             internal Channel<bool> DurableStateChanges { get; } = durableStateChanges;
             internal bool Dropped;
         }
