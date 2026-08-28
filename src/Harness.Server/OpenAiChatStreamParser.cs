@@ -225,7 +225,7 @@ internal static class OpenAiChatStreamParser
             {
                 if (!state.SawFinish || state.Usage is not null || !root.TryGetProperty("usage", out var usage))
                     throw Protocol(providerLabel, "returned an invalid streaming choices shape or usage-only chunk.");
-                state.Usage = ParseUsage(usage, providerLabel);
+                state.Usage = ParseUsage(usage, telemetryDialect, providerLabel);
                 return;
             }
             if (state.SawFinish) throw Protocol(providerLabel, "returned a choice chunk after its finish reason.");
@@ -519,7 +519,10 @@ internal static class OpenAiChatStreamParser
         return found;
     }
 
-    private static ProviderUsage ParseUsage(JsonElement usage, string providerLabel)
+    private static ProviderUsage ParseUsage(
+        JsonElement usage,
+        OpenAiChatTelemetryDialect telemetryDialect,
+        string providerLabel)
     {
         if (usage.ValueKind != JsonValueKind.Object
             || !TryReadTokenCount(usage, "prompt_tokens", out var prompt)
@@ -535,14 +538,25 @@ internal static class OpenAiChatStreamParser
         if (usage.TryGetProperty("prompt_tokens_details", out var details)
             && details.ValueKind is not JsonValueKind.Null)
         {
-            if (details.ValueKind != JsonValueKind.Object
-                || !TryReadTokenCount(details, "cached_tokens", out var cached)
-                || cached > prompt)
+            if (details.ValueKind != JsonValueKind.Object)
                 throw Protocol(providerLabel, "returned invalid cached token usage.");
-            cachedPrompt = cached;
-            if (details.TryGetProperty("cache_write_tokens", out _))
+            if (details.TryGetProperty("cached_tokens", out var cachedToken)
+                && cachedToken.ValueKind is not JsonValueKind.Null)
             {
-                if (!TryReadTokenCount(details, "cache_write_tokens", out var cacheWrite)
+                if (!TryReadTokenCount(details, "cached_tokens", out var cached)
+                    || cached > prompt)
+                    throw Protocol(providerLabel, "returned invalid cached token usage.");
+                cachedPrompt = cached;
+            }
+            // vLLM 0.27.1 names newly populated APC tokens differently from
+            // the OpenAI usage shape; normalize that provider detail here.
+            var cacheWriteField = telemetryDialect == OpenAiChatTelemetryDialect.Vllm
+                ? "created_cache_tokens"
+                : "cache_write_tokens";
+            if (details.TryGetProperty(cacheWriteField, out var cacheWriteToken)
+                && cacheWriteToken.ValueKind is not JsonValueKind.Null)
+            {
+                if (!TryReadTokenCount(details, cacheWriteField, out var cacheWrite)
                     || cacheWrite > prompt)
                     throw Protocol(providerLabel, "returned invalid cache-write token usage.");
                 cacheWritePrompt = cacheWrite;

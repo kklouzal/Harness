@@ -229,6 +229,45 @@ public sealed class OpenAiChatStreamParserTests
     }
 
     [Fact]
+    public async Task TranslatesVllmCreatedCacheTokensToNeutralCacheWriteUsage()
+    {
+        var stream = Chunk("{\"content\":\"complete\"}", "stop")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":7,\"created_cache_tokens\":5}}}\n\n"
+            + Done;
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+            telemetryDialect: OpenAiChatTelemetryDialect.Vllm,
+            providerLabel: "vLLM");
+
+        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(12, 3, 15, 7, 5), turn.Usage);
+    }
+
+    [Theory]
+    [InlineData("{\"cached_tokens\":7,\"created_cache_tokens\":null}", 7, null)]
+    [InlineData("{\"cached_tokens\":null,\"created_cache_tokens\":5}", null, 5)]
+    [InlineData("{\"multimodal_tokens\":{\"image\":4}}", null, null)]
+    public async Task VllmPromptCacheDetailsRemainIndependentlyOptional(
+        string details,
+        int? expectedCached,
+        int? expectedCreated)
+    {
+        var stream = Chunk("{\"content\":\"complete\"}", "stop")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":"
+            + details + "}}\n\n" + Done;
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+            telemetryDialect: OpenAiChatTelemetryDialect.Vllm,
+            providerLabel: "vLLM");
+
+        Assert.Equal(
+            new OpenAiChatStreamParser.ProviderUsage(
+                12, 3, 15, expectedCached, expectedCreated),
+            turn.Usage);
+    }
+
+    [Fact]
     public async Task LlamaCppDialectPublishesPromptProgressAndTranslatesFinalTimings()
     {
         var progress = new List<HarnessProviderProgress>();
@@ -396,6 +435,26 @@ public sealed class OpenAiChatStreamParserTests
             + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":7,\"cache_write_tokens\":"
             + cacheWrite + "}}}\n\n" + Done,
             "cache-write token usage");
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("13")]
+    [InlineData("1.5")]
+    [InlineData("\"2\"")]
+    public async Task RejectsInvalidVllmCreatedCachePromptUsage(string cacheWrite)
+    {
+        var stream = Chunk("{\"content\":\"complete\"}", "stop")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":7,\"created_cache_tokens\":"
+            + cacheWrite + "}}}\n\n" + Done;
+
+        var exception = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+                telemetryDialect: OpenAiChatTelemetryDialect.Vllm,
+                providerLabel: "vLLM"));
+
+        Assert.Contains("cache-write token usage", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]

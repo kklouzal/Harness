@@ -140,7 +140,7 @@ public sealed class ProviderAdapterCatalogTests
                 Content = new StringContent(
                     "data: {\"id\":\"chatcmpl-vllm\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":\"inspect \"},\"finish_reason\":null}]}\n\n"
                     + "data: {\"id\":\"chatcmpl-vllm\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"state\",\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n"
-                    + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8},\"metrics\":{\"time_to_first_token_ms\":85.2,\"generation_time_ms\":20,\"queue_time_ms\":5,\"mean_itl_ms\":null,\"tokens_per_second\":10.5}}\n\n"
+                    + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":4,\"created_cache_tokens\":3}},\"metrics\":{\"time_to_first_token_ms\":85.2,\"generation_time_ms\":20,\"queue_time_ms\":5,\"mean_itl_ms\":null,\"tokens_per_second\":10.5}}\n\n"
                     + "data: [DONE]\n\n",
                     Encoding.UTF8,
                     "text/event-stream")
@@ -175,7 +175,7 @@ public sealed class ProviderAdapterCatalogTests
         Assert.Equal("inspect state", turn.ReasoningContent);
         Assert.Equal(["inspect ", "state"], reasoningDeltas);
         Assert.Equal("answer", turn.AssistantContent);
-        Assert.Equal(new HarnessTurnUsage(7, 1, null), turn.Usage);
+        Assert.Equal(new HarnessTurnUsage(7, 1, 4, 3), turn.Usage);
         Assert.Equal(85.2, turn.ProviderMetrics!.TimeToFirstTokenMilliseconds);
     }
 
