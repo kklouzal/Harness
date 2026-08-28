@@ -56,8 +56,6 @@ internal sealed record CompactionCutPlan(
 
 internal static class ConversationCompactionPlanner
 {
-    internal const int ProtectedCompletedToolPairs = 8;
-
     private sealed record ContextEnvelope(
         Guid Id,
         DateTime CreatedAt,
@@ -218,7 +216,7 @@ internal static class ConversationCompactionPlanner
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(protectedSuffixTokens);
         if (units.Any(unit => unit.RenderedTokens < 0)) throw new ArgumentOutOfRangeException(nameof(units));
 
-        var triggerTokens = ((long)contextMaximumTokens * triggerPercentage + 99) / 100;
+        var triggerTokens = TriggerTokens(contextMaximumTokens, triggerPercentage);
         if (currentRenderedTokens < triggerTokens || units.Count == 0) return null;
 
         var suffixTokens = 0;
@@ -230,16 +228,6 @@ internal static class ConversationCompactionPlanner
         }
 
         if (suffixTokens < protectedSuffixTokens) return null;
-
-        var protectedCompletedPairs = 0;
-        for (var index = units.Count - 1;
-             index >= 0 && protectedCompletedPairs < ProtectedCompletedToolPairs;
-             index--)
-        {
-            if (!IsCompletedToolPair(units[index])) continue;
-            suffixStart = Math.Min(suffixStart, index);
-            protectedCompletedPairs++;
-        }
 
         if (suffixStart == 0) return null;
 
@@ -270,16 +258,28 @@ internal static class ConversationCompactionPlanner
         ArgumentNullException.ThrowIfNull(units);
         if (cut is null) return [];
 
-        var newestCompleted = units.Where(IsCompletedToolPair)
-            .TakeLast(ProtectedCompletedToolPairs)
-            .Select(unit => unit.Id)
-            .ToHashSet();
         return cut.Prefix
             .Where(unit => !unit.IsCurrentActiveRun
-                           && IsCompletedToolPair(unit)
-                           && !newestCompleted.Contains(unit.Id))
+                           && IsCompletedToolPair(unit))
             .Select(unit => unit.Id)
             .ToArray();
+    }
+
+    internal static long TriggerTokens(int contextMaximumTokens, int triggerPercentage)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximumTokens);
+        if (triggerPercentage is < 1 or > 100)
+            throw new ArgumentOutOfRangeException(nameof(triggerPercentage));
+        return ((long)contextMaximumTokens * triggerPercentage + 99) / 100;
+    }
+
+    internal static int EffectiveProtectedSuffix(
+        int configuredProtectedSuffix,
+        int contextMaximumTokens)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(configuredProtectedSuffix);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximumTokens);
+        return Math.Min(configuredProtectedSuffix, Math.Max(1, contextMaximumTokens / 4));
     }
 
     private static List<ContextUnit> BuildOrdinaryTurnUnits(IEnumerable<ContextSourceMessage> source)

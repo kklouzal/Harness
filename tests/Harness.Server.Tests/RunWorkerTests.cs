@@ -739,14 +739,14 @@ public sealed class RunWorkerPostgreSqlTests
     public void AggregateContextLimit_AcceptsExactBytes_AndRejectsOneMoreMultibyteByte()
     {
         var aggregateBytes = 0;
-        RunWorker.AddContextContentBytes(
+        HarnessTranscript.AddContextContentBytes(
             ref aggregateBytes,
             new string('a', RunWorker.MaxAggregateContextContentBytes - 2));
-        RunWorker.AddContextContentBytes(ref aggregateBytes, "¢");
+        HarnessTranscript.AddContextContentBytes(ref aggregateBytes, "¢");
         Assert.Equal(RunWorker.MaxAggregateContextContentBytes, aggregateBytes);
 
         var exception = Assert.Throws<InvalidOperationException>(() =>
-            RunWorker.AddContextContentBytes(ref aggregateBytes, "b"));
+            HarnessTranscript.AddContextContentBytes(ref aggregateBytes, "b"));
         Assert.Equal(
             "Provider context exceeded the 1 MiB aggregate UTF-8 content limit.",
             exception.Message);

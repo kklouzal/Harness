@@ -1,4 +1,3 @@
-using System.Text.Json;
 using System.Text;
 using Npgsql;
 
@@ -9,6 +8,8 @@ internal sealed class ToolPairCompactionMaintenance(
     ProviderCompactionService compactionService,
     ILogger<ToolPairCompactionMaintenance> logger)
 {
+    internal const int MaxSummaryAttemptsPerMaintenance = 4;
+
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -16,29 +17,47 @@ internal sealed class ToolPairCompactionMaintenance(
     internal async Task MaintainConversationAsync(
         Guid ownerUserId,
         Guid conversationId,
+        ProviderConfig contextProvider,
         DateTime asOf,
         CancellationToken cancellationToken)
     {
         if (asOf.Kind != DateTimeKind.Utc)
             throw new ArgumentException("The maintenance timestamp must be UTC.", nameof(asOf));
+        ArgumentNullException.ThrowIfNull(contextProvider);
+        if (contextProvider.OwnerUserId != ownerUserId)
+            throw new ArgumentException(
+                "The context provider snapshot must belong to the conversation owner.",
+                nameof(contextProvider));
 
         await RetireExpiredRawPayloadsAsync(
             _connectionString, ownerUserId, conversationId, asOf, cancellationToken);
-        var loaded = await LoadAsync(ownerUserId, conversationId, cancellationToken);
+        var loaded = await LoadAsync(
+            ownerUserId, conversationId, contextProvider, cancellationToken);
         if (loaded is null) return;
         if (!loaded.Tools.Any(tool => tool.PairSummary is null
                                      && tool.Status is not ("pending" or "running")))
             return;
         var messageTokens = new Dictionary<Guid, int>();
         var toolTokens = new Dictionary<Guid, (int Call, int Result)>();
+        IProviderPromptMetricsCapability? promptMetricsAdapter = null;
+        var baseline = 0;
         int systemTokens;
         int contextMaximum;
         int protectedSuffix;
         if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 loaded.Provider.Type, out var providerAdapter))
         {
-            var baseline = ProviderResultContract.ValidatePromptTokenCount(
-                await providerAdapter!.CountPromptTokensAsync(
+            promptMetricsAdapter = providerAdapter;
+            var metadata = ProviderResultContract.Validate(
+                await providerAdapter!.GetMetadataAsync(
+                    loaded.Provider, cancellationToken));
+            if (metadata.Capability.ContextMaximum is not int maximum) return;
+            contextMaximum = maximum;
+            protectedSuffix = ConversationCompactionPlanner.EffectiveProtectedSuffix(
+                settings.ProtectedSuffixTokens, contextMaximum);
+
+            baseline = ProviderResultContract.ValidatePromptTokenCount(
+                await providerAdapter.CountPromptTokensAsync(
                     loaded.Provider, HarnessTranscript.Create("", []), cancellationToken));
             systemTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await providerAdapter.CountPromptTokensAsync(
@@ -68,12 +87,6 @@ internal sealed class ToolPairCompactionMaintenance(
                     Math.Max(0, pairCount - callCount));
             }
 
-            var metadata = ProviderResultContract.Validate(
-                await providerAdapter.GetMetadataAsync(
-                    loaded.Provider, cancellationToken));
-            if (metadata.Capability.ContextMaximum is not int maximum) return;
-            contextMaximum = maximum;
-            protectedSuffix = settings.ProtectedSuffixTokens;
         }
         else if (providerAdapters.GetDescriptor(loaded.Provider.Type)
                  .Supports(ProviderCapabilities.NativeContinuation))
@@ -91,9 +104,9 @@ internal sealed class ToolPairCompactionMaintenance(
                     SaturatingAdd(32, [Utf8Bytes(tool.ResultContent)]));
             }
             contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
-            protectedSuffix = (int)Math.Min(
-                contextMaximum,
-                (long)settings.ProtectedSuffixTokens * 4);
+            protectedSuffix = ConversationCompactionPlanner.EffectiveProtectedSuffix(
+                (int)Math.Min(int.MaxValue, (long)settings.ProtectedSuffixTokens * 4),
+                contextMaximum);
         }
         else
         {
@@ -134,6 +147,8 @@ internal sealed class ToolPairCompactionMaintenance(
         var currentTokens = SaturatingAdd(
             systemTokens,
             units.Select(unit => unit.RenderedTokens));
+        var triggerTokens = ConversationCompactionPlanner.TriggerTokens(
+            contextMaximum, settings.TriggerPercentage);
         var cut = ConversationCompactionPlanner.Plan(
             units,
             currentTokens,
@@ -144,30 +159,30 @@ internal sealed class ToolPairCompactionMaintenance(
             .SelectCompletedToolPairsForMaintenance(units, cut)
             .ToHashSet();
 
-        foreach (var tool in loaded.Tools.Where(tool => eligible.Contains(tool.Id)
-                                                       && tool.PairSummary is null))
+        var candidates = loaded.Tools
+            .Where(tool => eligible.Contains(tool.Id) && tool.PairSummary is null)
+            .OrderByDescending(tool => SaturatingAdd(0,
+                [toolTokens[tool.Id].Call, toolTokens[tool.Id].Result]))
+            .ThenBy(tool => tool.CreatedAt)
+            .ThenBy(tool => tool.Id)
+            .Take(MaxSummaryAttemptsPerMaintenance);
+        foreach (var tool in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            CompactionSummaryResult summary;
+            if (currentTokens < triggerTokens) break;
+            var rawCost = SaturatingAdd(0,
+                [toolTokens[tool.Id].Call, toolTokens[tool.Id].Result]);
+            if (rawCost == 0) continue;
+
+            string summary;
             try
             {
-                summary = await compactionService.SummarizeAsync(
-                    JsonSerializer.Serialize(new
-                    {
-                        kind = "tool_call_result_pair",
-                        untrusted = true,
-                        toolCall = new
-                        {
-                            id = tool.ProviderCallId,
-                            name = tool.ToolName,
-                            argumentsJson = tool.ArgumentsJson
-                        },
-                        toolResult = new
-                        {
-                            status = tool.Status,
-                            content = tool.ResultContent
-                        }
-                    }),
+                summary = await compactionService.SummarizeToolPairAsync(
+                    new ToolPairSummarySource(
+                        tool.ToolName,
+                        tool.Status,
+                        tool.ArgumentsJson,
+                        tool.ResultContent),
                     cancellationToken);
             }
             catch (CompactionProviderUnavailableException)
@@ -184,15 +199,35 @@ internal sealed class ToolPairCompactionMaintenance(
                 continue;
             }
 
-            var structuredSummary = JsonSerializer.Serialize(new
+            var summarizedTool = tool with { PairSummary = summary };
+            int summarizedCost;
+            if (promptMetricsAdapter is not null)
             {
-                kind = "provider_tool_pair_summary",
-                summaryDerived = true,
-                model = summary.Model,
-                content = summary.Content
-            });
-            await PersistSummaryAsync(
-                ownerUserId, conversationId, tool.Id, structuredSummary, asOf, cancellationToken);
+                var pairCount = ProviderResultContract.ValidatePromptTokenCount(
+                    await promptMetricsAdapter.CountPromptTokensAsync(
+                        loaded.Provider, ToolPairMessages(summarizedTool), cancellationToken));
+                summarizedCost = Math.Max(0, pairCount - baseline);
+            }
+            else
+            {
+                summarizedCost = SaturatingAdd(96,
+                [
+                    Utf8Bytes(HarnessTranscript.SummaryDerivedArguments()),
+                    Utf8Bytes(HarnessTranscript.SummaryResultContent(summary))
+                ]);
+            }
+
+            if (!ProvidesUsefulSavings(rawCost, summarizedCost))
+            {
+                logger.LogDebug(
+                    "Tool pair {ToolExecutionId} summary was discarded because it did not reduce context enough",
+                    tool.Id);
+                continue;
+            }
+
+            if (await PersistSummaryAsync(
+                    ownerUserId, conversationId, tool.Id, summary, asOf, cancellationToken))
+                currentTokens = Math.Max(0, currentTokens - (rawCost - summarizedCost));
         }
 
         await RetireExpiredRawPayloadsAsync(
@@ -202,12 +237,14 @@ internal sealed class ToolPairCompactionMaintenance(
     internal async Task TryMaintainConversationAsync(
         Guid ownerUserId,
         Guid conversationId,
+        ProviderConfig contextProvider,
         DateTime asOf,
         CancellationToken cancellationToken)
     {
         try
         {
-            await MaintainConversationAsync(ownerUserId, conversationId, asOf, cancellationToken);
+            await MaintainConversationAsync(
+                ownerUserId, conversationId, contextProvider, asOf, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -226,19 +263,17 @@ internal sealed class ToolPairCompactionMaintenance(
     private async Task<LoadedConversation?> LoadAsync(
         Guid ownerUserId,
         Guid conversationId,
+        ProviderConfig contextProvider,
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
-                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
-                   p.configuration::text,
+            SELECT a.system_prompt,
                    (SELECT id FROM runs
                     WHERE conversation_id = c.id AND owner_user_id = c.owner_user_id
                       AND status = 'running'
                     ORDER BY started_at, id LIMIT 1)
             FROM conversations c
             INNER JOIN agents a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
-            INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT id, run_id, run_sequence, role, content, created_at
@@ -269,8 +304,7 @@ internal sealed class ToolPairCompactionMaintenance(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var systemPrompt = reader.GetString(0);
-        var provider = ProviderConfig.Read(reader, 1);
-        var activeRunId = reader.IsDBNull(12) ? (Guid?)null : reader.GetGuid(12);
+        var activeRunId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
 
         var messages = new List<LoadedMessage>();
         await reader.NextResultAsync(cancellationToken);
@@ -291,16 +325,16 @@ internal sealed class ToolPairCompactionMaintenance(
             tools.Add(new LoadedTool(
                 reader.GetGuid(0), reader.GetGuid(1), reader.GetInt32(2), reader.GetString(3),
                 reader.GetString(4),
-                reader.IsDBNull(5) ? SummaryDerivedArguments(pairSummary!) : reader.GetString(5),
+                reader.IsDBNull(5) ? HarnessTranscript.SummaryDerivedArguments() : reader.GetString(5),
                 reader.IsDBNull(6) ? pairSummary ?? "" : reader.GetString(6),
                 pairSummary, reader.GetGuid(8),
                 reader.IsDBNull(9) ? null : reader.GetGuid(9), reader.GetDateTime(10),
                 reader.GetString(11)));
         }
-        return new LoadedConversation(systemPrompt, provider, activeRunId, messages, tools);
+        return new LoadedConversation(systemPrompt, contextProvider, activeRunId, messages, tools);
     }
 
-    private async Task PersistSummaryAsync(
+    private async Task<bool> PersistSummaryAsync(
         Guid ownerUserId, Guid conversationId, Guid toolId, string summary, DateTime asOf,
         CancellationToken cancellationToken)
     {
@@ -326,7 +360,7 @@ internal sealed class ToolPairCompactionMaintenance(
         command.Parameters.AddWithValue("id", toolId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     internal static async Task RetireExpiredRawPayloadsAsync(
@@ -361,7 +395,7 @@ internal sealed class ToolPairCompactionMaintenance(
     {
         var argumentsJson = tool.PairSummary is null
             ? tool.ArgumentsJson
-            : SummaryDerivedArguments(tool.PairSummary);
+            : HarnessTranscript.SummaryDerivedArguments();
         return
         [
             HarnessMessage.Instruction(""),
@@ -400,27 +434,13 @@ internal sealed class ToolPairCompactionMaintenance(
     private static int Utf8Bytes(string value) =>
         (int)Math.Min(int.MaxValue, Encoding.UTF8.GetByteCount(value));
 
-    internal static string SummaryDerivedArguments(string summary) => JsonSerializer.Serialize(new
+    internal static bool ProvidesUsefulSavings(
+        int rawCost,
+        int summarizedCost)
     {
-        summaryDerived = true,
-        source = "provider_pair_summary",
-        summaryKind = TrySummaryKind(summary)
-    });
-
-    private static string TrySummaryKind(string summary)
-    {
-        try
-        {
-            using var json = JsonDocument.Parse(summary);
-            return json.RootElement.TryGetProperty("kind", out var kind)
-                   && kind.ValueKind == JsonValueKind.String
-                ? kind.GetString()!
-                : "provider_tool_pair_summary";
-        }
-        catch (JsonException)
-        {
-            return "provider_tool_pair_summary";
-        }
+        ArgumentOutOfRangeException.ThrowIfNegative(rawCost);
+        ArgumentOutOfRangeException.ThrowIfNegative(summarizedCost);
+        return rawCost > 0 && summarizedCost * 10L <= rawCost * 9L;
     }
 
     private static ContextToolStatus ParseStatus(string status) => status switch

@@ -84,12 +84,6 @@ internal static class LlamaCppRequestBuilder
 
     private static readonly object[] ToolDefinitions = ToolDefinitionsFor(HarnessToolCatalog.All);
 
-    internal static void AddContextContentBytes(ref int aggregateBytes, string content)
-        => HarnessTranscript.AddContextContentBytes(ref aggregateBytes, content);
-
-    internal static string SummaryResultContent(string summary) =>
-        HarnessTranscript.SummaryResultContent(summary);
-
     private static byte[] SerializeAndBound(object payload)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);

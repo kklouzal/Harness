@@ -1,6 +1,6 @@
-using System.Text.Json;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 internal enum HarnessMessageKind
 {
@@ -467,7 +467,36 @@ internal static class HarnessTranscript
     }
 
     internal static string SummaryResultContent(string summary) =>
-        "Durable summary of the earlier tool call/result pair: " + summary;
+        "Durable summary of the earlier tool call/result pair: " +
+        ExtractLegacyToolPairSummaryContent(summary);
+
+    internal static string SummaryDerivedArguments() => JsonSerializer.Serialize(new
+    {
+        summaryDerived = true,
+        source = "provider_pair_summary"
+    });
+
+    internal static string ExtractLegacyToolPairSummaryContent(string summary)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(summary);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("kind", out var kind)
+                && kind.ValueKind == JsonValueKind.String
+                && kind.GetString() == "provider_tool_pair_summary"
+                && root.TryGetProperty("content", out var content)
+                && content.ValueKind == JsonValueKind.String
+                && !string.IsNullOrWhiteSpace(content.GetString()))
+                return content.GetString()!.Trim();
+        }
+        catch (JsonException)
+        {
+            // New summaries are stored as plain text. Legacy envelopes are decoded above.
+        }
+        return summary.Trim();
+    }
 
     private static void ValidateDurableIdentity(
         IReadOnlyList<HarnessDurableMessage> durableMessages,

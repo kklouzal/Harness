@@ -140,7 +140,7 @@ internal sealed class ConversationContextService(
                 reader.GetString(3),
                 reader.GetString(4),
                 pairSummary is not null
-                    ? ToolPairCompactionMaintenance.SummaryDerivedArguments(pairSummary)
+                    ? HarnessTranscript.SummaryDerivedArguments()
                     : reader.GetString(5),
                 pairSummary ?? reader.GetString(6),
                 pairSummary is not null,

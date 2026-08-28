@@ -26,9 +26,9 @@ services:
       Compaction__BaseUrl: ${HARNESS_COMPACTION_BASE_URL:-http://host.docker.internal:8081/}
       Compaction__Model: ${HARNESS_COMPACTION_MODEL:-local-model}
       Compaction__RequestTimeoutSeconds: ${HARNESS_COMPACTION_TIMEOUT_SECONDS:-120}
-      Compaction__TriggerPercentage: ${HARNESS_COMPACTION_TRIGGER_PERCENTAGE:-80}
+      Compaction__TriggerPercentage: ${HARNESS_COMPACTION_TRIGGER_PERCENTAGE:-70}
       Compaction__ProtectedSuffixTokens: ${HARNESS_COMPACTION_PROTECTED_SUFFIX_TOKENS:-32768}
-      Compaction__ReservedCompletionTokens: ${HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS:-8192}
+      Compaction__ReservedCompletionTokens: ${HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS:-1024}
       Embeddings__BaseUrl: ${HARNESS_EMBEDDINGS_BASE_URL:-http://host.docker.internal:8081/}
       Embeddings__Model: ${HARNESS_EMBEDDINGS_MODEL:-embedding-model}
       Embeddings__Dimensions: ${HARNESS_EMBEDDINGS_DIMENSIONS:-768}

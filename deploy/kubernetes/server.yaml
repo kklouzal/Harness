@@ -130,11 +130,11 @@ spec:
             - name: Compaction__RequestTimeoutSeconds
               value: "120"
             - name: Compaction__TriggerPercentage
-              value: "80"
+              value: "70"
             - name: Compaction__ProtectedSuffixTokens
               value: "32768"
             - name: Compaction__ReservedCompletionTokens
-              value: "8192"
+              value: "1024"
             - name: Embeddings__BaseUrl
               value: http://192.168.1.250:18081/
             - name: Embeddings__Model

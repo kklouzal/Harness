@@ -331,7 +331,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         {
             new HarnessDurableToolExecution(
                 toolId, runId, 1, "call_retired", "exec",
-                ToolPairCompactionMaintenance.SummaryDerivedArguments(summary),
+                HarnessTranscript.SummaryDerivedArguments(),
                 summary, true, Guid.NewGuid(), null, DateTime.UnixEpoch)
         };
 
@@ -354,6 +354,21 @@ public sealed class OpenAiCompatibleContextServiceTests
             turns[3].GetProperty("content").GetString(),
             StringComparison.Ordinal);
         Assert.Contains("listed files", turns[3].GetProperty("content").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "provider_tool_pair_summary",
+            turns[3].GetProperty("content").GetString(),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ToolPairSummaryProducesMinimalSummaryDerivedArguments()
+    {
+        using var arguments = JsonDocument.Parse(
+            HarnessTranscript.SummaryDerivedArguments());
+
+        Assert.True(arguments.RootElement.GetProperty("summaryDerived").GetBoolean());
+        Assert.Equal("provider_pair_summary", arguments.RootElement.GetProperty("source").GetString());
+        Assert.Equal(2, arguments.RootElement.EnumerateObject().Count());
     }
 
     [Fact]

@@ -88,7 +88,7 @@ Health endpoints are `GET /api/health/live` and `GET /api/health/ready`. Legacy 
 
 Conversation estimates load the conversation-selected provider, selected agent system prompt, all durable text messages, and completed durable tool call/result pairs. They use the same typed Harness transcript projection as generation before the HTTP adapter translates it for `/apply-template` and `/tokenize` with `add_special: true`. Current-only estimates perform one exact count; candidate estimates perform current and candidate-inclusive counts. Those count calls are the exact-count availability test, without a separate pre-probe. `candidateMessageTokens` is the inclusive-minus-current prompt delta, so it intentionally includes template-boundary effects. `availableTokens` is only raw `max(0, contextMaximum - promptTokens)` capacity.
 
-The compaction service resolves the owner's explicit default compaction provider or falls back to the default chat provider, then routes metadata discovery, exact counting, and non-streaming no-tools completion through that provider type's adapter. llama.cpp uses `/props`, `/v1/models`, `/apply-template`, and `/tokenize`; vLLM uses its OpenAI-compatible model metadata and tokenization surfaces. Health checks remain a separate explicit capability and are not redundantly invoked during admission or compaction. `Compaction:ReservedCompletionTokens` remains the summary output bound rather than a provider-record field. Historical transcript text is JSON-escaped and delimited as untrusted data beneath a fixed instruction contract, and provider errors do not include source or response bodies.
+The compaction service resolves the owner's explicit default compaction provider or falls back to the default chat provider, then routes metadata discovery, exact counting, and non-streaming no-tools completion through that provider type's adapter. llama.cpp uses `/props`, `/v1/models`, `/apply-template`, and `/tokenize`; vLLM uses its OpenAI-compatible model metadata and tokenization surfaces. Health checks remain a separate explicit capability and are not redundantly invoked during admission or compaction. Tool-pair maintenance starts at 70% occupancy, counts with the claimed run's immutable provider snapshot, protects one recent token suffix, and attempts the largest eligible pairs until projected occupancy falls below the trigger, with a four-attempt bound per run. Each prompt contains one plain-labeled copy of the arguments and result (with fixed delimiters escaped) and defaults to a 1,024-token summary request with a 4,096-token effective ceiling. Source fields remain delimited untrusted data beneath a fixed instruction contract. A plain-text summary is stored only when its measured projection is at least 10% smaller; legacy JSON envelopes are decoded during projection, and provider errors do not include source or response bodies.
 
 The web composer does not show the conversation's exact-context landscape below the message field. When a draft has an exact candidate estimate, only that candidate message's exact token delta appears in the `New user message (N tokens)` label; current or draft-inclusive prompt totals and raw capacity are not displayed. It debounces draft changes and remains sendable when llama.cpp metadata/counting is unavailable. Estimation is paused while local unsent turns are queued because those turns are not durable provider context; it refreshes after the queue drains. It is not an output-safe budget and does not reserve output tokens or compact context.
 
@@ -111,9 +111,9 @@ Required server settings use normal ASP.NET Core configuration keys:
 | `Compaction:BaseUrl` | `HARNESS_COMPACTION_BASE_URL` | optional one-time compaction-default import; absent/equivalent settings reuse chat, while a distinct endpoint/model/timeout creates a second record |
 | `Compaction:Model` | `HARNESS_COMPACTION_MODEL` | optional one-time compaction-default import model |
 | `Compaction:RequestTimeoutSeconds` | `HARNESS_COMPACTION_TIMEOUT_SECONDS` | optional one-time compaction-default import timeout, integer 1–600 |
-| `Compaction:TriggerPercentage` | `HARNESS_COMPACTION_TRIGGER_PERCENTAGE` | tool-pair maintenance trigger, integer 1–100 (default 80) |
-| `Compaction:ProtectedSuffixTokens` | `HARNESS_COMPACTION_PROTECTED_SUFFIX_TOKENS` | recent transcript suffix protected from tool-pair summarization, integer 1–1048576 (default 32768) |
-| `Compaction:ReservedCompletionTokens` | `HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS` | summary output bound, integer 1–131072 and less than protected suffix (default 8192) |
+| `Compaction:TriggerPercentage` | `HARNESS_COMPACTION_TRIGGER_PERCENTAGE` | tool-pair maintenance trigger, integer 1–100 (default 70) |
+| `Compaction:ProtectedSuffixTokens` | `HARNESS_COMPACTION_PROTECTED_SUFFIX_TOKENS` | recent transcript suffix protected from tool-pair summarization, capped at 25% of the live context, integer 1–1048576 (default 32768) |
+| `Compaction:ReservedCompletionTokens` | `HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS` | per-tool-pair summary output bound, integer 1–131072 (default 1024); effective requests are capped at 4096 for upgrade compatibility |
 | `Embeddings:BaseUrl` | `HARNESS_EMBEDDINGS_BASE_URL` | OpenAI-compatible embeddings endpoint base URL |
 | `Embeddings:Model` | `HARNESS_EMBEDDINGS_MODEL` | embedding model identifier stored with each vector |
 | `Embeddings:Dimensions` | `HARNESS_EMBEDDINGS_DIMENSIONS` | exact model output dimensions, integer 1–4096 |
@@ -230,9 +230,9 @@ LlamaCpp__ReservedCompletionTokens=4096 \
 Compaction__BaseUrl='http://localhost:8082/' \
 Compaction__Model='summary-model' \
 Compaction__RequestTimeoutSeconds=120 \
-Compaction__TriggerPercentage=80 \
+Compaction__TriggerPercentage=70 \
 Compaction__ProtectedSuffixTokens=32768 \
-Compaction__ReservedCompletionTokens=8192 \
+Compaction__ReservedCompletionTokens=1024 \
 Workspaces__RootPath='/tmp/harness-workspaces' \
   dotnet run --project src/Harness.Server --urls http://localhost:5080
 

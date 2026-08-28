@@ -284,15 +284,6 @@ internal sealed class RunWorker(
         string providerDisplayName = "Provider",
         IProviderNativeContinuationCapability? providerNativeContinuation = null)
     {
-        if (toolPairCompactionMaintenance is not null)
-        {
-            await toolPairCompactionMaintenance.TryMaintainConversationAsync(
-                claim.OwnerUserId,
-                claim.ConversationId,
-                maintenanceAsOf ?? DateTime.UtcNow,
-                cancellationToken);
-        }
-        var context = await LoadContextAsync(connectionString, claim, cancellationToken);
         var provider = new ProviderConfig(
             claim.ProviderId,
             claim.OwnerUserId,
@@ -304,6 +295,16 @@ internal sealed class RunWorker(
             Enabled: true,
             DisplayOrder: 0,
             ConfigurationJson: claim.ProviderConfigurationJson);
+        if (toolPairCompactionMaintenance is not null)
+        {
+            await toolPairCompactionMaintenance.TryMaintainConversationAsync(
+                claim.OwnerUserId,
+                claim.ConversationId,
+                provider,
+                maintenanceAsOf ?? DateTime.UtcNow,
+                cancellationToken);
+        }
+        var context = await LoadContextAsync(connectionString, claim, cancellationToken);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
         var messages = context.Messages;
         if ((providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0)
@@ -1684,7 +1685,7 @@ internal sealed class RunWorker(
                 reader.GetString(3),
                 reader.GetString(4),
                 pairSummary is not null
-                    ? ToolPairCompactionMaintenance.SummaryDerivedArguments(pairSummary)
+                    ? HarnessTranscript.SummaryDerivedArguments()
                     : reader.GetString(5),
                 pairSummary ?? reader.GetString(6),
                 pairSummary is not null,
@@ -2336,9 +2337,6 @@ internal sealed class RunWorker(
 
     private static string Bound(string value, int length) =>
         value.Length <= length ? value : value[..length];
-
-    internal static void AddContextContentBytes(ref int aggregateBytes, string content) =>
-        HarnessTranscript.AddContextContentBytes(ref aggregateBytes, content);
 
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId,
         Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,

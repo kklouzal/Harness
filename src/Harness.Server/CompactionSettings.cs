@@ -1,14 +1,8 @@
 internal sealed record CompactionSettings(
     Uri BaseUrl,
     string Model,
-    TimeSpan RequestTimeout,
-    int TriggerPercentage = 80,
-    int ProtectedSuffixTokens = 32_768,
-    int ReservedCompletionTokens = 8_192)
+    TimeSpan RequestTimeout)
 {
-    internal CompactionPolicySettings Policy => new(
-        TriggerPercentage, ProtectedSuffixTokens, ReservedCompletionTokens);
-
     internal static CompactionSettings FromConfiguration(IConfiguration configuration)
     {
         var baseUrlValue = Required(configuration["Compaction:BaseUrl"], "Compaction:BaseUrl");
@@ -27,15 +21,10 @@ internal sealed record CompactionSettings(
             "Compaction:RequestTimeoutSeconds",
             1,
             600);
-        var policy = CompactionPolicySettings.FromConfiguration(configuration);
-
         return new CompactionSettings(
             baseUrl!,
             model,
-            TimeSpan.FromSeconds(timeoutSeconds),
-            policy.TriggerPercentage,
-            policy.ProtectedSuffixTokens,
-            policy.ReservedCompletionTokens);
+            TimeSpan.FromSeconds(timeoutSeconds));
     }
 
     private static string Required(string? value, string name)
@@ -61,25 +50,22 @@ internal sealed record CompactionSettings(
 }
 
 internal sealed record CompactionPolicySettings(
-    int TriggerPercentage = 80,
+    int TriggerPercentage = 70,
     int ProtectedSuffixTokens = 32_768,
-    int ReservedCompletionTokens = 8_192)
+    int ReservedCompletionTokens = 1_024)
 {
     internal static CompactionPolicySettings FromConfiguration(
         IConfiguration configuration)
     {
         var triggerPercentage = Integer(
-            configuration["Compaction:TriggerPercentage"] ?? "80",
+            configuration["Compaction:TriggerPercentage"] ?? "70",
             "Compaction:TriggerPercentage", 1, 100);
         var protectedSuffixTokens = Integer(
             configuration["Compaction:ProtectedSuffixTokens"] ?? "32768",
             "Compaction:ProtectedSuffixTokens", 1, 1_048_576);
         var reservedCompletionTokens = Integer(
-            configuration["Compaction:ReservedCompletionTokens"] ?? "8192",
+            configuration["Compaction:ReservedCompletionTokens"] ?? "1024",
             "Compaction:ReservedCompletionTokens", 1, 131_072);
-        if (reservedCompletionTokens >= protectedSuffixTokens)
-            throw new InvalidOperationException(
-                "Configuration 'Compaction:ReservedCompletionTokens' must be less than 'Compaction:ProtectedSuffixTokens'.");
         return new(triggerPercentage, protectedSuffixTokens, reservedCompletionTokens);
     }
 

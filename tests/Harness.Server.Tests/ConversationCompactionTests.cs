@@ -12,9 +12,9 @@ public sealed class CompactionSettingsTests
         var settings = CompactionPolicySettings.FromConfiguration(
             new ConfigurationBuilder().Build());
 
-        Assert.Equal(80, settings.TriggerPercentage);
+        Assert.Equal(70, settings.TriggerPercentage);
         Assert.Equal(32_768, settings.ProtectedSuffixTokens);
-        Assert.Equal(8_192, settings.ReservedCompletionTokens);
+        Assert.Equal(1_024, settings.ReservedCompletionTokens);
     }
 
     [Fact]
@@ -26,9 +26,6 @@ public sealed class CompactionSettingsTests
         Assert.Equal(new Uri("http://compactor.internal:8082/base/"), settings.BaseUrl);
         Assert.Equal("summary-model", settings.Model);
         Assert.Equal(TimeSpan.FromSeconds(90), settings.RequestTimeout);
-        Assert.Equal(80, settings.TriggerPercentage);
-        Assert.Equal(32_768, settings.ProtectedSuffixTokens);
-        Assert.Equal(8_192, settings.ReservedCompletionTokens);
     }
 
     [Theory]
@@ -37,10 +34,6 @@ public sealed class CompactionSettingsTests
     [InlineData("Compaction:BaseUrl", "http://compactor/?key=secret", "query or fragment")]
     [InlineData("Compaction:RequestTimeoutSeconds", "0", "1 to 600")]
     [InlineData("Compaction:RequestTimeoutSeconds", "601", "1 to 600")]
-    [InlineData("Compaction:TriggerPercentage", "0", "1 to 100")]
-    [InlineData("Compaction:TriggerPercentage", "101", "1 to 100")]
-    [InlineData("Compaction:ProtectedSuffixTokens", "0", "1 to 1048576")]
-    [InlineData("Compaction:ReservedCompletionTokens", "0", "1 to 131072")]
     public void FromConfiguration_StrictlyValidatesValues(string key, string value, string expected)
     {
         var values = Values("http://compactor/", "summary-model", "120");
@@ -48,6 +41,23 @@ public sealed class CompactionSettingsTests
 
         var exception = Assert.Throws<InvalidOperationException>(() =>
             CompactionSettings.FromConfiguration(new ConfigurationBuilder().AddInMemoryCollection(values).Build()));
+
+        Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Compaction:TriggerPercentage", "0", "1 to 100")]
+    [InlineData("Compaction:TriggerPercentage", "101", "1 to 100")]
+    [InlineData("Compaction:ProtectedSuffixTokens", "0", "1 to 1048576")]
+    [InlineData("Compaction:ReservedCompletionTokens", "0", "1 to 131072")]
+    public void PolicyConfigurationStrictlyValidatesValues(string key, string value, string expected)
+    {
+        var values = Values("http://compactor/", "summary-model", "120");
+        values[key] = value;
+
+        var exception = Assert.Throws<InvalidOperationException>(() =>
+            CompactionPolicySettings.FromConfiguration(
+                new ConfigurationBuilder().AddInMemoryCollection(values).Build()));
 
         Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
     }
@@ -84,16 +94,15 @@ public sealed class CompactionSettingsTests
     }
 
     [Fact]
-    public void FromConfiguration_BoundsCompletionReserveBelowProtectedSuffix()
+    public void FromConfiguration_AcceptsThePreviousDefaultForUpgradeCompatibility()
     {
         var values = Values("http://compactor/", "summary-model", "120");
-        values["Compaction:ProtectedSuffixTokens"] = "100";
-        values["Compaction:ReservedCompletionTokens"] = "100";
+        values["Compaction:ReservedCompletionTokens"] = "8192";
 
-        var exception = Assert.Throws<InvalidOperationException>(() =>
-            CompactionSettings.FromConfiguration(new ConfigurationBuilder().AddInMemoryCollection(values).Build()));
+        var settings = CompactionPolicySettings.FromConfiguration(
+            new ConfigurationBuilder().AddInMemoryCollection(values).Build());
 
-        Assert.Contains("must be less", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(8_192, settings.ReservedCompletionTokens);
     }
 
     private static IConfiguration Configuration(string url, string model, string timeout) =>
@@ -335,43 +344,7 @@ public sealed class ConversationCompactionPlannerTests
     }
 
     [Fact]
-    public void Plan_ProtectsNewestEightCompletedToolPairsBeyondTokenSuffix()
-    {
-        var oldest = Unit(At(1), 100);
-        var tools = Enumerable.Range(2, 9)
-            .Select(minute => ToolUnit(At(minute), 10))
-            .ToArray();
-        var newest = Unit(At(11), 100);
-
-        var plan = ConversationCompactionPlanner.Plan(
-            [oldest, .. tools, newest], 900, 1_000, 80, 100);
-
-        Assert.NotNull(plan);
-        Assert.Equal([oldest, tools[0]], plan.Prefix);
-        Assert.Equal(tools[0], plan.Cutoff);
-        Assert.Equal(180, plan.ProtectedSuffixRenderedTokens);
-    }
-
-    [Fact]
-    public void Plan_DoesNotCountRunningToolPairTowardNewestEightCompletedPairs()
-    {
-        var oldest = Unit(At(1), 100);
-        var completed = Enumerable.Range(2, 8)
-            .Select(minute => ToolUnit(At(minute), 10))
-            .ToArray();
-        var running = ToolUnit(At(10), 10, completed: false);
-        var newest = Unit(At(11), 100);
-
-        var plan = ConversationCompactionPlanner.Plan(
-            [oldest, .. completed, running, newest], 900, 1_000, 80, 100);
-
-        Assert.NotNull(plan);
-        Assert.Equal([oldest], plan.Prefix);
-        Assert.Equal(190, plan.ProtectedSuffixRenderedTokens);
-    }
-
-    [Fact]
-    public void MaintenanceEligibilityRequiresCutAndNewestEightProtectionAndExcludesActiveIncomplete()
+    public void MaintenanceEligibilityUsesThePlannedCutAndExcludesActiveIncomplete()
     {
         var outsideCut = ToolUnit(At(1), 10);
         var insideCut = Enumerable.Range(2, 9)
@@ -384,8 +357,28 @@ public sealed class ConversationCompactionPlannerTests
 
         var selected = ConversationCompactionPlanner.SelectCompletedToolPairsForMaintenance(units, cut);
 
-        Assert.Equal([outsideCut.Id, insideCut[0].Id, insideCut[1].Id], selected);
+        Assert.Equal(
+            new[] { outsideCut.Id }.Concat(insideCut.Select(unit => unit.Id)),
+            selected);
         Assert.Empty(ConversationCompactionPlanner.SelectCompletedToolPairsForMaintenance(units, null));
+    }
+
+    [Fact]
+    public void Plan_UsesOnlyTheRecentTokenSuffixForCompletedPairProtection()
+    {
+        var oldest = Unit(At(1), 100);
+        var largePair = ToolUnit(At(2), 500);
+        var recent = Unit(At(3), 100);
+        ContextUnit[] units = [oldest, largePair, recent];
+
+        var plan = ConversationCompactionPlanner.Plan(
+            units, 800, 1_000, 70, 100);
+
+        Assert.NotNull(plan);
+        Assert.Equal([oldest, largePair], plan.Prefix);
+        Assert.Equal(
+            [largePair.Id],
+            ConversationCompactionPlanner.SelectCompletedToolPairsForMaintenance(units, plan));
     }
 
     [Fact]
@@ -411,6 +404,46 @@ public sealed class ConversationCompactionPlannerTests
             int.MaxValue,
             80,
             int.MaxValue));
+    }
+
+    [Theory]
+    [InlineData(1_000, 900, true)]
+    [InlineData(1_000, 901, false)]
+    [InlineData(500, 450, true)]
+    [InlineData(500, 451, false)]
+    [InlineData(50, 0, true)]
+    [InlineData(0, 0, false)]
+    public void ToolPairSummaryRequiresTenPercentSavings(
+        int rawCost,
+        int summarizedCost,
+        bool expected)
+    {
+        Assert.Equal(expected, ToolPairCompactionMaintenance.ProvidesUsefulSavings(
+            rawCost, summarizedCost));
+    }
+
+    [Fact]
+    public void ToolPairSummarySavingsRejectInvalidCosts()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            ToolPairCompactionMaintenance.ProvidesUsefulSavings(-1, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            ToolPairCompactionMaintenance.ProvidesUsefulSavings(1, -1));
+    }
+
+    [Theory]
+    [InlineData(32_768, 262_144, 32_768)]
+    [InlineData(32_768, 131_072, 32_768)]
+    [InlineData(32_768, 8_192, 2_048)]
+    [InlineData(131_072, 1_048_576, 131_072)]
+    [InlineData(32_768, 3, 1)]
+    public void EffectiveProtectedSuffixNeverConsumesMoreThanQuarterOfContext(
+        int configured,
+        int contextMaximum,
+        int expected)
+    {
+        Assert.Equal(expected, ConversationCompactionPlanner.EffectiveProtectedSuffix(
+            configured, contextMaximum));
     }
 
     private static ContextSourceMessage Message(
