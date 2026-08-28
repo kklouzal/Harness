@@ -1,5 +1,11 @@
 using Npgsql;
 
+if (args.Length > 0 && args[0] == ExecSandbox.InvocationArgument)
+{
+    Environment.ExitCode = ExecSandbox.Run(args);
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddApiErrors();
 builder.Services.AddSingleton<CurrentIdentity>();

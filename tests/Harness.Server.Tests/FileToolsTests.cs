@@ -232,6 +232,33 @@ public sealed class FileToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadRejectsWorkspaceSymbolicLinksWithoutOpeningTheirTargets()
+    {
+        var privateDirectory = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), "harness-file-private", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(privateDirectory);
+        var privateFile = System.IO.Path.Combine(privateDirectory, "secret.txt");
+        const string secret = "must-not-cross-file-boundary";
+        await File.WriteAllTextAsync(privateFile, secret, new UTF8Encoding(false));
+        Directory.CreateSymbolicLink(Path("escaped-directory"), privateDirectory);
+        File.CreateSymbolicLink(Path("escaped-file"), privateFile);
+        try
+        {
+            var directLink = await Read("escaped-file");
+            var directoryLink = await Read("escaped-directory/secret.txt");
+
+            Assert.Equal(("error", "invalid_path"), (directLink.Outcome, directLink.Code));
+            Assert.Equal(("error", "invalid_path"), (directoryLink.Outcome, directoryLink.Code));
+            Assert.DoesNotContain(secret, directLink.Content, StringComparison.Ordinal);
+            Assert.DoesNotContain(secret, directoryLink.Content, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(privateDirectory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task EditWithExpectedHashReplacesOneExactOrdinalOccurrenceAndPreservesBytesAndMode()
     {
         var original = new byte[] { 0xef, 0xbb, 0xbf }
@@ -381,6 +408,41 @@ public sealed class FileToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task EditRevalidationRejectsAConcurrentSymlinkSubstitution()
+    {
+        var path = Path("edit-link-race.txt");
+        await File.WriteAllTextAsync(path, "before target after", new UTF8Encoding(false));
+        var before = await File.ReadAllBytesAsync(path);
+        var privateDirectory = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), "harness-edit-private", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(privateDirectory);
+        var privateFile = System.IO.Path.Combine(privateDirectory, "auth.json");
+        await File.WriteAllTextAsync(privateFile, "private-state", new UTF8Encoding(false));
+        try
+        {
+            var result = await FileTools.EditAsync(
+                new FileTools.EditFileArguments(
+                    "edit-link-race.txt", "target", "replacement", Sha(before)),
+                _workspace,
+                beforeRevalidation: () =>
+                {
+                    File.Delete(path);
+                    File.CreateSymbolicLink(path, privateFile);
+                    return Task.CompletedTask;
+                });
+
+            Assert.Equal(("error", "race_conflict", false),
+                (result.Outcome, result.Code, result.Changed));
+            Assert.Equal("private-state", await File.ReadAllTextAsync(privateFile));
+            Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(privateDirectory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task CreateCreatesNestedParentsAndReturnsExactPayload()
     {
         var content = "héllo\n";
@@ -489,6 +551,40 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(("conflict", "race_conflict"), (result.Outcome, result.Code));
         Assert.Equal("external change", await File.ReadAllTextAsync(path));
         Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+    }
+
+    [Fact]
+    public async Task CreateRevalidationRejectsAConcurrentSymlinkSubstitution()
+    {
+        var path = Path("create-link-race.txt");
+        await File.WriteAllTextAsync(path, "before", new UTF8Encoding(false));
+        var before = await File.ReadAllBytesAsync(path);
+        var privateDirectory = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), "harness-create-private", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(privateDirectory);
+        var privateFile = System.IO.Path.Combine(privateDirectory, "auth.json");
+        await File.WriteAllTextAsync(privateFile, "private-state", new UTF8Encoding(false));
+        try
+        {
+            var result = await FileTools.CreateAsync(
+                new FileTools.CreateFileArguments(
+                    "create-link-race.txt", "replacement", Sha(before)),
+                _workspace,
+                beforePublish: () =>
+                {
+                    File.Delete(path);
+                    File.CreateSymbolicLink(path, privateFile);
+                    return Task.CompletedTask;
+                });
+
+            Assert.Equal(("conflict", "race_conflict"), (result.Outcome, result.Code));
+            Assert.Equal("private-state", await File.ReadAllTextAsync(privateFile));
+            Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(privateDirectory, recursive: true);
+        }
     }
 
     [Fact]

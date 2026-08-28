@@ -32,11 +32,12 @@ public sealed class WorkspaceSettingsTests : IDisposable
         Assert.Equal(agentId.ToString("D"), Path.GetFileName(first));
         Assert.True(Directory.Exists(first));
         Assert.True(Directory.Exists(Path.Combine(first, ".home")));
+        Assert.True(Directory.Exists(Path.Combine(first, ".tmp")));
         Assert.True(Directory.Exists(Path.Combine(first, ".tools", "bin")));
     }
 
     [Fact]
-    public void SymlinkedWorkspaceRootAndAgentDirectoryAreAccepted()
+    public void SymlinkedWorkspaceRootIsAcceptedButAgentDirectoryIsRejected()
     {
         var testRoot = Path.Combine(Path.GetTempPath(), "harness-workspace-links", Guid.NewGuid().ToString("N"));
         var realRoot = Path.Combine(testRoot, "real-root");
@@ -55,9 +56,8 @@ public sealed class WorkspaceSettingsTests : IDisposable
             Directory.CreateDirectory(agentTarget);
             Directory.CreateSymbolicLink(Path.Combine(realRoot, linkedAgent.ToString("D")), agentTarget);
 
-            Assert.Equal(
-                Path.Combine(linkedRoot, linkedAgent.ToString("D")),
-                settings.EnsureAgentWorkspace(linkedAgent));
+            Assert.Contains("must not be a symbolic link", Assert.Throws<InvalidOperationException>(() =>
+                settings.EnsureAgentWorkspace(linkedAgent)).Message);
         }
         finally
         {
@@ -285,7 +285,7 @@ public sealed class ExecToolTests : IDisposable
                     Path.Combine(_workspace, ".home"),
                     "C.UTF-8",
                     "C.UTF-8",
-                    "/tmp",
+                    Path.Combine(_workspace, ".tmp"),
                     "0022",
                     "unset",
                     "unset",
@@ -313,6 +313,33 @@ public sealed class ExecToolTests : IDisposable
         Assert.Equal("succeeded", first.Status);
         Assert.Equal("succeeded", second.Status);
         Assert.Equal("stable", second.Stdout);
+    }
+
+    [Fact]
+    public async Task ExecuteCannotReadOutsideWorkspaceDirectlyOrThroughSymbolicLink()
+    {
+        var outside = Path.Combine(
+            Path.GetTempPath(), "harness-exec-private", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outside);
+        var secretPath = Path.Combine(outside, "secret.txt");
+        const string secret = "must-not-cross-sandbox";
+        await File.WriteAllTextAsync(secretPath, secret);
+        try
+        {
+            var quotedPath = "'" + secretPath.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+            var direct = await ExecTool.ExecuteAsync($"cat -- {quotedPath}", _workspace);
+            var linked = await ExecTool.ExecuteAsync(
+                $"ln -s -- {quotedPath} escaped-secret; cat escaped-secret", _workspace);
+
+            Assert.Equal("failed", direct.Status);
+            Assert.Equal("failed", linked.Status);
+            Assert.DoesNotContain(secret, direct.Stdout, StringComparison.Ordinal);
+            Assert.DoesNotContain(secret, linked.Stdout, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(outside, recursive: true);
+        }
     }
 
     [Fact]

@@ -47,6 +47,8 @@ internal sealed record WorkspaceSettings(string RootPath)
         }
 
         Directory.CreateDirectory(path);
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidOperationException("Derived agent workspace path must not be a symbolic link or reparse point.");
         var home = Path.Combine(path, ".home");
         if (File.Exists(home))
         {
@@ -54,6 +56,10 @@ internal sealed record WorkspaceSettings(string RootPath)
         }
 
         Directory.CreateDirectory(home);
+        var temporary = Path.Combine(path, ".tmp");
+        if (File.Exists(temporary))
+            throw new InvalidOperationException("Derived agent workspace temporary path points to a file.");
+        Directory.CreateDirectory(temporary);
         var toolsBin = Path.Combine(path, ".tools", "bin");
         if (File.Exists(toolsBin))
         {

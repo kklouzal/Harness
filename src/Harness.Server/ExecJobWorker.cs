@@ -114,19 +114,8 @@ internal sealed class ExecJobWorker(
             stderrPath = Path.Combine(workspace, stderrRelative);
             using var process = new Process
             {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = "/usr/bin/setsid",
-                    WorkingDirectory = workspace,
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false
-                }
+                StartInfo = ExecSandbox.BuildStartInfo(workspace, claim.Command)
             };
-            process.StartInfo.ArgumentList.Add("/bin/bash");
-            process.StartInfo.ArgumentList.Add("--noprofile"); process.StartInfo.ArgumentList.Add("--norc");
-            process.StartInfo.ArgumentList.Add("-c"); process.StartInfo.ArgumentList.Add("umask 022\n" + claim.Command);
             ExecTool.ApplyEnvironment(process.StartInfo, workspace);
             linked.Token.ThrowIfCancellationRequested();
             process.Start(); process.StandardInput.Close();

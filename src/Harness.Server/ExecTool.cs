@@ -13,7 +13,6 @@ internal static class ExecTool
     internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(
         RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds);
 
-    private const string SetsidPath = "/usr/bin/setsid";
     private const string BashPath = "/bin/bash";
     private const string SystemPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     private const string HomeDirectory = ".home";
@@ -245,11 +244,6 @@ internal static class ExecTool
             MaxOutputBytes, workingDirectory, outputDirectory, "stdout.log");
         using var stderr = new BoundedUtf8Capture(
             MaxOutputBytes, workingDirectory, outputDirectory, "stderr.log");
-        if (!File.Exists(SetsidPath))
-        {
-            return Failure($"Required process-session helper '{SetsidPath}' was not found.");
-        }
-
         if (!File.Exists(BashPath))
         {
             return Failure($"Required shell '{BashPath}' was not found.");
@@ -259,22 +253,9 @@ internal static class ExecTool
         {
             using var process = new Process
             {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = SetsidPath,
-                    WorkingDirectory = workingDirectory,
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false
-                },
+                StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command),
                 EnableRaisingEvents = true
             };
-            process.StartInfo.ArgumentList.Add(BashPath);
-            process.StartInfo.ArgumentList.Add("--noprofile");
-            process.StartInfo.ArgumentList.Add("--norc");
-            process.StartInfo.ArgumentList.Add("-c");
-            process.StartInfo.ArgumentList.Add("umask 022\n" + command);
             ApplyEnvironment(process.StartInfo, workingDirectory);
 
             if (!process.Start())
@@ -365,7 +346,7 @@ internal static class ExecTool
             home = "$WORKSPACE/.home",
             lang = "C.UTF-8",
             lc_all = "C.UTF-8",
-            tmpdir = "/tmp",
+            tmpdir = "$WORKSPACE/.tmp",
             umask = "022",
             sourced_files = false
         },
@@ -378,18 +359,20 @@ internal static class ExecTool
     {
         var toolsBin = Path.Combine(workingDirectory, ".tools", "bin");
         var home = EnsureExecutionDirectories(workingDirectory);
+        var temporary = Path.Combine(workingDirectory, ".tmp");
         startInfo.Environment.Clear();
         startInfo.Environment["SHELL"] = BashPath;
         startInfo.Environment["PATH"] = $"{toolsBin}:{SystemPath}";
         startInfo.Environment["HOME"] = home;
         startInfo.Environment["LANG"] = "C.UTF-8";
         startInfo.Environment["LC_ALL"] = "C.UTF-8";
-        startInfo.Environment["TMPDIR"] = "/tmp";
+        startInfo.Environment["TMPDIR"] = temporary;
     }
 
     internal static string EnsureExecutionDirectories(string workingDirectory)
     {
         Directory.CreateDirectory(Path.Combine(workingDirectory, ".tools", "bin"));
+        Directory.CreateDirectory(Path.Combine(workingDirectory, ".tmp"));
         var home = Path.Combine(workingDirectory, HomeDirectory);
         if (File.Exists(home))
             throw new InvalidOperationException("Agent workspace home path points to a file.");

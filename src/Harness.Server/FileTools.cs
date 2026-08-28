@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 internal static class FileTools
 {
@@ -12,6 +15,15 @@ internal static class FileTools
     internal const int MaxEditTextLength = 30_000;
     internal const int MaxCreateContentLength = 30_000;
     internal const int MaxReadContentBytes = 131_072;
+
+    private const long OpenAt2SystemCall = 437;
+    private const int OPath = 0x200000;
+    private const int ODirectory = 0x10000;
+    private const int OCloexec = 0x80000;
+    private const ulong ResolveNoCrossDevice = 0x01;
+    private const ulong ResolveNoMagicLinks = 0x02;
+    private const ulong ResolveNoSymbolicLinks = 0x04;
+    private const ulong ResolveBeneath = 0x08;
 
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly ConcurrentDictionary<string, PathLock> PathLocks =
@@ -275,7 +287,8 @@ internal static class FileTools
 
         try
         {
-            var bytes = await File.ReadAllBytesAsync(fullPath!, cancellationToken);
+            var bytes = await ReadAllBytesConfinedAsync(
+                arguments.Path, workspace, cancellationToken);
             try { _ = StrictUtf8.GetString(bytes); }
             catch (DecoderFallbackException)
             {
@@ -389,7 +402,8 @@ internal static class FileTools
             string currentText;
             try
             {
-                currentBytes = await File.ReadAllBytesAsync(fullPath!, cancellationToken);
+                currentBytes = await ReadAllBytesConfinedAsync(
+                    arguments.Path, workspace, cancellationToken);
                 currentText = StrictUtf8.GetString(currentBytes);
                 _ = StrictUtf8.GetBytes(arguments.OldText);
                 _ = StrictUtf8.GetBytes(arguments.NewText);
@@ -453,7 +467,11 @@ internal static class FileTools
                 if (beforeRevalidation is not null) await beforeRevalidation();
 
                 byte[] revalidatedBytes;
-                try { revalidatedBytes = await File.ReadAllBytesAsync(fullPath!, cancellationToken); }
+                try
+                {
+                    revalidatedBytes = await ReadAllBytesConfinedAsync(
+                        arguments.Path, workspace, cancellationToken);
+                }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
                     return EditError(
@@ -533,7 +551,8 @@ internal static class FileTools
             {
                 try
                 {
-                    currentBytes = await File.ReadAllBytesAsync(targetPath, cancellationToken);
+                    currentBytes = await ReadAllBytesConfinedAsync(
+                        arguments.Path, workspace, cancellationToken);
                     currentHash = Sha256(currentBytes);
                     if (arguments.ExpectedSha256 is not null)
                         _ = StrictUtf8.GetString(currentBytes);
@@ -607,7 +626,11 @@ internal static class FileTools
                 byte[]? revalidatedBytes = null;
                 if (existsNow)
                 {
-                    try { revalidatedBytes = await File.ReadAllBytesAsync(targetPath, cancellationToken); }
+                    try
+                    {
+                        revalidatedBytes = await ReadAllBytesConfinedAsync(
+                            arguments.Path, workspace, cancellationToken);
+                    }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                     {
                         return CreateError(
@@ -817,6 +840,13 @@ internal static class FileTools
                 message = "File does not exist.";
                 return false;
             }
+            if (HasReparsePoint(candidate, workspace))
+            {
+                code = "invalid_path";
+                message = "Path contains a symbolic link or reparse point.";
+                fullPath = null;
+                return false;
+            }
             fullPath = candidate;
             return true;
         }
@@ -960,6 +990,81 @@ internal static class FileTools
         }
         return false;
     }
+
+    private static FileStream OpenWorkspaceFileForRead(string relativePath, string workspace)
+    {
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException(
+                "Workspace file reads require Linux openat2 path confinement.");
+
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
+        var candidate = Path.GetFullPath(Path.Combine(root, relativePath));
+        var normalizedRelativePath = Path.GetRelativePath(root, candidate);
+        var rootDescriptor = Open(root, OPath | ODirectory | OCloexec);
+        if (rootDescriptor < 0)
+            throw NativeIOException("Could not open the agent workspace");
+        try
+        {
+            var how = new OpenHow
+            {
+                Flags = (ulong)OCloexec,
+                Resolve = ResolveNoCrossDevice | ResolveNoMagicLinks |
+                          ResolveNoSymbolicLinks | ResolveBeneath
+            };
+            var descriptor = OpenAt2(
+                OpenAt2SystemCall,
+                rootDescriptor,
+                normalizedRelativePath,
+                ref how,
+                (nuint)Marshal.SizeOf<OpenHow>());
+            if (descriptor < 0)
+                throw NativeIOException("Could not safely open the requested workspace file");
+            return new FileStream(new SafeFileHandle((IntPtr)descriptor, ownsHandle: true), FileAccess.Read);
+        }
+        finally
+        {
+            _ = Close(rootDescriptor);
+        }
+    }
+
+    private static async Task<byte[]> ReadAllBytesConfinedAsync(
+        string relativePath,
+        string workspace,
+        CancellationToken cancellationToken)
+    {
+        await using var stream = OpenWorkspaceFileForRead(relativePath, workspace);
+        await using var memory = new MemoryStream();
+        await stream.CopyToAsync(memory, cancellationToken);
+        return memory.ToArray();
+    }
+
+    private static IOException NativeIOException(string operation)
+    {
+        var error = Marshal.GetLastPInvokeError();
+        return new IOException($"{operation}: {new Win32Exception(error).Message} (errno {error}).");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OpenHow
+    {
+        internal ulong Flags;
+        internal ulong Mode;
+        internal ulong Resolve;
+    }
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int Open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int Close(int fileDescriptor);
+
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern int OpenAt2(
+        long number,
+        int directoryFileDescriptor,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        ref OpenHow how,
+        nuint size);
 
     private static FileMetadata Metadata(string path, byte[] bytes) => new(
         bytes.LongLength,
