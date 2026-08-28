@@ -391,9 +391,16 @@ internal static class ConversationEvents
                    cc.provider_name, cc.provider_model,
                    cc.id = c.active_compaction_id
             FROM (
-                SELECT * FROM conversation_compactions
-                WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
-                ORDER BY created_at DESC, id DESC LIMIT 50
+                SELECT candidate.*
+                FROM conversation_compactions candidate
+                INNER JOIN conversations selected
+                    ON selected.id = candidate.conversation_id
+                   AND selected.owner_user_id = candidate.owner_user_id
+                WHERE candidate.conversation_id = @conversation_id
+                  AND candidate.owner_user_id = @owner_user_id
+                ORDER BY (candidate.id = selected.active_compaction_id) DESC,
+                         candidate.created_at DESC, candidate.id DESC
+                LIMIT 50
             ) cc
             INNER JOIN conversations c
                 ON c.id = cc.conversation_id AND c.owner_user_id = @owner_user_id

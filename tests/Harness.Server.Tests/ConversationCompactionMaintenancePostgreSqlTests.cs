@@ -243,6 +243,61 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task ToolPairMaintenanceCountsTheActiveConversationSummary()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"tool-pair-after-conversation-{Guid.NewGuid():N}",
+            "Tool-pair owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+
+        try
+        {
+            var registry = new ProviderRegistryStore(configuration);
+            var provider = Assert.IsType<ProviderConfig>(
+                await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var plugin = new ExactCompactionPlugin(provider.Type);
+            var adapters = new ProviderAdapterCatalog([plugin]);
+            var policy = new CompactionPolicySettings(70, 10, 16);
+            var compactionService = new ProviderCompactionService(
+                policy, registry, new CurrentIdentity(owner), adapters);
+            var maintenance = new ToolPairCompactionMaintenance(
+                configuration, policy, adapters, compactionService,
+                NullLogger<ToolPairCompactionMaintenance>.Instance);
+            var (conversationId, toolId) = await InsertCompactedToolHistoryAsync(
+                connectionString, owner.Id);
+
+            await maintenance.MaintainConversationAsync(
+                owner.Id, conversationId, provider, DateTime.UtcNow,
+                CancellationToken.None);
+
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT te.provider_pair_summary,
+                       te.provider_pair_compacted_at IS NOT NULL,
+                       c.provider_continuation_id,
+                       c.provider_continuation_fingerprint
+                FROM tool_executions te
+                INNER JOIN conversations c ON c.id = te.conversation_id
+                WHERE te.id = @tool AND te.owner_user_id = @owner;
+                """, connection);
+            command.Parameters.AddWithValue("tool", toolId);
+            command.Parameters.AddWithValue("owner", owner.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(0));
+            Assert.True(reader.GetBoolean(1));
+            Assert.True(reader.IsDBNull(2));
+            Assert.True(reader.IsDBNull(3));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     private static async Task<(Guid ConversationId, Guid RunId)> InsertConversationHistoryAsync(
         string connectionString,
         Guid ownerId,
@@ -286,6 +341,100 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         command.Parameters.AddWithValue("system_prompt", systemPrompt);
         await command.ExecuteNonQueryAsync();
         return (conversationId, runId);
+    }
+
+    private static async Task<(Guid ConversationId, Guid ToolId)>
+        InsertCompactedToolHistoryAsync(string connectionString, Guid ownerId)
+    {
+        var agentId = Guid.NewGuid();
+        var conversationId = Guid.NewGuid();
+        var cutoffMessageId = Guid.NewGuid();
+        var completedRunId = Guid.NewGuid();
+        var activeRunId = Guid.NewGuid();
+        var toolId = Guid.NewGuid();
+        var compactionId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO agents (id, owner_user_id, name, system_prompt)
+            VALUES (@agent, @owner, 'Tool-pair agent', 'Be precise.');
+            INSERT INTO conversations (
+                id, owner_user_id, agent_id, title,
+                provider_continuation_id, provider_continuation_fingerprint)
+            VALUES (@conversation, @owner, @agent, 'Compacted tool history',
+                    'native-thread', repeat('a', 64));
+
+            INSERT INTO messages (
+                id, owner_user_id, conversation_id, role, content, created_at)
+            VALUES (@cutoff, @owner, @conversation, 'user', 'Already summarized.',
+                    clock_timestamp() - interval '6 minutes');
+
+            INSERT INTO runs (
+                id, owner_user_id, conversation_id, status,
+                created_at, started_at, completed_at)
+            VALUES (@completed_run, @owner, @conversation, 'succeeded',
+                    clock_timestamp() - interval '5 minutes',
+                    clock_timestamp() - interval '5 minutes',
+                    clock_timestamp() - interval '4 minutes');
+            INSERT INTO messages (
+                id, owner_user_id, conversation_id, run_id, run_sequence,
+                role, content, created_at)
+            VALUES (gen_random_uuid(), @owner, @conversation, @completed_run, 0,
+                    'user', 'Inspect the historical payload.',
+                    clock_timestamp() - interval '5 minutes');
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id,
+                sequence, run_sequence, provider_call_id, provider_turn_id,
+                provider_tool_name, provider_arguments_json, provider_result_content,
+                command, status, stdout, stderr, exit_code,
+                requested_at, started_at, completed_at)
+            VALUES (@tool, @owner, @agent, @conversation, @completed_run,
+                    1, 1, 'call-history', gen_random_uuid(), 'exec',
+                    jsonb_build_object('payload', repeat('x', 450))::text,
+                    repeat('result ', 45), 'historical command', 'succeeded',
+                    '', '', 0,
+                    clock_timestamp() - interval '4 minutes 50 seconds',
+                    clock_timestamp() - interval '4 minutes 49 seconds',
+                    clock_timestamp() - interval '4 minutes 48 seconds');
+
+            INSERT INTO runs (
+                id, owner_user_id, conversation_id, status, created_at, started_at)
+            VALUES (@active_run, @owner, @conversation, 'running',
+                    clock_timestamp() - interval '1 minute',
+                    clock_timestamp() - interval '1 minute');
+            INSERT INTO messages (
+                id, owner_user_id, conversation_id, run_id, run_sequence,
+                role, content, created_at)
+            VALUES (gen_random_uuid(), @owner, @conversation, @active_run, 0,
+                    'user', repeat('newest protected request ', 6),
+                    clock_timestamp() - interval '1 minute');
+
+            INSERT INTO conversation_compactions (
+                id, owner_user_id, conversation_id, trigger_run_id, status,
+                cutoff_kind, cutoff_source_id, cutoff_created_at,
+                source_unit_count, source_rendered_tokens, source_digest,
+                output_rendered_tokens, context_tokens_before, context_tokens_after,
+                context_maximum_tokens, context_usage_unit, model, content,
+                completed_at)
+            VALUES (@compaction, @owner, @conversation, @completed_run, 'succeeded',
+                    'ordinary_turn', @cutoff,
+                    clock_timestamp() - interval '6 minutes',
+                    1, 20, repeat('b', 64), 100, 180, 120, 200, 'tokens',
+                    'summary-model', repeat('active summary ', 70), clock_timestamp());
+            UPDATE conversations
+            SET active_compaction_id = @compaction
+            WHERE id = @conversation AND owner_user_id = @owner;
+            """, connection);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("cutoff", cutoffMessageId);
+        command.Parameters.AddWithValue("completed_run", completedRunId);
+        command.Parameters.AddWithValue("active_run", activeRunId);
+        command.Parameters.AddWithValue("tool", toolId);
+        command.Parameters.AddWithValue("compaction", compactionId);
+        await command.ExecuteNonQueryAsync();
+        return (conversationId, toolId);
     }
 
     private sealed class ExactCompactionPlugin(

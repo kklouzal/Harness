@@ -89,3 +89,34 @@ test('inserts ordinary-turn and run compaction boundaries without disturbing dur
     'ordinary', 'ordinary-cut', 'run-user', 'run-tool', 'run-cut', 'later',
   ])
 })
+
+test('places the active boundary before a bounded history whose cutoff is not loaded', () => {
+  const items = orderedTranscriptItemsWithReasoning(
+    [{ id: 'visible', runId: null, runSequence: null, createdAt: '2026-01-01T00:00:02Z' }],
+    [],
+    [],
+  )
+
+  const withBoundary = insertCompactionBoundaries(items, [
+    {
+      id: 'active-cut',
+      cutoffKind: 'ordinary_turn' as const,
+      cutoffSourceId: 'older-not-loaded',
+      createdAt: '2026-01-01T00:00:01Z',
+      active: true,
+    },
+    {
+      id: 'historical-cut',
+      cutoffKind: 'ordinary_turn' as const,
+      cutoffSourceId: 'also-not-loaded',
+      createdAt: '2025-12-31T00:00:00Z',
+      active: false,
+    },
+  ])
+
+  assert.deepEqual(withBoundary.map((item) => item.kind === 'message'
+    ? item.message.id
+    : item.kind === 'compaction' ? item.compaction.id : item.kind), [
+    'active-cut', 'visible',
+  ])
+})

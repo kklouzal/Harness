@@ -23,6 +23,7 @@ export type SequencedCompaction = {
   cutoffKind: 'ordinary_turn' | 'run'
   cutoffSourceId: string
   createdAt: string
+  active?: boolean
 }
 
 export type TranscriptItem<Message, Tool> =
@@ -128,6 +129,8 @@ export function insertCompactionBoundaries<
     }
     if (anchor >= 0)
       result.splice(anchor + 1, 0, { kind: 'compaction', compaction })
+    else if (compaction.active)
+      result.unshift({ kind: 'compaction', compaction })
   }
   return result
 }

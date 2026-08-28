@@ -62,7 +62,7 @@ internal sealed class ToolPairCompactionMaintenance(
             systemTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await providerAdapter.CountPromptTokensAsync(
                     loaded.Provider,
-                    HarnessTranscript.Create(loaded.SystemPrompt, []),
+                    OccupancyBaseTranscript(loaded),
                     cancellationToken));
             foreach (var message in loaded.Messages)
             {
@@ -94,7 +94,7 @@ internal sealed class ToolPairCompactionMaintenance(
             // Native providers retain their own live context, but Core still needs a bounded,
             // reconstructable durable transcript after continuation invalidation. Use exact
             // UTF-8 storage pressure rather than pretending an unavailable tokenizer is exact.
-            systemTokens = Utf8Bytes(loaded.SystemPrompt);
+            systemTokens = HarnessTranscript.MeasureUtf8(OccupancyBaseTranscript(loaded));
             foreach (var message in loaded.Messages)
                 messageTokens[message.Id] = Utf8Bytes(message.Content);
             foreach (var tool in loaded.Tools)
@@ -367,7 +367,8 @@ internal sealed class ToolPairCompactionMaintenance(
             tools = tools.Where(tool => toolIds.Contains(tool.Id)
                                         || tool.Status is "pending" or "running").ToList();
         }
-        return new LoadedConversation(systemPrompt, contextProvider, activeRunId, messages, tools);
+        return new LoadedConversation(
+            systemPrompt, activeCompaction?.Content, contextProvider, activeRunId, messages, tools);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
@@ -479,6 +480,13 @@ internal sealed class ToolPairCompactionMaintenance(
     private static int Utf8Bytes(string value) =>
         (int)Math.Min(int.MaxValue, Encoding.UTF8.GetByteCount(value));
 
+    private static IReadOnlyList<HarnessMessage> OccupancyBaseTranscript(
+        LoadedConversation loaded) => HarnessTranscript.CreateCompacted(
+            loaded.SystemPrompt,
+            loaded.CompactionSummary,
+            [],
+            []);
+
     internal static bool ProvidesUsefulSavings(
         int rawCost,
         int summarizedCost)
@@ -500,7 +508,7 @@ internal sealed class ToolPairCompactionMaintenance(
     };
 
     private sealed record LoadedConversation(
-        string SystemPrompt, ProviderConfig Provider, Guid? ActiveRunId,
+        string SystemPrompt, string? CompactionSummary, ProviderConfig Provider, Guid? ActiveRunId,
         IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools);
     private sealed record LoadedMessage(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);

@@ -492,6 +492,30 @@ internal static class HarnessTranscript
                 "Harness transcript ended before every tool call received a result.");
     }
 
+    internal static int MeasureUtf8(IReadOnlyList<HarnessMessage> messages)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        var total = 0L;
+        void Add(string? value)
+        {
+            if (value is null || total >= int.MaxValue) return;
+            total = Math.Min(int.MaxValue, total + Encoding.UTF8.GetByteCount(value));
+        }
+
+        foreach (var message in messages)
+        {
+            Add(message.Content);
+            Add(message.ToolCallId);
+            foreach (var call in message.ToolCalls)
+            {
+                Add(call.CallId);
+                Add(call.Name);
+                Add(call.ArgumentsJson);
+            }
+        }
+        return (int)total;
+    }
+
     internal static void AddContextContentBytes(ref int aggregateBytes, string content)
     {
         var contentBytes = System.Text.Encoding.UTF8.GetByteCount(content);

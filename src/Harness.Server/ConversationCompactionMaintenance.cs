@@ -73,11 +73,11 @@ internal sealed class ConversationCompactionMaintenance(
             else
             {
                 contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
-                currentUsage = MeasureUtf8(
+                currentUsage = HarnessTranscript.MeasureUtf8(
                     HarnessTranscript.CreateCompacted(
                         loaded.SystemPrompt, loaded.ActiveCompaction?.Content,
                         projected.Messages, projected.Tools));
-                baseline = MeasureUtf8(HarnessTranscript.Create("", []));
+                baseline = HarnessTranscript.MeasureUtf8(HarnessTranscript.Create("", []));
             }
             if (currentUsage < ConversationCompactionPlanner.TriggerTokens(
                     contextMaximum, settings.TriggerPercentage))
@@ -92,7 +92,7 @@ internal sealed class ConversationCompactionMaintenance(
                     ? ProviderResultContract.ValidatePromptTokenCount(
                         await promptMetrics!.CountPromptTokensAsync(
                             contextProvider, groupTranscript, cancellationToken))
-                    : MeasureUtf8(groupTranscript);
+                    : HarnessTranscript.MeasureUtf8(groupTranscript);
                 units.Add(new ContextUnit(
                     group.SourceId,
                     group.Kind,
@@ -176,7 +176,7 @@ internal sealed class ConversationCompactionMaintenance(
                 ? ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetrics!.CountPromptTokensAsync(
                         contextProvider, nextTranscript, cancellationToken))
-                : MeasureUtf8(nextTranscript);
+                : HarnessTranscript.MeasureUtf8(nextTranscript);
             async Task<int> MeasureSummaryUsageAsync(string content)
             {
                 var summaryOnlyUsage = hasExactMetrics
@@ -186,7 +186,7 @@ internal sealed class ConversationCompactionMaintenance(
                             HarnessTranscript.Create(
                                 "", [("user", HarnessTranscript.ConversationSummaryPrefix + content)]),
                             cancellationToken))
-                    : MeasureUtf8(HarnessTranscript.Create(
+                    : HarnessTranscript.MeasureUtf8(HarnessTranscript.Create(
                         "", [("user", HarnessTranscript.ConversationSummaryPrefix + content)]));
                 return Math.Max(0, summaryOnlyUsage - baseline);
             }
@@ -554,30 +554,6 @@ internal sealed class ConversationCompactionMaintenance(
             })
         });
         return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-    }
-
-    private static int MeasureUtf8(IReadOnlyList<HarnessMessage> messages)
-    {
-        var total = 0;
-        foreach (var message in messages)
-        {
-            total = SaturatingAdd(total, message.Content);
-            total = SaturatingAdd(total, message.ToolCallId);
-            foreach (var call in message.ToolCalls)
-            {
-                total = SaturatingAdd(total, call.CallId);
-                total = SaturatingAdd(total, call.Name);
-                total = SaturatingAdd(total, call.ArgumentsJson);
-            }
-        }
-        return total;
-    }
-
-    private static int SaturatingAdd(int total, string? value)
-    {
-        if (value is null) return total;
-        var bytes = System.Text.Encoding.UTF8.GetByteCount(value);
-        return bytes > int.MaxValue - total ? int.MaxValue : total + bytes;
     }
 
     private sealed record LoadedConversation(

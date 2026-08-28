@@ -155,6 +155,50 @@ public sealed class ConversationEventsTests
     }
 
     [PostgreSqlFact]
+    public async Task RestAndStreamAlwaysIncludeTheActiveCompactionWithinTheBoundedLifecycle()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(
+                connectionString, $"sse-active-compaction-{Guid.NewGuid():N}",
+                "SSE Compaction User"));
+
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var activeCompactionId = await InsertActiveCompactionFollowedByFailures(
+                connectionString, user.Id, conversation.Id);
+
+            var rest = await client.GetFromJsonAsync<JsonElement[]>(
+                $"/api/conversations/{conversation.Id}/compactions");
+            Assert.Equal(50, rest!.Length);
+            Assert.Contains(rest, item =>
+                item.GetProperty("id").GetGuid() == activeCompactionId
+                && item.GetProperty("active").GetBoolean());
+
+            var stream = await OpenStream(client, conversation.Id, null);
+            await using var responseStream = stream.Stream;
+            using var reader = new StreamReader(responseStream);
+            var snapshot = await ReadNamedFrame(
+                reader, "conversation-state", stream.Cancellation.Token);
+            var compactions = snapshot.Data.GetProperty("compactions")
+                .EnumerateArray().ToArray();
+            Assert.Equal(50, compactions.Length);
+            Assert.Contains(compactions, item =>
+                item.GetProperty("id").GetGuid() == activeCompactionId
+                && item.GetProperty("active").GetBoolean());
+            stream.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task Stream_EmitsOwnedTransientDeltaAndResetBetweenDurableNotifications()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -621,6 +665,60 @@ public sealed class ConversationEventsTests
             await tool.ExecuteNonQueryAsync();
         }
         return toolIds;
+    }
+
+    private static async Task<Guid> InsertActiveCompactionFollowedByFailures(
+        string connectionString,
+        Guid ownerId,
+        Guid conversationId)
+    {
+        var cutoffMessageId = Guid.NewGuid();
+        var activeCompactionId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO messages (
+                id, owner_user_id, conversation_id, role, content, created_at)
+            VALUES (@cutoff, @owner, @conversation, 'user', 'Historical boundary.',
+                    clock_timestamp() - interval '2 hours');
+
+            INSERT INTO conversation_compactions (
+                id, owner_user_id, conversation_id, status,
+                cutoff_kind, cutoff_source_id, cutoff_created_at,
+                source_unit_count, source_rendered_tokens, source_digest,
+                output_rendered_tokens, context_tokens_before, context_tokens_after,
+                context_maximum_tokens, context_usage_unit, model, content,
+                created_at, completed_at)
+            VALUES (@active, @owner, @conversation, 'succeeded',
+                    'ordinary_turn', @cutoff, clock_timestamp() - interval '2 hours',
+                    1, 100, repeat('a', 64), 20, 150, 70, 200, 'tokens',
+                    'summary-model', 'Durable active summary.',
+                    clock_timestamp() - interval '1 hour',
+                    clock_timestamp() - interval '1 hour');
+            UPDATE conversations
+            SET active_compaction_id = @active
+            WHERE id = @conversation AND owner_user_id = @owner;
+
+            INSERT INTO conversation_compactions (
+                id, owner_user_id, conversation_id, status,
+                cutoff_kind, cutoff_source_id, cutoff_created_at,
+                source_unit_count, source_rendered_tokens, source_digest,
+                context_tokens_before, context_maximum_tokens, context_usage_unit,
+                model, error, created_at, completed_at)
+            SELECT gen_random_uuid(), @owner, @conversation, 'failed',
+                   'ordinary_turn', @cutoff, clock_timestamp() - interval '2 hours',
+                   1, 100, repeat('b', 64), 150, 200, 'tokens',
+                   'summary-model', 'Synthetic compaction failure.',
+                   clock_timestamp() + attempt * interval '1 millisecond',
+                   clock_timestamp() + attempt * interval '1 millisecond'
+            FROM generate_series(1, 50) attempt;
+            """, connection);
+        command.Parameters.AddWithValue("cutoff", cutoffMessageId);
+        command.Parameters.AddWithValue("active", activeCompactionId);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await command.ExecuteNonQueryAsync();
+        return activeCompactionId;
     }
 
     private static void AssertProviderSnapshot(JsonElement run, ProviderSnapshot expected)

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Xunit;
 
@@ -264,6 +265,21 @@ public sealed class HarnessTranscriptTests
             transcript[1].Content);
         Assert.Equal("new question", transcript[2].Content);
         Assert.Equal("new answer", transcript[3].Content);
+    }
+
+    [Fact]
+    public void Utf8MeasurementIncludesEveryProviderVisibleTranscriptField()
+    {
+        var transcript = new[]
+        {
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.Assistant("text", [new HarnessToolCall("call", "tool", "{\"x\":1}")]),
+            HarnessMessage.ToolResult("call", "result")
+        };
+
+        Assert.Equal(
+            Encoding.UTF8.GetByteCount("policytextcalltool{\"x\":1}callresult"),
+            HarnessTranscript.MeasureUtf8(transcript));
     }
 
     private static HarnessDurableMessage Message(
