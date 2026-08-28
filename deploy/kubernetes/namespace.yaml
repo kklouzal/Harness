@@ -5,6 +5,6 @@ metadata:
   labels:
     app.kubernetes.io/name: harness
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "0ab5c95"
+    app.kubernetes.io/version: "9151a1e"
   annotations:
-    harness.openclaw.dev/source-commit: 0ab5c95440923b0d05015f188b3785d93f902b30
+    harness.openclaw.dev/source-commit: 9151a1e8a2c6ceb95516ee69621cb051926de3c2
