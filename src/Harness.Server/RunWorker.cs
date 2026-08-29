@@ -1211,7 +1211,7 @@ internal sealed class RunWorker(
             }
             else if (call.Search is not null)
             {
-                if (context.MemoryStore is null || context.MemoryWikiStore is null)
+                if (context.MemoryWikiStore is null)
                     throw new InvalidOperationException("Memory tools are unavailable for this run.");
                 var wikiResults = await context.MemoryWikiStore.SearchAsync(
                     context.Claim.OwnerUserId,
@@ -1227,13 +1227,10 @@ internal sealed class RunWorker(
                     var normalized = NormalizeMemoryContent(memory);
                     if (!seenContent.Add(normalized)) return;
                     results.Add(new MemorySearchPayload(
-                        MemoryTools.StableId(id),
-                        memory.Length <= MemoryWikiValidation.MaxSnippetLength
-                            ? memory
-                            : memory[..MemoryWikiValidation.MaxSnippetLength]));
+                        MemoryTools.StableId(id), MemoryTools.Snippet(memory)));
                 }
                 foreach (var result in wikiResults)
-                    AddResult(result.Id, result.Snippet);
+                    AddResult(result.Id, result.Content);
 
                 if (results.Count < call.Search.Limit && context.MemoryWriteQueue is not null)
                 {
@@ -1247,17 +1244,34 @@ internal sealed class RunWorker(
                         AddResult(result.Id, result.Content);
                 }
 
-                if (results.Count < call.Search.Limit)
+                if (results.Count < call.Search.Limit && context.MemoryStore is not null)
                 {
-                    var messageResults = await context.MemoryStore.SearchAsync(
-                        context.Claim.OwnerUserId,
-                        context.AgentId,
-                        call.Search.Query,
-                        call.Search.Limit,
-                        cancellationToken);
-                    foreach (var result in messageResults)
-                        AddResult(result.Id, result.Content);
+                    try
+                    {
+                        var messageResults = await context.MemoryStore.SearchAsync(
+                            context.Claim.OwnerUserId,
+                            context.AgentId,
+                            call.Search.Query,
+                            call.Search.Limit,
+                            cancellationToken);
+                        foreach (var result in messageResults)
+                            AddResult(result.Id, result.Content);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception exception) when (results.Count > 0)
+                    {
+                        context.Logger?.LogWarning(
+                            exception,
+                            "Conversation-memory fallback failed for run {RunId}; returning {ResultCount} durable-memory results",
+                            context.Claim.Id,
+                            results.Count);
+                    }
                 }
+                else if (results.Count == 0 && context.MemoryStore is null)
+                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
                 content = JsonSerializer.Serialize(new
                 {
                     results = results.Select(result => new
@@ -1275,7 +1289,7 @@ internal sealed class RunWorker(
                     throw new InvalidOperationException("Memory tools are unavailable for this run.");
                 var stored = call.Get.Source is "memory" or "candidate"
                              && context.MemoryWriteQueue is not null
-                    ? await context.MemoryWriteQueue.GetStatusAsync(
+                    ? await context.MemoryWriteQueue.GetAsync(
                         context.Claim.OwnerUserId,
                         context.AgentId,
                         call.Get.Id,

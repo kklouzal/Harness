@@ -246,7 +246,8 @@ public sealed class MemoryWikiStorePostgreSqlTests
             Assert.Null(await store.GetAsync(ownerA.Id, agentB, "architecture/database"));
             Assert.Null(await store.GetAsync(ownerB.Id, agentOtherOwner, "architecture/database"));
             var result = Assert.Single(await store.SearchAsync(ownerA.Id, agentA, "second", 10));
-            Assert.Equal("architecture/database", result.Path);
+            Assert.Equal(second.Id, result.Id);
+            Assert.Equal("# PostgreSQL\n\nSecond.", result.Content);
             Assert.Single(await store.SearchAsync(
                 ownerA.Id, agentA, "what changed in PostgreSQL second", 10));
             Assert.Empty(await store.SearchAsync(ownerA.Id, agentB, "second", 10));
@@ -522,8 +523,6 @@ public sealed class MemoryWikiStorePostgreSqlTests
             Assert.Equal("created body", (await store.GetAsync(owner.Id, agent, "created"))!.Markdown);
             Assert.Equal(2L, await CandidateCount(
                 connectionString, claims.Select(item => item.Id).ToArray(), "curated"));
-            var receipt = await queue.GetStatusAsync(owner.Id, agent, claims[0].Id);
-            Assert.Equal("curated", receipt!.Status);
 
             await queue.EnqueueAsync(owner.Id, agent, "conflict candidate");
             var conflictClaims = await queue.ClaimBatchAsync(10);

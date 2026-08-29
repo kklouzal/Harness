@@ -15,7 +15,7 @@ internal sealed class MemoryWikiStore
 
     internal MemoryWikiStore(string connectionString) => _connectionString = connectionString;
 
-    internal async Task<IReadOnlyList<WikiSearchResult>> SearchAsync(
+    internal async Task<IReadOnlyList<StoredMemorySearchResult>> SearchAsync(
         Guid ownerUserId,
         Guid agentId,
         string query,
@@ -42,13 +42,13 @@ internal sealed class MemoryWikiStore
                 WHERE page.owner_user_id = @owner_user_id
                   AND page.agent_id = @agent_id
             )
-            SELECT id, path, title, markdown, created_at, updated_at
+            SELECT id, markdown
             FROM scored
             WHERE lexical_score > 0
             ORDER BY lexical_score DESC, updated_at DESC, path, id
             LIMIT @limit;
             """;
-        var results = new List<WikiSearchResult>();
+        var results = new List<StoredMemorySearchResult>();
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
@@ -59,13 +59,7 @@ internal sealed class MemoryWikiStore
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            var markdown = reader.GetString(3);
-            results.Add(new WikiSearchResult(
-                reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
-                markdown.Length <= MemoryWikiValidation.MaxSnippetLength
-                    ? markdown
-                    : markdown[..MemoryWikiValidation.MaxSnippetLength],
-                reader.GetDateTime(4), reader.GetDateTime(5)));
+            results.Add(new StoredMemorySearchResult(reader.GetGuid(0), reader.GetString(1)));
         }
         return results;
     }
@@ -182,8 +176,6 @@ internal sealed class MemoryWikiStore
         return await reader.ReadAsync(cancellationToken) ? ReadPage(reader) : null;
     }
 
-    internal sealed record WikiSearchResult(
-        Guid Id, string Path, string Title, string Snippet, DateTime CreatedAt, DateTime UpdatedAt);
     internal sealed record WikiPage(
         Guid Id, string Path, string Title, string Markdown, DateTime CreatedAt, DateTime UpdatedAt);
 }
@@ -218,7 +210,7 @@ internal sealed class MemoryWriteQueue
                 content_hash)
                 WHERE status IN ('pending', 'processing')
             DO UPDATE SET id = memory_write_candidates.id
-            RETURNING id, created_at, content;
+            RETURNING id, content;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -232,9 +224,9 @@ internal sealed class MemoryWriteQueue
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
             throw new InvalidOperationException("Memory writes are unavailable for this agent.");
-        if (!string.Equals(reader.GetString(2), content, StringComparison.Ordinal))
+        if (!string.Equals(reader.GetString(1), content, StringComparison.Ordinal))
             throw new InvalidOperationException("Memory write content identity conflicted.");
-        return new QueuedMemoryWrite(reader.GetGuid(0), reader.GetDateTime(1));
+        return new QueuedMemoryWrite(reader.GetGuid(0));
     }
 
     internal async Task<IReadOnlyList<MemoryWriteCandidate>> ClaimBatchAsync(
@@ -307,7 +299,7 @@ internal sealed class MemoryWriteQueue
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task<MemoryWriteStatus?> GetStatusAsync(
+    internal async Task<StoredMemorySearchResult?> GetAsync(
         Guid ownerUserId,
         Guid agentId,
         Guid candidateId,
@@ -316,7 +308,7 @@ internal sealed class MemoryWriteQueue
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT id, content, status, attempts, created_at, updated_at, last_error
+            SELECT id, content
             FROM memory_write_candidates
             WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id;
             """, connection);
@@ -325,10 +317,7 @@ internal sealed class MemoryWriteQueue
         command.Parameters.AddWithValue("agent_id", agentId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        return new MemoryWriteStatus(
-            reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3),
-            reader.GetDateTime(4), reader.GetDateTime(5),
-            reader.IsDBNull(6) ? null : reader.GetString(6));
+        return new StoredMemorySearchResult(reader.GetGuid(0), reader.GetString(1));
     }
 
     internal async Task<IReadOnlyList<StoredMemorySearchResult>> SearchAsync(
@@ -587,11 +576,7 @@ internal sealed class MemoryWriteQueue
                 && candidate.AgentId == scope.AgentId && candidate.LeaseId == scope.LeaseId);
     }
 
-    internal sealed record QueuedMemoryWrite(Guid Id, DateTime CreatedAt);
-    internal sealed record MemoryWriteStatus(
-        Guid Id, string Content, string Status, int Attempts, DateTime CreatedAt, DateTime UpdatedAt,
-        string? LastError);
-    internal sealed record StoredMemorySearchResult(Guid Id, string Content);
+    internal sealed record QueuedMemoryWrite(Guid Id);
     internal sealed record MemoryWriteCandidate(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Content, int Attempts,
         DateTime AvailableAt, DateTime CreatedAt, Guid LeaseId);
@@ -599,3 +584,5 @@ internal sealed class MemoryWriteQueue
     internal sealed record CuratorUpsert(
         string Path, string Title, string Markdown, Guid? ExistingPageId, DateTime? ExistingUpdatedAt);
 }
+
+internal sealed record StoredMemorySearchResult(Guid Id, string Content);

@@ -14,6 +14,7 @@ internal static class MemoryTools
     internal const int MaxLimit = 12;
     internal const int MaxQueryLength = 2_000;
     internal const int MaxContentLength = 32_768;
+    internal const int MaxSnippetLength = 500;
     internal const int MaxProviderResponseBytes = 1_048_576;
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
@@ -132,7 +133,7 @@ internal static class MemoryTools
             }
 
             var query = queryValue.GetString()?.Trim();
-            if (string.IsNullOrEmpty(query) || query.Length > MaxQueryLength)
+            if (string.IsNullOrEmpty(query) || query.EnumerateRunes().Count() > MaxQueryLength)
             {
                 error = $"memory_search query must contain 1 to {MaxQueryLength} characters after trimming.";
                 return false;
@@ -275,6 +276,19 @@ internal static class MemoryTools
         value.Length <= length ? value : value[..length];
 
     internal static string StableId(Guid id) => $"memory:{id:D}";
+
+    internal static string Snippet(string content)
+    {
+        var utf16Length = 0;
+        var runeCount = 0;
+        foreach (var rune in content.EnumerateRunes())
+        {
+            if (runeCount == MaxSnippetLength) return content[..utf16Length];
+            utf16Length += rune.Utf16SequenceLength;
+            runeCount++;
+        }
+        return content;
+    }
 
     private static bool TryParseStableId(string? value, out string? source, out Guid id)
     {

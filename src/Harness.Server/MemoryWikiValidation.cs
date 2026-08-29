@@ -4,8 +4,6 @@ internal static class MemoryWikiValidation
     internal const int MaxPathLength = 500;
     internal const int MaxTitleLength = 200;
     internal const int MaxMarkdownBytes = 1_048_576;
-    internal const int MaxSnippetLength = 500;
-
     internal static bool TryNormalizePath(string? input, out string? path, out string? error)
     {
         path = input?.Trim().ToLowerInvariant();

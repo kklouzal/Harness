@@ -1,5 +1,6 @@
 using Npgsql;
 using NpgsqlTypes;
+using System.Text;
 
 internal static class MemoryWikiEndpoints
 {
@@ -23,7 +24,8 @@ internal static class MemoryWikiEndpoints
         CancellationToken cancellationToken)
     {
         var normalizedQuery = query?.Trim();
-        if (query is not null && (string.IsNullOrEmpty(normalizedQuery) || normalizedQuery.Length > MaxQueryLength))
+        if (query is not null && (string.IsNullOrEmpty(normalizedQuery)
+            || normalizedQuery.EnumerateRunes().Count() > MaxQueryLength))
         {
             return Results.BadRequest(new
             {

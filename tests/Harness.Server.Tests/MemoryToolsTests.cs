@@ -42,6 +42,25 @@ public sealed class MemoryToolsTests
             "{\"query\":\"first\",\"query\":\"second\"}", out _, out _));
         Assert.False(MemoryTools.TryParseSearchArguments(
             "{\"query\":\"ok\",\"limit\":1,\"limit\":2}", out _, out _));
+
+        var exactUnicodeLimit = string.Concat(
+            Enumerable.Repeat("😀", MemoryTools.MaxQueryLength));
+        Assert.True(MemoryTools.TryParseSearchArguments(
+            JsonSerializer.Serialize(new { query = exactUnicodeLimit }), out _, out _));
+        Assert.False(MemoryTools.TryParseSearchArguments(
+            JsonSerializer.Serialize(new { query = exactUnicodeLimit + "😀" }), out _, out _));
+    }
+
+    [Fact]
+    public void Snippet_TruncatesAtUnicodeScalarBoundary()
+    {
+        var content = new string('x', MemoryTools.MaxSnippetLength - 1) + "😀tail";
+
+        var snippet = MemoryTools.Snippet(content);
+
+        Assert.EndsWith("😀", snippet, StringComparison.Ordinal);
+        Assert.Equal(MemoryTools.MaxSnippetLength, snippet.EnumerateRunes().Count());
+        Assert.Equal(snippet, MemoryTools.Snippet(snippet));
     }
 
     [Fact]

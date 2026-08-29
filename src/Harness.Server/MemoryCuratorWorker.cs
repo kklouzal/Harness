@@ -129,7 +129,7 @@ internal sealed class MemoryCuratorWorker(
                 provider.Type, out _)
             || !providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(
                 provider.Type, out _))
-            throw new InvalidOperationException("Configured memory curator provider was unavailable.");
+            throw new ProviderUnavailableException("Configured memory curator provider was unavailable.");
 
         var pages = await wikiStore.ListRecentAsync(
             first.OwnerUserId, first.AgentId, MaxContextPages, cancellationToken);
@@ -217,22 +217,8 @@ internal sealed class MemoryCuratorWorker(
         if (completion.FinishReason != HarnessFinishReason.Completed
             || string.IsNullOrWhiteSpace(completion.Content)
             || Encoding.UTF8.GetByteCount(completion.Content) > MaxResponseBytes)
-            throw new InvalidOperationException("Memory curator provider returned an invalid completion.");
+            throw new ProviderProtocolException("Memory curator provider returned an invalid completion.");
         return completion.Content;
-    }
-
-    private static bool TryGetUniqueProperty(JsonElement element, string name, out JsonElement value)
-    {
-        var found = false;
-        value = default;
-        foreach (var property in element.EnumerateObject())
-        {
-            if (property.Name != name) continue;
-            if (found) return false;
-            found = true;
-            value = property.Value;
-        }
-        return found;
     }
 
     internal static IReadOnlyList<MemoryWriteQueue.CuratorUpsert> ParseOperations(JsonElement root)
@@ -242,7 +228,7 @@ internal sealed class MemoryCuratorWorker(
             || !root.TryGetProperty("operations", out var operations)
             || operations.ValueKind != JsonValueKind.Array
             || operations.GetArrayLength() > MaxOperations)
-            throw new InvalidOperationException("Memory curator returned invalid operations.");
+            throw new ProviderProtocolException("Memory curator returned invalid operations.");
 
         var parsed = new List<MemoryWriteQueue.CuratorUpsert>();
         var paths = new HashSet<string>(StringComparer.Ordinal);
@@ -251,26 +237,27 @@ internal sealed class MemoryCuratorWorker(
             if (operation.ValueKind != JsonValueKind.Object
                 || !HasExactProperties(operation,
                     ["path", "title", "markdown", "existingPageId", "existingUpdatedAt"]))
-                throw new InvalidOperationException("Memory curator returned an invalid operation shape.");
+                throw new ProviderProtocolException("Memory curator returned an invalid operation shape.");
             if (!operation.TryGetProperty("path", out var pathValue)
                 || pathValue.ValueKind != JsonValueKind.String
                 || !MemoryWikiValidation.TryNormalizePath(pathValue.GetString(), out var path, out _))
-                throw new InvalidOperationException("Memory curator returned an invalid path.");
+                throw new ProviderProtocolException("Memory curator returned an invalid path.");
             if (!paths.Add(path!))
-                throw new InvalidOperationException("Memory curator returned duplicate operation paths.");
+                throw new ProviderProtocolException("Memory curator returned duplicate operation paths.");
             if (!operation.TryGetProperty("title", out var titleValue)
                 || titleValue.ValueKind != JsonValueKind.String)
-                throw new InvalidOperationException("Memory curator returned an invalid title.");
+                throw new ProviderProtocolException("Memory curator returned an invalid title.");
             var title = titleValue.GetString()?.Trim();
-            if (string.IsNullOrEmpty(title) || title.Length > MemoryWikiValidation.MaxTitleLength)
-                throw new InvalidOperationException("Memory curator returned an invalid title.");
+            if (string.IsNullOrEmpty(title)
+                || title.EnumerateRunes().Count() > MemoryWikiValidation.MaxTitleLength)
+                throw new ProviderProtocolException("Memory curator returned an invalid title.");
             if (!operation.TryGetProperty("markdown", out var markdownValue)
                 || markdownValue.ValueKind != JsonValueKind.String)
-                throw new InvalidOperationException("Memory curator returned invalid markdown.");
+                throw new ProviderProtocolException("Memory curator returned invalid markdown.");
             var markdown = markdownValue.GetString()!;
             if (string.IsNullOrWhiteSpace(markdown)
                 || Encoding.UTF8.GetByteCount(markdown) > MemoryWikiValidation.MaxMarkdownBytes)
-                throw new InvalidOperationException("Memory curator returned invalid markdown.");
+                throw new ProviderProtocolException("Memory curator returned invalid markdown.");
 
             var idValue = operation.GetProperty("existingPageId");
             var timestampValue = operation.GetProperty("existingUpdatedAt");
@@ -283,7 +270,7 @@ internal sealed class MemoryCuratorWorker(
                 || timestampValue.ValueKind != JsonValueKind.String
                 || !TryParseCanonicalGuid(idValue.GetString(), out var existingPageId)
                 || !TryParseCanonicalTimestamp(timestampValue.GetString(), out var existingUpdatedAt))
-                throw new InvalidOperationException("Memory curator returned invalid existing-page identity.");
+                throw new ProviderProtocolException("Memory curator returned invalid existing-page identity.");
             parsed.Add(new MemoryWriteQueue.CuratorUpsert(
                 path!, title, markdown, existingPageId, existingUpdatedAt));
         }
@@ -293,14 +280,22 @@ internal sealed class MemoryCuratorWorker(
     internal static IReadOnlyList<MemoryWriteQueue.CuratorUpsert> ParseOperations(string json)
     {
         if (Encoding.UTF8.GetByteCount(json) > MaxResponseBytes)
-            throw new InvalidOperationException("Memory curator decision exceeded its size limit.");
-        using var decision = JsonDocument.Parse(json, new JsonDocumentOptions
+            throw new ProviderProtocolException("Memory curator decision exceeded its size limit.");
+        try
         {
-            AllowTrailingCommas = false,
-            CommentHandling = JsonCommentHandling.Disallow,
-            MaxDepth = 16
-        });
-        return ParseOperations(decision.RootElement);
+            using var decision = JsonDocument.Parse(json, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = false,
+                CommentHandling = JsonCommentHandling.Disallow,
+                MaxDepth = 16
+            });
+            return ParseOperations(decision.RootElement);
+        }
+        catch (JsonException exception)
+        {
+            throw new ProviderProtocolException(
+                "Memory curator returned invalid JSON.", exception);
+        }
     }
 
     private static bool HasExactProperties(JsonElement element, string[] names)

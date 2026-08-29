@@ -72,16 +72,18 @@ public sealed class MemoryCuratorWorkerTests
     {
         Assert.Equal("{}", MemoryCuratorWorker.ReadCompletionContent(
             new HarnessTextCompletion("{}", HarnessFinishReason.Completed, null)));
-        Assert.Throws<InvalidOperationException>(() =>
+        Assert.Throws<ProviderProtocolException>(() =>
             MemoryCuratorWorker.ReadCompletionContent(
                 new HarnessTextCompletion("{}", HarnessFinishReason.OutputLimit, null)));
-        Assert.Throws<InvalidOperationException>(() =>
+        Assert.Throws<ProviderProtocolException>(() =>
             MemoryCuratorWorker.ReadCompletionContent(
                 new HarnessTextCompletion(" ", HarnessFinishReason.Completed, null)));
-        Assert.Throws<InvalidOperationException>(() =>
+        Assert.Throws<ProviderProtocolException>(() =>
             MemoryCuratorWorker.ReadCompletionContent(new HarnessTextCompletion(
                 new string('a', MemoryCuratorWorker.MaxResponseBytes + 1),
                 HarnessFinishReason.Completed, null)));
+        Assert.Throws<ProviderProtocolException>(() =>
+            MemoryCuratorWorker.ParseOperations("not JSON"));
     }
 
     [Fact]
@@ -113,11 +115,15 @@ public sealed class MemoryCuratorWorkerTests
         AssertInvalid(Operation("page", "null", "null", markdown: new string('é', 524_289)));
         AssertInvalid(Operation(new string('a', MemoryWikiValidation.MaxPathLength + 1), "null", "null"));
         AssertInvalid(Operation("page", "null", "null", title: new string('t', MemoryWikiValidation.MaxTitleLength + 1)));
-        Assert.Throws<InvalidOperationException>(() => MemoryCuratorWorker.ParseOperations(
+        Assert.Single(Parse(Operation("unicode-title", "null", "null", title:
+            string.Concat(Enumerable.Repeat("😀", MemoryWikiValidation.MaxTitleLength)))));
+        AssertInvalid(Operation("unicode-title", "null", "null", title:
+            string.Concat(Enumerable.Repeat("😀", MemoryWikiValidation.MaxTitleLength + 1))));
+        Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseOperations(
             "{\"operations\":[]}" + new string(' ', 1_048_577)));
         var deep = "{\"operations\":[],\"x\":" + string.Concat(Enumerable.Repeat("[", 20)) + "0" +
             string.Concat(Enumerable.Repeat("]", 20)) + "}";
-        Assert.ThrowsAny<JsonException>(() => MemoryCuratorWorker.ParseOperations(deep));
+        Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseOperations(deep));
     }
 
     [Theory]

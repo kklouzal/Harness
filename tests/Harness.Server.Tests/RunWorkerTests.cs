@@ -2883,7 +2883,7 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 1 => Sse(HttpStatusCode.OK,
                     ToolStream("memory_search_neutral", MemoryTools.SearchName,
-                        "{\"query\":\"please recall alpha preferences\",\"limit\":2}")),
+                        "{\"query\":\"please recall alpha preferences\",\"limit\":3}")),
                 2 => Sse(HttpStatusCode.OK,
                     ToolStream("memory_get_neutral", MemoryTools.GetName,
                         JsonSerializer.Serialize(new { id = MemoryTools.StableId(page.Id) }))),
@@ -2896,7 +2896,7 @@ public sealed class RunWorkerPostgreSqlTests
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture), client, claim,
                 providerContextService: CreateProviderContextService(),
-                memoryStore: CreateMemoryStore(fixture),
+                memoryStore: CreateMemoryStore(fixture, failEmbeddings: true),
                 memoryWikiStore: wikiStore,
                 memoryWriteQueue: queue);
 
@@ -4329,18 +4329,22 @@ public sealed class RunWorkerPostgreSqlTests
             CancellationToken cancellationToken) => Task.FromResult("test-scope");
     }
 
-    private static MemoryStore CreateMemoryStore(Fixture fixture)
+    private static MemoryStore CreateMemoryStore(Fixture fixture, bool failEmbeddings = false)
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?>
             {
                 ["ConnectionStrings:Postgres"] = fixture.ConnectionString
             }).Build();
-        var factory = new StubHttpClientFactory(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}",
-                    Encoding.UTF8, "application/json")
-        })));
+        var factory = new StubHttpClientFactory(new StubHandler(_ => Task.FromResult(
+            failEmbeddings
+                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                : new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}",
+                        Encoding.UTF8, "application/json")
+                })));
         var context = new OpenAiCompatibleContextService(factory);
         var status = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory);
