@@ -71,6 +71,7 @@ import {
 } from './memoryWikiState.ts'
 import { messageUsageLabel } from './messageUsage.ts'
 import { conciseTerminalRunStatus } from './runStatus.ts'
+import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import {
   isProviderProgress,
   providerMetricsLabel,
@@ -1526,7 +1527,7 @@ export function App() {
       conversationLifecycleRef.current === lifecycle &&
       selectedConversationIdRef.current === conversationId
     const controller = new AbortController()
-    const events = new EventSource(`/api/conversations/${conversationId}/events`)
+    let stopEvents = () => {}
     let receivedSnapshot = false
     let loadState = initialConversationLoad<ConversationState>()
     let reportedSetupFailure = false
@@ -1569,10 +1570,10 @@ export function App() {
     setLoadingMessages(true)
     setChannelError('conversation', null)
 
-    events.addEventListener('conversation-state', (event) => {
+    const consumeConversationState = (event: Event) => {
       let parsed: unknown
       try {
-        parsed = JSON.parse(event.data)
+        parsed = JSON.parse((event as MessageEvent).data)
       } catch {
         parsed = null
       }
@@ -1586,7 +1587,7 @@ export function App() {
             { conversationId },
           )
         }
-        events.close()
+        stopEvents()
         return
       }
       const snapshot = parsed as ConversationState
@@ -1598,8 +1599,11 @@ export function App() {
       loadState = transition.state
       window.clearTimeout(setupFailureTimer)
       if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
-      if (!loadState.restFailed && reportedSetupFailure) setChannelError('conversation', null)
-    })
+      if (!loadState.restFailed && reportedSetupFailure) {
+        reportedSetupFailure = false
+        setChannelError('conversation', null)
+      }
+    }
 
     const resetPartial = () => {
       if (isCurrentLifecycle()) {
@@ -1628,10 +1632,7 @@ export function App() {
       else
         setPartialAssistant((partial) => applyAssistantDelta(partial, delta, reset))
     }
-    events.addEventListener('assistant-delta', (event) => consumeDelta(event as MessageEvent, false))
-    events.addEventListener('assistant-reset', (event) =>
-      consumeDelta(event as MessageEvent, true))
-    events.addEventListener('tool-call-started', (event) => {
+    const consumeToolCallStart = (event: Event) => {
       let parsed: unknown
       try {
         parsed = JSON.parse((event as MessageEvent).data)
@@ -1641,8 +1642,8 @@ export function App() {
       if (!isCurrentLifecycle() || !isToolCallStart(parsed, conversationId)) return
       setProviderProgress((current) => current?.runId === parsed.runId ? null : current)
       setToolCallStarts((current) => applyToolCallStart(current, parsed))
-    })
-    events.addEventListener('provider-progress', (event) => {
+    }
+    const consumeProviderProgress = (event: Event) => {
       let parsed: unknown
       try {
         parsed = JSON.parse((event as MessageEvent).data)
@@ -1657,19 +1658,38 @@ export function App() {
       // Progress sequence numbers restart at each provider-turn boundary. SSE delivery is
       // ordered, so the most recently received valid report is authoritative.
       setProviderProgress(parsed)
-    })
+    }
 
-    events.onopen = () => {
-      resetPartial()
-      if (isCurrentLifecycle()) {
-        setToolCallStarts([])
-        setProviderProgress(null)
-      }
-    }
-    events.onerror = () => {
-      // EventSource reconnects natively. Clear non-durable text and report only persistent setup failure.
-      resetPartial()
-    }
+    stopEvents = openReconnectingEventSource(
+      () => new EventSource(`/api/conversations/${conversationId}/events`),
+      (events) => {
+        events.addEventListener('conversation-state', consumeConversationState)
+        events.addEventListener('assistant-delta', (event) =>
+          consumeDelta(event as MessageEvent, false))
+        events.addEventListener('assistant-reset', (event) =>
+          consumeDelta(event as MessageEvent, true))
+        events.addEventListener('tool-call-started', consumeToolCallStart)
+        events.addEventListener('provider-progress', consumeProviderProgress)
+      },
+      () => {
+        resetPartial()
+        if (isCurrentLifecycle()) {
+          setToolCallStarts([])
+          setProviderProgress(null)
+        }
+      },
+      () => {
+        resetPartial()
+        if (isCurrentLifecycle() && !loadState.restFailed) {
+          reportedSetupFailure = true
+          setChannelError(
+            'conversation',
+            'Live updates disconnected; reconnecting in the background.',
+            { conversationId },
+          )
+        }
+      },
+    )
 
     const loadInitialState = async () => {
       try {
@@ -1727,7 +1747,7 @@ export function App() {
     return () => {
       window.clearTimeout(setupFailureTimer)
       controller.abort()
-      events.close()
+      stopEvents()
       if (conversationLifecycleRef.current === lifecycle) conversationLifecycleRef.current += 1
     }
   }, [selectedConversationId, conversationReload])
