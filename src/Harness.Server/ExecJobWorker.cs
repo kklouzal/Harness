@@ -105,6 +105,8 @@ internal sealed class ExecJobWorker(
             timeoutWasApplied = !unlimited;
             var workspace = workspaceSettings.EnsureAgentWorkspace(claim.AgentId);
             _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
+            await PersistOutputPathsAsync(
+                claim, stdoutRelative, stderrRelative, jobToken);
             stdoutPath = Path.Combine(workspace, stdoutRelative);
             stderrPath = Path.Combine(workspace, stderrRelative);
             var result = await execRuntime.ExecuteToFilesAsync(
@@ -143,6 +145,29 @@ internal sealed class ExecJobWorker(
         {
             cancellationCoordinator.Complete(claim.Id);
         }
+    }
+
+    private async Task PersistOutputPathsAsync(
+        JobClaim claim,
+        string stdoutRelativePath,
+        string stderrRelativePath,
+        CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE exec_jobs
+            SET stdout_path=@stdout_path, stderr_path=@stderr_path
+            WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation
+              AND status='running';
+            """, connection);
+        command.Parameters.AddWithValue("id", claim.Id);
+        command.Parameters.AddWithValue("owner", claim.OwnerId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("stdout_path", stdoutRelativePath);
+        command.Parameters.AddWithValue("stderr_path", stderrRelativePath);
+        if (await command.ExecuteNonQueryAsync(token) == 1)
+            deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
     }
 
     private async Task RunObservedAsync(JobClaim claim, CancellationToken token)

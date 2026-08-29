@@ -156,6 +156,58 @@ public sealed class ExecJobPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task BackgroundExecStatusReportsOutputWhileTheJobIsStillRunning()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspace = Workspace(fixture);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var wake = new ExecJobWakeSignal();
+            var store = Store(fixture, workspace, wake, broadcaster, cancellations);
+            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
+            var jobId = await InsertJob(fixture, "printf live-output; sleep 30");
+            var claim = await worker.ClaimAsync();
+            Assert.Equal(jobId, claim?.Id);
+            var running = worker.RunAsync(claim!);
+
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while (true)
+                {
+                    var payload = JsonSerializer.Serialize(await store.GetProviderPayloadAsync(
+                        fixture.UserId, fixture.ConversationId, jobId, timeout.Token));
+                    using var document = JsonDocument.Parse(payload);
+                    var root = document.RootElement;
+                    if (root.GetProperty("status").GetString() == "running"
+                        && root.GetProperty("stdout_tail").GetString() == "live-output")
+                    {
+                        Assert.Equal(11, root.GetProperty("stdout_bytes").GetInt64());
+                        Assert.Equal(
+                            ExecJobStore.JobOutputPath(
+                                fixture.ConversationId, jobId, "stdout.log"),
+                            root.GetProperty("stdout_path").GetString());
+                        break;
+                    }
+                    await Task.Delay(20, timeout.Token);
+                }
+            }
+            finally
+            {
+                cancellations.Cancel(jobId);
+                await running.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task BackgroundExecReportsTimeoutAndCancellationTruthfully()
     {
         var fixture = await CreateFixture();

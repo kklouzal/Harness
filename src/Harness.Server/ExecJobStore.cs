@@ -125,6 +125,8 @@ internal sealed class ExecJobStore(
         var agentWorkspace = workspaceSettings.EnsureAgentWorkspace(reader.GetGuid(12));
         var stdoutTail = ReadTail(agentWorkspace, conversationId, jobId, stdoutPath, "stdout.log");
         var stderrTail = ReadTail(agentWorkspace, conversationId, jobId, stderrPath, "stderr.log");
+        var stdoutBytes = Math.Max(reader.GetInt64(8), stdoutTail.Bytes);
+        var stderrBytes = Math.Max(reader.GetInt64(9), stderrTail.Bytes);
         return new
         {
             job_id = reader.GetGuid(0),
@@ -135,12 +137,12 @@ internal sealed class ExecJobStore(
             completed_at = reader.IsDBNull(5) ? (DateTime?)null : reader.GetDateTime(5),
             exit_code = reader.IsDBNull(6) ? (int?)null : reader.GetInt32(6),
             error = reader.IsDBNull(7) ? null : reader.GetString(7),
-            stdout_bytes = reader.GetInt64(8),
-            stderr_bytes = reader.GetInt64(9),
+            stdout_bytes = stdoutBytes,
+            stderr_bytes = stderrBytes,
             stdout_tail = stdoutTail.Text,
             stderr_tail = stderrTail.Text,
-            stdout_truncated = reader.GetInt64(8) > TailBytes,
-            stderr_truncated = reader.GetInt64(9) > TailBytes,
+            stdout_truncated = stdoutBytes > TailBytes,
+            stderr_truncated = stderrBytes > TailBytes,
             stdout_path = stdoutPath,
             stderr_path = stderrPath
         };
@@ -149,24 +151,29 @@ internal sealed class ExecJobStore(
     internal static TailResult ReadTail(
         string agentWorkspace, Guid conversationId, Guid jobId, string? relativePath, string fileName)
     {
-        if (relativePath is null) return new("", false);
+        if (relativePath is null) return new("", false, 0);
         try
         {
-            if (VisibleOutputPath(conversationId, jobId, relativePath, fileName) is null) return new("", false);
+            if (VisibleOutputPath(conversationId, jobId, relativePath, fileName) is null)
+                return new("", false, 0);
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(agentWorkspace));
             var path = Path.GetFullPath(Path.Combine(root, relativePath));
             var expectedPrefix = root + Path.DirectorySeparatorChar;
             if (!path.StartsWith(expectedPrefix, StringComparison.Ordinal)
                 || !File.Exists(path)
-                || HasLinkInPath(root, path)) return new("", false);
+                || HasLinkInPath(root, path)) return new("", false, 0);
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            var truncated = stream.Length > TailBytes;
-            stream.Seek(Math.Max(0, stream.Length - TailBytes), SeekOrigin.Begin);
-            var bytes = new byte[Math.Min(stream.Length, TailBytes)];
+            var length = stream.Length;
+            var truncated = length > TailBytes;
+            stream.Seek(Math.Max(0, length - TailBytes), SeekOrigin.Begin);
+            var bytes = new byte[Math.Min(length, TailBytes)];
             stream.ReadExactly(bytes);
-            return new(DecodeUtf8Tail(bytes), truncated);
+            return new(DecodeUtf8Tail(bytes), truncated, length);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return new("", false); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return new("", false, 0);
+        }
     }
 
     internal static string JobOutputPath(Guid conversationId, Guid jobId, string fileName) =>
@@ -225,7 +232,7 @@ internal sealed class ExecJobStore(
         return encoding.GetString(bytes);
     }
 
-    internal sealed record TailResult(string Text, bool Truncated);
+    internal sealed record TailResult(string Text, bool Truncated, long Bytes);
 
     internal sealed record CancelResult(
         Guid JobId,

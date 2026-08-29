@@ -1916,10 +1916,14 @@ internal static class FeatureEndpoints
             agentWorkspace, conversationId, jobId, response.StderrPath, "stderr.log");
         return Results.Ok(response with
         {
+            StdoutBytes = Math.Max(response.StdoutBytes, stdoutTail.Bytes),
+            StderrBytes = Math.Max(response.StderrBytes, stderrTail.Bytes),
             StdoutTail = stdoutTail.Text,
             StderrTail = stderrTail.Text,
-            StdoutTruncated = response.StdoutBytes > ExecJobStore.TailBytes,
-            StderrTruncated = response.StderrBytes > ExecJobStore.TailBytes
+            StdoutTruncated = Math.Max(response.StdoutBytes, stdoutTail.Bytes)
+                > ExecJobStore.TailBytes,
+            StderrTruncated = Math.Max(response.StderrBytes, stderrTail.Bytes)
+                > ExecJobStore.TailBytes
         });
     }
 

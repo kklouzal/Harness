@@ -325,10 +325,12 @@ internal static class ExecFileExecution
         Directory.CreateDirectory(Path.GetDirectoryName(stdoutPath)!);
         Directory.CreateDirectory(Path.GetDirectoryName(stderrPath)!);
 
+        // Disable FileStream's user-space buffer so status readers can observe each pipe write
+        // while the process is still running. The OS page cache still batches physical I/O.
         await using var stdout = new FileStream(
-            stdoutPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 8192, useAsync: true);
+            stdoutPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1, useAsync: true);
         await using var stderr = new FileStream(
-            stderrPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 8192, useAsync: true);
+            stderrPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1, useAsync: true);
         using var process = new Process
         {
             StartInfo = ExecSandbox.BuildStartInfo(workspace, command, writableSystem),
