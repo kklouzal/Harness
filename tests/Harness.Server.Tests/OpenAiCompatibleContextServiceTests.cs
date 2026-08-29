@@ -242,13 +242,15 @@ public sealed class OpenAiCompatibleContextServiceTests
         {
             ExecTool.Name,
             ExecStatusTool.Name,
+            ExecHistoryTool.Name,
             ExecCancelTool.Name,
             FileTools.ReadName,
             FileTools.EditName,
             FileTools.CreateName,
             MemoryTools.SearchName,
             MemoryTools.GetName,
-            MemoryTools.WriteName
+            MemoryTools.WriteName,
+            MemoryTools.StatusName
         }, tools.Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
         Assert.Equal(
             HarnessToolCatalog.All.Select(definition => definition.InputSchema.GetRawText()),

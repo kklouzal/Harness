@@ -471,7 +471,7 @@ public sealed class ExecToolTests : IDisposable
         Assert.True(result.StdoutSpilled);
         Assert.Equal($".harness/exec-output/{executionId:N}/stdout.log", result.StdoutSpillPath);
         Assert.False(Path.IsPathFullyQualified(result.StdoutSpillPath!));
-        Assert.Contains($"[full output spilled to {result.StdoutSpillPath}]", result.Stdout,
+        Assert.Contains($"[HARNESS_SPILL path={result.StdoutSpillPath} offset=0 total_bytes={ExecTool.MaxOutputBytes + 1}]", result.Stdout,
             StringComparison.Ordinal);
         Assert.True(Encoding.UTF8.GetByteCount(result.Stdout) <= ExecTool.MaxOutputBytes);
         Assert.Equal(
@@ -514,7 +514,8 @@ public sealed class ExecToolTests : IDisposable
     {
         var executionId = Guid.NewGuid();
         var relativePath = $".harness/exec-output/{executionId:N}/stdout.log";
-        var marker = $"\n[full output spilled to {relativePath}]";
+        var marker =
+            $"\n[HARNESS_SPILL path={relativePath} offset=0 total_bytes={ExecTool.MaxOutputBytes + 2}]";
         var previewBudget = ExecTool.MaxOutputBytes - Encoding.UTF8.GetByteCount(marker);
         var output = Path.Combine(_workspace, "utf8.bin");
         var expected = Enumerable.Repeat((byte)'a', previewBudget - 1)

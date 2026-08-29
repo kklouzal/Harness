@@ -623,8 +623,8 @@ public sealed class RunWorkerPostgreSqlTests
                 Assert.Equal(
                     new[]
                     {
-                        "exec", "exec_status", "exec_cancel", "read_file", "edit_file",
-                        "create_file", "memory_search", "memory_get", "memory_write"
+                        "exec", "exec_status", "exec_history", "exec_cancel", "read_file", "edit_file",
+                        "create_file", "memory_search", "memory_get", "memory_write", "memory_status"
                     },
                     request.Tools!.Select(tool => tool.Name));
                 Assert.NotNull(request.ToolCallback);
@@ -1332,7 +1332,7 @@ public sealed class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "exec_status", "exec_cancel", "read_file", "edit_file", "create_file", "memory_search", "memory_get", "memory_write"
+                "exec", "exec_status", "exec_history", "exec_cancel", "read_file", "edit_file", "create_file", "memory_search", "memory_get", "memory_write", "memory_status"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -1891,7 +1891,7 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.True(await reader.ReadAsync());
             var persistedStdout = reader.GetString(0);
             Assert.True(Encoding.UTF8.GetByteCount(persistedStdout) <= ExecTool.MaxOutputBytes);
-            Assert.Contains("[full output spilled to .harness/exec-output/", persistedStdout,
+            Assert.Contains("[HARNESS_SPILL path=.harness/exec-output/", persistedStdout,
                 StringComparison.Ordinal);
             Assert.Equal(providerContent, reader.GetString(1));
             using var persistedPayload = JsonDocument.Parse(reader.GetString(1));
@@ -1955,9 +1955,9 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Contains('€', execution.Stderr);
             Assert.DoesNotContain('\uFFFD', execution.Stdout);
             Assert.DoesNotContain('\uFFFD', execution.Stderr);
-            Assert.Contains("[full output spilled to .harness/exec-output/", execution.Stdout,
+            Assert.Contains("[HARNESS_SPILL path=.harness/exec-output/", execution.Stdout,
                 StringComparison.Ordinal);
-            Assert.Contains("[full output spilled to .harness/exec-output/", execution.Stderr,
+            Assert.Contains("[HARNESS_SPILL path=.harness/exec-output/", execution.Stderr,
                 StringComparison.Ordinal);
             Assert.Equal(providerContent, execution.ProviderResultContent);
             foreach (var request in requests) request.Dispose();
@@ -3033,9 +3033,10 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.False(string.IsNullOrWhiteSpace(execution.ProviderResultContent));
             using var providerResult = JsonDocument.Parse(execution.ProviderResultContent);
             Assert.True(providerResult.RootElement.GetProperty("queued").GetBoolean());
-            var candidateId = providerResult.RootElement.GetProperty("candidateId").GetGuid();
-            var queuedAt = providerResult.RootElement.GetProperty("queuedAt").GetDateTimeOffset();
-            Assert.Equal(3, providerResult.RootElement.EnumerateObject().Count());
+            var candidateId = providerResult.RootElement.GetProperty("candidate_id").GetGuid();
+            var queuedAt = providerResult.RootElement.GetProperty("queued_at").GetDateTimeOffset();
+            Assert.Equal("pending", providerResult.RootElement.GetProperty("state").GetString());
+            Assert.Equal(4, providerResult.RootElement.EnumerateObject().Count());
 
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();

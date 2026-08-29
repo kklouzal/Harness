@@ -10,6 +10,7 @@ internal static class MemoryTools
     internal const string SearchName = "memory_search";
     internal const string GetName = "memory_get";
     internal const string WriteName = "memory_write";
+    internal const string StatusName = "memory_status";
     internal const int DefaultLimit = 4;
     internal const int MaxLimit = 12;
     internal const int MaxQueryLength = 2_000;
@@ -81,7 +82,27 @@ internal static class MemoryTools
             additionalProperties = false
         }));
 
-    internal static bool IsKnown(string name) => name is SearchName or GetName or WriteName;
+    internal static readonly HarnessToolDefinition StatusToolDefinition = new(
+        StatusName,
+        "Read the lifecycle state of one candidate previously returned by memory_write. Access is restricted to this agent.",
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            properties = new
+            {
+                candidate_id = new
+                {
+                    type = "string",
+                    format = "uuid",
+                    description = "Candidate UUID returned by memory_write."
+                }
+            },
+            required = new[] { "candidate_id" },
+            additionalProperties = false
+        }));
+
+    internal static bool IsKnown(string name) =>
+        name is SearchName or GetName or WriteName or StatusName;
 
     internal static bool TryParseSearchArguments(
         string json,
@@ -238,6 +259,30 @@ internal static class MemoryTools
         }
     }
 
+    internal static bool TryParseStatusArguments(
+        string json,
+        out MemoryStatusArguments? arguments,
+        out string? error)
+    {
+        arguments = null;
+        error = null;
+        if (!TryParseObject(json, out var document, out error)) return false;
+        using (document)
+        {
+            var properties = document.RootElement.EnumerateObject().ToArray();
+            if (properties.Length != 1
+                || properties[0].Name != "candidate_id"
+                || properties[0].Value.ValueKind != JsonValueKind.String
+                || !Guid.TryParseExact(properties[0].Value.GetString(), "D", out var id))
+            {
+                error = "memory_status requires only a canonical UUID 'candidate_id'.";
+                return false;
+            }
+            arguments = new MemoryStatusArguments(id);
+            return true;
+        }
+    }
+
     private static bool TryParseObject(
         string json,
         out JsonDocument document,
@@ -295,6 +340,7 @@ internal static class MemoryTools
     internal sealed record MemorySearchArguments(string Query, int Limit);
     internal sealed record MemoryGetArguments(string Source, Guid Id);
     internal sealed record MemoryWriteArguments(string Content);
+    internal sealed record MemoryStatusArguments(Guid CandidateId);
 }
 
 internal sealed class MemoryStore

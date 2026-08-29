@@ -131,6 +131,29 @@ public sealed class ProviderCompactionServiceTests
     }
 
     [Fact]
+    public async Task ToolPairSummaryMustPreserveIntegritySentinelsExactly()
+    {
+        const string sentinel =
+            "[HARNESS_SPILL path=.harness/exec-output/id/stdout.log offset=0 total_bytes=70000]";
+        var sourceResult = JsonSerializer.Serialize(new
+        {
+            stdout = "prefix\n" + sentinel,
+            stdout_spilled = true,
+            stdout_spill_path = ".harness/exec-output/id/stdout.log",
+            stdout_bytes = 70_000
+        });
+        var accepted = await CreateService(SummaryFactory(
+                "Output was spilled. " + sentinel, 4, 8))
+            .SummarizeToolPairAsync(Source(result: sourceResult), CancellationToken.None);
+        Assert.Contains(sentinel, accepted, StringComparison.Ordinal);
+
+        var rejected = CreateService(SummaryFactory("Output was spilled.", 4, 4));
+        var exception = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+            rejected.SummarizeToolPairAsync(Source(result: sourceResult), CancellationToken.None));
+        Assert.Contains("integrity sentinel", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void ToolPairPromptRepresentsEmptyArgumentsAndResultsExplicitly()
     {
         var messages = ProviderCompactionService.BuildMessages(

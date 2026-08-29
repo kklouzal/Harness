@@ -346,7 +346,7 @@ internal sealed class DatabaseInitializer(
                 content = btrim(content) AND char_length(content) BETWEEN 1 AND 32768),
             content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
             status text NOT NULL DEFAULT 'pending'
-                CHECK (status IN ('pending', 'processing', 'failed')),
+                CHECK (status IN ('pending', 'processing', 'curated', 'failed')),
             attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
             available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             locked_at timestamp with time zone,
@@ -536,13 +536,21 @@ internal sealed class DatabaseInitializer(
             IF constraint_name IS NOT NULL THEN
                 EXECUTE format('ALTER TABLE memory_write_candidates DROP CONSTRAINT %I', constraint_name);
             END IF;
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'memory_write_candidates'::regclass
+                  AND conname = 'memory_write_candidates_status_check'
+                  AND pg_get_constraintdef(oid) NOT LIKE '%curated%') THEN
+                ALTER TABLE memory_write_candidates
+                    DROP CONSTRAINT memory_write_candidates_status_check;
+            END IF;
             IF NOT EXISTS (
                 SELECT 1 FROM pg_constraint
                 WHERE conrelid = 'memory_write_candidates'::regclass
                   AND conname = 'memory_write_candidates_status_check') THEN
                 ALTER TABLE memory_write_candidates
                     ADD CONSTRAINT memory_write_candidates_status_check
-                    CHECK (status IN ('pending', 'processing', 'failed'));
+                    CHECK (status IN ('pending', 'processing', 'curated', 'failed'));
             END IF;
         END
         $migration$;

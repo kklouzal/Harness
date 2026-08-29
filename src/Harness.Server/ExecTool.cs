@@ -710,7 +710,8 @@ internal static class ExecTool
 
             if (_spillError is null)
             {
-                var marker = $"\n[full output spilled to {RelativePath}]";
+                var marker =
+                    $"\n[HARNESS_SPILL path={RelativePath} offset=0 total_bytes={_byteCount}]";
                 return new StreamResult(
                     PreviewWithMarker(bytes, marker),
                     _byteCount,

@@ -92,16 +92,29 @@ public sealed class MemoryToolsTests
     }
 
     [Fact]
+    public void StatusArguments_RequireOneCanonicalCandidateUuid()
+    {
+        var id = Guid.NewGuid();
+        Assert.True(MemoryTools.TryParseStatusArguments(
+            $"{{\"candidate_id\":\"{id:D}\"}}", out var arguments, out _));
+        Assert.Equal(id, arguments!.CandidateId);
+        Assert.False(MemoryTools.TryParseStatusArguments("{}", out _, out _));
+        Assert.False(MemoryTools.TryParseStatusArguments(
+            $"{{\"candidate_id\":\"{id:D}\",\"extra\":true}}", out _, out _));
+    }
+
+    [Fact]
     public void ProviderDefinitionsExposeOnlyUnifiedMemorySurface()
     {
         var definitions = new[]
         {
             MemoryTools.SearchToolDefinition,
             MemoryTools.GetToolDefinition,
-            MemoryTools.WriteToolDefinition
+            MemoryTools.WriteToolDefinition,
+            MemoryTools.StatusToolDefinition
         };
 
-        Assert.Equal(new[] { "memory_search", "memory_get", "memory_write" },
+        Assert.Equal(new[] { "memory_search", "memory_get", "memory_write", "memory_status" },
             definitions.Select(definition => definition.Name));
         Assert.All(definitions, definition =>
         {

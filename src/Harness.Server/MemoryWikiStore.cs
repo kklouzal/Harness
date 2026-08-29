@@ -281,11 +281,39 @@ internal sealed class MemoryWriteQueue
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(
-            "DELETE FROM memory_write_candidates WHERE id = @id AND status = 'processing' AND lease_id = @lease_id;", connection);
+        await using var command = new NpgsqlCommand("""
+            UPDATE memory_write_candidates
+            SET status = 'curated', locked_at = NULL, lease_id = NULL,
+                last_error = NULL, updated_at = clock_timestamp()
+            WHERE id = @id AND status = 'processing' AND lease_id = @lease_id;
+            """, connection);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("lease_id", leaseId);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task<MemoryWriteStatus?> GetStatusAsync(
+        Guid ownerUserId,
+        Guid agentId,
+        Guid candidateId,
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT id, status, attempts, created_at, updated_at, last_error
+            FROM memory_write_candidates
+            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id;
+            """, connection);
+        command.Parameters.AddWithValue("id", candidateId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        return new MemoryWriteStatus(
+            reader.GetGuid(0), reader.GetString(1), reader.GetInt32(2),
+            reader.GetDateTime(3), reader.GetDateTime(4),
+            reader.IsDBNull(5) ? null : reader.GetString(5));
     }
 
     internal async Task<bool> ApplyAndCompleteAsync(
@@ -404,7 +432,9 @@ internal sealed class MemoryWriteQueue
         }
 
         await using (var complete = new NpgsqlCommand("""
-            DELETE FROM memory_write_candidates
+            UPDATE memory_write_candidates
+            SET status = 'curated', locked_at = NULL, lease_id = NULL,
+                last_error = NULL, updated_at = clock_timestamp()
             WHERE id = ANY(@ids) AND status = 'processing' AND lease_id = @lease_id;
             """, connection, transaction))
         {
@@ -497,6 +527,9 @@ internal sealed class MemoryWriteQueue
     }
 
     internal sealed record QueuedMemoryWrite(Guid Id, DateTime CreatedAt);
+    internal sealed record MemoryWriteStatus(
+        Guid Id, string Status, int Attempts, DateTime CreatedAt, DateTime UpdatedAt,
+        string? LastError);
     internal sealed record MemoryWriteCandidate(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Content, int Attempts,
         DateTime AvailableAt, DateTime CreatedAt, Guid LeaseId);

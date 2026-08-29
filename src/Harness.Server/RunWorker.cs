@@ -980,6 +980,15 @@ internal sealed class RunWorker(
                     ExecStatusJobId: jobId)
                 : Malformed(error);
         }
+        if (call.Name == ExecHistoryTool.Name)
+        {
+            return ExecHistoryTool.TryParseArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    ExecHistory: arguments)
+                : Malformed(error);
+        }
         if (call.Name == ExecCancelTool.Name)
         {
             return ExecCancelTool.TryParseArguments(
@@ -1031,6 +1040,15 @@ internal sealed class RunWorker(
             return MemoryTools.TryParseWriteArguments(
                 call.ArgumentsJson, out var arguments, out var error)
                 ? new ParsedToolCall(call, null, null, null, null, null, arguments)
+                : Malformed(error);
+        }
+        if (call.Name == MemoryTools.StatusName)
+        {
+            return MemoryTools.TryParseStatusArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    MemoryStatus: arguments)
                 : Malformed(error);
         }
         return Malformed(
@@ -1126,6 +1144,19 @@ internal sealed class RunWorker(
                     context.Claim.OwnerUserId,
                     context.Claim.ConversationId,
                     statusJobId,
+                    cancellationToken);
+                content = JsonSerializer.Serialize(payload);
+                status = "succeeded";
+                error = null;
+            }
+            else if (call.ExecHistory is not null)
+            {
+                if (context.ExecJobStore is null)
+                    throw new InvalidOperationException("Background exec storage is unavailable.");
+                var payload = await context.ExecJobStore.ListProviderPayloadAsync(
+                    context.Claim.OwnerUserId,
+                    context.Claim.ConversationId,
+                    call.ExecHistory,
                     cancellationToken);
                 content = JsonSerializer.Serialize(payload);
                 status = "succeeded";
@@ -1294,9 +1325,43 @@ internal sealed class RunWorker(
                 content = JsonSerializer.Serialize(new
                 {
                     queued = true,
-                    candidateId = queued.Id,
-                    queuedAt = queued.CreatedAt
+                    candidate_id = queued.Id,
+                    state = "pending",
+                    queued_at = queued.CreatedAt
                 });
+                status = "succeeded";
+                error = null;
+            }
+            else if (call.MemoryStatus is not null)
+            {
+                if (context.MemoryWriteQueue is null)
+                    throw new InvalidOperationException("Memory writes are unavailable for this run.");
+                var candidate = await context.MemoryWriteQueue.GetStatusAsync(
+                    context.Claim.OwnerUserId,
+                    context.AgentId,
+                    call.MemoryStatus.CandidateId,
+                    cancellationToken);
+                content = JsonSerializer.Serialize(candidate is null
+                    ? new
+                    {
+                        found = false,
+                        candidate_id = call.MemoryStatus.CandidateId,
+                        state = (string?)null,
+                        attempts = (int?)null,
+                        queued_at = (DateTime?)null,
+                        updated_at = (DateTime?)null,
+                        reason = (string?)null
+                    }
+                    : new
+                    {
+                        found = true,
+                        candidate_id = candidate.Id,
+                        state = (string?)candidate.Status,
+                        attempts = (int?)candidate.Attempts,
+                        queued_at = (DateTime?)candidate.CreatedAt,
+                        updated_at = (DateTime?)candidate.UpdatedAt,
+                        reason = candidate.LastError
+                    });
                 status = "succeeded";
                 error = null;
             }
@@ -2652,7 +2717,9 @@ internal sealed class RunWorker(
         int? TimeoutSeconds = null,
         Guid? ExecStatusJobId = null,
         Guid? ExecCancelJobId = null,
-        FileTools.CreateFileArguments? CreateFile = null);
+        FileTools.CreateFileArguments? CreateFile = null,
+        ExecHistoryTool.Arguments? ExecHistory = null,
+        MemoryTools.MemoryStatusArguments? MemoryStatus = null);
     private sealed record ExecutedToolResult(string Content, bool Success);
     private sealed record ToolExecutionContext(
         string ConnectionString,

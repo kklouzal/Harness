@@ -512,7 +512,10 @@ public sealed class MemoryWikiStorePostgreSqlTests
             ], context));
             Assert.Equal("new", (await store.GetAsync(owner.Id, agent, "existing"))!.Markdown);
             Assert.Equal("created body", (await store.GetAsync(owner.Id, agent, "created"))!.Markdown);
-            Assert.Equal(0L, await CandidateCount(connectionString, claims.Select(item => item.Id).ToArray()));
+            Assert.Equal(2L, await CandidateCount(
+                connectionString, claims.Select(item => item.Id).ToArray(), "curated"));
+            var receipt = await queue.GetStatusAsync(owner.Id, agent, claims[0].Id);
+            Assert.Equal("curated", receipt!.Status);
 
             await queue.EnqueueAsync(owner.Id, agent, "conflict candidate");
             var conflictClaims = await queue.ClaimBatchAsync(10);
@@ -531,8 +534,8 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 conflictClaims.Select(item => item with { LeaseId = Guid.NewGuid() }).ToArray(),
                 [], []));
             Assert.True(await queue.ApplyAndCompleteAsync(conflictClaims, [], []));
-            Assert.Equal(0L, await CandidateCount(connectionString,
-                conflictClaims.Select(item => item.Id).ToArray()));
+            Assert.Equal(1L, await CandidateCount(connectionString,
+                conflictClaims.Select(item => item.Id).ToArray(), "curated"));
         }
         finally
         {
@@ -737,7 +740,8 @@ public sealed class MemoryWikiStorePostgreSqlTests
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand(
-            "SELECT count(*) FROM memory_write_candidates WHERE owner_user_id = @owner;", connection);
+            "SELECT count(*) FROM memory_write_candidates WHERE owner_user_id = @owner " +
+            "AND status IN ('pending', 'processing');", connection);
         command.Parameters.AddWithValue("owner", ownerId);
         return (long)(await command.ExecuteScalarAsync())!;
     }

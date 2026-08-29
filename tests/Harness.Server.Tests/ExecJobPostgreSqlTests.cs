@@ -115,6 +115,19 @@ public sealed class ExecJobPostgreSqlTests
             Assert.Equal("exact-err", payloadJson.RootElement.GetProperty("stderr_tail").GetString());
             Assert.Equal(job.StdoutPath, payloadJson.RootElement.GetProperty("stdout_path").GetString());
             Assert.Equal(job.StderrPath, payloadJson.RootElement.GetProperty("stderr_path").GetString());
+
+            var historyPayload = JsonSerializer.Serialize(await store.ListProviderPayloadAsync(
+                fixture.UserId,
+                fixture.ConversationId,
+                new ExecHistoryTool.Arguments(
+                    5, DateTimeOffset.UtcNow.AddMinutes(-5), "failed", "background-state", true),
+                CancellationToken.None));
+            using var historyJson = JsonDocument.Parse(historyPayload);
+            var historyJob = Assert.Single(
+                historyJson.RootElement.GetProperty("jobs").EnumerateArray().ToArray());
+            Assert.Equal(job.Id, historyJob.GetProperty("job_id").GetGuid());
+            Assert.Equal(7, historyJob.GetProperty("exit_code").GetInt32());
+            Assert.Equal(job.StdoutPath, historyJob.GetProperty("stdout_path").GetString());
         }
         finally
         {

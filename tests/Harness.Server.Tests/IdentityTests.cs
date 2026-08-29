@@ -1099,7 +1099,7 @@ public sealed class DatabaseInitializerTests
         var conversationId = Guid.NewGuid();
         var runId = Guid.NewGuid();
         const string spillMarker =
-            "\n[full output spilled to .harness/exec-output/00000000000000000000000000000000/stdout.log]";
+            "\n[HARNESS_SPILL path=.harness/exec-output/00000000000000000000000000000000/stdout.log offset=0 total_bytes=65536]";
         var remainingBytes = ExecTool.MaxOutputBytes - Encoding.UTF8.GetByteCount(spillMarker);
         var acceptedOutput = new string('¢', remainingBytes / 2)
                              + new string('x', remainingBytes % 2)

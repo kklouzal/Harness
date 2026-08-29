@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using Npgsql;
+using NpgsqlTypes;
 
 internal sealed class ExecJobStore(
     IConfiguration configuration,
@@ -146,6 +147,61 @@ internal sealed class ExecJobStore(
             stdout_path = stdoutPath,
             stderr_path = stderrPath
         };
+    }
+
+    internal async Task<object> ListProviderPayloadAsync(
+        Guid ownerId,
+        Guid conversationId,
+        ExecHistoryTool.Arguments arguments,
+        CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT id, command, status, created_at, started_at, completed_at, exit_code,
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path
+            FROM exec_jobs
+            WHERE owner_user_id = @owner AND conversation_id = @conversation
+              AND (@since IS NULL OR created_at >= @since)
+              AND (@status IS NULL OR status = @status)
+              AND (@contains IS NULL OR position(@contains in command) > 0)
+              AND (NOT @nonzero_exit OR exit_code <> 0)
+            ORDER BY created_at DESC, id DESC
+            LIMIT @limit;
+            """, connection);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.Add("since", NpgsqlDbType.TimestampTz).Value =
+            arguments.Since is null ? DBNull.Value : arguments.Since.Value.UtcDateTime;
+        command.Parameters.Add("status", NpgsqlDbType.Text).Value =
+            (object?)arguments.Status ?? DBNull.Value;
+        command.Parameters.Add("contains", NpgsqlDbType.Text).Value =
+            (object?)arguments.Contains ?? DBNull.Value;
+        command.Parameters.AddWithValue("nonzero_exit", arguments.NonzeroExit);
+        command.Parameters.AddWithValue("limit", arguments.Limit);
+        var jobs = new List<object>();
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token))
+        {
+            var id = reader.GetGuid(0);
+            jobs.Add(new
+            {
+                job_id = id,
+                command = reader.GetString(1),
+                status = reader.GetString(2),
+                created_at = reader.GetDateTime(3),
+                started_at = reader.IsDBNull(4) ? (DateTime?)null : reader.GetDateTime(4),
+                completed_at = reader.IsDBNull(5) ? (DateTime?)null : reader.GetDateTime(5),
+                exit_code = reader.IsDBNull(6) ? (int?)null : reader.GetInt32(6),
+                stdout_bytes = reader.GetInt64(7),
+                stderr_bytes = reader.GetInt64(8),
+                stdout_path = VisibleOutputPath(
+                    conversationId, id, reader.IsDBNull(9) ? null : reader.GetString(9), "stdout.log"),
+                stderr_path = VisibleOutputPath(
+                    conversationId, id, reader.IsDBNull(10) ? null : reader.GetString(10), "stderr.log")
+            });
+        }
+        return new { jobs };
     }
 
     internal static TailResult ReadTail(

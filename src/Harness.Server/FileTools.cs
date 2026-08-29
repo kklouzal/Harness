@@ -747,37 +747,48 @@ internal static class FileTools
         }
     }
 
-    internal static string ProviderContent(ReadFileResult result) => JsonSerializer.Serialize(new
+    internal static string ProviderContent(ReadFileResult result)
     {
-        outcome = result.Outcome,
-        code = result.Code,
-        path = result.Path,
-        content = result.Content,
-        requested_start_line = result.RequestedStartLine,
-        requested_end_line = result.RequestedEndLine,
-        requested_start_byte = result.RequestedStartByte,
-        returned_start_line = result.ReturnedStartLine,
-        returned_end_line = result.ReturnedEndLine,
-        returned_start_byte = result.ReturnedStartByte,
-        returned_end_byte = result.ReturnedEndByte,
-        has_more = result.HasMore,
-        next_line = result.NextLine,
-        next_byte = result.NextByte,
-        content_bytes = Encoding.UTF8.GetByteCount(result.Content),
-        max_content_bytes = MaxReadContentBytes,
-        content_truncated = result.ContentTruncated,
-        warning = result.Warning,
-        metadata = result.Metadata is null ? null : new
+        var content = result.ContentTruncated && result.NextByte is int nextByte
+            ? result.Content + TruncationSentinel(result, nextByte)
+            : result.Content;
+        return JsonSerializer.Serialize(new
         {
-            size_bytes = result.Metadata.SizeBytes,
-            modified_utc = result.Metadata.ModifiedUtc,
-            sha256 = result.Metadata.Sha256,
-            total_lines = result.Metadata.TotalLines,
-            final_newline = result.Metadata.FinalNewline,
-            bom = result.Metadata.Bom
-        },
-        error = result.Error
-    });
+            outcome = result.Outcome,
+            code = result.Code,
+            path = result.Path,
+            content,
+            requested_start_line = result.RequestedStartLine,
+            requested_end_line = result.RequestedEndLine,
+            requested_start_byte = result.RequestedStartByte,
+            returned_start_line = result.ReturnedStartLine,
+            returned_end_line = result.ReturnedEndLine,
+            returned_start_byte = result.ReturnedStartByte,
+            returned_end_byte = result.ReturnedEndByte,
+            has_more = result.HasMore,
+            next_line = result.NextLine,
+            next_byte = result.NextByte,
+            content_bytes = Encoding.UTF8.GetByteCount(result.Content),
+            provider_content_bytes = Encoding.UTF8.GetByteCount(content),
+            max_content_bytes = MaxReadContentBytes,
+            content_truncated = result.ContentTruncated,
+            warning = result.Warning,
+            metadata = result.Metadata is null ? null : new
+            {
+                size_bytes = result.Metadata.SizeBytes,
+                modified_utc = result.Metadata.ModifiedUtc,
+                sha256 = result.Metadata.Sha256,
+                total_lines = result.Metadata.TotalLines,
+                final_newline = result.Metadata.FinalNewline,
+                bom = result.Metadata.Bom
+            },
+            error = result.Error
+        });
+    }
+
+    private static string TruncationSentinel(ReadFileResult result, int nextByte) =>
+        $"\n[HARNESS_TRUNCATED sha256={result.Metadata!.Sha256} " +
+        $"next_start_byte={nextByte} total_bytes={result.Metadata.SizeBytes}]";
 
     internal static string ProviderContent(EditFileResult result) => JsonSerializer.Serialize(new
     {

@@ -145,6 +145,13 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(FileTools.MaxReadContentBytes,
             provider.RootElement.GetProperty("max_content_bytes").GetInt32());
         Assert.True(provider.RootElement.GetProperty("content_truncated").GetBoolean());
+        var providerContent = provider.RootElement.GetProperty("content").GetString()!;
+        Assert.EndsWith(
+            $"[HARNESS_TRUNCATED sha256={huge.Metadata!.Sha256} " +
+            $"next_start_byte={huge.NextByte} total_bytes={huge.Metadata.SizeBytes}]",
+            providerContent, StringComparison.Ordinal);
+        Assert.True(provider.RootElement.GetProperty("provider_content_bytes").GetInt32()
+            > provider.RootElement.GetProperty("content_bytes").GetInt32());
         Assert.Contains("without splitting UTF-8",
             provider.RootElement.GetProperty("warning").GetString(), StringComparison.Ordinal);
         Assert.Equal(huge.NextByte, provider.RootElement.GetProperty("next_byte").GetInt32());

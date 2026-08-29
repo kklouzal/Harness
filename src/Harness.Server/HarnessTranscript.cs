@@ -64,13 +64,15 @@ internal static class HarnessToolCatalog
     {
         ExecTool.ToolDefinition,
         ExecStatusTool.ToolDefinition,
+        ExecHistoryTool.ToolDefinition,
         ExecCancelTool.ToolDefinition,
         FileTools.ReadToolDefinition,
         FileTools.EditToolDefinition,
         FileTools.CreateToolDefinition,
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
-        MemoryTools.WriteToolDefinition
+        MemoryTools.WriteToolDefinition,
+        MemoryTools.StatusToolDefinition
     });
 
     internal static string ContinuationFingerprint(
@@ -271,6 +273,9 @@ internal static class HarnessTranscript
 {
     internal const string CompactionAwarenessInstruction =
         "Harness may automatically compact older conversation context as it grows. " +
+        "When the selected provider and model accept request-scoped system messages, Harness may " +
+        "also provide an exact [Harness context status] block; if that block is absent, exact live " +
+        "context usage is unavailable to you and you must not infer that the feature is undeployed. " +
         "When genuinely durable facts, decisions, identifiers, unresolved blockers, or next steps " +
         "might otherwise be lost, preserve them using the available durable-memory mechanism when " +
         "appropriate. Do not write memory solely because compaction may occur.";
