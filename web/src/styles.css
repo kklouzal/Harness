@@ -457,9 +457,17 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .messages article.reasoning-bubble summary span { color: var(--color-muted); font-weight: 400; margin-left: var(--space-2); }
 .messages article.reasoning-bubble details[open] summary { margin-bottom: 0.5rem; }
 .messages article.partial-reasoning { border-style: dashed; }
+.messages article.tool-group { margin-left: 1.5rem; border-color: #635b3b; background: #191812; }
+.tool-group > details > summary { cursor: pointer; overflow-wrap: anywhere; color: #eadc9d; font-size: 0.8rem; font-weight: 700; }
+.tool-group.tool-group-composing { border-style: dashed; }
+.tool-group.tool-group-error { border-color: #9f533f; }
+.tool-group-children { display: grid; gap: 0.45rem; margin-top: 0.55rem; }
+.messages .tool-group-children article.tool-bubble { max-width: none; margin: 0; border-color: #635b3b; background: #211f16; }
 .messages article.tool-bubble { margin-left: 1.5rem; border-color: #635b3b; background: #211f16; }
 .tool-bubble summary { cursor: pointer; overflow-wrap: anywhere; color: #d6c98b; font-size: 0.78rem; }
 .tool-bubble summary code { color: #f1d66f; }
+.tool-call-started p { margin: 0; overflow-wrap: anywhere; color: #d6c98b; font-size: 0.78rem; }
+.tool-call-started p code { color: #f1d66f; }
 .tool-bubble .tool-phase-note { margin: 0.45rem 0 0; color: var(--color-muted-strong); font-size: 0.75rem; }
 .tool-bubble pre { max-height: 10rem; margin: 0.6rem 0 0; padding: 0.6rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #100f09; font-size: 0.72rem; }
 .messages article .plain-message-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.48; }

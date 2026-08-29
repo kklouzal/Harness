@@ -165,6 +165,7 @@ import {
   setErrorChannel,
   shouldSubmitComposerKey,
   toolBubblePresentation,
+  toolGroupPresentation,
   transitionConversationDeletion,
   transitionConversationLoad,
   type ConversationDeletionConfirmation,
@@ -246,6 +247,7 @@ type ToolExecution = {
   sequence: number
   runSequence: number
   providerCallId: string
+  providerTurnId: string | null
   providerToolName: string | null
   command: string | null
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
@@ -448,15 +450,57 @@ function ToolBubble({ tool }: { tool: ToolExecution }) {
   )
 }
 
-function ToolCallStartedBubble({ toolCall }: { toolCall: LiveToolCallStart }) {
+function ToolGroupBubble({ tools }: { tools: ToolExecution[] }) {
+  const presentation = toolGroupPresentation(tools)
+  const latestCompletion = tools.reduce<string | null>((latest, tool) => {
+    if (!tool.completedAt) return latest
+    return latest === null || Date.parse(tool.completedAt) > Date.parse(latest)
+      ? tool.completedAt
+      : latest
+  }, null)
+  const [open, setOpen] = useState(
+    presentation.processing || presentation.hasErrors ||
+    isRecentToolCompletion(latestCompletion, Date.now()),
+  )
+  const wasProcessing = useRef(presentation.processing)
+
+  useEffect(() => {
+    if (wasProcessing.current && !presentation.processing) setOpen(true)
+    wasProcessing.current = presentation.processing
+  }, [presentation.processing])
+
   return (
     <article
-      className="tool-bubble tool-call-started"
-      aria-label={`${toolCall.name} tool request being composed by provider`}
+      className={`tool-group${presentation.hasErrors ? ' tool-group-error' : ''}`}
+      aria-label={presentation.ariaLabel}
     >
+      <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+        <summary>{presentation.summary}</summary>
+        <div className="tool-group-children">
+          {tools.map((tool) => <ToolBubble key={tool.id} tool={tool} />)}
+        </div>
+      </details>
+    </article>
+  )
+}
+
+function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolCallStart[] }) {
+  const requests = `${toolCalls.length} tool request${toolCalls.length === 1 ? '' : 's'}`
+  return (
+    <article className="tool-group tool-group-composing" aria-label={`Provider composing ${requests}`}>
       <details open>
-        <summary><code>{toolCall.name}</code> · provider composing request…</summary>
-        <p className="tool-phase-note">This tool has not started executing.</p>
+        <summary>Provider composing {requests}…</summary>
+        <div className="tool-group-children">
+          {toolCalls.map((toolCall) => (
+            <article
+              className="tool-bubble tool-call-started"
+              aria-label={`${toolCall.name} tool request being composed by provider`}
+              key={`${toolCall.runId}:${toolCall.providerCallId}`}
+            >
+              <p><code>{toolCall.name}</code> · composing…</p>
+            </article>
+          ))}
+        </div>
       </details>
     </article>
   )
@@ -3384,7 +3428,7 @@ export function App() {
                     </article>
                   )
                 },
-                (tool) => <ToolBubble tool={tool} />,
+                (tools) => <ToolGroupBubble tools={tools} />,
                 reasoningMessages,
                 (reasoning) => (
                   <article className="reasoning-bubble">
@@ -3423,12 +3467,9 @@ export function App() {
                   <MessageBody content={visiblePartialAssistant.content} kind="assistant" />
                 </article>
               )}
-              {visibleToolCallStarts.map((toolCall) => (
-                <ToolCallStartedBubble
-                  key={`${toolCall.runId}:${toolCall.providerCallId}`}
-                  toolCall={toolCall}
-                />
-              ))}
+              {visibleToolCallStarts.length > 0 && (
+                <ToolCallStartedGroupBubble toolCalls={visibleToolCallStarts} />
+              )}
               {pendingCompaction && (
                 <ConversationCompactionBubble compaction={pendingCompaction} />
               )}

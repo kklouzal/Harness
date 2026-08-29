@@ -7,6 +7,7 @@ export type SequencedMessage = {
 export type SequencedTool = {
   runId: string
   runSequence: number
+  providerTurnId?: string | null
   requestedAt: string
   startedAt?: string | null
 }

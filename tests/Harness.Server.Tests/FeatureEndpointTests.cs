@@ -899,9 +899,11 @@ public sealed class FeatureEndpointTests
 
             var rows = await client.GetFromJsonAsync<ToolExecutionResponse[]>(
                 $"/api/runs/{run.Id}/tool-executions");
-            Assert.Collection(rows!,
+            var executions = Assert.IsType<ToolExecutionResponse[]>(rows);
+            Assert.Collection(executions,
                 first =>
                 {
+                    Assert.NotNull(first.ProviderTurnId);
                     Assert.Equal(1, first.Sequence);
                     Assert.Equal("exec", first.ProviderToolName);
                     Assert.Equal("printf hello", first.Command);
@@ -911,6 +913,7 @@ public sealed class FeatureEndpointTests
                 },
                 second =>
                 {
+                    Assert.Equal(executions[0].ProviderTurnId, second.ProviderTurnId);
                     Assert.Equal(2, second.Sequence);
                     Assert.Equal("read_file", second.ProviderToolName);
                     Assert.Equal("failed", second.Status);

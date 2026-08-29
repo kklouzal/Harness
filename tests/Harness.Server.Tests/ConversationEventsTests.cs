@@ -147,6 +147,8 @@ public sealed class ConversationEventsTests
                 ["succeeded", "succeeded", "failed"],
                 updated.GetProperty("toolExecutions").EnumerateArray()
                     .Select(tool => tool.GetProperty("status").GetString()!).ToArray());
+            Assert.All(updated.GetProperty("toolExecutions").EnumerateArray(), tool =>
+                Assert.True(tool.TryGetProperty("providerTurnId", out _)));
         }
         finally
         {

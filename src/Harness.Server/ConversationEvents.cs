@@ -355,7 +355,8 @@ internal static class ConversationEvents
             ORDER BY created_at, id;
 
             SELECT te.id, te.owner_user_id, te.agent_id, te.conversation_id, te.run_id,
-                   te.sequence, te.run_sequence, te.provider_call_id, te.provider_tool_name,
+                   te.sequence, te.run_sequence, te.provider_call_id, te.provider_turn_id,
+                   te.provider_tool_name,
                    te.command, te.status,
                    te.stdout, te.stderr, te.error, te.exit_code, te.requested_at, te.started_at, te.completed_at
             FROM (
@@ -367,7 +368,8 @@ internal static class ConversationEvents
             ) recent_runs
             CROSS JOIN LATERAL (
                 SELECT id, owner_user_id, agent_id, conversation_id, run_id,
-                       sequence, run_sequence, provider_call_id, provider_tool_name,
+                       sequence, run_sequence, provider_call_id, provider_turn_id,
+                       provider_tool_name,
                        command, status, stdout, stderr,
                        error, exit_code, requested_at, started_at, completed_at
                 FROM tool_executions
@@ -491,16 +493,17 @@ internal static class ConversationEvents
                 reader.GetInt32(5),
                 reader.GetInt32(6),
                 reader.GetString(7),
-                reader.IsDBNull(8) ? null : reader.GetString(8),
+                reader.IsDBNull(8) ? null : reader.GetGuid(8),
                 reader.IsDBNull(9) ? null : reader.GetString(9),
-                reader.GetString(10),
+                reader.IsDBNull(10) ? null : reader.GetString(10),
                 reader.GetString(11),
                 reader.GetString(12),
-                reader.IsDBNull(13) ? null : reader.GetString(13),
-                reader.IsDBNull(14) ? null : reader.GetInt32(14),
-                reader.GetDateTime(15),
-                reader.IsDBNull(16) ? null : reader.GetDateTime(16),
-                reader.IsDBNull(17) ? null : reader.GetDateTime(17)));
+                reader.GetString(13),
+                reader.IsDBNull(14) ? null : reader.GetString(14),
+                reader.IsDBNull(15) ? null : reader.GetInt32(15),
+                reader.GetDateTime(16),
+                reader.IsDBNull(17) ? null : reader.GetDateTime(17),
+                reader.IsDBNull(18) ? null : reader.GetDateTime(18)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -599,6 +602,7 @@ internal static class ConversationEvents
         int Sequence,
         int RunSequence,
         string ProviderCallId,
+        Guid? ProviderTurnId,
         string? ProviderToolName,
         string? Command,
         string Status,

@@ -11,7 +11,7 @@ export function transcriptNodes<
   messages: Message[],
   tools: Tool[],
   renderMessage: (message: Message) => ReactNode,
-  renderTool: (tool: Tool) => ReactNode,
+  renderToolGroup: (tools: Tool[]) => ReactNode,
   reasoning: Reasoning[] = [],
   renderReasoning: (reasoning: Reasoning) => ReactNode = () => null,
   failedRuns: FailedRun[] = [],
@@ -19,16 +19,39 @@ export function transcriptNodes<
   compactions: Compaction[] = [],
   renderCompaction: (compaction: Compaction) => ReactNode = () => null,
 ): ReactNode {
+  const items = insertCompactionBoundaries(
+    orderedTranscriptItemsWithReasoning(messages, tools, reasoning, failedRuns),
+    compactions,
+  )
+  const groupKey = (tool: Tool) => tool.providerTurnId
+    ? `${tool.runId}:${tool.providerTurnId}`
+    : `${tool.runId}:execution:${tool.id}`
+  const toolGroups = new Map<string, Tool[]>()
+  for (const item of items) {
+    if (item.kind !== 'tool') continue
+    const key = groupKey(item.tool)
+    const group = toolGroups.get(key)
+    if (group) group.push(item.tool)
+    else toolGroups.set(key, [item.tool])
+  }
+  const renderedGroups = new Set<string>()
+
   return createElement(
     'div',
     { className: 'chat-history', 'data-transcript-history': true, role: 'log' },
-    insertCompactionBoundaries(
-      orderedTranscriptItemsWithReasoning(messages, tools, reasoning, failedRuns),
-      compactions,
-    ).map((item) => item.kind === 'message'
+    items.map((item) => item.kind === 'message'
       ? createElement(Fragment, { key: `message:${item.message.id}` }, renderMessage(item.message))
       : item.kind === 'tool'
-        ? createElement(Fragment, { key: `tool:${item.tool.id}` }, renderTool(item.tool))
+        ? (() => {
+            const key = groupKey(item.tool)
+            if (renderedGroups.has(key)) return null
+            renderedGroups.add(key)
+            return createElement(
+              Fragment,
+              { key: `tool-group:${key}` },
+              renderToolGroup(toolGroups.get(key) ?? [item.tool]),
+            )
+          })()
         : item.kind === 'reasoning'
           ? createElement(Fragment, { key: `reasoning:${item.reasoning.id}` }, renderReasoning(item.reasoning))
           : item.kind === 'failure'

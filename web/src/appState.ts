@@ -40,6 +40,25 @@ export const toolBubblePresentation = (tool: {
 export const isTerminalToolStatus = (status: string): boolean =>
   status !== 'pending' && status !== 'running'
 
+export const toolGroupPresentation = (tools: readonly { status: string }[]) => {
+  const count = tools.length
+  const requests = `${count} tool request${count === 1 ? '' : 's'}`
+  const processing = tools.some((tool) => !isTerminalToolStatus(tool.status))
+  const hasErrors = tools.some((tool) =>
+    isTerminalToolStatus(tool.status) && tool.status !== 'succeeded')
+  const summary = processing
+    ? `Processing ${requests}…`
+    : hasErrors
+      ? `${requests} completed with errors`
+      : `${requests} completed`
+  return {
+    ariaLabel: summary.replace(/…$/, ''),
+    hasErrors,
+    processing,
+    summary,
+  }
+}
+
 export const isRecentToolCompletion = (
   completedAt: string | null,
   nowMilliseconds: number,
@@ -265,6 +284,7 @@ export type SnapshotToolExecution = {
   sequence: number
   runSequence: number
   providerCallId: string
+  providerTurnId: string | null
   providerToolName: string | null
   command: string | null
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
@@ -497,6 +517,7 @@ export function isConversationState(
         typeof tool.sequence !== 'number' || !Number.isInteger(tool.sequence) ||
         typeof tool.runSequence !== 'number' || !Number.isInteger(tool.runSequence) || tool.runSequence < 0 ||
         !isId(tool.providerCallId) ||
+        !(tool.providerTurnId === null || isId(tool.providerTurnId)) ||
         !(tool.providerToolName === null || isId(tool.providerToolName)) ||
         !isNullableString(tool.command) ||
         typeof tool.status !== 'string' || !toolStatuses.has(tool.status) ||

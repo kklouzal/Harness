@@ -17,7 +17,7 @@ test('renders tool bubbles inside chat history at their durable run-sequence pos
     messages,
     tools,
     (message) => createElement('article', { 'data-message-id': message.id }, message.content),
-    (tool) => createElement('article', { className: 'tool-bubble', 'data-tool-id': tool.id }, tool.command),
+    ([tool]) => createElement('article', { className: 'tool-bubble', 'data-tool-id': tool!.id }, tool!.command),
   ))
 
   assert.match(html, /^<div class="chat-history" data-transcript-history="true" role="log">/)
@@ -81,7 +81,7 @@ test('renders a compaction boundary after the exact compacted run', () => {
     ],
     [{ id: 'old-tool', runId: 'run-old', runSequence: 1, requestedAt: '2026-01-01T00:00:01Z' }],
     (message) => createElement('article', { 'data-message-id': message.id }),
-    (tool) => createElement('article', { 'data-tool-id': tool.id }),
+    ([tool]) => createElement('article', { 'data-tool-id': tool!.id }),
     [],
     () => null,
     [],
@@ -92,4 +92,24 @@ test('renders a compaction boundary after the exact compacted run', () => {
 
   assert.ok(html.indexOf('data-message-id="old-answer"') < html.indexOf('data-compaction-id="compact"'))
   assert.ok(html.indexOf('data-compaction-id="compact"') < html.indexOf('data-message-id="new-user"'))
+})
+
+test('groups tools from one provider turn without changing timeline position', () => {
+  const html = renderToStaticMarkup(transcriptNodes(
+    [{ id: 'answer', runId: 'run-a', runSequence: 3, createdAt: '2026-01-01T00:00:03Z' }],
+    [
+      { id: 'first', runId: 'run-a', runSequence: 1, providerTurnId: 'turn-a', requestedAt: '2026-01-01T00:00:01Z' },
+      { id: 'second', runId: 'run-a', runSequence: 2, providerTurnId: 'turn-a', requestedAt: '2026-01-01T00:00:02Z' },
+    ],
+    (message) => createElement('article', { 'data-message-id': message.id }),
+    (tools) => createElement(
+      'article',
+      { 'data-tool-group': tools[0]!.providerTurnId },
+      tools.map((tool) => createElement('span', { 'data-tool-id': tool.id, key: tool.id })),
+    ),
+  ))
+
+  assert.equal((html.match(/data-tool-group=/g) ?? []).length, 1)
+  assert.ok(html.indexOf('data-tool-id="first"') < html.indexOf('data-tool-id="second"'))
+  assert.ok(html.indexOf('data-tool-id="second"') < html.indexOf('data-message-id="answer"'))
 })

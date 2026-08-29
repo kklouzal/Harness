@@ -19,6 +19,7 @@ import {
   setErrorChannel,
   shouldSubmitComposerKey,
   toolBubblePresentation,
+  toolGroupPresentation,
   isRecentToolCompletion,
   transitionConversationDeletion,
   transitionConversationLoad,
@@ -200,6 +201,7 @@ const representativeConversationState = () => ({
     sequence: 0,
     runSequence: 1,
     providerCallId: 'call-a',
+    providerTurnId: 'turn-a',
     providerToolName: 'exec',
     command: 'printf ok',
     status: 'succeeded',
@@ -381,6 +383,29 @@ test('recent tool completions open on arrival without expanding historical succe
   assert.equal(isRecentToolCompletion(null, now), false)
 })
 
+test('tool group presentation describes processing and terminal outcomes', () => {
+  assert.deepEqual(toolGroupPresentation([
+    { status: 'running' }, { status: 'pending' },
+  ]), {
+    ariaLabel: 'Processing 2 tool requests',
+    hasErrors: false,
+    processing: true,
+    summary: 'Processing 2 tool requests…',
+  })
+  assert.equal(
+    toolGroupPresentation([{ status: 'succeeded' }]).summary,
+    '1 tool request completed',
+  )
+  assert.deepEqual(toolGroupPresentation([
+    { status: 'succeeded' }, { status: 'execution_failed' },
+  ]), {
+    ariaLabel: '2 tool requests completed with errors',
+    hasErrors: true,
+    processing: false,
+    summary: '2 tool requests completed with errors',
+  })
+})
+
 test('tool-call start events validate, deduplicate, and remain in provider order', () => {
   const second = {
     conversationId: 'conversation-a', runId: 'run-a', sequence: 2,
@@ -471,6 +496,8 @@ test('conversation-state validation rejects malformed run status and error field
 
 test('conversation-state validation rejects malformed rendered tool fields', () => {
   assert.equal(isConversationState(withTool('runSequence', -1), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('providerTurnId', ''), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('providerTurnId', 42), 'conversation-a'), false)
   assert.equal(isConversationState(withTool('providerToolName', ''), 'conversation-a'), false)
   assert.equal(isConversationState(withTool('providerToolName', { value: 'exec' }), 'conversation-a'), false)
   assert.equal(isConversationState(withTool('requestedAt', undefined), 'conversation-a'), false)
