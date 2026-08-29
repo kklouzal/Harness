@@ -40,6 +40,7 @@ RUN apt-get update \
         openssh-client \
         pkg-config \
         ripgrep \
+        sqlite3 \
         tree \
         unzip \
         xz-utils \
