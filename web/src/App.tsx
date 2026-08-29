@@ -154,6 +154,8 @@ import {
   emptyErrors,
   initialConversationLoad,
   isConversationState,
+  isRecentToolCompletion,
+  isTerminalToolStatus,
   isToolCallStart,
   reconcileToolCallStarts,
   retainToolCallStartsForRun,
@@ -419,12 +421,25 @@ function WorkspaceHeader({
 
 function ToolBubble({ tool }: { tool: ToolExecution }) {
   const presentation = toolBubblePresentation(tool)
+  const [open, setOpen] = useState(
+    presentation.open || isRecentToolCompletion(tool.completedAt, Date.now()),
+  )
+  const previousStatus = useRef(tool.status)
+
+  useEffect(() => {
+    if (!isTerminalToolStatus(previousStatus.current) && isTerminalToolStatus(tool.status)) {
+      setOpen(true)
+    }
+    previousStatus.current = tool.status
+  }, [tool.status])
+
   return (
     <article className="tool-bubble" aria-label={presentation.ariaLabel}>
-      <details open={presentation.open}>
+      <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>
           {presentation.summary}
         </summary>
+        {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
         {tool.stdout && <pre><strong>stdout</strong>{'\n'}{tool.stdout}</pre>}
         {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
         {tool.error && <p className="tool-error">{tool.error}</p>}
@@ -435,9 +450,13 @@ function ToolBubble({ tool }: { tool: ToolExecution }) {
 
 function ToolCallStartedBubble({ toolCall }: { toolCall: LiveToolCallStart }) {
   return (
-    <article className="tool-bubble tool-call-started" aria-label={`${toolCall.name} tool preparing`}>
+    <article
+      className="tool-bubble tool-call-started"
+      aria-label={`${toolCall.name} tool request being composed by provider`}
+    >
       <details open>
-        <summary><code>{toolCall.name}</code> · preparing…</summary>
+        <summary><code>{toolCall.name}</code> · provider composing request…</summary>
+        <p className="tool-phase-note">This tool has not started executing.</p>
       </details>
     </article>
   )

@@ -679,12 +679,20 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages,
             HarnessToolChoice toolChoice,
-            CancellationToken cancellationToken) => Task.FromResult(Count(messages));
+            CancellationToken cancellationToken)
+        {
+            HarnessTranscript.Validate(messages);
+            return Task.FromResult(Count(messages));
+        }
 
         public Task<int> CountPlainPromptTokensAsync(
             ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages,
-            CancellationToken cancellationToken) => Task.FromResult(Count(messages));
+            CancellationToken cancellationToken)
+        {
+            HarnessTranscript.Validate(messages);
+            return Task.FromResult(Count(messages));
+        }
 
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(
             ProviderConfig provider,

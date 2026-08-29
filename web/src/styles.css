@@ -460,6 +460,7 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .messages article.tool-bubble { margin-left: 1.5rem; border-color: #635b3b; background: #211f16; }
 .tool-bubble summary { cursor: pointer; overflow-wrap: anywhere; color: #d6c98b; font-size: 0.78rem; }
 .tool-bubble summary code { color: #f1d66f; }
+.tool-bubble .tool-phase-note { margin: 0.45rem 0 0; color: var(--color-muted-strong); font-size: 0.75rem; }
 .tool-bubble pre { max-height: 10rem; margin: 0.6rem 0 0; padding: 0.6rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #100f09; font-size: 0.72rem; }
 .messages article .plain-message-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.48; }
 .assistant-message-body { min-width: 0; overflow-wrap: anywhere; line-height: 1.48; }

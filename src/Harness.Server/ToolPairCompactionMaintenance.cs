@@ -440,6 +440,18 @@ internal sealed class ToolPairCompactionMaintenance(
     }
 
     private static List<HarnessMessage> ToolCallMessages(LoadedTool tool)
+        => ToolPairMessages(tool, "");
+
+    private static List<HarnessMessage> ToolPairMessages(LoadedTool tool)
+        => ToolPairMessages(
+            tool,
+            tool.PairSummary is null
+                ? tool.ResultContent
+                : HarnessTranscript.SummaryResultContent(tool.PairSummary));
+
+    private static List<HarnessMessage> ToolPairMessages(
+        LoadedTool tool,
+        string resultContent)
     {
         var argumentsJson = tool.PairSummary is null
             ? tool.ArgumentsJson
@@ -453,19 +465,9 @@ internal sealed class ToolPairCompactionMaintenance(
                     tool.ProviderCallId,
                     tool.ToolName,
                     argumentsJson)
-            ])
+            ]),
+            HarnessMessage.ToolResult(tool.ProviderCallId, resultContent)
         ];
-    }
-
-    private static List<HarnessMessage> ToolPairMessages(LoadedTool tool)
-    {
-        var messages = ToolCallMessages(tool);
-        messages.Add(HarnessMessage.ToolResult(
-            tool.ProviderCallId,
-            tool.PairSummary is null
-                ? tool.ResultContent
-                : HarnessTranscript.SummaryResultContent(tool.PairSummary)));
-        return messages;
     }
 
     private static int SaturatingAdd(int initial, IEnumerable<int> values)

@@ -18,13 +18,37 @@ export const toolBubblePresentation = (tool: {
   command: string | null
 }) => {
   const name = tool.providerToolName ?? 'exec'
+  const phase = tool.status === 'pending'
+    ? 'queued'
+    : tool.status === 'running'
+      ? 'executing'
+      : tool.status
   return {
     ariaLabel: `${name} tool ${tool.status}`,
     open: tool.status !== 'succeeded',
-    summary: `${name} · ${tool.status}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${
+    phaseNote: tool.status === 'pending'
+      ? 'Arguments received; waiting for Harness to start this tool.'
+      : tool.status === 'running'
+        ? 'Executing in Harness now…'
+        : null,
+    summary: `${name} · ${phase}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${
       tool.command ? ` · ${tool.command}` : ''
     }`,
   }
+}
+
+export const isTerminalToolStatus = (status: string): boolean =>
+  status !== 'pending' && status !== 'running'
+
+export const isRecentToolCompletion = (
+  completedAt: string | null,
+  nowMilliseconds: number,
+  recentMilliseconds = 30_000,
+): boolean => {
+  if (!completedAt) return false
+  const completedMilliseconds = Date.parse(completedAt)
+  const age = nowMilliseconds - completedMilliseconds
+  return Number.isFinite(completedMilliseconds) && age >= 0 && age <= recentMilliseconds
 }
 
 export function setErrorChannel(

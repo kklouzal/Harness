@@ -19,6 +19,7 @@ import {
   setErrorChannel,
   shouldSubmitComposerKey,
   toolBubblePresentation,
+  isRecentToolCompletion,
   transitionConversationDeletion,
   transitionConversationLoad,
 } from './appState.ts'
@@ -349,18 +350,35 @@ test('tool bubble presentation retains provider-neutral names across durable lif
   assert.deepEqual(toolBubblePresentation({
     status: 'pending', exitCode: null, providerToolName: 'read_file', command: 'notes.md',
   }), {
-    ariaLabel: 'read_file tool pending', open: true, summary: 'read_file · pending · notes.md',
+    ariaLabel: 'read_file tool pending',
+    open: true,
+    phaseNote: 'Arguments received; waiting for Harness to start this tool.',
+    summary: 'read_file · queued · notes.md',
   })
   assert.deepEqual(toolBubblePresentation({
     status: 'running', exitCode: null, providerToolName: 'exec', command: 'pwd',
   }), {
-    ariaLabel: 'exec tool running', open: true, summary: 'exec · running · pwd',
+    ariaLabel: 'exec tool running',
+    open: true,
+    phaseNote: 'Executing in Harness now…',
+    summary: 'exec · executing · pwd',
   })
   assert.deepEqual(toolBubblePresentation({
     status: 'failed', exitCode: 7, providerToolName: null, command: 'exit 7',
   }), {
-    ariaLabel: 'exec tool failed', open: true, summary: 'exec · failed · exit 7 · exit 7',
+    ariaLabel: 'exec tool failed',
+    open: true,
+    phaseNote: null,
+    summary: 'exec · failed · exit 7 · exit 7',
   })
+})
+
+test('recent tool completions open on arrival without expanding historical successes', () => {
+  const now = Date.parse('2026-01-01T00:01:00Z')
+  assert.equal(isRecentToolCompletion('2026-01-01T00:00:45Z', now), true)
+  assert.equal(isRecentToolCompletion('2026-01-01T00:00:20Z', now), false)
+  assert.equal(isRecentToolCompletion('invalid', now), false)
+  assert.equal(isRecentToolCompletion(null, now), false)
 })
 
 test('tool-call start events validate, deduplicate, and remain in provider order', () => {
