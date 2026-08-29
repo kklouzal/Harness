@@ -18,7 +18,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
-        "Search this agent's durable memory. Curated Memory Wiki results are authoritative and are returned before embedded conversation memory.",
+        "Search this agent's durable memory for relevant information.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -45,7 +45,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition GetToolDefinition = new(
         GetName,
-        "Read one typed Memory Wiki page, conversation memory, or memory-write candidate receipt. Access is restricted to this agent.",
+        "Retrieve one memory by an identifier returned by a memory tool.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -54,7 +54,7 @@ internal static class MemoryTools
                 id = new
                 {
                     type = "string",
-                    description = "Typed wiki:<uuid>, message:<uuid>, or candidate:<uuid> identifier returned by a memory tool."
+                    description = "Canonical memory:<uuid> identifier returned by a memory tool."
                 }
             },
             required = new[] { "id" },
@@ -63,7 +63,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition WriteToolDefinition = new(
         WriteName,
-        "Queue candidate information for asynchronous reconciliation into this agent's curated Memory Wiki. This does not edit the Wiki synchronously.",
+        "Store information in this agent's durable memory.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -74,7 +74,7 @@ internal static class MemoryTools
                     type = "string",
                     minLength = 1,
                     maxLength = MaxContentLength,
-                    description = "Nonblank candidate information for the memory curator."
+                    description = "Nonblank information to remember."
                 }
             },
             required = new[] { "content" },
@@ -185,7 +185,7 @@ internal static class MemoryTools
                 || idValue.ValueKind != JsonValueKind.String
                 || !TryParseStableId(idValue.GetString(), out var source, out var id))
             {
-                error = "memory_get requires 'id' in canonical 'wiki:<uuid>', 'message:<uuid>', or 'candidate:<uuid>' form.";
+                error = "memory_get requires 'id' in canonical 'memory:<uuid>' form.";
                 return false;
             }
 
@@ -274,7 +274,7 @@ internal static class MemoryTools
     private static string Bound(string value, int length) =>
         value.Length <= length ? value : value[..length];
 
-    internal static string StableId(string source, Guid id) => $"{source.ToLowerInvariant()}:{id:D}";
+    internal static string StableId(Guid id) => $"memory:{id:D}";
 
     private static bool TryParseStableId(string? value, out string? source, out Guid id)
     {
@@ -285,7 +285,10 @@ internal static class MemoryTools
         if (separator <= 0 || value.IndexOf(':', separator + 1) >= 0) return false;
         var candidateSource = value[..separator].ToLowerInvariant();
         var candidateId = value[(separator + 1)..];
-        if (candidateSource is not ("wiki" or "message" or "candidate")
+        // Legacy typed identifiers remain readable so durable transcripts created before
+        // the unified memory contract do not break. New tool definitions and results expose
+        // only the neutral memory namespace.
+        if (candidateSource is not ("memory" or "wiki" or "message" or "candidate")
             || candidateId != candidateId.Trim()
             || !Guid.TryParseExact(candidateId, "D", out id)) return false;
         source = candidateSource;

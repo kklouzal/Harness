@@ -608,7 +608,8 @@ internal sealed class RunWorker(
                 memoryWikiStore,
                 memoryWriteQueue,
                 deltaBroadcaster,
-                execRuntime);
+                execRuntime,
+                logger);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -736,7 +737,8 @@ internal sealed class RunWorker(
             memoryWikiStore,
             memoryWriteQueue,
             deltaBroadcaster,
-            execRuntime);
+            execRuntime,
+            logger);
         while (true)
         {
             int? maxCompletionTokens = null;
@@ -1217,128 +1219,104 @@ internal sealed class RunWorker(
                     call.Search.Query,
                     call.Search.Limit,
                     cancellationToken);
-                var remaining = Math.Max(0, call.Search.Limit - wikiResults.Count);
-                var messageResults = remaining == 0
-                    ? []
-                    : await context.MemoryStore.SearchAsync(
+                var results = new List<MemorySearchPayload>(call.Search.Limit);
+                var seenContent = new HashSet<string>(StringComparer.Ordinal);
+                void AddResult(Guid id, string memory)
+                {
+                    if (results.Count == call.Search.Limit) return;
+                    var normalized = NormalizeMemoryContent(memory);
+                    if (!seenContent.Add(normalized)) return;
+                    results.Add(new MemorySearchPayload(
+                        MemoryTools.StableId(id),
+                        memory.Length <= MemoryWikiValidation.MaxSnippetLength
+                            ? memory
+                            : memory[..MemoryWikiValidation.MaxSnippetLength]));
+                }
+                foreach (var result in wikiResults)
+                    AddResult(result.Id, result.Snippet);
+
+                if (results.Count < call.Search.Limit && context.MemoryWriteQueue is not null)
+                {
+                    var storedResults = await context.MemoryWriteQueue.SearchAsync(
                         context.Claim.OwnerUserId,
                         context.AgentId,
                         call.Search.Query,
-                        remaining,
+                        call.Search.Limit,
                         cancellationToken);
+                    foreach (var result in storedResults)
+                        AddResult(result.Id, result.Content);
+                }
+
+                if (results.Count < call.Search.Limit)
+                {
+                    var messageResults = await context.MemoryStore.SearchAsync(
+                        context.Claim.OwnerUserId,
+                        context.AgentId,
+                        call.Search.Query,
+                        call.Search.Limit,
+                        cancellationToken);
+                    foreach (var result in messageResults)
+                        AddResult(result.Id, result.Content);
+                }
                 content = JsonSerializer.Serialize(new
                 {
-                    results = wikiResults.Select(result => (object)new
+                    results = results.Select(result => new
                     {
-                        id = MemoryTools.StableId("wiki", result.Id),
-                        source = "wiki",
-                        path = result.Path,
-                        title = result.Title,
-                        updatedAt = result.UpdatedAt,
+                        id = result.Id,
                         snippet = result.Snippet
-                    }).Concat(messageResults.Select(result => (object)new
-                    {
-                        id = MemoryTools.StableId("message", result.Id),
-                        source = "message",
-                        conversationId = result.ConversationId,
-                        role = result.Role,
-                        score = Math.Round(result.Score, 6),
-                        createdAt = result.CreatedAt,
-                        snippet = result.Content.Length <= 500
-                            ? result.Content
-                            : result.Content[..500]
-                    }))
+                    })
                 });
                 status = "succeeded";
                 error = null;
             }
             else if (call.Get is not null)
             {
-                if (call.Get.Source == "candidate")
-                {
-                    if (context.MemoryWriteQueue is null)
-                        throw new InvalidOperationException("Memory writes are unavailable for this run.");
-                    var candidate = await context.MemoryWriteQueue.GetStatusAsync(
+                if (call.Get.Source == "candidate" && context.MemoryWriteQueue is null)
+                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
+                var stored = call.Get.Source is "memory" or "candidate"
+                             && context.MemoryWriteQueue is not null
+                    ? await context.MemoryWriteQueue.GetStatusAsync(
                         context.Claim.OwnerUserId,
                         context.AgentId,
                         call.Get.Id,
-                        cancellationToken);
-                    content = JsonSerializer.Serialize(candidate is null
-                        ? new
-                        {
-                            found = false,
-                            id = MemoryTools.StableId("candidate", call.Get.Id),
-                            state = (string?)null,
-                            attempts = (int?)null,
-                            queued_at = (DateTime?)null,
-                            updated_at = (DateTime?)null,
-                            reason = (string?)null
-                        }
-                        : new
-                        {
-                            found = true,
-                            id = MemoryTools.StableId("candidate", candidate.Id),
-                            state = (string?)candidate.Status,
-                            attempts = (int?)candidate.Attempts,
-                            queued_at = (DateTime?)candidate.CreatedAt,
-                            updated_at = (DateTime?)candidate.UpdatedAt,
-                            reason = candidate.LastError
-                        });
-                    status = "succeeded";
-                    error = null;
-                }
-                else
-                {
-                    if (context.MemoryStore is null)
-                        throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                    var page = call.Get.Source == "wiki" && context.MemoryWikiStore is not null
-                        ? await context.MemoryWikiStore.GetByIdAsync(
+                        cancellationToken)
+                    : null;
+                var page = stored is null
+                           && call.Get.Source is "memory" or "wiki"
+                           && context.MemoryWikiStore is not null
+                    ? await context.MemoryWikiStore.GetByIdAsync(
                             context.Claim.OwnerUserId,
                             context.AgentId,
                             call.Get.Id,
                             cancellationToken)
-                        : null;
-                    var result = call.Get.Source == "message"
-                        ? await context.MemoryStore.GetAsync(
+                    : null;
+                if (stored is null && page is null
+                    && call.Get.Source is "memory" or "message"
+                    && context.MemoryStore is null)
+                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
+                var result = stored is null && page is null
+                             && call.Get.Source is "memory" or "message"
+                    ? await context.MemoryStore!.GetAsync(
                             context.Claim.OwnerUserId,
                             context.AgentId,
                             call.Get.Id,
                             cancellationToken)
-                        : null;
-                    content = JsonSerializer.Serialize(page is not null
-                        ? new
+                    : null;
+                var rememberedId = stored?.Id ?? page?.Id ?? result?.Id;
+                var rememberedContent = stored?.Content ?? page?.Markdown ?? result?.Content;
+                content = JsonSerializer.Serialize(rememberedId is null
+                    ? new { found = false, memory = (object?)null }
+                    : new
+                    {
+                        found = true,
+                        memory = (object?)new
                         {
-                            found = true,
-                            memory = (object?)new
-                            {
-                                id = MemoryTools.StableId("wiki", page.Id),
-                                source = "wiki",
-                                path = page.Path,
-                                title = page.Title,
-                                content = page.Markdown,
-                                createdAt = page.CreatedAt,
-                                updatedAt = page.UpdatedAt
-                            }
+                            id = MemoryTools.StableId(rememberedId.Value),
+                            content = rememberedContent
                         }
-                        : result is null
-                            ? new { found = false, memory = (object?)null }
-                            : new
-                            {
-                                found = true,
-                                memory = (object?)new
-                                {
-                                    id = MemoryTools.StableId("message", result.Id),
-                                    source = "message",
-                                    conversationId = result.ConversationId,
-                                    sourceMessageId = result.SourceMessageId,
-                                    role = result.Role,
-                                    content = result.Content,
-                                    createdAt = result.CreatedAt
-                                }
-                            });
-                    status = "succeeded";
-                    error = null;
-                }
+                    });
+                status = "succeeded";
+                error = null;
             }
             else if (call.Write is not null)
             {
@@ -1351,10 +1329,8 @@ internal sealed class RunWorker(
                     cancellationToken);
                 content = JsonSerializer.Serialize(new
                 {
-                    queued = true,
-                    id = MemoryTools.StableId("candidate", queued.Id),
-                    state = "pending",
-                    queued_at = queued.CreatedAt
+                    stored = true,
+                    id = MemoryTools.StableId(queued.Id)
                 });
                 status = "succeeded";
                 error = null;
@@ -1383,9 +1359,19 @@ internal sealed class RunWorker(
         }
         catch (Exception exception)
         {
+            var publicError = exception.Message;
+            if (MemoryTools.IsKnown(call.Call.Name))
+            {
+                context.Logger?.LogWarning(
+                    exception,
+                    "Memory tool {MemoryTool} failed for run {RunId}",
+                    call.Call.Name,
+                    context.Claim.Id);
+                publicError = "Memory operation failed.";
+            }
             var failure = new ExecTool.ExecResult(
                 "execution_failed", "", "", null,
-                Bound(exception.Message, ExecTool.MaxErrorLength));
+                Bound(publicError, ExecTool.MaxErrorLength));
             var content = ProviderToolResultContent(failure);
             await PersistStructuredToolCompletedAsync(
                 context.ConnectionString,
@@ -2616,6 +2602,10 @@ internal sealed class RunWorker(
     private static string Bound(string value, int length) =>
         value.Length <= length ? value : value[..length];
 
+    private static string NormalizeMemoryContent(string content) =>
+        string.Join(' ', content.Split(
+            (char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
+
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId,
         Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,
         string ProviderModel, string? ProviderReasoningEffort, TimeSpan ProviderRequestTimeout,
@@ -2714,6 +2704,7 @@ internal sealed class RunWorker(
         FileTools.CreateFileArguments? CreateFile = null,
         ExecHistoryTool.Arguments? ExecHistory = null);
     private sealed record ExecutedToolResult(string Content, bool Success);
+    private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(
         string ConnectionString,
         RunClaim Claim,
@@ -2725,5 +2716,6 @@ internal sealed class RunWorker(
         MemoryWikiStore? MemoryWikiStore,
         MemoryWriteQueue? MemoryWriteQueue,
         AssistantDeltaBroadcaster? DeltaBroadcaster,
-        IExecRuntime? ExecRuntime);
+        IExecRuntime? ExecRuntime,
+        ILogger<RunWorker>? Logger);
 }

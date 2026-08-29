@@ -247,6 +247,8 @@ public sealed class MemoryWikiStorePostgreSqlTests
             Assert.Null(await store.GetAsync(ownerB.Id, agentOtherOwner, "architecture/database"));
             var result = Assert.Single(await store.SearchAsync(ownerA.Id, agentA, "second", 10));
             Assert.Equal("architecture/database", result.Path);
+            Assert.Single(await store.SearchAsync(
+                ownerA.Id, agentA, "what changed in PostgreSQL second", 10));
             Assert.Empty(await store.SearchAsync(ownerA.Id, agentB, "second", 10));
             Assert.Empty(await store.SearchAsync(ownerB.Id, agentOtherOwner, "second", 10));
 
@@ -376,6 +378,12 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 connectionString, ownerA.Id, agentB, "same normalized content"));
             Assert.Equal(1L, await CandidateCountByScopeContent(
                 connectionString, ownerB.Id, agentOtherOwner, "same normalized content"));
+            var remembered = Assert.Single(await queue.SearchAsync(
+                ownerA.Id, agentA, "please recall normalized content", 10));
+            Assert.Equal(first.Id, remembered.Id);
+            Assert.Equal("same normalized content", remembered.Content);
+            Assert.Empty(await queue.SearchAsync(
+                ownerA.Id, agentB, "zebra unattested", 10));
 
             await Assert.ThrowsAsync<InvalidOperationException>(() => queue.EnqueueAsync(
                 ownerB.Id, agentA, "unowned agent"));

@@ -45,14 +45,15 @@ public sealed class MemoryToolsTests
     }
 
     [Fact]
-    public void GetArguments_RequireTypedCanonicalUuidAndNoExtras()
+    public void GetArguments_RequireCanonicalMemoryUuidAndRetainLegacyReadCompatibility()
     {
         var id = Guid.NewGuid();
         Assert.True(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"message:{id:D}\"}}", out var arguments, out _));
-        Assert.Equal("message", arguments!.Source);
+            $"{{\"id\":\"memory:{id:D}\"}}", out var arguments, out _));
+        Assert.Equal("memory", arguments!.Source);
         Assert.Equal(id, arguments!.Id);
 
+        // Old durable tool results can remain in conversation history after rollout.
         Assert.True(MemoryTools.TryParseGetArguments(
             $"{{\"id\":\"wiki:{id:D}\"}}", out arguments, out _));
         Assert.Equal("wiki", arguments!.Source);
@@ -61,21 +62,25 @@ public sealed class MemoryToolsTests
             $"{{\"id\":\"candidate:{id:D}\"}}", out arguments, out _));
         Assert.Equal("candidate", arguments!.Source);
 
+        Assert.True(MemoryTools.TryParseGetArguments(
+            $"{{\"id\":\"message:{id:D}\"}}", out arguments, out _));
+        Assert.Equal("message", arguments!.Source);
+
         Assert.False(MemoryTools.TryParseGetArguments(
             "{\"id\":\"not-a-uuid\"}", out _, out _));
         Assert.False(MemoryTools.TryParseGetArguments(
             $"{{\"id\":\"{id:D}\"}}", out _, out _));
         Assert.False(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"message:{id:D}\",\"agentId\":\"{Guid.NewGuid():D}\"}}", out _, out _));
+            $"{{\"id\":\"memory:{id:D}\",\"agentId\":\"{Guid.NewGuid():D}\"}}", out _, out _));
         Assert.False(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"message:{id:D}\",\"id\":\"wiki:{Guid.NewGuid():D}\"}}", out _, out _));
+            $"{{\"id\":\"memory:{id:D}\",\"id\":\"memory:{Guid.NewGuid():D}\"}}", out _, out _));
         Assert.True(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"MESSAGE:{id.ToString("D").ToUpperInvariant()}\"}}", out arguments, out _));
-        Assert.Equal("message", arguments!.Source);
+            $"{{\"id\":\"MEMORY:{id.ToString("D").ToUpperInvariant()}\"}}", out arguments, out _));
+        Assert.Equal("memory", arguments!.Source);
         Assert.False(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"message: {id:D}\"}}", out _, out _));
+            $"{{\"id\":\"memory: {id:D}\"}}", out _, out _));
         Assert.False(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"message:{id:D} \"}}", out _, out _));
+            $"{{\"id\":\"memory:{id:D} \"}}", out _, out _));
     }
 
     [Fact]
@@ -113,6 +118,13 @@ public sealed class MemoryToolsTests
             Assert.False(parameters.GetProperty("additionalProperties").GetBoolean());
             Assert.DoesNotContain(parameters.GetProperty("properties").EnumerateObject(),
                 property => property.Name is "agentId" or "ownerUserId");
+            var agentContract = (definition.Description + parameters.GetRawText()).ToLowerInvariant();
+            Assert.DoesNotContain("wiki", agentContract, StringComparison.Ordinal);
+            Assert.DoesNotContain("vector", agentContract, StringComparison.Ordinal);
+            Assert.DoesNotContain("embedding", agentContract, StringComparison.Ordinal);
+            Assert.DoesNotContain("candidate", agentContract, StringComparison.Ordinal);
+            Assert.DoesNotContain("curat", agentContract, StringComparison.Ordinal);
+            Assert.DoesNotContain("queue", agentContract, StringComparison.Ordinal);
         });
     }
 

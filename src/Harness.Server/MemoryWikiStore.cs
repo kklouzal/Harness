@@ -23,14 +23,29 @@ internal sealed class MemoryWikiStore
         CancellationToken cancellationToken = default)
     {
         const string sql = """
+            WITH query_terms AS (
+                SELECT DISTINCT term
+                FROM regexp_split_to_table(lower(@query), '[^[:alnum:]]+') AS term
+                WHERE char_length(term) >= 2
+                ORDER BY term
+                LIMIT 32
+            ), scored AS (
+                SELECT page.*,
+                       COALESCE((
+                           SELECT count(*)::double precision
+                                  / NULLIF((SELECT count(*) FROM query_terms), 0)
+                           FROM query_terms term
+                           WHERE lower(page.title || ' ' || page.path || ' ' || page.markdown)
+                                 LIKE ('%' || term.term || '%')
+                       ), 0) AS lexical_score
+                FROM agent_memory_wiki_pages page
+                WHERE page.owner_user_id = @owner_user_id
+                  AND page.agent_id = @agent_id
+            )
             SELECT id, path, title, markdown, created_at, updated_at
-            FROM agent_memory_wiki_pages
-            WHERE owner_user_id = @owner_user_id
-              AND agent_id = @agent_id
-              AND (title ILIKE ('%' || @query || '%')
-                   OR path ILIKE ('%' || @query || '%')
-                   OR markdown ILIKE ('%' || @query || '%'))
-            ORDER BY updated_at DESC, path, id
+            FROM scored
+            WHERE lexical_score > 0
+            ORDER BY lexical_score DESC, updated_at DESC, path, id
             LIMIT @limit;
             """;
         var results = new List<WikiSearchResult>();
@@ -301,7 +316,7 @@ internal sealed class MemoryWriteQueue
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT id, status, attempts, created_at, updated_at, last_error
+            SELECT id, content, status, attempts, created_at, updated_at, last_error
             FROM memory_write_candidates
             WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id;
             """, connection);
@@ -311,9 +326,55 @@ internal sealed class MemoryWriteQueue
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new MemoryWriteStatus(
-            reader.GetGuid(0), reader.GetString(1), reader.GetInt32(2),
-            reader.GetDateTime(3), reader.GetDateTime(4),
-            reader.IsDBNull(5) ? null : reader.GetString(5));
+            reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3),
+            reader.GetDateTime(4), reader.GetDateTime(5),
+            reader.IsDBNull(6) ? null : reader.GetString(6));
+    }
+
+    internal async Task<IReadOnlyList<StoredMemorySearchResult>> SearchAsync(
+        Guid ownerUserId,
+        Guid agentId,
+        string query,
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            WITH query_terms AS (
+                SELECT DISTINCT term
+                FROM regexp_split_to_table(lower(@query), '[^[:alnum:]]+') AS term
+                WHERE char_length(term) >= 2
+                ORDER BY term
+                LIMIT 32
+            ), scored AS (
+                SELECT stored.id, stored.content, stored.updated_at,
+                       COALESCE((
+                           SELECT count(*)::double precision
+                                  / NULLIF((SELECT count(*) FROM query_terms), 0)
+                           FROM query_terms term
+                           WHERE lower(stored.content) LIKE ('%' || term.term || '%')
+                       ), 0) AS lexical_score
+                FROM memory_write_candidates stored
+                WHERE stored.owner_user_id = @owner_user_id
+                  AND stored.agent_id = @agent_id
+            )
+            SELECT id, content
+            FROM scored
+            WHERE lexical_score > 0
+            ORDER BY lexical_score DESC, updated_at DESC, id
+            LIMIT @limit;
+            """;
+        var results = new List<StoredMemorySearchResult>();
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("query", query);
+        command.Parameters.AddWithValue("limit", limit);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            results.Add(new StoredMemorySearchResult(reader.GetGuid(0), reader.GetString(1)));
+        return results;
     }
 
     internal async Task<bool> ApplyAndCompleteAsync(
@@ -528,8 +589,9 @@ internal sealed class MemoryWriteQueue
 
     internal sealed record QueuedMemoryWrite(Guid Id, DateTime CreatedAt);
     internal sealed record MemoryWriteStatus(
-        Guid Id, string Status, int Attempts, DateTime CreatedAt, DateTime UpdatedAt,
+        Guid Id, string Content, string Status, int Attempts, DateTime CreatedAt, DateTime UpdatedAt,
         string? LastError);
+    internal sealed record StoredMemorySearchResult(Guid Id, string Content);
     internal sealed record MemoryWriteCandidate(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Content, int Attempts,
         DateTime AvailableAt, DateTime CreatedAt, Guid LeaseId);
