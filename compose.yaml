@@ -36,6 +36,8 @@ services:
       Embeddings__Dimensions: ${HARNESS_EMBEDDINGS_DIMENSIONS:-768}
       Embeddings__RequestTimeoutSeconds: ${HARNESS_EMBEDDINGS_TIMEOUT_SECONDS:-120}
       Workspaces__RootPath: /var/lib/harness/workspaces
+      ExecutionRuntime__SocketPath: /run/harness-exec/runtime.sock
+      ExecutionRuntime__TokenPath: /run/harness-exec/token
       CODEX_HOME: /var/lib/harness/codex
       Codex__ExecutablePath: /usr/local/bin/codex
       Codex__HomePath: /var/lib/harness/codex
@@ -43,15 +45,88 @@ services:
     volumes:
       - workspace-data:/var/lib/harness/workspaces
       - codex-data:/var/lib/harness/codex
+      - exec-control:/run/harness-exec
     tmpfs:
       - /tmp:size=1073741824,mode=1777
     read_only: true
     user: "1654:1654"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy
+      exec-runtime:
+        condition: service_healthy
+
+  exec-init:
+    build:
+      context: .
+      dockerfile: src/Harness.Server/Dockerfile
+      target: exec-runtime
+    entrypoint:
+      - /bin/sh
+      - -ec
+    command:
+      - |
+        chown 1654:1654 /workspaces
+        chmod 0750 /workspaces
+        chown 0:1654 /run/harness-exec
+        chmod 0770 /run/harness-exec
+        umask 0027
+        if [ ! -s /run/harness-exec/token ]; then
+          dd if=/dev/urandom bs=32 count=1 status=none | base64 > /run/harness-exec/token.new
+          chown 0:1654 /run/harness-exec/token.new
+          chmod 0640 /run/harness-exec/token.new
+          mv /run/harness-exec/token.new /run/harness-exec/token
+        fi
+        chown 0:1654 /run/harness-exec/token
+        chmod 0640 /run/harness-exec/token
+        install -d -m 0700 -o 1654 -g 1654 /run/harness-exec/tmp
+    volumes:
+      - workspace-data:/workspaces
+      - exec-control:/run/harness-exec
+    read_only: true
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+
+  exec-runtime:
+    build:
+      context: .
+      dockerfile: src/Harness.Server/Dockerfile
+      target: exec-runtime
+    environment:
+      HARNESS_EXEC_WORKSPACE_ROOT: /workspaces
+      HARNESS_EXEC_RUNTIME_SOCKET: /run/harness-exec/runtime.sock
+      HARNESS_EXEC_CONTROL_FILE: /run/harness-exec/token
+      TMPDIR: /run/harness-exec/tmp
+    volumes:
+      - workspace-data:/workspaces
+      - exec-control:/run/harness-exec
+    read_only: true
+    user: "1654:1654"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/harness-exec/runtime.sock"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    stop_grace_period: 15s
+    depends_on:
+      exec-init:
+        condition: service_completed_successfully
 
   postgres:
     image: pgvector/pgvector:pg18
@@ -72,3 +147,4 @@ volumes:
   postgres-data:
   workspace-data:
   codex-data:
+  exec-control:

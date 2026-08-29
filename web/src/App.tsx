@@ -89,7 +89,7 @@ import {
   validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
 import {
-  ExecJobsInspector,
+  RuntimeInspector,
   execJobDetailRequestMatches,
   execJobDetailPath,
   execJobDetailRevision,
@@ -99,6 +99,7 @@ import {
   type ExecJob,
   type ExecJobDetail,
   type ExecJobDetailRequest,
+  type InteractiveSession,
 } from './execJobs.ts'
 import {
   decodeProviders,
@@ -443,7 +444,7 @@ function ToolBubble({ tool }: { tool: ToolExecution }) {
           {presentation.summary}
         </summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
-        {tool.stdout && <pre><strong>stdout</strong>{'\n'}{tool.stdout}</pre>}
+        {tool.stdout && <pre><strong>{tool.providerToolName === 'exec_interactive' ? 'terminal output' : 'stdout'}</strong>{'\n'}{tool.stdout}</pre>}
         {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
         {tool.error && <p className="tool-error">{tool.error}</p>}
       </details>
@@ -508,11 +509,13 @@ function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolCallStar
 }
 type ConversationState = {
   conversationId: string
+  agentId: string
   messages: Message[]
   reasoningMessages: ReasoningMessage[]
   runs: Run[]
   toolExecutions: ToolExecution[]
   execJobs: ExecJob[]
+  interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]
 }
 
@@ -689,6 +692,7 @@ export function App() {
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [execJobsOpen, setExecJobsOpen] = useState(false)
   const [execJobs, setExecJobs] = useState<ExecJob[]>([])
+  const [interactiveSessions, setInteractiveSessions] = useState<InteractiveSession[]>([])
   const [execJobsConversationId, setExecJobsConversationId] = useState<string | null>(null)
   const [selectedExecJobId, setSelectedExecJobId] = useState<string | null>(null)
   const [execJobDetail, setExecJobDetail] = useState<ExecJobDetail | null>(null)
@@ -1457,6 +1461,7 @@ export function App() {
     setToolCallStarts([])
     setProviderProgress(null)
     setExecJobs([])
+    setInteractiveSessions([])
     setExecJobsConversationId(null)
     setSelectedExecJobId(null)
     setExecJobDetail(null)
@@ -1510,6 +1515,7 @@ export function App() {
     setToolCallStarts([])
     setProviderProgress(null)
     setExecJobs([])
+    setInteractiveSessions([])
     setExecJobsConversationId(null)
     setSelectedExecJobId(null)
     setExecJobDetail(null)
@@ -1554,6 +1560,7 @@ export function App() {
         ? current
         : null)
       setExecJobs((current) => merge ? reconcileExecJobs(current, snapshot.execJobs) : snapshot.execJobs)
+      setInteractiveSessions(snapshot.interactiveSessions)
       setExecJobsConversationId(conversationId)
     }
     const setupFailureTimer = window.setTimeout(() => {
@@ -2063,7 +2070,7 @@ export function App() {
       })
       if (selectedAgentIdRef.current === agentId) {
         setConversations([]); setSelectedConversationId(null); setMessages([]); setReasoningMessages([]); setRuns([])
-        setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setPartialAssistant(null); setPartialReasoning(null)
+        setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setInteractiveSessions([]); setPartialAssistant(null); setPartialReasoning(null)
         setProviderProgress(null)
       }
     } catch (reason) {
@@ -2115,7 +2122,7 @@ export function App() {
         setConversations((current) => current.filter((item) => item.id !== conversationId))
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
         setSelectedConversationId(adjacentConversationId)
-        setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([])
+        setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setInteractiveSessions([])
         setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null)
       }
     } catch (reason) {
@@ -3595,12 +3602,13 @@ export function App() {
             </form>
           )}
         </section>
-        <ExecJobsInspector
+        <RuntimeInspector
           cancellingJobId={cancellingExecJobId}
           detail={execJobDetail}
           detailLoading={execJobDetailLoading}
           error={execJobError}
           jobs={visibleExecJobs}
+          interactiveSessions={interactiveSessions}
           onCancel={(job) => void cancelExecJob(job)}
           onSelect={setSelectedExecJobId}
           onToggle={() => setExecJobsOpen((open) => !open)}

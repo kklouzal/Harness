@@ -1,16 +1,24 @@
 #define _GNU_SOURCE
 
+#include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/landlock.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef LANDLOCK_ACCESS_FS_REFER
@@ -26,6 +34,15 @@
 #define LANDLOCK_SCOPE_SIGNAL (1ULL << 1)
 #endif
 
+#define INTERACTIVE_ARGUMENT "--interactive"
+#define CONTROL_INPUT 1
+#define CONTROL_RESIZE 2
+#define CONTROL_TERMINATE 3
+#define CONTROL_HEADER_BYTES 5
+#define MAX_CONTROL_INPUT_BYTES 16384
+#define SESSION_SHUTDOWN_ATTEMPTS 20
+#define SESSION_SHUTDOWN_DELAY_NANOSECONDS 100000000L
+
 struct harness_ruleset_attr {
     uint64_t handled_access_fs;
     uint64_t handled_access_net;
@@ -37,6 +54,8 @@ struct harness_path_beneath_attr {
     int32_t parent_fd;
     uint32_t reserved;
 };
+
+static volatile sig_atomic_t stop_requested = 0;
 
 static void fail(const char *operation)
 {
@@ -67,15 +86,9 @@ static void add_path_rule(int ruleset, const char *path, uint64_t access)
     close(parent);
 }
 
-int main(int argc, char **argv)
+static void enter_workspace(const char *requested_workspace, char workspace[4096])
 {
-    if (argc != 3) {
-        errno = EINVAL;
-        fail("invalid invocation");
-    }
-
-    char workspace[4096];
-    if (realpath(argv[1], workspace) == NULL)
+    if (realpath(requested_workspace, workspace) == NULL)
         fail("workspace is unavailable");
     const char *prefix = "/workspaces/";
     if (strncmp(workspace, prefix, strlen(prefix)) != 0 || workspace[strlen(prefix)] == '\0') {
@@ -84,7 +97,10 @@ int main(int argc, char **argv)
     }
     if (chdir(workspace) != 0)
         fail("could not enter workspace");
+}
 
+static void apply_landlock(const char *workspace)
+{
     int abi = create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 1)
         fail("Landlock is unavailable");
@@ -134,7 +150,9 @@ int main(int argc, char **argv)
         if (faccessat(AT_FDCWD, kernel_metadata[index], F_OK, AT_EACCESS) == 0)
             add_path_rule(ruleset, kernel_metadata[index], read_only & handled);
     }
-    const char *devices[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom" };
+    const char *devices[] = {
+        "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/tty"
+    };
     uint64_t device_access = (LANDLOCK_ACCESS_FS_READ_FILE |
         LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_IOCTL_DEV) & handled;
     for (size_t index = 0; index < sizeof(devices) / sizeof(devices[0]); index++) {
@@ -147,19 +165,415 @@ int main(int argc, char **argv)
     if (syscall(SYS_landlock_restrict_self, ruleset, 0) != 0)
         fail("could not enter Landlock ruleset");
     close(ruleset);
+}
 
+static void exec_command(const char *command_text)
+{
     umask(002);
-    if (setsid() < 0)
-        fail("could not create command process group");
     char *const command[] = {
         "/bin/bash",
         "--noprofile",
         "--norc",
         "-c",
-        argv[2],
+        (char *)command_text,
         NULL
     };
     execv("/bin/bash", command);
     fail("could not execute command shell");
+}
+
+static int parse_dimension(const char *text)
+{
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || value < 1 || value > 500) {
+        errno = EINVAL;
+        fail("invalid terminal dimensions");
+    }
+    return (int)value;
+}
+
+static int open_pty(int rows, int columns, int *slave)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0)
+        fail("could not allocate pseudoterminal");
+
+    char name[256];
+    if (ptsname_r(master, name, sizeof(name)) != 0)
+        fail("could not resolve pseudoterminal slave");
+    *slave = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (*slave < 0)
+        fail("could not open pseudoterminal slave");
+
+    struct winsize size = {
+        .ws_row = (unsigned short)rows,
+        .ws_col = (unsigned short)columns,
+        .ws_xpixel = 0,
+        .ws_ypixel = 0
+    };
+    if (ioctl(master, TIOCSWINSZ, &size) != 0)
+        fail("could not size pseudoterminal");
+    return master;
+}
+
+static void configure_child_terminal(int master, int slave)
+{
+    close(master);
+    if (setsid() < 0)
+        fail("could not create interactive command session");
+    if (ioctl(slave, TIOCSCTTY, 0) != 0)
+        fail("could not attach controlling terminal");
+    if (dup2(slave, STDIN_FILENO) < 0 ||
+        dup2(slave, STDOUT_FILENO) < 0 ||
+        dup2(slave, STDERR_FILENO) < 0)
+        fail("could not attach interactive command streams");
+    if (slave > STDERR_FILENO)
+        close(slave);
+}
+
+static int process_info(pid_t pid, pid_t *parent_pid, char *state)
+{
+    char path[64];
+    int length = snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+    if (length <= 0 || (size_t)length >= sizeof(path))
+        return 0;
+    FILE *file = fopen(path, "r");
+    if (file == NULL)
+        return 0;
+    char contents[4096];
+    char *read = fgets(contents, sizeof(contents), file);
+    fclose(file);
+    if (read == NULL)
+        return 0;
+    char *name_end = strrchr(contents, ')');
+    long parent = 0;
+    if (name_end == NULL || sscanf(name_end + 1, " %c %ld", state, &parent) != 2
+        || parent <= 0)
+        return 0;
+    *parent_pid = (pid_t)parent;
+    return 1;
+}
+
+static int process_is_live(pid_t pid)
+{
+    pid_t parent_pid;
+    char state;
+    return process_info(pid, &parent_pid, &state) && state != 'Z';
+}
+
+static int signal_session(pid_t session_id, int signal_number)
+{
+    DIR *directory = opendir("/proc");
+    if (directory == NULL)
+        return 0;
+    int live = 0;
+    struct dirent *entry;
+    while ((entry = readdir(directory)) != NULL) {
+        char *end = NULL;
+        errno = 0;
+        long value = strtol(entry->d_name, &end, 10);
+        if (errno != 0 || end == entry->d_name || *end != '\0' || value <= 0)
+            continue;
+        pid_t pid = (pid_t)value;
+        if (getsid(pid) != session_id || !process_is_live(pid))
+            continue;
+        live++;
+        if (signal_number != 0 && kill(pid, signal_number) != 0 && errno != ESRCH)
+            fprintf(stderr, "Harness interactive cleanup could not signal process %ld.\n", value);
+    }
+    closedir(directory);
+    return live;
+}
+
+static int signal_children(pid_t parent_pid, int signal_number)
+{
+    DIR *directory = opendir("/proc");
+    if (directory == NULL)
+        return 0;
+    int live = 0;
+    struct dirent *entry;
+    while ((entry = readdir(directory)) != NULL) {
+        char *end = NULL;
+        errno = 0;
+        long value = strtol(entry->d_name, &end, 10);
+        if (errno != 0 || end == entry->d_name || *end != '\0' || value <= 0)
+            continue;
+        pid_t process_parent;
+        char state;
+        if (!process_info((pid_t)value, &process_parent, &state)
+            || process_parent != parent_pid || state == 'Z')
+            continue;
+        live++;
+        if (signal_number != 0 && kill((pid_t)value, signal_number) != 0 && errno != ESRCH)
+            fprintf(stderr, "Harness interactive cleanup could not signal child process %ld.\n", value);
+    }
+    closedir(directory);
+    return live;
+}
+
+static void terminate_session(pid_t session_id)
+{
+    signal_session(session_id, SIGTERM);
+    signal_children(getpid(), SIGTERM);
+    const struct timespec delay = {
+        .tv_sec = 0,
+        .tv_nsec = SESSION_SHUTDOWN_DELAY_NANOSECONDS
+    };
+    for (int attempt = 0; attempt < SESSION_SHUTDOWN_ATTEMPTS; attempt++) {
+        int session_live = signal_session(session_id, 0);
+        int child_live = signal_children(getpid(), SIGTERM);
+        if (session_live == 0 && child_live == 0)
+            return;
+        nanosleep(&delay, NULL);
+    }
+    for (int attempt = 0; attempt < SESSION_SHUTDOWN_ATTEMPTS; attempt++) {
+        signal_session(session_id, SIGKILL);
+        signal_children(getpid(), SIGKILL);
+        nanosleep(&delay, NULL);
+        if (signal_session(session_id, 0) == 0 && signal_children(getpid(), 0) == 0)
+            return;
+    }
+}
+
+static ssize_t read_exact(int descriptor, unsigned char *buffer, size_t length)
+{
+    size_t offset = 0;
+    while (offset < length) {
+        ssize_t count = read(descriptor, buffer + offset, length - offset);
+        if (count == 0)
+            return offset == 0 ? 0 : -1;
+        if (count < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        offset += (size_t)count;
+    }
+    return (ssize_t)offset;
+}
+
+static int write_all(int descriptor, const unsigned char *buffer, size_t length)
+{
+    size_t offset = 0;
+    while (offset < length) {
+        ssize_t count = write(descriptor, buffer + offset, length - offset);
+        if (count < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        offset += (size_t)count;
+    }
+    return 0;
+}
+
+static void request_stop(int signal_number)
+{
+    (void)signal_number;
+    stop_requested = 1;
+}
+
+static int command_exit_code(int status)
+{
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) {
+        int value = 128 + WTERMSIG(status);
+        return value > 255 ? 255 : value;
+    }
+    return 125;
+}
+
+static int relay_interactive(pid_t child, int master)
+{
+    struct sigaction action = { 0 };
+    action.sa_handler = request_stop;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL) != 0 ||
+        sigaction(SIGINT, &action, NULL) != 0 ||
+        sigaction(SIGHUP, &action, NULL) != 0)
+        fail("could not install interactive shutdown handlers");
+    signal(SIGPIPE, SIG_IGN);
+
+    int flags = fcntl(master, F_GETFL, 0);
+    if (flags < 0 || fcntl(master, F_SETFL, flags | O_NONBLOCK) != 0)
+        fail("could not configure pseudoterminal master");
+
+    unsigned char pending_input[MAX_CONTROL_INPUT_BYTES];
+    size_t pending_length = 0;
+    size_t pending_offset = 0;
+    int child_status = 0;
+    int child_exited = 0;
+    int master_closed = 0;
+    int cleanup_started = 0;
+
+    while (!master_closed || !child_exited) {
+        pid_t waited = waitpid(child, &child_status, WNOHANG);
+        if (waited == child)
+            child_exited = 1;
+        else if (waited < 0 && errno != EINTR)
+            fail("could not inspect interactive command");
+
+        if ((stop_requested || child_exited) && !cleanup_started) {
+            cleanup_started = 1;
+            terminate_session(child);
+        }
+
+        struct pollfd descriptors[2] = {
+            {
+                .fd = master,
+                .events = (short)(POLLIN | (pending_offset < pending_length ? POLLOUT : 0)),
+                .revents = 0
+            },
+            {
+                .fd = STDIN_FILENO,
+                .events = pending_offset < pending_length || stop_requested ? 0 : POLLIN,
+                .revents = 0
+            }
+        };
+        int polled = poll(descriptors, 2, 100);
+        if (polled < 0) {
+            if (errno == EINTR)
+                continue;
+            fail("interactive relay polling failed");
+        }
+
+        if (descriptors[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            unsigned char output[8192];
+            while (1) {
+                ssize_t count = read(master, output, sizeof(output));
+                if (count > 0) {
+                    if (write_all(STDOUT_FILENO, output, (size_t)count) != 0) {
+                        stop_requested = 1;
+                        break;
+                    }
+                    continue;
+                }
+                if (count == 0 || (count < 0 && errno == EIO))
+                    master_closed = 1;
+                else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                    fail("could not read pseudoterminal output");
+                break;
+            }
+        }
+
+        if (descriptors[0].revents & POLLOUT) {
+            ssize_t count = write(master, pending_input + pending_offset,
+                pending_length - pending_offset);
+            if (count > 0) {
+                pending_offset += (size_t)count;
+                if (pending_offset == pending_length) {
+                    pending_offset = 0;
+                    pending_length = 0;
+                }
+            } else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                fail("could not write pseudoterminal input");
+            }
+        }
+
+        if (descriptors[1].revents & (POLLIN | POLLHUP)) {
+            unsigned char header[CONTROL_HEADER_BYTES];
+            ssize_t header_count = read_exact(STDIN_FILENO, header, sizeof(header));
+            if (header_count == 0) {
+                stop_requested = 1;
+                continue;
+            }
+            if (header_count != (ssize_t)sizeof(header))
+                fail("interactive control header was incomplete");
+            uint32_t network_length;
+            memcpy(&network_length, header + 1, sizeof(network_length));
+            uint32_t length = ntohl(network_length);
+
+            if (header[0] == CONTROL_INPUT) {
+                if (length == 0 || length > MAX_CONTROL_INPUT_BYTES)
+                    fail("interactive input frame was invalid");
+                if (read_exact(STDIN_FILENO, pending_input, length) != (ssize_t)length)
+                    fail("interactive input frame was incomplete");
+                pending_length = length;
+                pending_offset = 0;
+            } else if (header[0] == CONTROL_RESIZE) {
+                unsigned char dimensions[4];
+                if (length != sizeof(dimensions) ||
+                    read_exact(STDIN_FILENO, dimensions, sizeof(dimensions)) != (ssize_t)sizeof(dimensions))
+                    fail("interactive resize frame was invalid");
+                uint16_t network_rows;
+                uint16_t network_columns;
+                memcpy(&network_rows, dimensions, sizeof(network_rows));
+                memcpy(&network_columns, dimensions + 2, sizeof(network_columns));
+                struct winsize size = {
+                    .ws_row = ntohs(network_rows),
+                    .ws_col = ntohs(network_columns),
+                    .ws_xpixel = 0,
+                    .ws_ypixel = 0
+                };
+                if (size.ws_row == 0 || size.ws_col == 0 ||
+                    ioctl(master, TIOCSWINSZ, &size) != 0)
+                    fail("could not resize pseudoterminal");
+            } else if (header[0] == CONTROL_TERMINATE) {
+                if (length != 0)
+                    fail("interactive terminate frame was invalid");
+                stop_requested = 1;
+            } else {
+                fail("interactive control operation was unknown");
+            }
+        }
+    }
+
+    close(master);
+    if (!child_exited) {
+        while (waitpid(child, &child_status, 0) < 0) {
+            if (errno != EINTR)
+                fail("could not reap interactive command");
+        }
+    }
+    return command_exit_code(child_status);
+}
+
+static int run_interactive(const char *workspace, const char *rows_text,
+    const char *columns_text, const char *command_text)
+{
+    int rows = parse_dimension(rows_text);
+    int columns = parse_dimension(columns_text);
+    int slave = -1;
+    int master = open_pty(rows, columns, &slave);
+
+    apply_landlock(workspace);
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
+        fail("could not configure interactive descendant cleanup");
+    pid_t child = fork();
+    if (child < 0)
+        fail("could not fork interactive command");
+    if (child == 0) {
+        configure_child_terminal(master, slave);
+        exec_command(command_text);
+    }
+
+    close(slave);
+    return relay_interactive(child, master);
+}
+
+int main(int argc, char **argv)
+{
+    int interactive = argc == 6 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0;
+    if ((!interactive && argc != 3) ||
+        (argc > 1 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0 && !interactive)) {
+        errno = EINVAL;
+        fail("invalid invocation");
+    }
+
+    const char *requested_workspace = interactive ? argv[2] : argv[1];
+    const char *command_text = interactive ? argv[5] : argv[2];
+    char workspace[4096];
+    enter_workspace(requested_workspace, workspace);
+
+    if (interactive)
+        return run_interactive(workspace, argv[3], argv[4], command_text);
+
+    apply_landlock(workspace);
+    if (setsid() < 0)
+        fail("could not create command process group");
+    exec_command(command_text);
     return 125;
 }

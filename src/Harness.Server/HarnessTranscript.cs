@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -63,6 +64,7 @@ internal static class HarnessToolCatalog
     new HarnessToolDefinition[]
     {
         ExecTool.ToolDefinition,
+        ExecInteractiveTool.ToolDefinition,
         ExecStatusTool.ToolDefinition,
         ExecHistoryTool.ToolDefinition,
         ExecCancelTool.ToolDefinition,
@@ -279,6 +281,7 @@ internal static class HarnessTranscript
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =
         "Durable summary of more recent compacted conversation context:\n";
+    internal const string CompactionBoundaryPrefix = "[Harness compaction boundary: ";
 
     internal static List<HarnessMessage> Create(
         string instruction,
@@ -464,22 +467,43 @@ internal static class HarnessTranscript
         string? recentSummary,
         IReadOnlyList<HarnessDurableMessage> durableMessages,
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
+        string? candidateUserMessage = null) => CreateCompacted(
+            instruction, archiveSummary, recentSummary, null,
+            durableMessages, durableTools, candidateUserMessage);
+
+    internal static List<HarnessMessage> CreateCompacted(
+        string instruction,
+        string? archiveSummary,
+        string? recentSummary,
+        ConversationCompactionReceipt? receipt,
+        IReadOnlyList<HarnessDurableMessage> durableMessages,
+        IReadOnlyList<HarnessDurableToolExecution> durableTools,
         string? candidateUserMessage = null)
     {
         var result = Create(
             instruction, durableMessages, durableTools, candidateUserMessage);
         var aggregateContentBytes = result.Sum(message =>
             message.Content is null ? 0 : Encoding.UTF8.GetByteCount(message.Content));
+        var hasArchive = !string.IsNullOrWhiteSpace(archiveSummary);
+        var hasRecent = !string.IsNullOrWhiteSpace(recentSummary);
+        if (receipt is not null && !hasArchive && !hasRecent)
+            throw new ArgumentException(
+                "A compaction receipt requires an archive or recent summary.", nameof(receipt));
+        var receiptContent = receipt is null
+            ? null
+            : "\n\n" + FormatCompactionReceipt(receipt);
         var insertAt = 1;
-        if (!string.IsNullOrWhiteSpace(archiveSummary))
+        if (hasArchive)
         {
             var archiveContent = ArchivedConversationSummaryPrefix + archiveSummary;
+            if (!hasRecent) archiveContent += receiptContent;
             AddContextContentBytes(ref aggregateContentBytes, archiveContent);
             result.Insert(insertAt++, HarnessMessage.User(archiveContent));
         }
-        if (!string.IsNullOrWhiteSpace(recentSummary))
+        if (hasRecent)
         {
             var recentContent = RecentConversationSummaryPrefix + recentSummary;
+            recentContent += receiptContent;
             AddContextContentBytes(ref aggregateContentBytes, recentContent);
             result.Insert(insertAt, HarnessMessage.User(recentContent));
         }
@@ -500,6 +524,51 @@ internal static class HarnessTranscript
             durableMessages,
             durableTools,
             candidateUserMessage);
+
+    internal static List<HarnessMessage> CreateConversation(
+        string instruction,
+        ActiveConversationCompaction? compaction,
+        IReadOnlyList<HarnessDurableMessage> durableMessages,
+        IReadOnlyList<HarnessDurableToolExecution> durableTools,
+        string? candidateUserMessage = null) => CreateCompacted(
+            WithCompactionAwareness(instruction),
+            compaction?.ArchiveContent,
+            compaction?.RecentContent,
+            compaction?.Receipt,
+            durableMessages,
+            durableTools,
+            candidateUserMessage);
+
+    private static string FormatCompactionReceipt(ConversationCompactionReceipt receipt)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(receipt.ContextUsageBefore);
+        ArgumentOutOfRangeException.ThrowIfNegative(receipt.ContextUsageAfter);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(receipt.ContextUsageMaximum);
+        ArgumentOutOfRangeException.ThrowIfNegative(receipt.ProtectedSuffixUsage);
+        if (receipt.ContextUsageAfter >= receipt.ContextUsageBefore)
+            throw new ArgumentException(
+                "Compacted context usage must be less than its pre-compaction usage.", nameof(receipt));
+
+        var unit = receipt.UsageUnit switch
+        {
+            "tokens" => "tokens",
+            "utf8_bytes" => "UTF-8 bytes",
+            _ => throw new ArgumentException(
+                "Compaction receipt usage must be measured in tokens or UTF-8 bytes.",
+                nameof(receipt))
+        };
+        var before = receipt.ContextUsageBefore.ToString("N0", CultureInfo.InvariantCulture);
+        var after = receipt.ContextUsageAfter.ToString("N0", CultureInfo.InvariantCulture);
+        var maximum = receipt.ContextUsageMaximum.ToString("N0", CultureInfo.InvariantCulture);
+        var freed = (receipt.ContextUsageBefore - receipt.ContextUsageAfter)
+            .ToString("N0", CultureInfo.InvariantCulture);
+        var protectedSuffix = receipt.ProtectedSuffixUsage
+            .ToString("N0", CultureInfo.InvariantCulture);
+        return CompactionBoundaryPrefix +
+               $"compaction-time context {before} -> {after} {unit} before this receipt " +
+               $"(capacity {maximum}); {freed} freed; " +
+               $"protected recent verbatim suffix {protectedSuffix} {unit}; verbatim context follows.]";
+    }
 
     internal static string WithCompactionAwareness(string instruction)
     {

@@ -18,21 +18,24 @@ export const toolBubblePresentation = (tool: {
   command: string | null
 }) => {
   const name = tool.providerToolName ?? 'exec'
+  const displayName = name === 'exec_interactive' ? 'interactive terminal' : name
   const phase = tool.status === 'pending'
     ? 'queued'
     : tool.status === 'running'
       ? 'executing'
       : tool.status
   return {
-    ariaLabel: `${name} tool ${tool.status}`,
+    ariaLabel: `${displayName} tool ${tool.status}`,
     open: tool.status !== 'succeeded',
     phaseNote: tool.status === 'pending'
       ? 'Arguments received; waiting for Harness to start this tool.'
       : tool.status === 'running'
-        ? 'Executing in Harness now…'
+        ? name === 'exec_interactive'
+          ? 'Exchanging input and output with the run-scoped terminal now…'
+          : 'Executing in Harness now…'
         : null,
-    summary: `${name} · ${phase}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${
-      tool.command ? ` · ${tool.command}` : ''
+    summary: `${displayName} · ${phase}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${
+      tool.command && tool.command !== name ? ` · ${tool.command}` : ''
     }`,
   }
 }
@@ -317,6 +320,20 @@ export type SnapshotExecJob = {
   stdoutPath: string | null
   stderrPath: string | null
 }
+export type SnapshotInteractiveSession = {
+  sessionId: string
+  agentId: string
+  runId: string
+  command: string
+  status: 'running' | 'succeeded' | 'failed' | 'terminated' | 'timed_out' | 'output_limit_exceeded' | 'execution_failed'
+  exitCode: number | null
+  outputBytes: number
+  rows: number
+  columns: number
+  startedAt: string
+  completedAt: string | null
+  error: string | null
+}
 export type SnapshotConversationCompaction = {
   id: string
   conversationId: string
@@ -343,11 +360,13 @@ export type SnapshotConversationCompaction = {
 }
 export type ValidConversationState = {
   conversationId: string
+  agentId: string
   messages: SnapshotMessage[]
   reasoningMessages: SnapshotReasoningMessage[]
   runs: SnapshotRun[]
   toolExecutions: SnapshotToolExecution[]
   execJobs: SnapshotExecJob[]
+  interactiveSessions: SnapshotInteractiveSession[]
   compactions: SnapshotConversationCompaction[]
 }
 
@@ -357,6 +376,10 @@ const toolStatuses = new Set([
 ])
 const execJobStatuses = new Set([
   'queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'execution_failed', 'interrupted',
+])
+const interactiveSessionStatuses = new Set([
+  'running', 'succeeded', 'failed', 'terminated', 'timed_out',
+  'output_limit_exceeded', 'execution_failed',
 ])
 const compactionStatuses = new Set(['pending', 'succeeded', 'failed'])
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -418,10 +441,11 @@ export function isConversationState(
   value: unknown,
   conversationId: string,
 ): value is ValidConversationState {
-  if (!isRecord(value) || value.conversationId !== conversationId ||
+  if (!isRecord(value) || value.conversationId !== conversationId || !isId(value.agentId) ||
       !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
       !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
-      !Array.isArray(value.execJobs) || !Array.isArray(value.compactions)) return false
+      !Array.isArray(value.execJobs) || !Array.isArray(value.interactiveSessions) ||
+      !Array.isArray(value.compactions)) return false
 
   const messagesValid = value.messages.every((message) => isRecord(message) &&
     isId(message.id) && message.conversationId === conversationId &&
@@ -466,6 +490,18 @@ export function isConversationState(
     Number.isSafeInteger(job.stdoutBytes) && job.stdoutBytes >= 0 &&
     typeof job.stderrBytes === 'number' && Number.isSafeInteger(job.stderrBytes) &&
     job.stderrBytes >= 0 && isNullableString(job.stdoutPath) && isNullableString(job.stderrPath))
+  const interactiveSessionsValid = value.interactiveSessions.every((session) =>
+    isRecord(session) && isId(session.sessionId) && session.agentId === value.agentId &&
+    isId(session.runId) && typeof session.command === 'string' && session.command.trim() !== '' &&
+    typeof session.status === 'string' && interactiveSessionStatuses.has(session.status) &&
+    isNullableInteger(session.exitCode) && typeof session.outputBytes === 'number' &&
+    Number.isSafeInteger(session.outputBytes) && session.outputBytes >= 0 &&
+    session.outputBytes <= 1_048_576 && typeof session.rows === 'number' &&
+    Number.isInteger(session.rows) && session.rows >= 1 && session.rows <= 500 &&
+    typeof session.columns === 'number' && Number.isInteger(session.columns) &&
+    session.columns >= 1 && session.columns <= 500 && isTimestamp(session.startedAt) &&
+    isNullableTimestamp(session.completedAt) && isNullableString(session.error) &&
+    (session.status !== 'running' || session.completedAt === null))
   const compactionsValid = value.compactions.every((compaction) => isRecord(compaction) &&
     isId(compaction.id) && compaction.conversationId === conversationId &&
     (compaction.parentCompactionId === null || isId(compaction.parentCompactionId)) &&
@@ -490,6 +526,9 @@ export function isConversationState(
     (compaction.outputUsage === null || compaction.outputUsage >= 0) &&
     (compaction.contextUsageBefore === null || compaction.contextUsageBefore >= 0) &&
     (compaction.contextUsageAfter === null || compaction.contextUsageAfter >= 0) &&
+    (compaction.contextUsageAfter === null ||
+      (compaction.contextUsageBefore !== null &&
+       compaction.contextUsageAfter < compaction.contextUsageBefore)) &&
     (compaction.contextUsageMaximum === null || compaction.contextUsageMaximum > 0) &&
     (compaction.status !== 'pending' ||
       (compaction.archiveContent === null && compaction.recentContent === null &&
@@ -503,14 +542,14 @@ export function isConversationState(
        typeof compaction.error === 'string' &&
        compaction.error.length > 0 && isTimestamp(compaction.completedAt) && !compaction.active)) &&
     (!compaction.active || compaction.status === 'succeeded'))
-  if (!messagesValid || !reasoningValid || !runsValid || !execJobsValid || !compactionsValid)
+  if (!messagesValid || !reasoningValid || !runsValid || !execJobsValid ||
+      !interactiveSessionsValid || !compactionsValid)
     return false
 
   const runs = value.runs as SnapshotRun[]
   if (new Set(runs.map((run) => run.ownerUserId)).size > 1) return false
   const runById = new Map(runs.map((run) => [run.id, run]))
-  let toolAgentId: string | null = null
-  return value.toolExecutions.every((tool) => {
+  const toolsValid = value.toolExecutions.every((tool) => {
     if (!isRecord(tool) || !isId(tool.id) || !isId(tool.ownerUserId) ||
         !isId(tool.agentId) || tool.conversationId !== conversationId ||
         !isId(tool.runId) ||
@@ -527,9 +566,9 @@ export function isConversationState(
         !isNullableTimestamp(tool.completedAt)) return false
 
     const run = runById.get(tool.runId)
-    if (!run || run.ownerUserId !== tool.ownerUserId ||
-        (toolAgentId !== null && toolAgentId !== tool.agentId)) return false
-    toolAgentId = tool.agentId
-    return true
+    return Boolean(run && run.ownerUserId === tool.ownerUserId && tool.agentId === value.agentId)
   })
+  if (!toolsValid) return false
+  return value.interactiveSessions.every((session) =>
+    (runs as SnapshotRun[]).some((run) => run.id === session.runId && run.status === 'running'))
 }

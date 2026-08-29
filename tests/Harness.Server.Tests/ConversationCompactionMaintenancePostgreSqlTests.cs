@@ -112,7 +112,8 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                        cc.context_usage_unit, cc.source_unit_count,
                        cc.completed_at IS NOT NULL,
                        c.active_compaction_id = cc.id,
-                       c.provider_continuation_id, c.provider_continuation_fingerprint
+                       c.provider_continuation_id, c.provider_continuation_fingerprint,
+                       cc.protected_suffix_rendered_tokens
                 FROM conversation_compactions cc
                 INNER JOIN conversations c ON c.id = cc.conversation_id
                 WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation
@@ -125,7 +126,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             Assert.Equal("", reader.GetString(1));
             Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
             Assert.True(reader.GetInt64(3) > 0);
-            Assert.True(reader.IsDBNull(4));
+            Assert.InRange(reader.GetInt64(4), 0, reader.GetInt64(3) - 1);
             Assert.Equal(ExactCompactionPlugin.ContextMaximum, reader.GetInt64(5));
             Assert.Equal("tokens", reader.GetString(6));
             Assert.True(reader.GetInt64(7) >= 1);
@@ -133,7 +134,17 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             Assert.True(reader.GetBoolean(9));
             Assert.True(reader.IsDBNull(10));
             Assert.True(reader.IsDBNull(11));
+            Assert.True(reader.GetInt64(12) > 0);
             await reader.DisposeAsync();
+
+            var contextService = new ConversationContextService(
+                configuration, adapters, new ProviderPluginDescriptorCatalog(adapters));
+            Assert.NotNull(await contextService.EstimateAsync(
+                conversationId, owner.Id, null, CancellationToken.None));
+            Assert.Single(plugin.LastCountedMessages!, message =>
+                message.Content?.Contains(
+                    HarnessTranscript.CompactionBoundaryPrefix,
+                    StringComparison.Ordinal) == true);
 
             await using var factory = new DatabaseApplicationFactory(connectionString, owner);
             using var client = factory.CreateClient();
@@ -145,7 +156,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             var item = Assert.Single(document.RootElement.EnumerateArray());
             Assert.Equal("succeeded", item.GetProperty("status").GetString());
             Assert.Equal("tokens", item.GetProperty("contextUsageUnit").GetString());
-            Assert.Equal(JsonValueKind.Null, item.GetProperty("contextUsageAfter").ValueKind);
+            Assert.Equal(JsonValueKind.Number, item.GetProperty("contextUsageAfter").ValueKind);
             Assert.Equal("", item.GetProperty("archiveContent").GetString());
             Assert.Equal(ExactCompactionPlugin.Summary,
                 item.GetProperty("recentContent").GetString());
@@ -234,9 +245,10 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             var sourceUsage = reader.GetInt64(3);
             var outputUsage = reader.GetInt64(4);
             var beforeUsage = reader.GetInt64(5);
-            Assert.True(reader.IsDBNull(6));
+            var afterUsage = reader.GetInt64(6);
             Assert.True(outputUsage * 10 <= sourceUsage * 9);
             Assert.True(beforeUsage > 0);
+            Assert.InRange(afterUsage, 0, beforeUsage - 1);
             Assert.Contains("answer one", plugin.LastCompletionSource, StringComparison.Ordinal);
             Assert.DoesNotContain("answer two", plugin.LastCompletionSource, StringComparison.Ordinal);
         }
@@ -349,6 +361,8 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                 StringComparison.Ordinal);
             Assert.Contains("REFERENCE ONLY — EXISTING RECENT SUMMARY", plugin.CompletionSources[2],
                 StringComparison.Ordinal);
+            Assert.All(plugin.CompletionSources, source => Assert.DoesNotContain(
+                HarnessTranscript.CompactionBoundaryPrefix, source, StringComparison.Ordinal));
         }
         finally
         {
@@ -653,6 +667,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         internal const int ContextMaximum = 200;
         internal const string Summary = "Older requirements and implementation decisions were preserved.";
         internal string? LastCompletionSource { get; private set; }
+        internal IReadOnlyList<HarnessMessage>? LastCountedMessages { get; private set; }
         internal List<string> CompletionSources { get; } = [];
 
         public ProviderPluginDescriptor Descriptor { get; } = new(
@@ -682,6 +697,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             CancellationToken cancellationToken)
         {
             HarnessTranscript.Validate(messages);
+            LastCountedMessages = messages.ToArray();
             return Task.FromResult(Count(messages));
         }
 

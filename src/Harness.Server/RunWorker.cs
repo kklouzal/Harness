@@ -63,6 +63,7 @@ internal sealed class RunWorker(
         try
         {
             await readiness.WaitAsync(stoppingToken);
+            await execRuntime.CloseAllInteractiveSessionsAsync(stoppingToken);
             await FailInterruptedRunsAsync(
                 _connectionString, stoppingToken, deltaBroadcaster);
             using var workersLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -164,6 +165,22 @@ internal sealed class RunWorker(
                     stoppingToken, deltaBroadcaster);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
             }
+            finally
+            {
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+                try
+                {
+                    await execRuntime.CloseInteractiveSessionsAsync(
+                        claim.AgentId, claim.Id, cleanup.Token);
+                }
+                catch (Exception exception)
+                {
+                    logger.LogWarning(
+                        exception,
+                        "Could not close interactive sessions for completed run {RunId}; runtime expiry remains the fallback",
+                        claim.Id);
+                }
+            }
         }
     }
 
@@ -252,11 +269,13 @@ internal sealed class RunWorker(
     {
         const string sql = """
             WITH candidate AS (
-                SELECT id
-                FROM runs
-                WHERE status = 'queued'
-                ORDER BY created_at, id
-                FOR UPDATE SKIP LOCKED
+                SELECT r.id, c.agent_id
+                FROM runs r
+                INNER JOIN conversations c
+                    ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
+                WHERE r.status = 'queued'
+                ORDER BY r.created_at, r.id
+                FOR UPDATE OF r SKIP LOCKED
                 LIMIT 1
             )
             UPDATE runs AS r
@@ -266,7 +285,7 @@ internal sealed class RunWorker(
             RETURNING r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name,
                       r.provider_type, r.provider_base_url, r.provider_model,
                       r.provider_reasoning_effort, r.provider_request_timeout_seconds,
-                      r.provider_configuration::text;
+                      r.provider_configuration::text, candidate.agent_id;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -278,7 +297,7 @@ internal sealed class RunWorker(
                 reader.GetGuid(3), reader.GetString(4), reader.GetString(5),
                 reader.IsDBNull(6) ? null : new Uri(reader.GetString(6)),
                 reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
-                TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10))
+                TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11))
             : null;
     }
 
@@ -973,13 +992,23 @@ internal sealed class RunWorker(
                     TimeoutSeconds: timeoutSeconds)
                 : Malformed(error);
         }
+        if (call.Name == ExecInteractiveTool.Name)
+        {
+            return ExecInteractiveTool.TryParseArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    Interactive: arguments)
+                : Malformed(error);
+        }
         if (call.Name == ExecStatusTool.Name)
         {
             return ExecStatusTool.TryParseArguments(
-                call.ArgumentsJson, out var jobId, out var error)
+                call.ArgumentsJson, out var arguments, out var error)
                 ? new ParsedToolCall(
                     call, null, null, null, null, null, null,
-                    ExecStatusJobId: jobId)
+                    ExecStatusJobId: arguments!.JobId,
+                    ExecStatusWaitSeconds: arguments.WaitSeconds)
                 : Malformed(error);
         }
         if (call.Name == ExecHistoryTool.Name)
@@ -1129,6 +1158,30 @@ internal sealed class RunWorker(
                 return new(content, result.Status == "succeeded");
             }
 
+            if (call.Interactive is not null)
+            {
+                if (context.ExecRuntime is null)
+                    throw new InvalidOperationException("Interactive execution runtime is unavailable.");
+                var result = await context.ExecRuntime.ExecuteInteractiveAsync(
+                    context.AgentId,
+                    context.Claim.Id,
+                    call.Interactive,
+                    cancellationToken);
+                content = JsonSerializer.Serialize(
+                    ExecInteractiveTool.ToProviderPayload(result));
+                EnsureProviderToolResultBound(content);
+                var auditResult = InteractiveAuditResult(result);
+                await PersistToolCompletedAsync(
+                    context.ConnectionString,
+                    context.Claim,
+                    call.ExecutionId,
+                    auditResult,
+                    content,
+                    cancellationToken);
+                NotifyChanged();
+                return new(content, auditResult.Status == "succeeded");
+            }
+
             if (call.ExecStatusJobId is Guid statusJobId)
             {
                 if (context.ExecJobStore is null)
@@ -1137,7 +1190,8 @@ internal sealed class RunWorker(
                     context.Claim.OwnerUserId,
                     context.Claim.ConversationId,
                     statusJobId,
-                    cancellationToken);
+                    cancellationToken,
+                    TimeSpan.FromSeconds(call.ExecStatusWaitSeconds));
                 content = JsonSerializer.Serialize(payload);
                 status = "succeeded";
                 error = null;
@@ -1403,6 +1457,22 @@ internal sealed class RunWorker(
             context.DeltaBroadcaster?.NotifyDurableStateChanged(
                 context.Claim.OwnerUserId, context.Claim.ConversationId);
     }
+
+    internal static ExecTool.ExecResult InteractiveAuditResult(InteractiveResult result) =>
+        result.Status switch
+        {
+            "running" or "succeeded" or "terminated" =>
+                new("succeeded", result.Output, "", 0, null),
+            "failed" when result.ExitCode is not null and not 0 =>
+                new("failed", result.Output, "", result.ExitCode, null),
+            "timed_out" =>
+                new("timed_out", result.Output, "", null, result.Error),
+            "execution_failed" or "output_limit_exceeded" =>
+                new("execution_failed", result.Output, "", null,
+                    result.Error ?? "Interactive execution failed."),
+            _ => new("execution_failed", result.Output, "", null,
+                "Interactive execution returned an invalid terminal state.")
+        };
 
     private static async Task TryPersistCancelledToolAsync(
         ToolExecutionContext context,
@@ -1850,7 +1920,10 @@ internal sealed class RunWorker(
         const string sql = """
             SELECT a.id, a.system_prompt, c.provider_continuation_id,
                    c.provider_continuation_fingerprint,
-                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content
+                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
+                   cc.context_tokens_before, cc.context_tokens_after,
+                   cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
+                   cc.context_usage_unit
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -1908,9 +1981,7 @@ internal sealed class RunWorker(
         var systemPrompt = reader.GetString(1);
         var providerContinuationId = reader.IsDBNull(2) ? null : reader.GetString(2);
         var providerContinuationFingerprint = reader.IsDBNull(3) ? null : reader.GetString(3);
-        var compaction = reader.IsDBNull(4) ? null : new ActiveConversationCompaction(
-            reader.GetGuid(4), reader.GetString(5), reader.GetGuid(6),
-            reader.GetString(7), reader.GetString(8));
+        var compaction = ActiveConversationCompaction.Read(reader, 4);
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -1950,7 +2021,7 @@ internal sealed class RunWorker(
         return new RunContext(
             agentId,
             HarnessTranscript.CreateConversation(
-                systemPrompt, compaction?.ArchiveContent, compaction?.RecentContent,
+                systemPrompt, compaction,
                 projected.Messages, projected.Tools),
             durableMessages
                 .Where(message => message.RunId == claim.Id)
@@ -2116,7 +2187,7 @@ internal sealed class RunWorker(
                 "assistant_message_id", (object?)assistantMessageId ?? DBNull.Value);
             insert.Parameters.AddWithValue(
                 "command", (object?)(parsedCall.ArgumentError is null
-                    ? parsedCall.Command ?? parsedCall.Call.Name
+                    ? parsedCall.Command ?? parsedCall.Interactive?.Command ?? parsedCall.Call.Name
                     : null) ?? DBNull.Value);
             insert.Parameters.AddWithValue(
                 "status", parsedCall.ArgumentError is null ? "pending" : "malformed_arguments");
@@ -2623,7 +2694,7 @@ internal sealed class RunWorker(
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId,
         Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,
         string ProviderModel, string? ProviderReasoningEffort, TimeSpan ProviderRequestTimeout,
-        string ProviderConfigurationJson = "{}");
+        string ProviderConfigurationJson = "{}", Guid AgentId = default);
     internal sealed class ProviderCallTimeoutException(Exception innerException) : OperationCanceledException(
         "The provider call timed out before its stream completed.", innerException);
 
@@ -2714,9 +2785,11 @@ internal sealed class RunWorker(
         bool Parallel = false,
         int? TimeoutSeconds = null,
         Guid? ExecStatusJobId = null,
+        int ExecStatusWaitSeconds = 0,
         Guid? ExecCancelJobId = null,
         FileTools.CreateFileArguments? CreateFile = null,
-        ExecHistoryTool.Arguments? ExecHistory = null);
+        ExecHistoryTool.Arguments? ExecHistory = null,
+        ExecInteractiveTool.Arguments? Interactive = null);
     private sealed record ExecutedToolResult(string Content, bool Success);
     private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(

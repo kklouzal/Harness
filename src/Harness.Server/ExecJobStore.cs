@@ -68,6 +68,7 @@ internal sealed class ExecJobStore(
             // leaving a short-lived tombstone that Register observes immediately.
             if (result.StartedAt is not null) cancellationCoordinator.Cancel(jobId);
             await reader.DisposeAsync();
+            wakeSignal.SignalCompleted(jobId);
             wakeSignal.Signal();
             deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
             return result;
@@ -104,7 +105,39 @@ internal sealed class ExecJobStore(
         deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
     }
 
-    internal async Task<object> GetProviderPayloadAsync(Guid ownerId, Guid conversationId, Guid jobId, CancellationToken token)
+    internal async Task<object> GetProviderPayloadAsync(
+        Guid ownerId,
+        Guid conversationId,
+        Guid jobId,
+        CancellationToken token,
+        TimeSpan waitTimeout = default)
+    {
+        if (waitTimeout < TimeSpan.Zero
+            || waitTimeout > TimeSpan.FromSeconds(ExecStatusTool.MaxWaitSeconds))
+            throw new ArgumentOutOfRangeException(nameof(waitTimeout));
+
+        var current = await ReadProviderPayloadAsync(
+            ownerId, conversationId, jobId, token);
+        if (waitTimeout == TimeSpan.Zero || !IsActive(current.Status)) return current.Payload;
+
+        // Register between two reads so completion cannot be lost in the read/register race.
+        // SignalCompleted runs only after the terminal database update is visible.
+        using var registration = wakeSignal.RegisterCompletion(jobId);
+        current = await ReadProviderPayloadAsync(ownerId, conversationId, jobId, token);
+        if (!IsActive(current.Status)) return current.Payload;
+        try
+        {
+            await registration.Completion.WaitAsync(waitTimeout, token);
+        }
+        catch (TimeoutException)
+        {
+            // A deadline is an ordinary status read, not a failed tool call.
+        }
+        return (await ReadProviderPayloadAsync(ownerId, conversationId, jobId, token)).Payload;
+    }
+
+    private async Task<ProviderPayloadRead> ReadProviderPayloadAsync(
+        Guid ownerId, Guid conversationId, Guid jobId, CancellationToken token)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
@@ -118,7 +151,8 @@ internal sealed class ExecJobStore(
         command.Parameters.AddWithValue("owner", ownerId);
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(token);
-        if (!await reader.ReadAsync(token)) return new { error = "Background exec job was not found in this conversation." };
+        if (!await reader.ReadAsync(token))
+            return new(new { error = "Background exec job was not found in this conversation." }, null);
         var stdoutPath = VisibleOutputPath(
             conversationId, jobId, reader.IsDBNull(10) ? null : reader.GetString(10), "stdout.log");
         var stderrPath = VisibleOutputPath(
@@ -128,11 +162,12 @@ internal sealed class ExecJobStore(
         var stderrTail = ReadTail(agentWorkspace, conversationId, jobId, stderrPath, "stderr.log");
         var stdoutBytes = Math.Max(reader.GetInt64(8), stdoutTail.Bytes);
         var stderrBytes = Math.Max(reader.GetInt64(9), stderrTail.Bytes);
-        return new
+        var status = reader.GetString(2);
+        return new(new
         {
             job_id = reader.GetGuid(0),
             command = reader.GetString(1),
-            status = reader.GetString(2),
+            status,
             created_at = reader.GetDateTime(3),
             started_at = reader.IsDBNull(4) ? (DateTime?)null : reader.GetDateTime(4),
             completed_at = reader.IsDBNull(5) ? (DateTime?)null : reader.GetDateTime(5),
@@ -146,8 +181,10 @@ internal sealed class ExecJobStore(
             stderr_truncated = stderrBytes > TailBytes,
             stdout_path = stdoutPath,
             stderr_path = stderrPath
-        };
+        }, status);
     }
+
+    private static bool IsActive(string? status) => status is "queued" or "running";
 
     internal async Task<object> ListProviderPayloadAsync(
         Guid ownerId,
@@ -233,6 +270,8 @@ internal sealed class ExecJobStore(
 
     internal static string JobOutputPath(Guid conversationId, Guid jobId, string fileName) =>
         $".harness/exec-jobs/{conversationId:D}/{jobId:D}/{fileName}";
+
+    private sealed record ProviderPayloadRead(object Payload, string? Status);
 
     internal static string? VisibleOutputPath(
         Guid conversationId, Guid jobId, string? storedPath, string fileName)

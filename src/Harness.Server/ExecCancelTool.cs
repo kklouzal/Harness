@@ -5,8 +5,8 @@ internal static class ExecCancelTool
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
         "Cancel one queued or running background exec job owned by this conversation.",
-        ExecStatusTool.ArgumentsSchema);
+        ExecStatusTool.JobIdArgumentsSchema);
 
     internal static bool TryParseArguments(string json, out Guid jobId, out string? error) =>
-        ExecStatusTool.TryParseArguments(json, out jobId, out error, "cancel");
+        ExecStatusTool.TryParseJobIdArguments(json, out jobId, out error, "cancel");
 }

@@ -273,7 +273,10 @@ internal sealed class ToolPairCompactionMaintenance(
                     WHERE conversation_id = c.id AND owner_user_id = c.owner_user_id
                       AND status = 'running'
                     ORDER BY started_at, id LIMIT 1),
-                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content
+                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
+                   cc.context_tokens_before, cc.context_tokens_after,
+                   cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
+                   cc.context_usage_unit
             FROM conversations c
             INNER JOIN agents a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
             LEFT JOIN conversation_compactions cc
@@ -312,9 +315,7 @@ internal sealed class ToolPairCompactionMaintenance(
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var systemPrompt = reader.GetString(0);
         var activeRunId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
-        var activeCompaction = reader.IsDBNull(2) ? null : new ActiveConversationCompaction(
-            reader.GetGuid(2), reader.GetString(3), reader.GetGuid(4),
-            reader.GetString(5), reader.GetString(6));
+        var activeCompaction = ActiveConversationCompaction.Read(reader, 2);
 
         var messages = new List<LoadedMessage>();
         await reader.NextResultAsync(cancellationToken);
@@ -369,7 +370,7 @@ internal sealed class ToolPairCompactionMaintenance(
                                         || tool.Status is "pending" or "running").ToList();
         }
         return new LoadedConversation(
-            systemPrompt, activeCompaction?.ArchiveContent, activeCompaction?.RecentContent,
+            systemPrompt, activeCompaction,
             contextProvider, activeRunId, messages, tools);
     }
 
@@ -487,8 +488,7 @@ internal sealed class ToolPairCompactionMaintenance(
     private static IReadOnlyList<HarnessMessage> OccupancyBaseTranscript(
         LoadedConversation loaded) => HarnessTranscript.CreateConversation(
             loaded.SystemPrompt,
-            loaded.ArchiveSummary,
-            loaded.RecentSummary,
+            loaded.ActiveCompaction,
             [],
             []);
 
@@ -513,7 +513,7 @@ internal sealed class ToolPairCompactionMaintenance(
     };
 
     private sealed record LoadedConversation(
-        string SystemPrompt, string? ArchiveSummary, string? RecentSummary,
+        string SystemPrompt, ActiveConversationCompaction? ActiveCompaction,
         ProviderConfig Provider, Guid? ActiveRunId,
         IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools);
     private sealed record LoadedMessage(

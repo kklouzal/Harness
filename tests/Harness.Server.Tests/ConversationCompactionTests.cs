@@ -678,6 +678,19 @@ public sealed class ConversationCompactionPostgreSqlTests
             var first = Guid.NewGuid();
 
             await InsertPending(connection, first, owner.Id, conversation, null, triggerRun);
+            await transaction.SaveAsync("before_nonreducing_usage");
+            var nonreducing = await Assert.ThrowsAsync<PostgresException>(() =>
+                Execute(connection, """
+                    UPDATE conversation_compactions
+                    SET context_tokens_before = 100, context_tokens_after = 100
+                    WHERE id = @id
+                    """, first));
+            Assert.Equal(PostgresErrorCodes.CheckViolation, nonreducing.SqlState);
+            Assert.Equal(
+                "conversation_compactions_context_reduction_check",
+                nonreducing.ConstraintName);
+            await transaction.RollbackAsync("before_nonreducing_usage");
+
             await transaction.SaveAsync("before_duplicate_pending");
             var duplicatePending = await Assert.ThrowsAsync<PostgresException>(() =>
                 InsertPending(connection, Guid.NewGuid(), owner.Id, conversation, null, triggerRun));

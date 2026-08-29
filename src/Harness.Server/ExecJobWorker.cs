@@ -50,9 +50,14 @@ internal sealed class ExecJobWorker(
             UPDATE exec_jobs SET status = 'interrupted',
                 completed_at = GREATEST(clock_timestamp(), started_at),
                 error = 'Server restarted while this background command was executing.'
-            WHERE status = 'running';
+            WHERE status = 'running'
+            RETURNING id;
             """, connection);
-        await command.ExecuteNonQueryAsync(token);
+        var interrupted = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token)) interrupted.Add(reader.GetGuid(0));
+        await reader.DisposeAsync();
+        foreach (var jobId in interrupted) wakeSignal.SignalCompleted(jobId);
     }
 
     internal async Task<JobClaim?> ClaimAsync(CancellationToken token = default)
@@ -198,6 +203,7 @@ internal sealed class ExecJobWorker(
         command.Parameters.AddWithValue("stdout_path", stdoutPath); command.Parameters.AddWithValue("stderr_path", stderrPath);
         command.Parameters.AddWithValue("stdout_bytes", stdoutBytes); command.Parameters.AddWithValue("stderr_bytes", stderrBytes);
         await command.ExecuteNonQueryAsync(token);
+        wakeSignal.SignalCompleted(claim.Id);
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
     }
 

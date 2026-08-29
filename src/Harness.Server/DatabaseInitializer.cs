@@ -2492,6 +2492,8 @@ internal sealed class DatabaseInitializer(
             context_tokens_before bigint CHECK (context_tokens_before IS NULL OR context_tokens_before >= 0),
             context_tokens_after bigint CHECK (context_tokens_after IS NULL OR context_tokens_after >= 0),
             context_maximum_tokens bigint CHECK (context_maximum_tokens IS NULL OR context_maximum_tokens > 0),
+            protected_suffix_rendered_tokens bigint
+                CHECK (protected_suffix_rendered_tokens IS NULL OR protected_suffix_rendered_tokens >= 0),
             context_usage_unit text NOT NULL DEFAULT 'tokens'
                 CHECK (context_usage_unit IN ('tokens', 'utf8_bytes')),
             model text NOT NULL
@@ -2501,6 +2503,9 @@ internal sealed class DatabaseInitializer(
             error text CHECK (error IS NULL OR char_length(error) <= 1000),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             completed_at timestamp with time zone,
+            CONSTRAINT conversation_compactions_context_reduction_check CHECK (
+                context_tokens_after IS NULL OR
+                (context_tokens_before IS NOT NULL AND context_tokens_after < context_tokens_before)),
             FOREIGN KEY (conversation_id, owner_user_id)
                 REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE,
             UNIQUE (id, owner_user_id, conversation_id),
@@ -2552,6 +2557,14 @@ internal sealed class DatabaseInitializer(
             CHECK (context_tokens_after IS NULL OR context_tokens_after >= 0);
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_maximum_tokens bigint
             CHECK (context_maximum_tokens IS NULL OR context_maximum_tokens > 0);
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS protected_suffix_rendered_tokens bigint
+            CHECK (protected_suffix_rendered_tokens IS NULL OR protected_suffix_rendered_tokens >= 0);
+        DO $$ BEGIN
+            ALTER TABLE conversation_compactions
+                ADD CONSTRAINT conversation_compactions_context_reduction_check CHECK (
+                    context_tokens_after IS NULL OR
+                    (context_tokens_before IS NOT NULL AND context_tokens_after < context_tokens_before));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_usage_unit text
             NOT NULL DEFAULT 'tokens'
             CHECK (context_usage_unit IN ('tokens', 'utf8_bytes'));

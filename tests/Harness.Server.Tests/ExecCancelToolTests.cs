@@ -16,6 +16,7 @@ public sealed class ExecCancelToolTests
             .Select(value => value.GetString()!).ToArray());
         Assert.Equal("uuid", parameters.GetProperty("properties").GetProperty("job_id")
             .GetProperty("format").GetString());
+        Assert.False(parameters.GetProperty("properties").TryGetProperty("wait_seconds", out _));
     }
 
     [Fact]
@@ -31,6 +32,8 @@ public sealed class ExecCancelToolTests
         Assert.Contains("cancel", error, StringComparison.OrdinalIgnoreCase);
         Assert.False(ExecCancelTool.TryParseArguments(
             $"{{\"job_id\":\"{expected:D}\",\"extra\":true}}", out _, out error));
+        Assert.False(ExecCancelTool.TryParseArguments(
+            $"{{\"job_id\":\"{expected:D}\",\"wait_seconds\":1}}", out _, out error));
         Assert.False(ExecCancelTool.TryParseArguments("{\"job_id\":1}", out _, out error));
         Assert.False(ExecCancelTool.TryParseArguments("not-json", out _, out error));
     }

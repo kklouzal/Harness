@@ -241,6 +241,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         Assert.Equal(new[]
         {
             ExecTool.Name,
+            ExecInteractiveTool.Name,
             ExecStatusTool.Name,
             ExecHistoryTool.Name,
             ExecCancelTool.Name,

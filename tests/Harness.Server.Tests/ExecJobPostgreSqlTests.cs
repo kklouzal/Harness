@@ -222,6 +222,125 @@ public sealed class ExecJobPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task BackgroundExecStatusWaitReleasesAllWaitersWhenJobCompletes()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspace = Workspace(fixture);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var wake = new ExecJobWakeSignal();
+            var store = Store(fixture, workspace, wake, broadcaster, cancellations);
+            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
+            var releasePath = Path.Combine(
+                workspace.EnsureAgentWorkspace(fixture.AgentId), "release-status-wait");
+            var jobId = await InsertJob(
+                fixture,
+                "while [ ! -f release-status-wait ]; do sleep 0.02; done; printf completed");
+            var claim = await worker.ClaimAsync();
+            Assert.Equal(jobId, claim?.Id);
+            var running = worker.RunAsync(claim!);
+
+            var first = store.GetProviderPayloadAsync(
+                fixture.UserId, fixture.ConversationId, jobId, CancellationToken.None,
+                TimeSpan.FromSeconds(5));
+            var second = store.GetProviderPayloadAsync(
+                fixture.UserId, fixture.ConversationId, jobId, CancellationToken.None,
+                TimeSpan.FromSeconds(5));
+            await Task.Delay(100);
+            Assert.False(first.IsCompleted);
+            Assert.False(second.IsCompleted);
+
+            await File.WriteAllTextAsync(releasePath, "release");
+            await running.WaitAsync(TimeSpan.FromSeconds(10));
+            foreach (var result in await Task.WhenAll(first, second))
+            {
+                using var payload = JsonDocument.Parse(JsonSerializer.Serialize(result));
+                Assert.Equal("succeeded", payload.RootElement.GetProperty("status").GetString());
+                Assert.Equal("completed", payload.RootElement.GetProperty("stdout_tail").GetString());
+                Assert.NotEqual(default, payload.RootElement.GetProperty("started_at").GetDateTime());
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task BackgroundExecStatusWaitReturnsCurrentStateAtDeadline()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspace = Workspace(fixture);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var wake = new ExecJobWakeSignal();
+            var store = Store(fixture, workspace, wake, broadcaster, cancellations);
+            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
+            var jobId = await InsertJob(fixture, "sleep 30");
+            var claim = await worker.ClaimAsync();
+            Assert.Equal(jobId, claim?.Id);
+            var running = worker.RunAsync(claim!);
+
+            var result = await store.GetProviderPayloadAsync(
+                fixture.UserId, fixture.ConversationId, jobId, CancellationToken.None,
+                TimeSpan.FromMilliseconds(100));
+            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(result));
+            Assert.Equal("running", payload.RootElement.GetProperty("status").GetString());
+
+            var cancellation = await store.CancelAsync(
+                fixture.UserId, fixture.ConversationId, jobId, CancellationToken.None);
+            Assert.True(cancellation.Cancelled);
+            await running.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task BackgroundExecStatusWaitReleasesWhenJobIsCancelled()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspace = Workspace(fixture);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var wake = new ExecJobWakeSignal();
+            var store = Store(fixture, workspace, wake, broadcaster, cancellations);
+            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
+            var jobId = await InsertJob(fixture, "sleep 30");
+            var claim = await worker.ClaimAsync();
+            Assert.Equal(jobId, claim?.Id);
+            var running = worker.RunAsync(claim!);
+            var waiting = store.GetProviderPayloadAsync(
+                fixture.UserId, fixture.ConversationId, jobId, CancellationToken.None,
+                TimeSpan.FromSeconds(5));
+            await Task.Delay(100);
+            Assert.False(waiting.IsCompleted);
+
+            var cancellation = await store.CancelAsync(
+                fixture.UserId, fixture.ConversationId, jobId, CancellationToken.None);
+            Assert.True(cancellation.Cancelled);
+            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(await waiting));
+            Assert.Equal("cancelled", payload.RootElement.GetProperty("status").GetString());
+            await running.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task BackgroundExecReportsTimeoutAndCancellationTruthfully()
     {
         var fixture = await CreateFixture();
@@ -489,6 +608,20 @@ public sealed class ExecJobPostgreSqlTests
                 timeout,
                 cancellationToken,
                 useTrustedLauncher: false);
+
+        public Task<InteractiveResult> ExecuteInteractiveAsync(
+            Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
+            Guid agentId, Guid runId, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([]);
+
+        public Task CloseInteractiveSessionsAsync(
+            Guid agentId, Guid runId, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
+            Task.CompletedTask;
     }
 
     private static async Task<JobState> ReadOnlyJob(string connectionString)

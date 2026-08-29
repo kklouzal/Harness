@@ -24,6 +24,24 @@ internal interface IExecRuntime
         string stderrRelativePath,
         TimeSpan? timeout,
         CancellationToken cancellationToken);
+
+    Task<InteractiveResult> ExecuteInteractiveAsync(
+        Guid agentId,
+        Guid runId,
+        ExecInteractiveTool.Arguments arguments,
+        CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
+        Guid agentId,
+        Guid runId,
+        CancellationToken cancellationToken);
+
+    Task CloseInteractiveSessionsAsync(
+        Guid agentId,
+        Guid runId,
+        CancellationToken cancellationToken);
+
+    Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken);
 }
 
 internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
@@ -99,10 +117,60 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             stdoutRelativePath,
             stderrRelativePath), cancellationToken);
 
+    public Task<InteractiveResult> ExecuteInteractiveAsync(
+        Guid agentId,
+        Guid runId,
+        ExecInteractiveTool.Arguments arguments,
+        CancellationToken cancellationToken) =>
+        PostJsonAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
+            arguments.Action,
+            agentId,
+            runId,
+            arguments.Command,
+            arguments.SessionId,
+            arguments.Input,
+            arguments.Offset,
+            arguments.Action == "close" ? null : arguments.WaitSeconds,
+            arguments.Rows,
+            arguments.Columns), cancellationToken);
+
+    public async Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
+        Guid agentId,
+        Guid runId,
+        CancellationToken cancellationToken) =>
+        await PostJsonAsync<InteractiveSessionSummary[]>(
+            "v1/interactive",
+            new InteractiveRuntimeRequest(
+                "list", agentId, runId, null, null, null, null, null, null, null),
+            cancellationToken);
+
+    public async Task CloseInteractiveSessionsAsync(
+        Guid agentId,
+        Guid runId,
+        CancellationToken cancellationToken) =>
+        _ = await PostJsonAsync<InteractiveCloseResponse>(
+            "v1/interactive",
+            new InteractiveRuntimeRequest(
+                "close_run", agentId, runId, null, null, null, null, null, null, null),
+            cancellationToken);
+
+    public async Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
+        _ = await PostJsonAsync<InteractiveCloseResponse>(
+            "v1/interactive",
+            new InteractiveRuntimeRequest(
+                "close_all", Guid.Empty, Guid.Empty, null, null, null, null, null, null, null),
+            cancellationToken);
+
     private async Task<T> PostAsync<T>(ExecRuntimeRequest request, CancellationToken cancellationToken)
+        => await PostJsonAsync<T>("v1/execute", request, cancellationToken);
+
+    private async Task<T> PostJsonAsync<T>(
+        string path,
+        object request,
+        CancellationToken cancellationToken)
     {
         await WaitUntilAvailableAsync(cancellationToken);
-        using var response = await _client.PostAsJsonAsync("v1/execute", request, cancellationToken);
+        using var response = await _client.PostAsJsonAsync(path, request, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             var detail = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -202,6 +270,7 @@ internal static class ExecRuntimeHost
         builder.WebHost.ConfigureKestrel(options =>
             options.ListenUnixSocket(socketPath, listen => listen.Protocols = HttpProtocols.Http1));
         var app = builder.Build();
+        await using var interactiveSessions = new InteractiveSessionManager();
         app.Use(async (context, next) =>
         {
             if (!context.Request.Headers.TryGetValue("Authorization", out var authorization))
@@ -257,6 +326,45 @@ internal static class ExecRuntimeHost
                 return Results.BadRequest(new { error = exception.Message });
             }
         });
+        app.MapPost("/v1/interactive", async (
+            InteractiveRuntimeRequest request,
+            HttpContext context) =>
+        {
+            try
+            {
+                ValidateInteractive(request);
+                if (request.Action == "close_all")
+                    return Results.Ok(new InteractiveCloseResponse(
+                        await interactiveSessions.CloseAllAsync()));
+
+                var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
+                if (request.Action == "list")
+                    return Results.Ok(interactiveSessions.List(request.AgentId, request.RunId));
+                if (request.Action == "close_run")
+                    return Results.Ok(new InteractiveCloseResponse(
+                        await interactiveSessions.CloseRunAsync(request.AgentId, request.RunId)));
+
+                var arguments = new ExecInteractiveTool.Arguments(
+                    request.Action,
+                    request.Command,
+                    request.SessionId,
+                    request.Input,
+                    request.Offset,
+                    request.WaitSeconds ?? ExecInteractiveTool.DefaultWaitSeconds,
+                    request.Rows,
+                    request.Columns);
+                return Results.Ok(await interactiveSessions.ExecuteAsync(
+                    request.AgentId,
+                    request.RunId,
+                    workspace,
+                    arguments,
+                    context.RequestAborted));
+            }
+            catch (ArgumentException exception)
+            {
+                return Results.BadRequest(new { error = exception.Message });
+            }
+        });
 
         await app.StartAsync();
 #pragma warning disable CA1416
@@ -291,6 +399,33 @@ internal static class ExecRuntimeHost
             || request.StdoutRelativePath is null
             || request.StderrRelativePath is null)
             throw new ArgumentException("File execution metadata is incomplete.");
+    }
+
+    private static void ValidateInteractive(InteractiveRuntimeRequest request)
+    {
+        if (request.Action == "close_all")
+            return;
+        if (request.AgentId == Guid.Empty || request.RunId == Guid.Empty)
+            throw new ArgumentException("Interactive agent and run IDs are required.");
+        if (request.Action is "list" or "close_run")
+            return;
+
+        var serialized = JsonSerializer.Serialize(new
+        {
+            action = request.Action,
+            command = request.Command,
+            session_id = request.SessionId,
+            input = request.Input,
+            offset = request.Offset,
+            wait_seconds = request.WaitSeconds,
+            rows = request.Rows,
+            columns = request.Columns
+        }, new JsonSerializerOptions
+        {
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+        });
+        if (!ExecInteractiveTool.TryParseArguments(serialized, out _, out var error))
+            throw new ArgumentException(error);
     }
 }
 

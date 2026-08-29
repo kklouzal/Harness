@@ -311,6 +311,68 @@ public sealed class HarnessTranscriptTests
     }
 
     [Fact]
+    public void CompactionReceiptIsAttachedToFinalSummaryAtTheVerbatimBoundary()
+    {
+        var messages = new[]
+        {
+            Message(Guid.NewGuid(), 0, "user", "retained question")
+        };
+        var receipt = new ConversationCompactionReceipt(
+            141_516, 52_384, 262_144, 32_768, "tokens");
+
+        var transcript = HarnessTranscript.CreateCompacted(
+            "stable policy", "Clean archive.", "Clean recent summary.", receipt, messages, []);
+
+        Assert.Equal(4, transcript.Count);
+        Assert.Equal(
+            HarnessTranscript.ArchivedConversationSummaryPrefix + "Clean archive.",
+            transcript[1].Content);
+        Assert.StartsWith(
+            HarnessTranscript.RecentConversationSummaryPrefix + "Clean recent summary.\n\n" +
+            HarnessTranscript.CompactionBoundaryPrefix,
+            transcript[2].Content,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "compaction-time context 141,516 -> 52,384 tokens before this receipt " +
+            "(capacity 262,144); " +
+            "89,132 freed; protected recent verbatim suffix 32,768 tokens; " +
+            "verbatim context follows.]",
+            transcript[2].Content,
+            StringComparison.Ordinal);
+        Assert.Equal("retained question", transcript[3].Content);
+        Assert.Equal(1, transcript.Count(message =>
+            message.Content?.Contains(
+                HarnessTranscript.CompactionBoundaryPrefix,
+                StringComparison.Ordinal) == true));
+    }
+
+    [Fact]
+    public void CompactionReceiptUsesTheArchiveBoundaryWhenNoRecentSummaryExists()
+    {
+        var receipt = new ConversationCompactionReceipt(400, 200, 800, 100, "utf8_bytes");
+
+        var transcript = HarnessTranscript.CreateCompacted(
+            "stable policy", "Clean archive.", "", receipt, [], []);
+
+        var summary = Assert.Single(transcript.Skip(1));
+        Assert.StartsWith(
+            HarnessTranscript.ArchivedConversationSummaryPrefix + "Clean archive.\n\n" +
+            HarnessTranscript.CompactionBoundaryPrefix,
+            summary.Content,
+            StringComparison.Ordinal);
+        Assert.Contains("UTF-8 bytes", summary.Content, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CompactionReceiptRejectsNonreducingUsage()
+    {
+        var receipt = new ConversationCompactionReceipt(200, 200, 800, 100, "tokens");
+
+        Assert.Throws<ArgumentException>(() => HarnessTranscript.CreateCompacted(
+            "stable policy", "", "summary", receipt, [], []));
+    }
+
+    [Fact]
     public void FirstCompactionOmitsTheEmptyArchiveSlot()
     {
         var transcript = HarnessTranscript.CreateCompacted(

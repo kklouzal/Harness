@@ -162,6 +162,7 @@ test('resource-scoped mutation error is hidden after switching while bootstrap r
 
 const representativeConversationState = () => ({
   conversationId: 'conversation-a',
+  agentId: 'agent-a',
   messages: [{
     id: 'message-a',
     conversationId: 'conversation-a',
@@ -227,6 +228,7 @@ const representativeConversationState = () => ({
     stdoutPath: '/tmp/job-a.stdout',
     stderrPath: '/tmp/job-a.stderr',
   }],
+  interactiveSessions: [],
   compactions: [],
 })
 
@@ -249,6 +251,35 @@ const withExecJob = (field: string, value: unknown) => {
 
 test('conversation-state validation accepts a complete representative payload', () => {
   assert.equal(isConversationState(representativeConversationState(), 'conversation-a'), true)
+})
+
+test('conversation-state validation accepts a bounded run-scoped interactive session', () => {
+  const state = representativeConversationState()
+  state.runs[0].status = 'running'
+  state.runs[0].completedAt = null
+  state.interactiveSessions = [{
+    sessionId: 'session-a',
+    agentId: 'agent-a',
+    runId: 'run-a',
+    command: 'python3',
+    status: 'running',
+    exitCode: null,
+    outputBytes: 128,
+    rows: 24,
+    columns: 80,
+    startedAt: '2026-01-01T00:00:01Z',
+    completedAt: null,
+    error: null,
+  }]
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+  assert.equal(isConversationState({
+    ...state,
+    interactiveSessions: [{ ...state.interactiveSessions[0], agentId: 'other-agent' }],
+  }, 'conversation-a'), false)
+  assert.equal(isConversationState({
+    ...state,
+    interactiveSessions: [{ ...state.interactiveSessions[0], outputBytes: 1_048_577 }],
+  }, 'conversation-a'), false)
 })
 
 test('conversation-state validation accepts coherent pending and completed compactions', () => {
@@ -319,6 +350,18 @@ test('conversation-state validation rejects contradictory compaction lifecycle s
     providerName: 'Provider A', providerModel: 'model-a', active: false,
   }]
   assert.equal(isConversationState(state, 'conversation-a'), false)
+
+  state.compactions[0] = {
+    ...state.compactions[0],
+    status: 'succeeded',
+    outputUsage: 1,
+    contextUsageAfter: 10,
+    archiveContent: '',
+    recentContent: 'summary',
+    completedAt: '2026-01-01T00:00:02Z',
+    active: true,
+  }
+  assert.equal(isConversationState(state, 'conversation-a'), false)
 })
 
 test('conversation-state validation rejects malformed exec job metadata', () => {
@@ -372,6 +415,14 @@ test('tool bubble presentation retains provider-neutral names across durable lif
     open: true,
     phaseNote: null,
     summary: 'exec · failed · exit 7 · exit 7',
+  })
+  assert.deepEqual(toolBubblePresentation({
+    status: 'timed_out', exitCode: null, providerToolName: 'exec_interactive', command: 'exec_interactive',
+  }), {
+    ariaLabel: 'interactive terminal tool timed_out',
+    open: true,
+    phaseNote: null,
+    summary: 'interactive terminal · timed_out',
   })
 })
 

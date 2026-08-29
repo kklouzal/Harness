@@ -81,9 +81,36 @@ internal sealed class DatabaseApplicationFactory(
             services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
             services.RemoveAll<CurrentIdentity>();
             services.AddSingleton(new CurrentIdentity(user));
+            services.RemoveAll<IExecRuntime>();
+            services.AddSingleton<IExecRuntime, NoopExecRuntime>();
             configureServices?.Invoke(services);
         });
     }
+}
+
+internal sealed class NoopExecRuntime : IExecRuntime
+{
+    public Task<ExecTool.ExecResult> ExecuteAsync(
+        Guid agentId, string command, TimeSpan timeout, Guid executionId,
+        CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<ExecFileResult> ExecuteToFilesAsync(
+        Guid agentId, string command, string stdoutRelativePath, string stderrRelativePath,
+        TimeSpan? timeout, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<InteractiveResult> ExecuteInteractiveAsync(
+        Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+        CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
+        Guid agentId, Guid runId, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([]);
+
+    public Task CloseInteractiveSessionsAsync(
+        Guid agentId, Guid runId, CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
+        Task.CompletedTask;
 }
 
 internal sealed class PostgreSqlFactAttribute : FactAttribute

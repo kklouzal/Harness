@@ -18,8 +18,11 @@ internal static class ConversationEvents
         CurrentIdentity currentIdentity,
         IHostApplicationLifetime applicationLifetime,
         AssistantDeltaBroadcaster deltaBroadcaster,
-        SseBaselineIdGenerator baselineIds)
+        SseBaselineIdGenerator baselineIds,
+        IExecRuntime execRuntime,
+        ILoggerFactory loggerFactory)
     {
+        var logger = loggerFactory.CreateLogger("ConversationEvents");
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
             context.RequestAborted,
             applicationLifetime.ApplicationStopping);
@@ -39,6 +42,8 @@ internal static class ConversationEvents
             configuration.GetConnectionString("Postgres"),
             conversationId,
             currentIdentity.User.Id,
+            execRuntime,
+            logger,
             cancellationToken);
         if (snapshot is null)
         {
@@ -111,7 +116,10 @@ internal static class ConversationEvents
                         configuration.GetConnectionString("Postgres"),
                         conversationId,
                         currentIdentity.User.Id,
-                        cancellationToken);
+                        execRuntime,
+                        logger,
+                        cancellationToken,
+                        snapshot.InteractiveSessions);
                     if (current is null) break;
 
                     var currentSerialized = SerializeBounded(current);
@@ -121,6 +129,7 @@ internal static class ConversationEvents
                             context.Response, currentSerialized, baselineIds.Next(), cancellationToken);
                         serialized = currentSerialized;
                     }
+                    snapshot = current;
                     continue;
                 }
 
@@ -144,6 +153,35 @@ internal static class ConversationEvents
                 }
 
                 await heartbeatDelay;
+                if (!snapshot.InteractiveSessionsAvailable
+                    || snapshot.InteractiveSessions.Any(session => session.CompletedAt is null))
+                {
+                    var interactiveSessions = await TryListInteractiveSessionsAsync(
+                        execRuntime,
+                        snapshot.AgentId,
+                        snapshot.Runs,
+                        logger,
+                        cancellationToken);
+                    if (interactiveSessions is not null)
+                    {
+                        var refreshed = snapshot with
+                        {
+                            InteractiveSessions = interactiveSessions,
+                            InteractiveSessionsAvailable = true
+                        };
+                        var refreshedSerialized = SerializeBounded(refreshed);
+                        if (!refreshedSerialized.AsSpan().SequenceEqual(serialized))
+                        {
+                            await WriteStateEventAsync(
+                                context.Response,
+                                refreshedSerialized,
+                                baselineIds.Next(),
+                                cancellationToken);
+                            serialized = refreshedSerialized;
+                        }
+                        snapshot = refreshed;
+                    }
+                }
                 await context.Response.WriteAsync(": heartbeat\n\n", cancellationToken);
                 await context.Response.Body.FlushAsync(cancellationToken);
                 heartbeatDelay = Task.Delay(
@@ -309,13 +347,14 @@ internal static class ConversationEvents
         string? connectionString,
         Guid conversationId,
         Guid ownerUserId,
-        CancellationToken cancellationToken)
+        IExecRuntime execRuntime,
+        ILogger logger,
+        CancellationToken cancellationToken,
+        IReadOnlyList<InteractiveSessionSummary>? interactiveFallback = null)
     {
         const string sql = """
-            SELECT EXISTS (
-                SELECT 1 FROM conversations
-                WHERE id = @conversation_id AND owner_user_id = @owner_user_id
-            );
+            SELECT agent_id FROM conversations
+            WHERE id = @conversation_id AND owner_user_id = @owner_user_id;
 
             SELECT id, conversation_id, run_id, run_sequence, role, content, created_at
             FROM (
@@ -429,11 +468,11 @@ internal static class ConversationEvents
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0))
+        if (!await reader.ReadAsync(cancellationToken))
         {
             return null;
         }
+        var agentId = reader.GetGuid(0);
 
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -543,18 +582,58 @@ internal static class ConversationEvents
 
         await reader.DisposeAsync();
         await transaction.CommitAsync(cancellationToken);
+        var listedInteractiveSessions = await TryListInteractiveSessionsAsync(
+            execRuntime, agentId, runs, logger, cancellationToken);
+        var interactiveSessions = listedInteractiveSessions
+            ?? interactiveFallback
+            ?? [];
         return new ConversationStateSnapshot(
-            conversationId, messages, reasoningMessages, runs, tools, execJobs, compactions);
+            conversationId, agentId, messages, reasoningMessages, runs, tools,
+            execJobs, interactiveSessions, compactions,
+            InteractiveSessionsAvailable: listedInteractiveSessions is not null);
+    }
+
+    private static async Task<IReadOnlyList<InteractiveSessionSummary>?> TryListInteractiveSessionsAsync(
+        IExecRuntime execRuntime,
+        Guid agentId,
+        IReadOnlyList<RunState> runs,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        var activeRun = runs.LastOrDefault(run => run.Status == "running");
+        if (activeRun is null)
+            return [];
+        try
+        {
+            return await execRuntime.ListInteractiveSessionsAsync(
+                agentId, activeRun.Id, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(
+                exception,
+                "Could not read interactive session state for run {RunId}",
+                activeRun.Id);
+            return null;
+        }
     }
 
     private sealed record ConversationStateSnapshot(
         Guid ConversationId,
+        Guid AgentId,
         IReadOnlyList<MessageState> Messages,
         IReadOnlyList<ReasoningMessageState> ReasoningMessages,
         IReadOnlyList<RunState> Runs,
         IReadOnlyList<ToolExecutionState> ToolExecutions,
         IReadOnlyList<ExecJobState> ExecJobs,
-        IReadOnlyList<ConversationCompactionState> Compactions);
+        IReadOnlyList<InteractiveSessionSummary> InteractiveSessions,
+        IReadOnlyList<ConversationCompactionState> Compactions,
+        [property: System.Text.Json.Serialization.JsonIgnore]
+        bool InteractiveSessionsAvailable);
 
     private sealed record MessageState(
         Guid Id,

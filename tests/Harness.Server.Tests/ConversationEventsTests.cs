@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using Xunit;
 
@@ -149,6 +150,110 @@ public sealed class ConversationEventsTests
                     .Select(tool => tool.GetProperty("status").GetString()!).ToArray());
             Assert.All(updated.GetProperty("toolExecutions").EnumerateArray(), tool =>
                 Assert.True(tool.TryGetProperty("providerTurnId", out _)));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Stream_ReportsAuthoritativeInteractiveSessionForTheActiveRunOnly()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(
+                connectionString, $"sse-interactive-{Guid.NewGuid():N}", "SSE Interactive User"));
+        var runtime = new ObservabilityExecRuntime();
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(
+                connectionString,
+                user,
+                configureServices: services =>
+                {
+                    services.RemoveAll<IExecRuntime>();
+                    services.AddSingleton<IExecRuntime>(runtime);
+                });
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var otherConversation = await CreateSecondConversation(client);
+            var fixture = await InsertInitialState(
+                connectionString, user.Id, conversation, otherConversation.Id);
+
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var response = await client.GetAsync(
+                $"/api/conversations/{conversation.Id}/events",
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellation.Token);
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+            using var reader = new StreamReader(stream);
+            var frame = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
+            var session = Assert.Single(frame.Data.GetProperty("interactiveSessions").EnumerateArray());
+
+            Assert.Equal(conversation.AgentId, frame.Data.GetProperty("agentId").GetGuid());
+            Assert.Equal(runtime.SessionId, session.GetProperty("sessionId").GetGuid());
+            Assert.Equal(fixture.ActiveRunId, session.GetProperty("runId").GetGuid());
+            Assert.Equal("running", session.GetProperty("status").GetString());
+            Assert.Equal(conversation.AgentId, runtime.AgentId);
+            Assert.Equal(fixture.ActiveRunId, runtime.RunId);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Stream_PreservesLiveInteractiveSessionAcrossTransientRuntimeFailure()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(
+                connectionString, $"sse-interactive-retry-{Guid.NewGuid():N}",
+                "SSE Interactive Retry User"));
+        var runtime = new ObservabilityExecRuntime();
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(
+                connectionString,
+                user,
+                configureServices: services =>
+                {
+                    services.RemoveAll<IExecRuntime>();
+                    services.AddSingleton<IExecRuntime>(runtime);
+                });
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var otherConversation = await CreateSecondConversation(client);
+            _ = await InsertInitialState(
+                connectionString, user.Id, conversation, otherConversation.Id);
+
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var response = await client.GetAsync(
+                $"/api/conversations/{conversation.Id}/events",
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellation.Token);
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+            using var reader = new StreamReader(stream);
+            var initial = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
+            Assert.Equal("running", Assert.Single(initial.Data.GetProperty("interactiveSessions")
+                .EnumerateArray()).GetProperty("status").GetString());
+
+            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+            runtime.FailListing = true;
+            broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
+            await runtime.ListingFailed.Task.WaitAsync(cancellation.Token);
+            runtime.FailListing = false;
+            runtime.SessionStatus = "succeeded";
+            broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
+
+            var recovered = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
+            var session = Assert.Single(recovered.Data.GetProperty("interactiveSessions")
+                .EnumerateArray());
+            Assert.Equal("succeeded", session.GetProperty("status").GetString());
         }
         finally
         {
@@ -917,6 +1022,63 @@ public sealed class ConversationEventsTests
 
     private sealed record ProviderSnapshot(Guid Id, string Name, string Model, string? ReasoningEffort);
     private sealed record StateFixture(Guid OlderRunId, Guid ActiveRunId, ProviderSnapshot Provider);
+
+    private sealed class ObservabilityExecRuntime : IExecRuntime
+    {
+        internal Guid SessionId { get; } = Guid.NewGuid();
+        internal Guid AgentId { get; private set; }
+        internal Guid RunId { get; private set; }
+        internal bool FailListing { get; set; }
+        internal string SessionStatus { get; set; } = "running";
+        internal TaskCompletionSource ListingFailed { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<ExecTool.ExecResult> ExecuteAsync(
+            Guid agentId, string command, TimeSpan timeout, Guid executionId,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<ExecFileResult> ExecuteToFilesAsync(
+            Guid agentId, string command, string stdoutRelativePath, string stderrRelativePath,
+            TimeSpan? timeout, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<InteractiveResult> ExecuteInteractiveAsync(
+            Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
+            Guid agentId, Guid runId, CancellationToken cancellationToken)
+        {
+            AgentId = agentId;
+            RunId = runId;
+            if (FailListing)
+            {
+                ListingFailed.TrySetResult();
+                throw new InvalidOperationException("Transient interactive runtime failure.");
+            }
+            var completedAt = SessionStatus == "running" ? (DateTime?)null : DateTime.UtcNow;
+            return Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([
+                new InteractiveSessionSummary(
+                    SessionId,
+                    agentId,
+                    runId,
+                    "python3",
+                    SessionStatus,
+                    SessionStatus == "succeeded" ? 0 : null,
+                    128,
+                    24,
+                    80,
+                    DateTime.UtcNow,
+                    completedAt,
+                    null)
+            ]);
+        }
+
+        public Task CloseInteractiveSessionsAsync(
+            Guid agentId, Guid runId, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+    }
     private sealed record SseFrame(string? Id, JsonElement Data);
 
     private sealed class OpenSseStream(

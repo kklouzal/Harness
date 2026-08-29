@@ -65,8 +65,7 @@ internal sealed class ConversationCompactionMaintenance(
                         contextProvider,
                         HarnessTranscript.CreateConversation(
                             loaded.SystemPrompt,
-                            loaded.ActiveCompaction?.ArchiveContent,
-                            loaded.ActiveCompaction?.RecentContent,
+                            loaded.ActiveCompaction,
                             projected.Messages, projected.Tools),
                         cancellationToken));
                 baseline = ProviderResultContract.ValidatePromptTokenCount(
@@ -79,8 +78,7 @@ internal sealed class ConversationCompactionMaintenance(
                 currentUsage = HarnessTranscript.MeasureUtf8(
                     HarnessTranscript.CreateConversation(
                         loaded.SystemPrompt,
-                        loaded.ActiveCompaction?.ArchiveContent,
-                        loaded.ActiveCompaction?.RecentContent,
+                        loaded.ActiveCompaction,
                         projected.Messages, projected.Tools));
                 baseline = HarnessTranscript.MeasureUtf8(HarnessTranscript.Create("", []));
             }
@@ -178,6 +176,7 @@ internal sealed class ConversationCompactionMaintenance(
                 sourceDigest,
                 currentUsage,
                 contextMaximum,
+                cut.ProtectedSuffixRenderedTokens,
                 usageUnit,
                 compactionProvider,
                 cancellationToken);
@@ -190,6 +189,22 @@ internal sealed class ConversationCompactionMaintenance(
             var recentResult = await compactionService.SummarizePreparedConversationAsync(
                 compactionProvider, preparedPrefix.Summary, cancellationToken);
 
+            var retainedGroups = groups.Skip(preparedPrefix.GroupCount).ToArray();
+            var compactedTranscript = HarnessTranscript.CreateConversation(
+                loaded.SystemPrompt,
+                archiveResult.Content,
+                recentResult.Content,
+                retainedGroups.SelectMany(group => group.Messages).ToArray(),
+                retainedGroups.SelectMany(group => group.Tools).ToArray());
+            var contextUsageAfter = hasExactMetrics
+                ? ProviderResultContract.ValidatePromptTokenCount(
+                    await promptMetrics!.CountPromptTokensAsync(
+                        contextProvider, compactedTranscript, cancellationToken))
+                : HarnessTranscript.MeasureUtf8(compactedTranscript);
+            if (contextUsageAfter >= currentUsage)
+                throw new InvalidOperationException(
+                    "Conversation compaction did not reduce projected context usage.");
+
             await CompleteAsync(
                 pendingId.Value,
                 ownerUserId,
@@ -198,6 +213,7 @@ internal sealed class ConversationCompactionMaintenance(
                 archiveResult.Content,
                 recentResult.Content,
                 checked(archiveResult.CompletionTokens + recentResult.CompletionTokens),
+                contextUsageAfter,
                 cancellationToken);
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
         }
@@ -231,7 +247,10 @@ internal sealed class ConversationCompactionMaintenance(
     {
         const string sql = """
             SELECT a.system_prompt,
-                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content
+                   cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
+                   cc.context_tokens_before, cc.context_tokens_after,
+                   cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
+                   cc.context_usage_unit
             FROM conversations c
             INNER JOIN agents a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
             INNER JOIN runs r ON r.id = @run_id AND r.conversation_id = c.id
@@ -269,9 +288,7 @@ internal sealed class ConversationCompactionMaintenance(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var systemPrompt = reader.GetString(0);
-        var active = reader.IsDBNull(1) ? null : new ActiveConversationCompaction(
-            reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3),
-            reader.GetString(4), reader.GetString(5));
+        var active = ActiveConversationCompaction.Read(reader, 1);
 
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
@@ -309,6 +326,7 @@ internal sealed class ConversationCompactionMaintenance(
         string sourceDigest,
         int beforeTokens,
         int contextMaximum,
+        int protectedSuffixUsage,
         string usageUnit,
         ProviderConfig provider,
         CancellationToken cancellationToken)
@@ -324,14 +342,16 @@ internal sealed class ConversationCompactionMaintenance(
                 id, owner_user_id, conversation_id, parent_compaction_id, trigger_run_id,
                 status, cutoff_kind, cutoff_source_id, cutoff_created_at,
                 source_unit_count, source_rendered_tokens, source_digest,
-                model, context_tokens_before, context_maximum_tokens, context_usage_unit,
+                model, context_tokens_before, context_maximum_tokens,
+                protected_suffix_rendered_tokens, context_usage_unit,
                 provider_id, provider_name, provider_type, provider_base_url,
                 provider_model, provider_configuration, provider_request_timeout_seconds)
             VALUES (
                 @id, @owner, @conversation, @parent, @run,
                 'pending', @cutoff_kind, @cutoff_source_id, @cutoff_created_at,
                 @source_unit_count, @source_rendered_tokens, @source_digest,
-                @model, @before_tokens, @context_maximum, @usage_unit,
+                @model, @before_tokens, @context_maximum,
+                @protected_suffix_usage, @usage_unit,
                 @provider_id, @provider_name, @provider_type, @provider_base_url,
                 @provider_model, @provider_configuration::jsonb, @provider_timeout);
             """;
@@ -353,6 +373,7 @@ internal sealed class ConversationCompactionMaintenance(
         command.Parameters.AddWithValue("model", provider.Model);
         command.Parameters.AddWithValue("before_tokens", beforeTokens);
         command.Parameters.AddWithValue("context_maximum", contextMaximum);
+        command.Parameters.AddWithValue("protected_suffix_usage", protectedSuffixUsage);
         command.Parameters.AddWithValue("usage_unit", usageUnit);
         command.Parameters.AddWithValue("provider_id", provider.Id);
         command.Parameters.AddWithValue("provider_name", provider.Name);
@@ -376,6 +397,7 @@ internal sealed class ConversationCompactionMaintenance(
         string archiveSummary,
         string recentSummary,
         int outputUsage,
+        int contextUsageAfter,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -383,7 +405,7 @@ internal sealed class ConversationCompactionMaintenance(
             SET status = 'succeeded', content = @archive_summary,
                 recent_content = @recent_summary,
                 output_rendered_tokens = @output_tokens,
-                context_tokens_after = NULL,
+                context_tokens_after = @context_usage_after,
                 completed_at = clock_timestamp()
             WHERE id = @id AND owner_user_id = @owner
               AND conversation_id = @conversation AND status = 'pending';
@@ -406,6 +428,7 @@ internal sealed class ConversationCompactionMaintenance(
         command.Parameters.AddWithValue("archive_summary", archiveSummary);
         command.Parameters.AddWithValue("recent_summary", recentSummary);
         command.Parameters.AddWithValue("output_tokens", outputUsage);
+        command.Parameters.AddWithValue("context_usage_after", contextUsageAfter);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 2)
             throw new InvalidOperationException(
                 "Conversation compaction was no longer current when it completed.");

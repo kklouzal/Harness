@@ -76,6 +76,27 @@ internal static class ExecSandbox
         return startInfo;
     }
 
+    internal static ProcessStartInfo BuildInteractiveStartInfo(
+        string workingDirectory,
+        string command,
+        int rows,
+        int columns)
+    {
+        var launcher = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
+        if (!string.Equals(launcher, TrustedLauncherPath, StringComparison.Ordinal)
+            || !File.Exists(TrustedLauncherPath))
+            throw new InvalidOperationException(
+                "Interactive execution requires the trusted static launcher.");
+
+        var startInfo = BaseStartInfo(workingDirectory, TrustedLauncherPath);
+        startInfo.ArgumentList.Add("--interactive");
+        startInfo.ArgumentList.Add(workingDirectory);
+        startInfo.ArgumentList.Add(rows.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        startInfo.ArgumentList.Add(columns.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        startInfo.ArgumentList.Add(command);
+        return startInfo;
+    }
+
     internal static int Run(string[] arguments)
     {
         if (arguments.Length < 3 || arguments[0] != InvocationArgument)

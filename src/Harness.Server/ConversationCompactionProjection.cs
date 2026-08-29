@@ -1,9 +1,41 @@
+using Npgsql;
+
 internal sealed record ActiveConversationCompaction(
     Guid Id,
     string CutoffKind,
     Guid CutoffSourceId,
     string ArchiveContent,
-    string RecentContent = "");
+    string RecentContent = "",
+    ConversationCompactionReceipt? Receipt = null)
+{
+    internal static ActiveConversationCompaction? Read(
+        NpgsqlDataReader reader,
+        int offset = 0)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        if (reader.IsDBNull(offset)) return null;
+        var receipt = reader.IsDBNull(offset + 5)
+                      || reader.IsDBNull(offset + 6)
+                      || reader.IsDBNull(offset + 7)
+                      || reader.IsDBNull(offset + 8)
+            ? null
+            : new ConversationCompactionReceipt(
+                reader.GetInt64(offset + 5), reader.GetInt64(offset + 6),
+                reader.GetInt64(offset + 7), reader.GetInt64(offset + 8),
+                reader.GetString(offset + 9));
+        return new ActiveConversationCompaction(
+            reader.GetGuid(offset), reader.GetString(offset + 1),
+            reader.GetGuid(offset + 2), reader.GetString(offset + 3),
+            reader.GetString(offset + 4), receipt);
+    }
+}
+
+internal sealed record ConversationCompactionReceipt(
+    long ContextUsageBefore,
+    long ContextUsageAfter,
+    long ContextUsageMaximum,
+    long ProtectedSuffixUsage,
+    string UsageUnit);
 
 internal sealed record ConversationHistoryGroup(
     string Kind,

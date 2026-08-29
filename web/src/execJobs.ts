@@ -1,4 +1,5 @@
 import { createElement, type ReactNode } from 'react'
+import type { SnapshotInteractiveSession } from './appState.ts'
 
 export const execJobStatuses = [
   'queued',
@@ -40,6 +41,8 @@ export type ExecJobDetailRequest = {
   jobId: string
   revision: string
 }
+
+export type InteractiveSession = SnapshotInteractiveSession
 
 export function canCancelExecJob(status: ExecJobStatus): boolean {
   return status === 'queued' || status === 'running'
@@ -122,9 +125,10 @@ function output(label: string, text: string, bytes: number, truncated: boolean) 
   )
 }
 
-export type ExecJobsInspectorProps = {
+export type RuntimeInspectorProps = {
   open: boolean
   jobs: ExecJob[]
+  interactiveSessions: InteractiveSession[]
   selectedJobId: string | null
   detail: ExecJobDetail | null
   detailLoading: boolean
@@ -135,9 +139,10 @@ export type ExecJobsInspectorProps = {
   onCancel: (job: ExecJob) => void
 }
 
-export function ExecJobsInspector({
+export function RuntimeInspector({
   open,
   jobs,
+  interactiveSessions,
   selectedJobId,
   detail,
   detailLoading,
@@ -146,30 +151,59 @@ export function ExecJobsInspector({
   onToggle,
   onSelect,
   onCancel,
-}: ExecJobsInspectorProps) {
+}: RuntimeInspectorProps) {
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
   const duration = selectedJob ? formatDuration(selectedJob) : null
   const stdoutPath = safeExecJobRelativePath(selectedJob?.stdoutPath ?? null)
   const stderrPath = safeExecJobRelativePath(selectedJob?.stderrPath ?? null)
+  const activityCount = jobs.length + interactiveSessions.length
   return createElement('aside', {
-    'aria-label': 'Background exec jobs',
+    'aria-label': 'Runtime activity',
     className: `jobs-inspector${open ? ' open' : ' collapsed'}`,
   },
   createElement('header', { className: 'jobs-inspector-header' },
     open && createElement('div', null,
       createElement('span', { className: 'eyebrow' }, 'Conversation'),
-      createElement('h2', null, 'Jobs'),
+      createElement('h2', null, 'Runtime'),
     ),
     createElement('button', {
       'aria-expanded': open,
-      'aria-label': open ? 'Collapse Jobs inspector' : `Open Jobs inspector (${jobs.length} jobs)`,
+      'aria-label': open ? 'Collapse Runtime inspector' : `Open Runtime inspector (${activityCount} items)`,
       className: 'jobs-inspector-toggle',
       onClick: onToggle,
       type: 'button',
-    }, open ? '›' : createElement('span', null, 'Jobs', createElement('b', null, jobs.length))),
+    }, open ? '›' : createElement('span', null, 'Runtime', createElement('b', null, activityCount))),
   ),
   open && createElement('div', { className: 'jobs-inspector-body' },
     error && createElement('p', { className: 'job-inspector-error', role: 'alert' }, error),
+    createElement('section', { 'aria-labelledby': 'interactive-sessions-heading', className: 'runtime-section' },
+      createElement('h3', { id: 'interactive-sessions-heading' }, 'Interactive terminal'),
+      interactiveSessions.length === 0
+        ? createElement('p', { className: 'muted runtime-empty' }, 'No interactive session is active for this run.')
+        : interactiveSessions.map((session) => createElement('article', {
+          className: 'interactive-session-card',
+          key: session.sessionId,
+        },
+        createElement('div', { className: 'interactive-session-heading' },
+          createElement('span', { className: `job-status ${session.status}` }, session.status.replaceAll('_', ' ')),
+          createElement('span', null, `${session.rows}×${session.columns}`),
+        ),
+        createElement('code', { title: session.command }, session.command),
+        createElement('dl', { className: 'job-metadata' },
+          value('Session ID', createElement('code', null, session.sessionId)),
+          value('Run ID', createElement('code', null, session.runId)),
+          value('Started', createElement('time', { dateTime: session.startedAt }, new Date(session.startedAt).toLocaleString())),
+          value('Terminal output', formatExecJobBytes(session.outputBytes)),
+          session.completedAt
+            ? value('Completed', createElement('time', { dateTime: session.completedAt }, new Date(session.completedAt).toLocaleString()))
+            : null,
+          session.exitCode !== null ? value('Exit code', session.exitCode) : null,
+        ),
+        session.error && createElement('p', { className: 'job-error', role: 'alert' }, session.error),
+        )),
+    ),
+    createElement('section', { 'aria-labelledby': 'background-jobs-heading', className: 'runtime-section' },
+      createElement('h3', { id: 'background-jobs-heading' }, 'Background jobs'),
     jobs.length === 0
       ? createElement('p', { className: 'muted jobs-empty' }, 'No background exec jobs for this conversation.')
       : createElement('div', { 'aria-label': 'Background jobs', className: 'job-list', role: 'list' },
@@ -225,6 +259,7 @@ export function ExecJobsInspector({
         output('stdout', detail.stdoutTail, selectedJob.stdoutBytes, detail.stdoutTruncated),
         output('stderr', detail.stderrTail, selectedJob.stderrBytes, detail.stderrTruncated),
       ],
+    ),
     ),
   ))
 }
