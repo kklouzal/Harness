@@ -4405,6 +4405,10 @@ public sealed class RunWorkerPostgreSqlTests
                     24, 80, DateTime.UtcNow, DateTime.UtcNow, null));
         }
 
+        public Task<InteractiveResult> ReadInteractiveAsync(
+            Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
         public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
             Guid agentId, Guid runId, CancellationToken cancellationToken) =>
             Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([]);

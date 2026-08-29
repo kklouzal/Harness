@@ -183,6 +183,17 @@ h3 { margin: 0; color: #c7d5d1; font-size: 0.78rem; letter-spacing: 0.08em; text
 .interactive-session-card > code { overflow: hidden; color: #dce7e4; font-size: 0.72rem; text-overflow: ellipsis; white-space: nowrap; }
 .interactive-session-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .interactive-session-heading > span:last-child { color: var(--color-muted); font-size: 0.65rem; }
+.interactive-terminal-panel { display: grid; gap: 0.45rem; }
+.interactive-terminal-toggle { width: 100%; padding: 0.4rem 0.55rem; border-color: var(--color-border-strong); color: var(--color-muted-strong); background: var(--color-surface-raised); font-size: 0.7rem; }
+.interactive-terminal-view { min-width: 0; overflow: hidden; border: 1px solid var(--color-border); border-radius: 0.35rem; background: #09110f; }
+.interactive-terminal-state { margin: 0; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--color-border); color: var(--color-muted); background: #0d1815; font-size: 0.62rem; }
+.interactive-terminal-state.live { color: var(--color-accent-soft); }
+.interactive-terminal-state.reconnecting, .interactive-terminal-state.connecting { color: var(--color-warning); }
+.interactive-terminal-state.unavailable { color: #fda4af; }
+.interactive-terminal-scroll { max-height: 18rem; overflow: auto; overscroll-behavior: contain; }
+.interactive-terminal-surface { min-height: 12rem; padding: 0.4rem; }
+.interactive-terminal-surface .xterm { width: max-content; min-width: 100%; }
+.interactive-terminal-surface .xterm-viewport { scrollbar-color: var(--color-border-strong) #09110f; }
 .jobs-empty, .job-inspector-error { margin: 0; padding: var(--space-4); }
 .job-inspector-error, .job-error { color: #fda4af; }
 .job-list { border-bottom: 1px solid var(--color-border); }

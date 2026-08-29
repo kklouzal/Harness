@@ -1,0 +1,234 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Npgsql;
+
+internal static class InteractiveTerminalEvents
+{
+    internal const int ReadWaitSeconds = 15;
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly HashSet<string> Statuses =
+    [
+        "running", "succeeded", "failed", "terminated", "timed_out",
+        "output_limit_exceeded", "execution_failed"
+    ];
+
+    internal static async Task StreamAsync(
+        Guid conversationId,
+        Guid runId,
+        Guid sessionId,
+        HttpContext context,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        IHostApplicationLifetime applicationLifetime,
+        IExecRuntime execRuntime,
+        ILoggerFactory loggerFactory)
+    {
+        if (!TryReadOffset(context.Request, out var offset))
+        {
+            await ApiErrors.WriteAsync(
+                context.Response,
+                StatusCodes.Status400BadRequest,
+                $"Terminal output offset must be a whole number from 0 to {ExecInteractiveTool.MaxSessionOutputBytes}.");
+            return;
+        }
+
+        var agentId = await ReadOwnedAgentIdAsync(
+            configuration.GetConnectionString("Postgres"),
+            currentIdentity.User.Id,
+            conversationId,
+            runId,
+            context.RequestAborted);
+        if (agentId is null)
+        {
+            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
+            return;
+        }
+
+        InteractiveSessionSummary? session;
+        try
+        {
+            session = (await execRuntime.ListInteractiveSessionsAsync(
+                    agentId.Value, runId, context.RequestAborted))
+                .SingleOrDefault(candidate => candidate.SessionId == sessionId);
+        }
+        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception exception)
+        {
+            loggerFactory.CreateLogger("InteractiveTerminalEvents").LogWarning(
+                exception,
+                "Could not attach terminal observer for run {RunId}",
+                runId);
+            await ApiErrors.WriteAsync(
+                context.Response,
+                StatusCodes.Status503ServiceUnavailable,
+                "Terminal output is temporarily unavailable.");
+            return;
+        }
+        if (session is null)
+        {
+            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
+            return;
+        }
+        if (offset > session.OutputBytes)
+        {
+            await ApiErrors.WriteAsync(
+                context.Response,
+                StatusCodes.Status409Conflict,
+                "The terminal output cursor is no longer available.");
+            return;
+        }
+
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            context.RequestAborted,
+            applicationLifetime.ApplicationStopping);
+        var cancellationToken = cancellation.Token;
+        var logger = loggerFactory.CreateLogger("InteractiveTerminalEvents");
+
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "text/event-stream";
+        context.Response.Headers.CacheControl = "no-cache, no-store";
+        context.Response.Headers.Append("X-Accel-Buffering", "no");
+        await context.Response.StartAsync(cancellationToken);
+
+        try
+        {
+            await context.Response.WriteAsync("retry: 2000\n", cancellationToken);
+            await context.Response.Body.FlushAsync(cancellationToken);
+            var hasMore = offset < session.OutputBytes;
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                var result = await execRuntime.ReadInteractiveAsync(
+                    agentId.Value,
+                    runId,
+                    sessionId,
+                    offset,
+                    hasMore ? 0 : ReadWaitSeconds,
+                    cancellationToken);
+                Validate(result, sessionId, offset);
+
+                if (result.Output.Length > 0)
+                {
+                    await WriteEventAsync(
+                        context.Response,
+                        "terminal-output",
+                        result,
+                        cancellationToken);
+                }
+                else if (result.Status != "running")
+                {
+                    await WriteEventAsync(
+                        context.Response,
+                        "terminal-state",
+                        result,
+                        cancellationToken);
+                }
+                else
+                {
+                    await context.Response.WriteAsync(": heartbeat\n\n", cancellationToken);
+                    await context.Response.Body.FlushAsync(cancellationToken);
+                }
+
+                offset = result.NextOffset;
+                hasMore = result.HasMore;
+                if (result.Status != "running" && !hasMore)
+                    break;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Expected when the browser disconnects or the application stops.
+        }
+        catch (IOException)
+        {
+            // The browser disconnected while a frame was being written.
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(
+                exception,
+                "Terminal output stream failed for run {RunId} and session {SessionId}",
+                runId,
+                sessionId);
+        }
+    }
+
+    private static bool TryReadOffset(HttpRequest request, out long offset)
+    {
+        offset = 0;
+        var header = request.Headers["Last-Event-ID"];
+        var query = request.Query["offset"];
+        if (header.Count > 1 || query.Count > 1)
+            return false;
+        var value = header.Count == 1 && !string.IsNullOrEmpty(header[0])
+            ? header[0]
+            : query.Count == 1 && !string.IsNullOrEmpty(query[0])
+                ? query[0]
+                : "0";
+        return long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out offset)
+               && offset is >= 0 and <= ExecInteractiveTool.MaxSessionOutputBytes;
+    }
+
+    private static async Task<Guid?> ReadOwnedAgentIdAsync(
+        string? connectionString,
+        Guid ownerUserId,
+        Guid conversationId,
+        Guid runId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT c.agent_id
+            FROM conversations c
+            INNER JOIN runs r
+                ON r.conversation_id = c.id AND r.owner_user_id = c.owner_user_id
+            WHERE c.id = @conversation_id
+              AND c.owner_user_id = @owner_user_id
+              AND r.id = @run_id;
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("run_id", runId);
+        return await command.ExecuteScalarAsync(cancellationToken) is Guid agentId
+            ? agentId
+            : null;
+    }
+
+    private static void Validate(InteractiveResult result, Guid sessionId, long offset)
+    {
+        if (result.SessionId != sessionId
+            || !Statuses.Contains(result.Status)
+            || result.StartOffset != offset
+            || result.NextOffset < result.StartOffset
+            || (result.Output.Length == 0) != (result.NextOffset == result.StartOffset)
+            || result.OutputBytes < result.NextOffset
+            || result.OutputBytes > ExecInteractiveTool.MaxSessionOutputBytes
+            || result.HasMore != (result.NextOffset < result.OutputBytes)
+            || Encoding.UTF8.GetByteCount(result.Output) > ExecInteractiveTool.MaxResultOutputBytes)
+        {
+            throw new InvalidOperationException("Execution runtime returned invalid terminal output metadata.");
+        }
+    }
+
+    private static async Task WriteEventAsync(
+        HttpResponse response,
+        string eventName,
+        InteractiveResult result,
+        CancellationToken cancellationToken)
+    {
+        var serialized = JsonSerializer.SerializeToUtf8Bytes(result, JsonOptions);
+        await response.WriteAsync(
+            $"id: {result.NextOffset.ToString(CultureInfo.InvariantCulture)}\nevent: {eventName}\ndata: ",
+            cancellationToken);
+        await response.Body.WriteAsync(serialized, cancellationToken);
+        await response.WriteAsync("\n\n", cancellationToken);
+        var flush = await response.BodyWriter.FlushAsync(cancellationToken);
+        if (flush.IsCanceled || flush.IsCompleted)
+            throw new OperationCanceledException(cancellationToken);
+    }
+}

@@ -1045,6 +1045,10 @@ public sealed class ConversationEventsTests
             Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
+        public Task<InteractiveResult> ReadInteractiveAsync(
+            Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
         public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
             Guid agentId, Guid runId, CancellationToken cancellationToken)
         {

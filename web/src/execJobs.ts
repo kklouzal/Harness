@@ -1,5 +1,6 @@
 import { createElement, type ReactNode } from 'react'
 import type { SnapshotInteractiveSession } from './appState.ts'
+import { InteractiveTerminalPanel } from './InteractiveTerminalPanel.ts'
 
 export const execJobStatuses = [
   'queued',
@@ -127,6 +128,7 @@ function output(label: string, text: string, bytes: number, truncated: boolean) 
 
 export type RuntimeInspectorProps = {
   open: boolean
+  conversationId: string | null
   jobs: ExecJob[]
   interactiveSessions: InteractiveSession[]
   selectedJobId: string | null
@@ -141,6 +143,7 @@ export type RuntimeInspectorProps = {
 
 export function RuntimeInspector({
   open,
+  conversationId,
   jobs,
   interactiveSessions,
   selectedJobId,
@@ -186,20 +189,25 @@ export function RuntimeInspector({
         },
         createElement('div', { className: 'interactive-session-heading' },
           createElement('span', { className: `job-status ${session.status}` }, session.status.replaceAll('_', ' ')),
-          createElement('span', null, `${session.rows}×${session.columns}`),
+          createElement('span', null, `${session.rows}×${session.columns} · model controlled`),
         ),
         createElement('code', { title: session.command }, session.command),
         createElement('dl', { className: 'job-metadata' },
           value('Session ID', createElement('code', null, session.sessionId)),
           value('Run ID', createElement('code', null, session.runId)),
           value('Started', createElement('time', { dateTime: session.startedAt }, new Date(session.startedAt).toLocaleString())),
-          value('Terminal output', formatExecJobBytes(session.outputBytes)),
+          value('Terminal output', `${formatExecJobBytes(session.outputBytes)} / 1.0 MiB retained`),
           session.completedAt
             ? value('Completed', createElement('time', { dateTime: session.completedAt }, new Date(session.completedAt).toLocaleString()))
             : null,
           session.exitCode !== null ? value('Exit code', session.exitCode) : null,
         ),
         session.error && createElement('p', { className: 'job-error', role: 'alert' }, session.error),
+        conversationId && createElement(InteractiveTerminalPanel, {
+          conversationId,
+          key: session.sessionId,
+          session,
+        }),
         )),
     ),
     createElement('section', { 'aria-labelledby': 'background-jobs-heading', className: 'runtime-section' },

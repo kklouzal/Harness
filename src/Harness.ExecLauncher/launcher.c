@@ -159,6 +159,12 @@ static void apply_landlock(const char *workspace)
         if (faccessat(AT_FDCWD, devices[index], F_OK, AT_EACCESS) == 0)
             add_path_rule(ruleset, devices[index], device_access);
     }
+    if (faccessat(AT_FDCWD, "/dev/shm", F_OK, AT_EACCESS) == 0) {
+        uint64_t shared_memory_access = handled &
+            ~(LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_MAKE_CHAR |
+                LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_IOCTL_DEV);
+        add_path_rule(ruleset, "/dev/shm", shared_memory_access);
+    }
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         fail("could not set no-new-privileges");

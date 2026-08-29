@@ -10,6 +10,10 @@ internal static class ExecTool
     internal const int MaxCommandLength = 16_384;
     internal const int MaxOutputBytes = 65_536;
     internal const int MaxErrorLength = 1_000;
+    internal const string DefaultLocale = "en_US.UTF-8";
+    internal const string DefaultTimeZone = "America/Phoenix";
+    internal const string LocaleEnvironmentVariable = "HARNESS_EXEC_LOCALE";
+    internal const string TimeZoneEnvironmentVariable = "HARNESS_EXEC_TIME_ZONE";
     internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(
         RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds);
 
@@ -355,6 +359,7 @@ internal static class ExecTool
             home = result.Environment.Home,
             lang = result.Environment.Lang,
             lc_all = result.Environment.LcAll,
+            tz = result.Environment.TimeZone,
             debian_frontend = result.Environment.DebianFrontend,
             tmpdir = result.Environment.Tmpdir
         },
@@ -374,12 +379,15 @@ internal static class ExecTool
         var toolsBin = Path.Combine(workingDirectory, ".tools", "bin");
         var home = EnsureExecutionDirectories(workingDirectory);
         var temporary = Path.Combine(workingDirectory, ".tmp");
+        var locale = ConfiguredLocale();
+        var timeZone = ConfiguredTimeZone();
         var environment = new ExecEnvironment(
             BashPath,
             $"{toolsBin}:{SystemPath}",
             home,
-            "C.UTF-8",
-            "C.UTF-8",
+            locale,
+            locale,
+            timeZone,
             "noninteractive",
             temporary);
         startInfo.Environment.Clear();
@@ -388,9 +396,39 @@ internal static class ExecTool
         startInfo.Environment["HOME"] = environment.Home;
         startInfo.Environment["LANG"] = environment.Lang;
         startInfo.Environment["LC_ALL"] = environment.LcAll;
+        startInfo.Environment["TZ"] = environment.TimeZone;
         startInfo.Environment["DEBIAN_FRONTEND"] = environment.DebianFrontend;
         startInfo.Environment["TMPDIR"] = environment.Tmpdir;
         return environment;
+    }
+
+    internal static void ValidateConfiguredEnvironment()
+    {
+        _ = ConfiguredLocale();
+        _ = ConfiguredTimeZone();
+    }
+
+    private static string ConfiguredLocale()
+    {
+        var value = Environment.GetEnvironmentVariable(LocaleEnvironmentVariable);
+        if (string.IsNullOrEmpty(value)) return DefaultLocale;
+        if (value.Length > 64 || value.Any(character =>
+                !char.IsAsciiLetterOrDigit(character) && character is not ('.' or '_' or '-' or '@')))
+            throw new InvalidOperationException("Configured execution locale is invalid.");
+        return value;
+    }
+
+    private static string ConfiguredTimeZone()
+    {
+        var value = Environment.GetEnvironmentVariable(TimeZoneEnvironmentVariable);
+        if (string.IsNullOrEmpty(value)) value = DefaultTimeZone;
+        if (value.Length > 128 || value.Split('/').Any(segment =>
+                segment.Length == 0 || segment is "." or ".." || segment.Any(character =>
+                    !char.IsAsciiLetterOrDigit(character) && character is not ('_' or '-' or '+' or '.'))))
+            throw new InvalidOperationException("Configured execution time zone is invalid.");
+        if (!File.Exists(Path.Combine("/usr/share/zoneinfo", value)))
+            throw new InvalidOperationException("Configured execution time zone is unavailable.");
+        return value;
     }
 
     internal static string EnsureExecutionDirectories(string workingDirectory)
@@ -593,6 +631,7 @@ internal static class ExecTool
         string Home,
         string Lang,
         string LcAll,
+        string TimeZone,
         string DebianFrontend,
         string Tmpdir);
 

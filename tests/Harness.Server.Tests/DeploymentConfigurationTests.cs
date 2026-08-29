@@ -36,6 +36,36 @@ public sealed class DeploymentConfigurationTests
     }
 
     [Fact]
+    public void ExecutionRuntimeProvidesPortableEnvironmentAndGeneralPurposeTools()
+    {
+        var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
+        var kubernetes = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        var dockerfile = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.Server/Dockerfile"));
+
+        Assert.Contains("shm_size: 1gb", compose, StringComparison.Ordinal);
+        Assert.Contains(
+            "HARNESS_EXEC_LOCALE: ${HARNESS_EXEC_LOCALE:-en_US.UTF-8}",
+            compose,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "HARNESS_EXEC_TIME_ZONE: ${HARNESS_EXEC_TIME_ZONE:-America/Phoenix}",
+            compose,
+            StringComparison.Ordinal);
+
+        Assert.Matches(
+            @"(?s)name: execution-shared-memory\s+emptyDir:\s+medium: Memory\s+sizeLimit: 1Gi",
+            kubernetes);
+        Assert.Matches(
+            @"(?s)name: HARNESS_EXEC_LOCALE\s+value: en_US\.UTF-8.*name: HARNESS_EXEC_TIME_ZONE\s+value: America/Phoenix",
+            kubernetes);
+
+        foreach (var package in new[] { "fzf", "git-lfs", "jq", "ripgrep", "sqlite3", "unzip" })
+            Assert.Matches($@"(?m)^\s+{Regex.Escape(package)}\s*\\?$", dockerfile);
+    }
+
+    [Fact]
     public void KubernetesPersistentStorageHasUniformDeploymentProvenance()
     {
         var yaml = File.ReadAllText(Path.Combine(

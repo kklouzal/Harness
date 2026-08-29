@@ -108,11 +108,14 @@ services:
       HARNESS_EXEC_WORKSPACE_ROOT: /workspaces
       HARNESS_EXEC_RUNTIME_SOCKET: /run/harness-exec/runtime.sock
       HARNESS_EXEC_CONTROL_FILE: /run/harness-exec/token
+      HARNESS_EXEC_LOCALE: ${HARNESS_EXEC_LOCALE:-en_US.UTF-8}
+      HARNESS_EXEC_TIME_ZONE: ${HARNESS_EXEC_TIME_ZONE:-America/Phoenix}
       TMPDIR: /run/harness-exec/tmp
     volumes:
       - workspace-data:/workspaces
       - exec-control:/run/harness-exec
     read_only: true
+    shm_size: 1gb
     user: "1654:1654"
     cap_drop:
       - ALL

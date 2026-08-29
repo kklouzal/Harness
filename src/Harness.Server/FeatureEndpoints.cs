@@ -27,6 +27,9 @@ internal static class FeatureEndpoints
         app.MapPost("/api/conversations/{conversationId:guid}/context-estimate", EstimateContextAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/turns", CreateTurnAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
+        app.MapGet(
+            "/api/conversations/{conversationId:guid}/runs/{runId:guid}/interactive-sessions/{sessionId:guid}/events",
+            InteractiveTerminalEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions", ListConversationToolExecutionsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs", ListExecJobsAsync);

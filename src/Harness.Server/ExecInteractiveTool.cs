@@ -8,7 +8,7 @@ internal static class ExecInteractiveTool
     internal const int DefaultColumns = 80;
     internal const int MinimumDimension = 1;
     internal const int MaximumDimension = 500;
-    internal const int DefaultWaitSeconds = 1;
+    internal const int DefaultWaitSeconds = 30;
     internal const int MaximumWaitSeconds = 30;
     internal const int MaxInputBytes = 16 * 1024;
     internal const int MaxResultOutputBytes = 32 * 1024;
@@ -64,7 +64,7 @@ internal static class ExecInteractiveTool
                     minimum = 0,
                     maximum = MaximumWaitSeconds,
                     @default = DefaultWaitSeconds,
-                    description = "For start/interact, wait for output or terminal state."
+                    description = "For start/interact, wait for output or state; 0 returns immediately."
                 },
                 rows = new
                 {

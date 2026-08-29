@@ -114,8 +114,17 @@ public sealed class WorkspaceSettingsTests : IDisposable
 public sealed class ExecToolTests : IDisposable
 {
     private readonly string _workspace = Path.Combine(Path.GetTempPath(), "harness-exec", Guid.NewGuid().ToString("N"));
+    private readonly string? _previousLocale;
+    private readonly string? _previousTimeZone;
 
-    public ExecToolTests() => Directory.CreateDirectory(_workspace);
+    public ExecToolTests()
+    {
+        _previousLocale = Environment.GetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable);
+        _previousTimeZone = Environment.GetEnvironmentVariable(ExecTool.TimeZoneEnvironmentVariable);
+        Environment.SetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable, "C");
+        Environment.SetEnvironmentVariable(ExecTool.TimeZoneEnvironmentVariable, "Etc/UTC");
+        Directory.CreateDirectory(_workspace);
+    }
 
     [Theory]
     [InlineData("{}")]
@@ -320,13 +329,17 @@ public sealed class ExecToolTests : IDisposable
         var oldBashEnv = Environment.GetEnvironmentVariable("BASH_ENV");
         var oldEnv = Environment.GetEnvironmentVariable("ENV");
         var oldUnexpected = Environment.GetEnvironmentVariable("HARNESS_EXEC_UNEXPECTED");
+        var oldLocale = Environment.GetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable);
+        var oldTimeZone = Environment.GetEnvironmentVariable(ExecTool.TimeZoneEnvironmentVariable);
         try
         {
             Environment.SetEnvironmentVariable("BASH_ENV", bashEnv);
             Environment.SetEnvironmentVariable("ENV", env);
             Environment.SetEnvironmentVariable("HARNESS_EXEC_UNEXPECTED", "inherited");
+            Environment.SetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable, "C");
+            Environment.SetEnvironmentVariable(ExecTool.TimeZoneEnvironmentVariable, "Etc/GMT+5");
             var result = await ExecTool.ExecuteAsync(
-                "printf '%s\\n' \"$SHELL\" \"$PATH\" \"$HOME\" \"$LANG\" \"$LC_ALL\" \"$DEBIAN_FRONTEND\" \"$TMPDIR\"; " +
+                "printf '%s\\n' \"$SHELL\" \"$PATH\" \"$HOME\" \"$LANG\" \"$LC_ALL\" \"$TZ\" \"$DEBIAN_FRONTEND\" \"$TMPDIR\"; " +
                 "umask; printf '%s\\n' \"${SOURCED_BASH_ENV-unset}\" \"${SOURCED_ENV-unset}\" \"${HARNESS_EXEC_UNEXPECTED-unset}\"; " +
                 "shopt -q login_shell; printf 'login=%s interactive=%s tool=' \"$?\" \"$([[ $- == *i* ]]; echo $?)\"; workspace-tool",
                 _workspace);
@@ -338,8 +351,9 @@ public sealed class ExecToolTests : IDisposable
                     "/bin/bash",
                     $"{toolsBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                     Path.Combine(_workspace, ".home"),
-                    "C.UTF-8",
-                    "C.UTF-8",
+                    "C",
+                    "C",
+                    "Etc/GMT+5",
                     "noninteractive",
                     Path.Combine(_workspace, ".tmp"),
                     "0002",
@@ -362,6 +376,9 @@ public sealed class ExecToolTests : IDisposable
                 reportedEnvironment.GetProperty("path").GetString());
             Assert.Equal(Path.Combine(_workspace, ".home"),
                 reportedEnvironment.GetProperty("home").GetString());
+            Assert.Equal("C", reportedEnvironment.GetProperty("lang").GetString());
+            Assert.Equal("C", reportedEnvironment.GetProperty("lc_all").GetString());
+            Assert.Equal("Etc/GMT+5", reportedEnvironment.GetProperty("tz").GetString());
             Assert.Equal(Path.Combine(_workspace, ".tmp"),
                 reportedEnvironment.GetProperty("tmpdir").GetString());
             Assert.DoesNotContain("$WORKSPACE", payload.RootElement.GetRawText(),
@@ -377,6 +394,36 @@ public sealed class ExecToolTests : IDisposable
             Environment.SetEnvironmentVariable("BASH_ENV", oldBashEnv);
             Environment.SetEnvironmentVariable("ENV", oldEnv);
             Environment.SetEnvironmentVariable("HARNESS_EXEC_UNEXPECTED", oldUnexpected);
+            Environment.SetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable, oldLocale);
+            Environment.SetEnvironmentVariable(ExecTool.TimeZoneEnvironmentVariable, oldTimeZone);
+        }
+    }
+
+    [Fact]
+    public void ExecutionLocaleAndTimeZoneConfigurationFailsClosed()
+    {
+        var oldLocale = Environment.GetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable);
+        var oldTimeZone = Environment.GetEnvironmentVariable(ExecTool.TimeZoneEnvironmentVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable, "bad locale");
+            Assert.Contains("locale", Assert.Throws<InvalidOperationException>(
+                ExecTool.ValidateConfiguredEnvironment).Message, StringComparison.OrdinalIgnoreCase);
+
+            Environment.SetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable, ExecTool.DefaultLocale);
+            Environment.SetEnvironmentVariable(ExecTool.TimeZoneEnvironmentVariable, "../UTC");
+            Assert.Contains("time zone", Assert.Throws<InvalidOperationException>(
+                ExecTool.ValidateConfiguredEnvironment).Message, StringComparison.OrdinalIgnoreCase);
+
+            Environment.SetEnvironmentVariable(
+                ExecTool.TimeZoneEnvironmentVariable, "Etc/DefinitelyMissing");
+            Assert.Contains("unavailable", Assert.Throws<InvalidOperationException>(
+                ExecTool.ValidateConfiguredEnvironment).Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable, oldLocale);
+            Environment.SetEnvironmentVariable(ExecTool.TimeZoneEnvironmentVariable, oldTimeZone);
         }
     }
 
@@ -641,7 +688,12 @@ public sealed class ExecToolTests : IDisposable
         Assert.False(File.Exists(marker));
     }
 
-    public void Dispose() => Directory.Delete(_workspace, recursive: true);
+    public void Dispose()
+    {
+        Environment.SetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable, _previousLocale);
+        Environment.SetEnvironmentVariable(ExecTool.TimeZoneEnvironmentVariable, _previousTimeZone);
+        Directory.Delete(_workspace, recursive: true);
+    }
 }
 
 [CollectionDefinition("Process environment tests", DisableParallelization = true)]

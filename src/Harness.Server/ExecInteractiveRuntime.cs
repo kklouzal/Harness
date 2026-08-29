@@ -46,6 +46,26 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
         }
     }
 
+    internal async Task<InteractiveResult> ReadAsync(
+        Guid agentId,
+        Guid runId,
+        Guid sessionId,
+        long offset,
+        int waitSeconds,
+        CancellationToken cancellationToken)
+    {
+        InteractiveSession? session;
+        lock (_gate)
+        {
+            _sessions.TryGetValue(sessionId, out session);
+            if (session is null || session.AgentId != agentId || session.RunId != runId)
+                session = null;
+        }
+        return session is null
+            ? Error(sessionId, "Interactive session was not found for this run.")
+            : await session.ReadAsync(offset, waitSeconds, cancellationToken);
+    }
+
     internal async Task<int> CloseRunAsync(Guid agentId, Guid runId)
     {
         InteractiveSession[] sessions;

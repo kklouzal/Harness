@@ -27,24 +27,39 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS exec-runtime
 WORKDIR /app
 USER root
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         bash \
         build-essential \
         ca-certificates \
         curl \
+        dnsutils \
         fd-find \
         file \
+        fzf \
         git \
+        git-lfs \
+        iproute2 \
         jq \
         less \
+        locales \
+        lsof \
+        netcat-openbsd \
         openssh-client \
+        patch \
         pkg-config \
+        procps \
+        python3 \
+        python3-venv \
         ripgrep \
+        rsync \
         sqlite3 \
+        tzdata \
         tree \
         unzip \
         xz-utils \
         zip \
+        zstd \
+    && locale-gen en_US.UTF-8 \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
 COPY src/Harness.ExecLauncher/launcher.c /tmp/harness-exec-launcher.c
@@ -57,6 +72,8 @@ ENV HARNESS_EXEC_WORKSPACE_ROOT=/workspaces
 ENV HARNESS_EXEC_RUNTIME_SOCKET=/run/harness-exec/runtime.sock
 ENV HARNESS_EXEC_CONTROL_FILE=/run/harness-exec/token
 ENV HARNESS_EXEC_LAUNCHER=/app/harness-exec-launcher
+ENV HARNESS_EXEC_LOCALE=en_US.UTF-8
+ENV HARNESS_EXEC_TIME_ZONE=America/Phoenix
 USER $APP_UID
 ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-exec-runtime"]
 

@@ -3604,6 +3604,7 @@ export function App() {
         </section>
         <RuntimeInspector
           cancellingJobId={cancellingExecJobId}
+          conversationId={selectedConversationId}
           detail={execJobDetail}
           detailLoading={execJobDetailLoading}
           error={execJobError}

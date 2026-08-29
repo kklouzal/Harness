@@ -31,6 +31,14 @@ internal interface IExecRuntime
         ExecInteractiveTool.Arguments arguments,
         CancellationToken cancellationToken);
 
+    Task<InteractiveResult> ReadInteractiveAsync(
+        Guid agentId,
+        Guid runId,
+        Guid sessionId,
+        long offset,
+        int waitSeconds,
+        CancellationToken cancellationToken);
+
     Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
         Guid agentId,
         Guid runId,
@@ -134,6 +142,18 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             arguments.Rows,
             arguments.Columns), cancellationToken);
 
+    public Task<InteractiveResult> ReadInteractiveAsync(
+        Guid agentId,
+        Guid runId,
+        Guid sessionId,
+        long offset,
+        int waitSeconds,
+        CancellationToken cancellationToken) =>
+        PostJsonAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
+            "read", agentId, runId, null, sessionId, null, offset, waitSeconds, null, null),
+            cancellationToken,
+            waitForAvailability: false);
+
     public async Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
         Guid agentId,
         Guid runId,
@@ -167,9 +187,13 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     private async Task<T> PostJsonAsync<T>(
         string path,
         object request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool waitForAvailability = true)
     {
-        await WaitUntilAvailableAsync(cancellationToken);
+        if (waitForAvailability)
+            await WaitUntilAvailableAsync(cancellationToken);
+        else
+            await EnsureTokenAsync(cancellationToken);
         using var response = await _client.PostAsJsonAsync(path, request, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
@@ -256,6 +280,7 @@ internal static class ExecRuntimeHost
         if (!string.Equals(launcherPath, ExecSandbox.TrustedLauncherPath, StringComparison.Ordinal)
             || !File.Exists(ExecSandbox.TrustedLauncherPath))
             throw new InvalidOperationException("Execution runtime trusted launcher is unavailable.");
+        ExecTool.ValidateConfiguredEnvironment();
         var controlToken = File.ReadAllText(tokenPath).Trim();
         if (controlToken.Length < 32)
             throw new InvalidOperationException("Execution runtime control token is invalid.");
@@ -337,13 +362,21 @@ internal static class ExecRuntimeHost
                     return Results.Ok(new InteractiveCloseResponse(
                         await interactiveSessions.CloseAllAsync()));
 
-                var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
                 if (request.Action == "list")
                     return Results.Ok(interactiveSessions.List(request.AgentId, request.RunId));
                 if (request.Action == "close_run")
                     return Results.Ok(new InteractiveCloseResponse(
                         await interactiveSessions.CloseRunAsync(request.AgentId, request.RunId)));
+                if (request.Action == "read")
+                    return Results.Ok(await interactiveSessions.ReadAsync(
+                        request.AgentId,
+                        request.RunId,
+                        request.SessionId!.Value,
+                        request.Offset!.Value,
+                        request.WaitSeconds!.Value,
+                        context.RequestAborted));
 
+                var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
                 var arguments = new ExecInteractiveTool.Arguments(
                     request.Action,
                     request.Command,
@@ -409,6 +442,17 @@ internal static class ExecRuntimeHost
             throw new ArgumentException("Interactive agent and run IDs are required.");
         if (request.Action is "list" or "close_run")
             return;
+        if (request.Action == "read")
+        {
+            if (request.SessionId is null || request.SessionId == Guid.Empty
+                || request.Offset is < 0 or > ExecInteractiveTool.MaxSessionOutputBytes
+                || request.WaitSeconds is < 0 or > ExecInteractiveTool.MaximumWaitSeconds
+                || request.Offset is null || request.WaitSeconds is null
+                || request.Command is not null || request.Input is not null
+                || request.Rows is not null || request.Columns is not null)
+                throw new ArgumentException("Interactive read metadata is invalid.");
+            return;
+        }
 
         var serialized = JsonSerializer.Serialize(new
         {

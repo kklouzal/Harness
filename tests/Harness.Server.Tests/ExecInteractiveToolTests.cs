@@ -21,6 +21,9 @@ public sealed class ExecInteractiveToolTests
         Assert.Equal(ExecInteractiveTool.MaximumWaitSeconds,
             schema.GetProperty("properties").GetProperty("wait_seconds")
                 .GetProperty("maximum").GetInt32());
+        Assert.Equal(ExecInteractiveTool.DefaultWaitSeconds,
+            schema.GetProperty("properties").GetProperty("wait_seconds")
+                .GetProperty("default").GetInt32());
         Assert.Equal(ExecInteractiveTool.MaxSessionOutputBytes,
             schema.GetProperty("properties").GetProperty("offset")
                 .GetProperty("maximum").GetInt32());

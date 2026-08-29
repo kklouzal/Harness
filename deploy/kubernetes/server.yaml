@@ -50,6 +50,7 @@ spec:
               chmod 0640 /run/harness-exec/token
               install -d -m 0700 -o 1654 -g 1654 /run/harness-exec/tmp
               chmod 1777 /tmp
+              chmod 1777 /dev/shm
           resources:
             requests:
               cpu: 5m
@@ -80,6 +81,8 @@ spec:
               mountPath: /tmp
             - name: exec-control
               mountPath: /run/harness-exec
+            - name: execution-shared-memory
+              mountPath: /dev/shm
       containers:
         - name: server
           image: harness-server:9689d55
@@ -227,6 +230,10 @@ spec:
               value: /run/harness-exec/runtime.sock
             - name: HARNESS_EXEC_CONTROL_FILE
               value: /run/harness-exec/token
+            - name: HARNESS_EXEC_LOCALE
+              value: en_US.UTF-8
+            - name: HARNESS_EXEC_TIME_ZONE
+              value: America/Phoenix
             - name: TMPDIR
               value: /run/harness-exec/tmp
           readinessProbe:
@@ -272,6 +279,8 @@ spec:
               mountPath: /workspaces
             - name: exec-control
               mountPath: /run/harness-exec
+            - name: execution-shared-memory
+              mountPath: /dev/shm
       securityContext:
         fsGroup: 1654
         fsGroupChangePolicy: OnRootMismatch
@@ -291,6 +300,10 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        - name: execution-shared-memory
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
 ---
 apiVersion: v1
 kind: Service
