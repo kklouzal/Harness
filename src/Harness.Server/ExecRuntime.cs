@@ -236,7 +236,7 @@ internal static class ExecRuntimeHost
                         TimeSpan.FromSeconds(request.TimeoutSeconds!.Value),
                         context.RequestAborted,
                         request.ExecutionId,
-                        writableSystem: true);
+                        useTrustedLauncher: true);
                     return Results.Ok(result);
                 }
 
@@ -249,7 +249,7 @@ internal static class ExecRuntimeHost
                         ? null
                         : TimeSpan.FromSeconds(request.TimeoutSeconds.Value),
                     context.RequestAborted,
-                    writableSystem: true);
+                    useTrustedLauncher: true);
                 return Results.Ok(fileResult);
             }
             catch (ArgumentException exception)
@@ -318,7 +318,7 @@ internal static class ExecFileExecution
         string stderrRelativePath,
         TimeSpan? timeout,
         CancellationToken cancellationToken,
-        bool writableSystem)
+        bool useTrustedLauncher)
     {
         var stdoutPath = ResolveOutputPath(workspace, stdoutRelativePath);
         var stderrPath = ResolveOutputPath(workspace, stderrRelativePath);
@@ -333,7 +333,7 @@ internal static class ExecFileExecution
             stderrPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1, useAsync: true);
         using var process = new Process
         {
-            StartInfo = ExecSandbox.BuildStartInfo(workspace, command, writableSystem),
+            StartInfo = ExecSandbox.BuildStartInfo(workspace, command, useTrustedLauncher),
             EnableRaisingEvents = true
         };
         ExecTool.ApplyEnvironment(process.StartInfo, workspace);

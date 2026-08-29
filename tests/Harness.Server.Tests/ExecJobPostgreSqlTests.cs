@@ -488,7 +488,7 @@ public sealed class ExecJobPostgreSqlTests
                 stderrRelativePath,
                 timeout,
                 cancellationToken,
-                writableSystem: false);
+                useTrustedLauncher: false);
     }
 
     private static async Task<JobState> ReadOnlyJob(string connectionString)

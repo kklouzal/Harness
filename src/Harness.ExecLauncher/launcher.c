@@ -114,23 +114,26 @@ int main(int argc, char **argv)
         fail("could not create Landlock ruleset");
 
     const uint64_t read_only = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    const uint64_t read_execute = read_only | LANDLOCK_ACCESS_FS_EXECUTE;
     add_path_rule(ruleset, workspace, handled);
 
-    const char *writable_system[] = {
-        "/usr", "/etc", "/var", "/opt", "/tmp", "/bin", "/sbin", "/lib", "/lib64"
+    const char *executable_system[] = {
+        "/usr", "/opt", "/bin", "/sbin", "/lib", "/lib64"
     };
-    for (size_t index = 0; index < sizeof(writable_system) / sizeof(writable_system[0]); index++) {
-        if (faccessat(AT_FDCWD, writable_system[index], F_OK, AT_EACCESS) == 0)
-            add_path_rule(ruleset, writable_system[index], handled);
+    for (size_t index = 0; index < sizeof(executable_system) / sizeof(executable_system[0]); index++) {
+        if (faccessat(AT_FDCWD, executable_system[index], F_OK, AT_EACCESS) == 0)
+            add_path_rule(ruleset, executable_system[index], read_execute & handled);
+    }
+    const char *readable_system[] = { "/etc", "/var", "/tmp" };
+    for (size_t index = 0; index < sizeof(readable_system) / sizeof(readable_system[0]); index++) {
+        if (faccessat(AT_FDCWD, readable_system[index], F_OK, AT_EACCESS) == 0)
+            add_path_rule(ruleset, readable_system[index], read_only & handled);
     }
     const char *kernel_metadata[] = { "/proc", "/sys" };
     for (size_t index = 0; index < sizeof(kernel_metadata) / sizeof(kernel_metadata[0]); index++) {
         if (faccessat(AT_FDCWD, kernel_metadata[index], F_OK, AT_EACCESS) == 0)
             add_path_rule(ruleset, kernel_metadata[index], read_only & handled);
     }
-    if (faccessat(AT_FDCWD, "/run/lock", F_OK, AT_EACCESS) == 0)
-        add_path_rule(ruleset, "/run/lock", handled);
-
     const char *devices[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom" };
     uint64_t device_access = (LANDLOCK_ACCESS_FS_READ_FILE |
         LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_IOCTL_DEV) & handled;

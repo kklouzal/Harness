@@ -48,6 +48,7 @@ spec:
               dd if=/dev/urandom bs=32 count=1 status=none | base64 > /run/harness-exec/token
               chown 0:1654 /run/harness-exec/token
               chmod 0640 /run/harness-exec/token
+              install -d -m 0700 -o 1654 -g 1654 /run/harness-exec/tmp
               chmod 1777 /tmp
           resources:
             requests:
@@ -226,6 +227,8 @@ spec:
               value: /run/harness-exec/runtime.sock
             - name: HARNESS_EXEC_CONTROL_FILE
               value: /run/harness-exec/token
+            - name: TMPDIR
+              value: /run/harness-exec/tmp
           readinessProbe:
             exec:
               command:
@@ -258,17 +261,10 @@ spec:
             capabilities:
               drop:
                 - ALL
-              add:
-                - CHOWN
-                - DAC_OVERRIDE
-                - FOWNER
-                - SETFCAP
-                - SETGID
-                - SETUID
-            readOnlyRootFilesystem: false
+            readOnlyRootFilesystem: true
             runAsGroup: 1654
-            runAsNonRoot: false
-            runAsUser: 0
+            runAsNonRoot: true
+            runAsUser: 1654
             seccompProfile:
               type: RuntimeDefault
           volumeMounts:

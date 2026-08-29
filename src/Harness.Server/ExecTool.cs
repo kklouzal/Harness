@@ -239,7 +239,7 @@ internal static class ExecTool
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default,
         Guid? executionId = null,
-        bool writableSystem = false)
+        bool useTrustedLauncher = false)
     {
         var outputDirectory = $"{OutputRoot}/{(executionId ?? Guid.NewGuid()):N}";
         using var stdout = new BoundedUtf8Capture(
@@ -256,7 +256,7 @@ internal static class ExecTool
         {
             using var process = new Process
             {
-                StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command, writableSystem),
+                StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command, useTrustedLauncher),
                 EnableRaisingEvents = true
             };
             environment = ApplyEnvironment(process.StartInfo, workingDirectory);

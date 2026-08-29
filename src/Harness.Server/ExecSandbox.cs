@@ -44,18 +44,18 @@ internal static class ExecSandbox
     internal static ProcessStartInfo BuildStartInfo(
         string workingDirectory,
         string command,
-        bool writableSystem = false)
+        bool useTrustedLauncher = false)
     {
-        if (writableSystem)
+        if (useTrustedLauncher)
         {
             var launcher = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
             if (!string.Equals(launcher, TrustedLauncherPath, StringComparison.Ordinal)
                 || !File.Exists(TrustedLauncherPath))
                 throw new InvalidOperationException(
-                    "Writable-system execution requires the trusted static launcher.");
+                    "Isolated runtime execution requires the trusted static launcher.");
             var runtimeStartInfo = BaseStartInfo(workingDirectory, TrustedLauncherPath);
             runtimeStartInfo.ArgumentList.Add(workingDirectory);
-            runtimeStartInfo.ArgumentList.Add("umask 002\n" + command);
+            runtimeStartInfo.ArgumentList.Add(command);
             return runtimeStartInfo;
         }
 

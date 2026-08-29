@@ -279,7 +279,7 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
-    public void WritableSystemExecutionRejectsMissingAndUntrustedLaunchers()
+    public void TrustedLauncherExecutionRejectsMissingAndUntrustedLaunchers()
     {
         var launcher = Path.Combine(_workspace, "launcher");
         File.WriteAllText(launcher, "placeholder");
@@ -288,11 +288,11 @@ public sealed class ExecToolTests : IDisposable
         {
             Environment.SetEnvironmentVariable("HARNESS_EXEC_LAUNCHER", null);
             Assert.Throws<InvalidOperationException>(() =>
-                ExecSandbox.BuildStartInfo(_workspace, "printf blocked", writableSystem: true));
+                ExecSandbox.BuildStartInfo(_workspace, "printf blocked", useTrustedLauncher: true));
 
             Environment.SetEnvironmentVariable("HARNESS_EXEC_LAUNCHER", launcher);
             Assert.Throws<InvalidOperationException>(() =>
-                ExecSandbox.BuildStartInfo(_workspace, "printf blocked", writableSystem: true));
+                ExecSandbox.BuildStartInfo(_workspace, "printf blocked", useTrustedLauncher: true));
         }
         finally
         {
