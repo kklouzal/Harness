@@ -61,7 +61,7 @@ public sealed class ProviderCompactionServiceTests
 
         Assert.Equal("vLLM summary", result);
         Assert.Equal(
-            ["/vllm/v1/models", "/vllm/tokenize", "/vllm/tokenize", "/vllm/v1/chat/completions"],
+            ["/vllm/v1/models", "/vllm/tokenize", "/vllm/v1/chat/completions"],
             factory.Requests.Select(request => request.Path));
         using var completion = JsonDocument.Parse(factory.Requests[^1].Body!);
         Assert.Equal("vllm-model", completion.RootElement.GetProperty("model").GetString());
@@ -128,6 +128,8 @@ public sealed class ProviderCompactionServiceTests
         Assert.Equal(1, source.Split(result, StringSplitOptions.None).Length - 1);
         Assert.DoesNotContain("\"toolCall\"", source, StringComparison.Ordinal);
         Assert.DoesNotContain("\"argumentsJson\"", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("HARNESS_TRUNCATED or HARNESS_SPILL", source,
+            StringComparison.Ordinal);
     }
 
     [Fact]
@@ -146,6 +148,10 @@ public sealed class ProviderCompactionServiceTests
                 "Output was spilled. " + sentinel, 4, 8))
             .SummarizeToolPairAsync(Source(result: sourceResult), CancellationToken.None);
         Assert.Contains(sentinel, accepted, StringComparison.Ordinal);
+        var prompt = ProviderCompactionService.BuildMessages(
+            Source(result: sourceResult))[1].Content!;
+        Assert.Contains("HARNESS_TRUNCATED or HARNESS_SPILL", prompt,
+            StringComparison.Ordinal);
 
         var rejected = CreateService(SummaryFactory("Output was spilled.", 4, 4));
         var exception = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>

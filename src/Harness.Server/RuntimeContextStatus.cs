@@ -3,8 +3,7 @@ using System.Globalization;
 
 internal sealed class RuntimeContextStatusService(CompactionPolicySettings compactionSettings)
 {
-    private readonly ConcurrentDictionary<ProviderIdentity, bool> support = new();
-    private readonly ConcurrentDictionary<ProviderIdentity, Lazy<Task<bool>>> probes = new();
+    private readonly ConcurrentDictionary<ProviderIdentity, Lazy<Task<bool>>> support = new();
 
     internal async Task<bool> IsSupportedAsync(
         ProviderConfig provider,
@@ -14,31 +13,35 @@ internal sealed class RuntimeContextStatusService(CompactionPolicySettings compa
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentNullException.ThrowIfNull(capability);
         var identity = ProviderIdentity.From(provider);
-        if (support.TryGetValue(identity, out var cached)) return cached;
-
-        var probe = probes.GetOrAdd(identity, _ => new Lazy<Task<bool>>(
+        var probe = support.GetOrAdd(identity, _ => new Lazy<Task<bool>>(
             () => capability.ProbeRuntimeSystemMessageAsync(provider, CancellationToken.None),
             LazyThreadSafetyMode.ExecutionAndPublication));
         try
         {
-            var result = await probe.Value.WaitAsync(cancellationToken);
-            support.TryAdd(identity, result);
-            return result;
+            return await probe.Value.WaitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Cancelling one run must not cancel or evict the shared identity probe.
+            throw;
         }
         catch (ProviderContextUnavailableException)
         {
             // This hint is optional. A transient probe failure must not prevent an otherwise
             // admissible chat request, and the uncached identity will be retried later.
+            Remove(identity, probe);
             return false;
         }
-        finally
+        catch
         {
-            if (probe.IsValueCreated && probe.Value.IsCompleted)
-            {
-                if (probes.TryGetValue(identity, out var current)
-                    && ReferenceEquals(current, probe))
-                    probes.TryRemove(identity, out _);
-            }
+            Remove(identity, probe);
+            throw;
+        }
+
+        void Remove(ProviderIdentity key, Lazy<Task<bool>> value)
+        {
+            if (support.TryGetValue(key, out var current) && ReferenceEquals(current, value))
+                support.TryRemove(key, out _);
         }
     }
 
@@ -51,16 +54,15 @@ internal sealed class RuntimeContextStatusService(CompactionPolicySettings compa
         var percentage = 100d * promptTokens / contextMaximum;
         var status =
             "[Harness context status]\n" +
-            "Snapshot at the start of this turn; figures exclude this status message.\n" +
-            $"Current prompt context: {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
+            $"Turn-start prompt (excluding this message): {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
             $"{contextMaximum.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
             $"({percentage.ToString("0.0", CultureInfo.InvariantCulture)}%).\n";
         status += promptTokens < threshold
-            ? $"Automatic compaction becomes eligible at " +
+            ? $"Compaction threshold: " +
               $"{threshold.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
               $"({compactionSettings.TriggerPercentage}%); " +
-              $"{(threshold - promptTokens).ToString("N0", CultureInfo.InvariantCulture)} tokens remain until that threshold.\n"
-            : "The automatic-compaction threshold has been reached. Harness may compact an " +
+              $"{(threshold - promptTokens).ToString("N0", CultureInfo.InvariantCulture)} remain.\n"
+            : "Compaction threshold reached. Harness may compact an " +
               "eligible older prefix at a run boundary.\n";
         return status + "[/Harness context status]";
     }

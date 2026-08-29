@@ -223,13 +223,50 @@ public sealed class ProviderAdapterCatalogTests
         Assert.Equal(8192, metadata.Capability.ContextMaximum);
         Assert.Equal("compatible", metadata.Compatibility.Status);
         Assert.Equal(
-            ["/selected/tokenize", "/selected/v1/models", "/selected/tokenize"],
+            ["/selected/tokenize", "/selected/v1/models"],
             requests.Select(request => request.Path));
         using var countPayload = JsonDocument.Parse(requests[0].Body!);
         Assert.Equal("selected-model", countPayload.RootElement.GetProperty("model").GetString());
         Assert.Equal(3, countPayload.RootElement.GetProperty("messages").GetArrayLength());
         Assert.Equal("auto", countPayload.RootElement.GetProperty("tool_choice").GetString());
         Assert.True(countPayload.RootElement.GetProperty("tools").GetArrayLength() > 0);
+    }
+
+    [Fact]
+    public async Task LlamaCppAdapter_OrchestrationReusesTheMetadataCompatibilityResult()
+    {
+        var requests = new List<string>();
+        var factory = new AnyNamedRecordingHttpClientFactory(request =>
+        {
+            requests.Add(request.RequestUri!.AbsolutePath);
+            return Task.FromResult(request.RequestUri.AbsolutePath switch
+            {
+                "/selected/props" => Json("""
+                    {"default_generation_settings":{"n_ctx":8192},"chat_template_caps":{
+                      "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
+                    """),
+                "/selected/v1/models" => Json(
+                    "{\"models\":[{\"name\":\"selected-model\",\"capabilities\":[\"completion\"]}]," +
+                    "\"data\":[{\"id\":\"selected-model\",\"n_ctx\":8192}]}"),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+            });
+        });
+        var contextService = new OpenAiCompatibleContextService(factory);
+        var adapter = new LlamaCppProviderAdapter(
+            contextService, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory),
+            new OpenAiEmbeddingTransport(factory));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "Selected llama.cpp", ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/selected/"), "selected-model",
+            TimeSpan.FromSeconds(30), true, 0);
+
+        var metadata = await adapter.GetOrchestrationMetadataAsync(
+            provider, CancellationToken.None);
+
+        Assert.Equal(8192, metadata.Capability.ContextMaximum);
+        Assert.Equal("compatible", metadata.Compatibility.Status);
+        Assert.Equal(2, requests.Count);
+        Assert.Equal(["/selected/props", "/selected/v1/models"], requests.Order());
     }
 
     [Theory]

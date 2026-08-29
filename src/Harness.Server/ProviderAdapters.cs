@@ -143,20 +143,11 @@ internal abstract class OpenAiCompatibleProviderAdapter(
 
     public async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
         ProviderConfig provider,
-        CancellationToken cancellationToken)
-    {
-        var metadata = await GetMetadataAsync(provider, cancellationToken);
-        if (!IsVllm
-            && !await contextService.HasLlamaCppCompletionCapabilityAsync(
-                provider, cancellationToken))
-            return metadata with
-            {
-                Compatibility = new ProviderCompatibility(
-                    ProviderCompatibilityState.Incompatible,
-                    $"The configured {Descriptor.DisplayName} model does not advertise completion capability.")
-            };
-        return metadata;
-    }
+        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => IsVllm
+            ? contextService.GetVllmOrchestrationMetadataAsync(provider, cancellationToken)
+            : contextService.GetLlamaOrchestrationMetadataAsync(provider, cancellationToken),
+        $"{Descriptor.DisplayName} context metadata is unavailable.", cancellationToken);
 
     public async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,

@@ -158,7 +158,7 @@ internal sealed class ExecJobStore(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
-            SELECT id, command, status, created_at, started_at, completed_at, exit_code,
+            SELECT id, status, created_at, started_at, completed_at, exit_code,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path
             FROM exec_jobs
             WHERE owner_user_id = @owner AND conversation_id = @conversation
@@ -187,18 +187,17 @@ internal sealed class ExecJobStore(
             jobs.Add(new
             {
                 job_id = id,
-                command = reader.GetString(1),
-                status = reader.GetString(2),
-                created_at = reader.GetDateTime(3),
-                started_at = reader.IsDBNull(4) ? (DateTime?)null : reader.GetDateTime(4),
-                completed_at = reader.IsDBNull(5) ? (DateTime?)null : reader.GetDateTime(5),
-                exit_code = reader.IsDBNull(6) ? (int?)null : reader.GetInt32(6),
-                stdout_bytes = reader.GetInt64(7),
-                stderr_bytes = reader.GetInt64(8),
+                status = reader.GetString(1),
+                created_at = reader.GetDateTime(2),
+                started_at = reader.IsDBNull(3) ? (DateTime?)null : reader.GetDateTime(3),
+                completed_at = reader.IsDBNull(4) ? (DateTime?)null : reader.GetDateTime(4),
+                exit_code = reader.IsDBNull(5) ? (int?)null : reader.GetInt32(5),
+                stdout_bytes = reader.GetInt64(6),
+                stderr_bytes = reader.GetInt64(7),
                 stdout_path = VisibleOutputPath(
-                    conversationId, id, reader.IsDBNull(9) ? null : reader.GetString(9), "stdout.log"),
+                    conversationId, id, reader.IsDBNull(8) ? null : reader.GetString(8), "stdout.log"),
                 stderr_path = VisibleOutputPath(
-                    conversationId, id, reader.IsDBNull(10) ? null : reader.GetString(10), "stderr.log")
+                    conversationId, id, reader.IsDBNull(9) ? null : reader.GetString(9), "stderr.log")
             });
         }
         return new { jobs };

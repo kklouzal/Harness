@@ -71,8 +71,7 @@ internal static class HarnessToolCatalog
         FileTools.CreateToolDefinition,
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
-        MemoryTools.WriteToolDefinition,
-        MemoryTools.StatusToolDefinition
+        MemoryTools.WriteToolDefinition
     });
 
     internal static string ContinuationFingerprint(
@@ -272,13 +271,10 @@ internal sealed record HarnessDurableToolExecution(
 internal static class HarnessTranscript
 {
     internal const string CompactionAwarenessInstruction =
-        "Harness may automatically compact older conversation context as it grows. " +
-        "When the selected provider and model accept request-scoped system messages, Harness may " +
-        "also provide an exact [Harness context status] block; if that block is absent, exact live " +
-        "context usage is unavailable to you and you must not infer that the feature is undeployed. " +
-        "When genuinely durable facts, decisions, identifiers, unresolved blockers, or next steps " +
-        "might otherwise be lost, preserve them using the available durable-memory mechanism when " +
-        "appropriate. Do not write memory solely because compaction may occur.";
+        "Harness may compact older context. Preserve genuinely durable facts, decisions, identifiers, " +
+        "blockers, or next steps in durable memory when appropriate, but never solely because compaction " +
+        "may occur. A [Harness context status] block appears only when supported; absence means exact usage " +
+        "is unavailable.";
     internal const string ArchivedConversationSummaryPrefix =
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =

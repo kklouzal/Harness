@@ -6,6 +6,25 @@ namespace Harness.Server.Tests;
 
 public sealed class HarnessTranscriptTests
 {
+    private const int MaxStaticToolDefinitionBytes = 8_192;
+    private const int MaxCompactionAwarenessBytes = 384;
+
+    [Fact]
+    public void RecurringProviderContractsStayWithinExplicitPromptBudgets()
+    {
+        var request = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", [HarnessMessage.User("turn")], true, 128);
+        using var document = JsonDocument.Parse(request);
+        var toolBytes = Encoding.UTF8.GetByteCount(
+            document.RootElement.GetProperty("tools").GetRawText());
+
+        Assert.InRange(toolBytes, 1, MaxStaticToolDefinitionBytes);
+        Assert.InRange(
+            Encoding.UTF8.GetByteCount(HarnessTranscript.CompactionAwarenessInstruction),
+            1,
+            MaxCompactionAwarenessBytes);
+    }
+
     [Fact]
     public void ConversationTranscriptAddsCompactionAwarenessOnceWithoutChangingGenericPrompts()
     {

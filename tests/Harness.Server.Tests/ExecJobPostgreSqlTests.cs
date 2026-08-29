@@ -128,6 +128,7 @@ public sealed class ExecJobPostgreSqlTests
             Assert.Equal(job.Id, historyJob.GetProperty("job_id").GetGuid());
             Assert.Equal(7, historyJob.GetProperty("exit_code").GetInt32());
             Assert.Equal(job.StdoutPath, historyJob.GetProperty("stdout_path").GetString());
+            Assert.False(historyJob.TryGetProperty("command", out _));
         }
         finally
         {

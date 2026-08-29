@@ -13,8 +13,8 @@ public sealed class RuntimeContextStatusTests
         var reached = service.Create(183_501, 262_144);
 
         Assert.Contains("141,516 / 262,144 tokens (54.0%)", below, StringComparison.Ordinal);
-        Assert.Contains("183,501 tokens (70%); 41,985 tokens remain", below, StringComparison.Ordinal);
-        Assert.Contains("threshold has been reached", reached, StringComparison.Ordinal);
+        Assert.Contains("183,501 tokens (70%); 41,985 remain", below, StringComparison.Ordinal);
+        Assert.Contains("threshold reached", reached, StringComparison.Ordinal);
         Assert.DoesNotContain("tokens remain", reached, StringComparison.Ordinal);
     }
 

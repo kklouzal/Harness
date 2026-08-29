@@ -624,7 +624,7 @@ public sealed class RunWorkerPostgreSqlTests
                     new[]
                     {
                         "exec", "exec_status", "exec_history", "exec_cancel", "read_file", "edit_file",
-                        "create_file", "memory_search", "memory_get", "memory_write", "memory_status"
+                        "create_file", "memory_search", "memory_get", "memory_write"
                     },
                     request.Tools!.Select(tool => tool.Name));
                 Assert.NotNull(request.ToolCallback);
@@ -1332,7 +1332,7 @@ public sealed class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "exec_status", "exec_history", "exec_cancel", "read_file", "edit_file", "create_file", "memory_search", "memory_get", "memory_write", "memory_status"
+                "exec", "exec_status", "exec_history", "exec_cancel", "read_file", "edit_file", "create_file", "memory_search", "memory_get", "memory_write"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -3011,11 +3011,32 @@ public sealed class RunWorkerPostgreSqlTests
         try
         {
             var providerCalls = 0;
-            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
-                ? Sse(HttpStatusCode.OK,
-                    ToolStream("memory_write_1", MemoryTools.WriteName,
-                        "{\"content\":\" stable preference \"}"))
-                : Sse(HttpStatusCode.OK, TextStream("done")))));
+            using var client = new HttpClient(new StubHandler(async _ =>
+            {
+                providerCalls++;
+                if (providerCalls == 1)
+                    return Sse(HttpStatusCode.OK,
+                        ToolStream("memory_write_1", MemoryTools.WriteName,
+                            "{\"content\":\" stable preference \"}"));
+                if (providerCalls == 2)
+                {
+                    await using var lookup = new NpgsqlConnection(fixture.ConnectionString);
+                    await lookup.OpenAsync();
+                    await using var command = new NpgsqlCommand(
+                        "SELECT id FROM memory_write_candidates WHERE owner_user_id=@owner AND agent_id=@agent;",
+                        lookup);
+                    command.Parameters.AddWithValue("owner", fixture.UserId);
+                    command.Parameters.AddWithValue("agent", fixture.AgentId);
+                    var candidateId = (Guid)(await command.ExecuteScalarAsync())!;
+                    return Sse(HttpStatusCode.OK,
+                        ToolStream("memory_get_candidate_1", MemoryTools.GetName,
+                            JsonSerializer.Serialize(new
+                            {
+                                id = MemoryTools.StableId("candidate", candidateId)
+                            })));
+                }
+                return Sse(HttpStatusCode.OK, TextStream("done"));
+            }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
             await ExecuteClaimedRunAsync(
@@ -3025,7 +3046,9 @@ public sealed class RunWorkerPostgreSqlTests
                 providerContextService: CreateProviderContextService(),
                 memoryWriteQueue: new MemoryWriteQueue(fixture.ConnectionString));
 
-            var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(2, executions.Length);
+            var execution = executions[0];
             Assert.Equal(MemoryTools.WriteName, execution.Command);
             Assert.Equal("succeeded", execution.Status);
             Assert.Equal("", execution.Stdout);
@@ -3033,10 +3056,16 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.False(string.IsNullOrWhiteSpace(execution.ProviderResultContent));
             using var providerResult = JsonDocument.Parse(execution.ProviderResultContent);
             Assert.True(providerResult.RootElement.GetProperty("queued").GetBoolean());
-            var candidateId = providerResult.RootElement.GetProperty("candidate_id").GetGuid();
+            var candidateReference = providerResult.RootElement.GetProperty("id").GetString()!;
+            var candidateId = Guid.Parse(candidateReference["candidate:".Length..]);
             var queuedAt = providerResult.RootElement.GetProperty("queued_at").GetDateTimeOffset();
             Assert.Equal("pending", providerResult.RootElement.GetProperty("state").GetString());
             Assert.Equal(4, providerResult.RootElement.EnumerateObject().Count());
+            using var receiptResult = JsonDocument.Parse(executions[1].ProviderResultContent!);
+            Assert.True(receiptResult.RootElement.GetProperty("found").GetBoolean());
+            Assert.Equal(candidateReference,
+                receiptResult.RootElement.GetProperty("id").GetString());
+            Assert.Equal("pending", receiptResult.RootElement.GetProperty("state").GetString());
 
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();

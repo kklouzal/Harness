@@ -1042,15 +1042,6 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, arguments)
                 : Malformed(error);
         }
-        if (call.Name == MemoryTools.StatusName)
-        {
-            return MemoryTools.TryParseStatusArguments(
-                call.ArgumentsJson, out var arguments, out var error)
-                ? new ParsedToolCall(
-                    call, null, null, null, null, null, null,
-                    MemoryStatus: arguments)
-                : Malformed(error);
-        }
         return Malformed(
             $"{providerLabel} requested unknown tool '{Bound(call.Name, 100)}'.");
 
@@ -1263,55 +1254,91 @@ internal sealed class RunWorker(
             }
             else if (call.Get is not null)
             {
-                if (context.MemoryStore is null)
-                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                var page = call.Get.Source == "wiki" && context.MemoryWikiStore is not null
-                    ? await context.MemoryWikiStore.GetByIdAsync(
+                if (call.Get.Source == "candidate")
+                {
+                    if (context.MemoryWriteQueue is null)
+                        throw new InvalidOperationException("Memory writes are unavailable for this run.");
+                    var candidate = await context.MemoryWriteQueue.GetStatusAsync(
                         context.Claim.OwnerUserId,
                         context.AgentId,
                         call.Get.Id,
-                        cancellationToken)
-                    : null;
-                var result = call.Get.Source == "message"
-                    ? await context.MemoryStore.GetAsync(
-                        context.Claim.OwnerUserId,
-                        context.AgentId,
-                        call.Get.Id,
-                        cancellationToken)
-                    : null;
-                content = JsonSerializer.Serialize(page is not null
-                    ? new
-                    {
-                        found = true,
-                        memory = (object?)new
+                        cancellationToken);
+                    content = JsonSerializer.Serialize(candidate is null
+                        ? new
                         {
-                            id = MemoryTools.StableId("wiki", page.Id),
-                            source = "wiki",
-                            path = page.Path,
-                            title = page.Title,
-                            content = page.Markdown,
-                            createdAt = page.CreatedAt,
-                            updatedAt = page.UpdatedAt
+                            found = false,
+                            id = MemoryTools.StableId("candidate", call.Get.Id),
+                            state = (string?)null,
+                            attempts = (int?)null,
+                            queued_at = (DateTime?)null,
+                            updated_at = (DateTime?)null,
+                            reason = (string?)null
                         }
-                    }
-                    : result is null
-                        ? new { found = false, memory = (object?)null }
                         : new
+                        {
+                            found = true,
+                            id = MemoryTools.StableId("candidate", candidate.Id),
+                            state = (string?)candidate.Status,
+                            attempts = (int?)candidate.Attempts,
+                            queued_at = (DateTime?)candidate.CreatedAt,
+                            updated_at = (DateTime?)candidate.UpdatedAt,
+                            reason = candidate.LastError
+                        });
+                    status = "succeeded";
+                    error = null;
+                }
+                else
+                {
+                    if (context.MemoryStore is null)
+                        throw new InvalidOperationException("Memory tools are unavailable for this run.");
+                    var page = call.Get.Source == "wiki" && context.MemoryWikiStore is not null
+                        ? await context.MemoryWikiStore.GetByIdAsync(
+                            context.Claim.OwnerUserId,
+                            context.AgentId,
+                            call.Get.Id,
+                            cancellationToken)
+                        : null;
+                    var result = call.Get.Source == "message"
+                        ? await context.MemoryStore.GetAsync(
+                            context.Claim.OwnerUserId,
+                            context.AgentId,
+                            call.Get.Id,
+                            cancellationToken)
+                        : null;
+                    content = JsonSerializer.Serialize(page is not null
+                        ? new
                         {
                             found = true,
                             memory = (object?)new
                             {
-                                id = MemoryTools.StableId("message", result.Id),
-                                source = "message",
-                                conversationId = result.ConversationId,
-                                sourceMessageId = result.SourceMessageId,
-                                role = result.Role,
-                                content = result.Content,
-                                createdAt = result.CreatedAt
+                                id = MemoryTools.StableId("wiki", page.Id),
+                                source = "wiki",
+                                path = page.Path,
+                                title = page.Title,
+                                content = page.Markdown,
+                                createdAt = page.CreatedAt,
+                                updatedAt = page.UpdatedAt
                             }
-                        });
-                status = "succeeded";
-                error = null;
+                        }
+                        : result is null
+                            ? new { found = false, memory = (object?)null }
+                            : new
+                            {
+                                found = true,
+                                memory = (object?)new
+                                {
+                                    id = MemoryTools.StableId("message", result.Id),
+                                    source = "message",
+                                    conversationId = result.ConversationId,
+                                    sourceMessageId = result.SourceMessageId,
+                                    role = result.Role,
+                                    content = result.Content,
+                                    createdAt = result.CreatedAt
+                                }
+                            });
+                    status = "succeeded";
+                    error = null;
+                }
             }
             else if (call.Write is not null)
             {
@@ -1325,43 +1352,10 @@ internal sealed class RunWorker(
                 content = JsonSerializer.Serialize(new
                 {
                     queued = true,
-                    candidate_id = queued.Id,
+                    id = MemoryTools.StableId("candidate", queued.Id),
                     state = "pending",
                     queued_at = queued.CreatedAt
                 });
-                status = "succeeded";
-                error = null;
-            }
-            else if (call.MemoryStatus is not null)
-            {
-                if (context.MemoryWriteQueue is null)
-                    throw new InvalidOperationException("Memory writes are unavailable for this run.");
-                var candidate = await context.MemoryWriteQueue.GetStatusAsync(
-                    context.Claim.OwnerUserId,
-                    context.AgentId,
-                    call.MemoryStatus.CandidateId,
-                    cancellationToken);
-                content = JsonSerializer.Serialize(candidate is null
-                    ? new
-                    {
-                        found = false,
-                        candidate_id = call.MemoryStatus.CandidateId,
-                        state = (string?)null,
-                        attempts = (int?)null,
-                        queued_at = (DateTime?)null,
-                        updated_at = (DateTime?)null,
-                        reason = (string?)null
-                    }
-                    : new
-                    {
-                        found = true,
-                        candidate_id = candidate.Id,
-                        state = (string?)candidate.Status,
-                        attempts = (int?)candidate.Attempts,
-                        queued_at = (DateTime?)candidate.CreatedAt,
-                        updated_at = (DateTime?)candidate.UpdatedAt,
-                        reason = candidate.LastError
-                    });
                 status = "succeeded";
                 error = null;
             }
@@ -2718,8 +2712,7 @@ internal sealed class RunWorker(
         Guid? ExecStatusJobId = null,
         Guid? ExecCancelJobId = null,
         FileTools.CreateFileArguments? CreateFile = null,
-        ExecHistoryTool.Arguments? ExecHistory = null,
-        MemoryTools.MemoryStatusArguments? MemoryStatus = null);
+        ExecHistoryTool.Arguments? ExecHistory = null);
     private sealed record ExecutedToolResult(string Content, bool Success);
     private sealed record ToolExecutionContext(
         string ConnectionString,

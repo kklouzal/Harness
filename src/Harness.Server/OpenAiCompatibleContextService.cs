@@ -194,8 +194,29 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken) =>
         (await GetMetadataAsync(provider, cancellationToken)).Capability;
 
-    internal Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
-        GetMetadataAsync(new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), cancellationToken);
+    internal async Task<ProviderMetadata> GetMetadataAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken) =>
+        (await GetLlamaMetadataAsync(new OpenAiCompatibleEndpoint(
+            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
+            cancellationToken)).Metadata;
+
+    internal async Task<ProviderMetadata> GetLlamaOrchestrationMetadataAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        var resolved = await GetLlamaMetadataAsync(new OpenAiCompatibleEndpoint(
+            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
+            cancellationToken);
+        return resolved.CompletionCapable
+            ? resolved.Metadata
+            : resolved.Metadata with
+            {
+                Compatibility = new ProviderCompatibility(
+                    ProviderCompatibilityState.Incompatible,
+                    "The configured llama.cpp model does not advertise completion capability.")
+            };
+    }
 
     internal async Task<IReadOnlyList<HttpProviderModel>> ListModelsAsync(
         ProviderConfig provider,
@@ -236,22 +257,27 @@ internal sealed class OpenAiCompatibleContextService
         return result;
     }
 
-    private async Task<ProviderMetadata> GetMetadataAsync(OpenAiCompatibleEndpoint provider, CancellationToken cancellationToken)
+    private async Task<LlamaMetadata> GetLlamaMetadataAsync(
+        OpenAiCompatibleEndpoint provider,
+        CancellationToken cancellationToken)
     {
         var propsTask = TryGetPropsMetadataAsync(provider, cancellationToken);
-        var modelsTask = TryGetModelContextAsync(provider, cancellationToken);
+        var modelsTask = TryGetModelMetadataAsync(provider, cancellationToken);
         await Task.WhenAll(propsTask, modelsTask);
         var props = await propsTask;
         var model = await modelsTask;
-        var capability = props?.ContextMaximum is int propsContext && model is int modelContext
+        var capability = props?.ContextMaximum is int propsContext
+            && model?.ContextMaximum is int modelContext
             && propsContext != modelContext
                 ? new ProviderContextCapability(ProviderContextState.Inconsistent, null)
-                : (props?.ContextMaximum ?? model) is int maximum
+                : (props?.ContextMaximum ?? model?.ContextMaximum) is int maximum
                     ? new ProviderContextCapability(ProviderContextState.Available, maximum)
                     : new ProviderContextCapability(ProviderContextState.Unavailable, null);
-        return new(capability, props?.Compatibility
-            ?? new ProviderCompatibility(ProviderCompatibilityState.Unavailable,
-                "llama.cpp compatibility metadata was unavailable."));
+        return new(
+            new ProviderMetadata(capability, props?.Compatibility
+                ?? new ProviderCompatibility(ProviderCompatibilityState.Unavailable,
+                    "llama.cpp compatibility metadata was unavailable.")),
+            model?.CompletionCapable == true);
     }
 
     internal async Task<ProviderMetadata> GetVllmMetadataAsync(
@@ -259,7 +285,8 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken)
     {
         var settings = new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
-        var context = await TryGetModelContextAsync(settings, cancellationToken, "vLLM");
+        var context = (await TryGetModelMetadataAsync(
+            settings, cancellationToken, "vLLM"))?.ContextMaximum;
         if (context is null)
         {
             return new(
@@ -288,37 +315,28 @@ internal sealed class OpenAiCompatibleContextService
         }
     }
 
-    internal async Task<bool> HasLlamaCppCompletionCapabilityAsync(
+    internal async Task<ProviderMetadata> GetVllmOrchestrationMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var settings = new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
-        try
+        var settings = new OpenAiCompatibleEndpoint(
+            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
+        var context = (await TryGetModelMetadataAsync(
+            settings, cancellationToken, "vLLM"))?.ContextMaximum;
+        if (context is null)
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
-            using var document = await GetJsonAsync(
-                settings, "v1/models", MaxMetadataResponseBytes, timeout.Token);
-            if (!document.RootElement.TryGetProperty("models", out var models)
-                || models.ValueKind != JsonValueKind.Array)
-                return false;
-            foreach (var item in models.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object
-                    || !MatchesConfiguredModel(item, provider.Model))
-                    continue;
-                return item.TryGetProperty("capabilities", out var capabilities)
-                    && capabilities.ValueKind == JsonValueKind.Array
-                    && capabilities.EnumerateArray().Any(capability =>
-                        capability.ValueKind == JsonValueKind.String
-                        && capability.GetString() == "completion");
-            }
-            return false;
+            return new(
+                new ProviderContextCapability(ProviderContextState.Unavailable, null),
+                new ProviderCompatibility(ProviderCompatibilityState.Unavailable,
+                    "vLLM model metadata was unavailable."));
         }
-        catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
-        {
-            return false;
-        }
+
+        // Orchestration exact-counts the real request immediately after metadata admission.
+        // Avoid a redundant synthetic tokenize request here; that real count remains the
+        // authoritative chat-template compatibility check.
+        return new(
+            new ProviderContextCapability(ProviderContextState.Available, context),
+            new ProviderCompatibility(ProviderCompatibilityState.Compatible, null));
     }
 
     internal Task<int> CountVllmPromptTokensAsync(
@@ -543,7 +561,7 @@ internal sealed class OpenAiCompatibleContextService
         }
     }
 
-    private async Task<int?> TryGetModelContextAsync(
+    private async Task<ModelMetadata?> TryGetModelMetadataAsync(
         OpenAiCompatibleEndpoint provider,
         CancellationToken cancellationToken,
         string providerLabel = "llama.cpp")
@@ -555,28 +573,41 @@ internal sealed class OpenAiCompatibleContextService
             using var document = await GetJsonAsync(
                 provider, "v1/models", MaxMetadataResponseBytes, timeout.Token, providerLabel);
             var root = document.RootElement;
-            if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+            int? context = null;
+            if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
             {
-                return null;
-            }
-
-            foreach (var item in data.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object
-                    || !item.TryGetProperty("id", out var id)
-                    || id.ValueKind != JsonValueKind.String
-                    || !string.Equals(id.GetString(), provider.Model, StringComparison.Ordinal))
+                foreach (var item in data.EnumerateArray())
                 {
-                    continue;
-                }
-
-                if (TryGetRuntimeContext(item, out var context))
-                {
-                    return context;
+                    if (item.ValueKind == JsonValueKind.Object
+                        && item.TryGetProperty("id", out var id)
+                        && id.ValueKind == JsonValueKind.String
+                        && string.Equals(id.GetString(), provider.Model, StringComparison.Ordinal)
+                        && TryGetRuntimeContext(item, out var runtimeContext))
+                    {
+                        context = runtimeContext;
+                        break;
+                    }
                 }
             }
 
-            return null;
+            var completionCapable = false;
+            if (root.TryGetProperty("models", out var models)
+                && models.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in models.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object
+                        || !MatchesConfiguredModel(item, provider.Model))
+                        continue;
+                    completionCapable = item.TryGetProperty("capabilities", out var capabilities)
+                        && capabilities.ValueKind == JsonValueKind.Array
+                        && capabilities.EnumerateArray().Any(capability =>
+                            capability.ValueKind == JsonValueKind.String
+                            && capability.GetString() == "completion");
+                    break;
+                }
+            }
+            return new(context, completionCapable);
         }
         catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
         {
@@ -770,6 +801,8 @@ internal sealed class OpenAiCompatibleContextService
 
     private sealed class ResponseTooLargeException : Exception;
     private sealed record PropsMetadata(int? ContextMaximum, ProviderCompatibility Compatibility);
+    private sealed record ModelMetadata(int? ContextMaximum, bool CompletionCapable);
+    private sealed record LlamaMetadata(ProviderMetadata Metadata, bool CompletionCapable);
 }
 
 internal sealed record HttpProviderModel(string Id, int? ContextMaximum);

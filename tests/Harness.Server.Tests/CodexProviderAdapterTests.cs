@@ -102,7 +102,7 @@ public sealed class CodexProviderAdapterTests
         Assert.Equal(
             [ExecTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
              FileTools.ReadName, FileTools.EditName, FileTools.CreateName,
-             MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.WriteName, MemoryTools.StatusName],
+             MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.WriteName],
             tools.Select(tool => tool.Name));
         Assert.All(tools, tool =>
         {
