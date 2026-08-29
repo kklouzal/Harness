@@ -36,7 +36,7 @@ internal sealed class ConversationContextService(
                     : $"{providerLabel} context metadata was unavailable.");
         }
 
-        var currentMessages = HarnessTranscript.CreateCompacted(
+        var currentMessages = HarnessTranscript.CreateConversation(
             loaded.SystemPrompt,
             loaded.ArchiveSummary,
             loaded.RecentSummary,
@@ -48,7 +48,7 @@ internal sealed class ConversationContextService(
         var promptTokens = currentPromptTokens;
         if (candidateUserMessage is not null)
         {
-            var candidateMessages = HarnessTranscript.CreateCompacted(
+            var candidateMessages = HarnessTranscript.CreateConversation(
                 loaded.SystemPrompt,
                 loaded.ArchiveSummary,
                 loaded.RecentSummary,

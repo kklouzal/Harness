@@ -483,7 +483,7 @@ internal sealed class ToolPairCompactionMaintenance(
         (int)Math.Min(int.MaxValue, Encoding.UTF8.GetByteCount(value));
 
     private static IReadOnlyList<HarnessMessage> OccupancyBaseTranscript(
-        LoadedConversation loaded) => HarnessTranscript.CreateCompacted(
+        LoadedConversation loaded) => HarnessTranscript.CreateConversation(
             loaded.SystemPrompt,
             loaded.ArchiveSummary,
             loaded.RecentSummary,

@@ -21,6 +21,23 @@ export type AssistantRunState = {
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+export function isAssistantDelta(
+  value: unknown,
+  conversationId: string,
+): value is AssistantDelta {
+  if (!isRecord(value) || value.conversationId !== conversationId ||
+      typeof value.runId !== 'string' || value.runId.length === 0 ||
+      typeof value.sequence !== 'number' || !Number.isSafeInteger(value.sequence) ||
+      value.sequence < 0 ||
+      (value.text !== null && typeof value.text !== 'string') ||
+      typeof value.reset !== 'boolean' || typeof value.complete !== 'boolean' ||
+      (value.reasoning !== undefined && typeof value.reasoning !== 'boolean')) return false
+  return !value.complete || (value.reset && value.text === null)
+}
+
 export function reconcilePartialAssistant(
   partial: PartialAssistant | null,
   messages: readonly DurableAssistantMessage[],

@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
@@ -89,7 +90,10 @@ internal sealed class PostgreSqlFactAttribute : FactAttribute
 {
     internal static string? ConnectionString => Environment.GetEnvironmentVariable("HARNESS_TEST_POSTGRES");
 
-    public PostgreSqlFactAttribute()
+    public PostgreSqlFactAttribute(
+        [CallerFilePath] string sourceFilePath = "",
+        [CallerLineNumber] int sourceLineNumber = 0)
+        : base(sourceFilePath, sourceLineNumber)
     {
         if (string.IsNullOrWhiteSpace(ConnectionString))
         {

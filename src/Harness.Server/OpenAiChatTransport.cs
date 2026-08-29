@@ -1,4 +1,3 @@
-using System.Net.Http.Headers;
 using System.Text.Json;
 
 internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
@@ -32,13 +31,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
             includePromptProgress: telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp,
             cacheOptions: cacheOptions);
 
-        using var request = new HttpRequestMessage(
-            HttpMethod.Post,
-            new Uri(provider.RequireBaseUrl(), "v1/chat/completions"))
-        {
-            Content = new ByteArrayContent(requestBytes)
-        };
-        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        using var request = OpenAiCompatibleRequestBuilder.JsonPost(
+            provider, "v1/chat/completions", requestBytes);
 
         var client = httpClientFactory.CreateClient(HttpClientName);
         using var response = await client.SendAsync(
@@ -113,12 +107,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
             provider.Model, messages, maxCompletionTokens, temperature, cacheOptions);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
-        using var request = new HttpRequestMessage(
-            HttpMethod.Post, new Uri(provider.RequireBaseUrl(), "v1/chat/completions"))
-        {
-            Content = new ByteArrayContent(requestBytes)
-        };
-        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        using var request = OpenAiCompatibleRequestBuilder.JsonPost(
+            provider, "v1/chat/completions", requestBytes);
 
         using var client = httpClientFactory.CreateClient(HttpClientName);
         using var response = await client.SendAsync(

@@ -15,6 +15,7 @@ internal static class FileTools
     internal const int MaxEditTextLength = 30_000;
     internal const int MaxCreateContentLength = 30_000;
     internal const int MaxReadContentBytes = 131_072;
+    internal const int MaxMutationFileBytes = 16 * 1_024 * 1_024;
 
     private const long OpenAt2SystemCall = 437;
     private const int OPath = 0x200000;
@@ -71,7 +72,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Replace exactly one ordinal old_text occurrence in a UTF-8 file relative to this agent's workspace. If expected_sha256 is stale, the edit proceeds only when old_text is still unique.",
+        $"Replace exactly one ordinal old_text occurrence in a UTF-8 file of at most {MaxMutationFileBytes} bytes relative to this agent's workspace. If expected_sha256 is stale, the edit proceeds only when old_text is still unique.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -112,7 +113,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition CreateToolDefinition = new(
         CreateName,
-        "Atomically create a UTF-8 text file relative to this agent's workspace, creating safe missing parent directories. Without expected_sha256, an existing target is rejected. Supply expected_sha256 to replace only that exact existing revision.",
+        $"Atomically create a UTF-8 text file relative to this agent's workspace, creating safe missing parent directories. Without expected_sha256, an existing target is rejected. Supply expected_sha256 to replace only that exact existing revision when it is at most {MaxMutationFileBytes} bytes.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -287,28 +288,24 @@ internal static class FileTools
 
         try
         {
-            var bytes = await ReadAllBytesConfinedAsync(
-                arguments.Path, workspace, cancellationToken);
-            try { _ = StrictUtf8.GetString(bytes); }
-            catch (DecoderFallbackException)
-            {
-                return ReadError(arguments, "invalid_utf8", "File is not valid UTF-8 text.");
-            }
-
-            var metadata = Metadata(fullPath!, bytes);
+            var snapshot = await ReadSnapshotConfinedAsync(
+                arguments, fullPath!, workspace, cancellationToken);
+            var bytes = snapshot.ContentWindow;
+            var metadata = snapshot.Metadata;
             if (arguments.StartByte is int requestedStartByte)
             {
-                if (requestedStartByte > bytes.Length)
+                if (requestedStartByte > metadata.SizeBytes)
                     return ReadError(arguments, "invalid_byte_offset",
-                        $"read_file argument 'start_byte' exceeds the {bytes.Length}-byte file size.", metadata);
-                if (requestedStartByte < bytes.Length && IsUtf8Continuation(bytes[requestedStartByte]))
+                        $"read_file argument 'start_byte' exceeds the {metadata.SizeBytes}-byte file size.", metadata);
+                if (requestedStartByte < metadata.SizeBytes
+                    && bytes.Length > 0 && IsUtf8Continuation(bytes[0]))
                     return ReadError(arguments, "invalid_byte_offset",
                         "read_file argument 'start_byte' must be at a UTF-8 code-point boundary.", metadata);
 
-                var byteModeContentBytes = Utf8PrefixLength(bytes, requestedStartByte, MaxReadContentBytes);
+                var byteModeContentBytes = Utf8PrefixLength(bytes, 0, MaxReadContentBytes);
                 var byteModeEnd = requestedStartByte + byteModeContentBytes;
-                var hasMore = byteModeEnd < bytes.Length;
-                var byteModeContent = StrictUtf8.GetString(bytes, requestedStartByte, byteModeContentBytes);
+                var hasMore = byteModeEnd < metadata.SizeBytes;
+                var byteModeContent = StrictUtf8.GetString(bytes, 0, byteModeContentBytes);
                 return new ReadFileResult(
                     "success", hasMore ? "truncated" : "ok", arguments.Path, byteModeContent,
                     null, null,
@@ -320,63 +317,77 @@ internal static class FileTools
                     hasMore ? byteModeEnd : null);
             }
 
-            var lines = FindLines(bytes);
-            if (arguments.StartLine > lines.Count)
+            if (arguments.StartLine > metadata.TotalLines)
             {
                 return new ReadFileResult(
                     "success", "ok", arguments.Path, "", arguments.StartLine, arguments.EndLine,
                     null, null, false, null, metadata, null,
                     RequestedStartByte: null,
-                    ReturnedStartByte: bytes.Length,
-                    ReturnedEndByte: bytes.Length);
+                    ReturnedStartByte: checked((int)metadata.SizeBytes),
+                    ReturnedEndByte: checked((int)metadata.SizeBytes));
             }
 
             var lastRequested = arguments.EndLine is int requestedEnd
-                ? Math.Min(requestedEnd, lines.Count)
-                : lines.Count;
-            var firstIndex = arguments.StartLine - 1;
-            var endIndex = firstIndex;
+                ? Math.Min(requestedEnd, metadata.TotalLines)
+                : metadata.TotalLines;
+            var requestedLineCount = lastRequested - arguments.StartLine + 1;
+            var completedLines = 0;
             var contentBytes = 0;
-            while (endIndex < lastRequested)
+            for (var index = 0; index < bytes.Length && index < MaxReadContentBytes; index++)
             {
-                var line = lines[endIndex];
-                var lineBytes = line.End - line.Start;
-                if (lineBytes > MaxReadContentBytes && endIndex == firstIndex)
-                {
-                    var prefixBytes = Utf8PrefixLength(bytes, line.Start, MaxReadContentBytes);
-                    var prefixContent = StrictUtf8.GetString(bytes, line.Start, prefixBytes);
-                    return new ReadFileResult(
-                        "success", "truncated", arguments.Path, prefixContent,
-                        arguments.StartLine, arguments.EndLine,
-                        arguments.StartLine, arguments.StartLine, true,
-                        null,
-                        metadata, null, true,
-                        $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8. "
-                        + $"Line {arguments.StartLine} itself exceeds that maximum; continue at byte {line.Start + prefixBytes}.",
-                        null, line.Start, line.Start + prefixBytes, line.Start + prefixBytes);
-                }
-                if (lineBytes > MaxReadContentBytes - contentBytes) break;
-                contentBytes += lineBytes;
-                endIndex++;
+                if (bytes[index] != (byte)'\n') continue;
+                completedLines++;
+                contentBytes = index + 1;
+                if (completedLines == requestedLineCount) break;
             }
 
-            var returnedEnd = endIndex == firstIndex ? (int?)null : endIndex;
-            var startByte = lines[firstIndex].Start;
-            var content = returnedEnd is null
-                ? ""
-                : StrictUtf8.GetString(bytes, startByte, contentBytes);
-            var nextLine = returnedEnd is int last && last < lines.Count ? last + 1 : (int?)null;
-            var contentTruncated = endIndex < lastRequested;
+            var startByte = checked((int)snapshot.ContentStartByte);
+            var windowReachedEnd = snapshot.ContentStartByte + bytes.Length >= metadata.SizeBytes;
+            if (completedLines < requestedLineCount
+                && windowReachedEnd
+                && bytes.Length <= MaxReadContentBytes
+                && contentBytes < bytes.Length)
+            {
+                completedLines++;
+                contentBytes = bytes.Length;
+            }
+            if (completedLines == 0)
+            {
+                var prefixBytes = Utf8PrefixLength(bytes, 0, MaxReadContentBytes);
+                var prefixContent = StrictUtf8.GetString(bytes, 0, prefixBytes);
+                return new ReadFileResult(
+                    "success", "truncated", arguments.Path, prefixContent,
+                    arguments.StartLine, arguments.EndLine,
+                    arguments.StartLine, arguments.StartLine, true,
+                    null,
+                    metadata, null, true,
+                    $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8. "
+                    + $"Line {arguments.StartLine} itself exceeds that maximum; continue at byte {startByte + prefixBytes}.",
+                    null, startByte, startByte + prefixBytes, startByte + prefixBytes);
+            }
+
+            var returnedEnd = arguments.StartLine + completedLines - 1;
+            var content = StrictUtf8.GetString(bytes, 0, contentBytes);
+            var nextLine = returnedEnd < metadata.TotalLines ? returnedEnd + 1 : (int?)null;
+            var contentTruncated = completedLines < requestedLineCount;
             var endByte = startByte + contentBytes;
             return new ReadFileResult(
                 "success", contentTruncated ? "truncated" : "ok", arguments.Path, content,
                 arguments.StartLine, arguments.EndLine,
-                returnedEnd is null ? null : arguments.StartLine, returnedEnd,
+                arguments.StartLine, returnedEnd,
                 nextLine is not null, nextLine, metadata, null, contentTruncated,
                 contentTruncated
                     ? $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8; continue at line {nextLine}."
                     : null,
                 null, startByte, endByte, contentTruncated ? endByte : null);
+        }
+        catch (FileSizeLimitException exception)
+        {
+            return ReadError(arguments, "file_too_large", exception.Message);
+        }
+        catch (DecoderFallbackException)
+        {
+            return ReadError(arguments, "invalid_utf8", "File is not valid UTF-8 text.");
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -411,6 +422,10 @@ internal static class FileTools
             catch (Exception exception) when (exception is DecoderFallbackException or EncoderFallbackException)
             {
                 return EditError(arguments, "invalid_utf8", "File and edit text must be valid UTF-8 text.");
+            }
+            catch (FileSizeLimitException exception)
+            {
+                return EditError(arguments, "file_too_large", exception.Message);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
@@ -562,6 +577,10 @@ internal static class FileTools
                     return CreateError(
                         arguments, "invalid_utf8",
                         "Existing file is not valid UTF-8 text.", currentHash);
+                }
+                catch (FileSizeLimitException exception)
+                {
+                    return CreateError(arguments, "file_too_large", exception.Message);
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -1033,9 +1052,101 @@ internal static class FileTools
         CancellationToken cancellationToken)
     {
         await using var stream = OpenWorkspaceFileForRead(relativePath, workspace);
-        await using var memory = new MemoryStream();
-        await stream.CopyToAsync(memory, cancellationToken);
+        if (stream.Length > MaxMutationFileBytes)
+            throw new FileSizeLimitException(
+                $"File exceeds the {MaxMutationFileBytes}-byte mutation limit.");
+        await using var memory = new MemoryStream(checked((int)stream.Length));
+        var buffer = new byte[81_920];
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer, cancellationToken);
+            if (read == 0) break;
+            if (memory.Length + read > MaxMutationFileBytes)
+                throw new FileSizeLimitException(
+                    $"File exceeds the {MaxMutationFileBytes}-byte mutation limit.");
+            await memory.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+        }
         return memory.ToArray();
+    }
+
+    private static async Task<ReadSnapshot> ReadSnapshotConfinedAsync(
+        ReadFileArguments arguments,
+        string fullPath,
+        string workspace,
+        CancellationToken cancellationToken)
+    {
+        await using var stream = OpenWorkspaceFileForRead(arguments.Path, workspace);
+        var expectedLength = stream.Length;
+        if (expectedLength > int.MaxValue)
+            throw new FileSizeLimitException(
+                $"File exceeds the {int.MaxValue}-byte addressable read limit.");
+
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var decoder = StrictUtf8.GetDecoder();
+        var buffer = new byte[81_920];
+        var characters = new char[buffer.Length];
+        await using var content = new MemoryStream(MaxReadContentBytes + 1);
+        long totalBytes = 0;
+        var newlineCount = 0;
+        byte lastByte = 0;
+        var prefix = new byte[3];
+        var prefixLength = 0;
+        long? contentStart = arguments.StartByte
+            ?? (arguments.StartLine == 1 ? 0 : null);
+
+        while (totalBytes < expectedLength)
+        {
+            var requested = (int)Math.Min(buffer.Length, expectedLength - totalBytes);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, requested), cancellationToken);
+            if (read == 0)
+                throw new IOException("File changed while it was being read.");
+
+            hash.AppendData(buffer, 0, read);
+            _ = decoder.GetChars(buffer.AsSpan(0, read), characters, flush: false);
+            for (var index = 0; index < read; index++)
+            {
+                var value = buffer[index];
+                if (prefixLength < prefix.Length) prefix[prefixLength++] = value;
+                if (value != (byte)'\n') continue;
+                newlineCount = checked(newlineCount + 1);
+                if (arguments.StartByte is null
+                    && newlineCount + 1 == arguments.StartLine)
+                    contentStart = totalBytes + index + 1;
+            }
+            lastByte = buffer[read - 1];
+
+            if (contentStart is long start && content.Length < MaxReadContentBytes + 1)
+            {
+                var nextCaptureByte = start + content.Length;
+                var chunkEnd = totalBytes + read;
+                if (nextCaptureByte < chunkEnd)
+                {
+                    var chunkOffset = checked((int)Math.Max(0, nextCaptureByte - totalBytes));
+                    var available = read - chunkOffset;
+                    var remaining = MaxReadContentBytes + 1 - checked((int)content.Length);
+                    var copy = Math.Min(available, remaining);
+                    await content.WriteAsync(
+                        buffer.AsMemory(chunkOffset, copy), cancellationToken);
+                }
+            }
+            totalBytes += read;
+        }
+        if (stream.Length != expectedLength)
+            throw new IOException("File changed while it was being read.");
+        _ = decoder.GetChars(ReadOnlySpan<byte>.Empty, characters, flush: true);
+
+        var totalLines = expectedLength == 0
+            ? 0
+            : lastByte == (byte)'\n' ? newlineCount : checked(newlineCount + 1);
+        var metadata = new FileMetadata(
+            expectedLength,
+            new DateTimeOffset(File.GetLastWriteTimeUtc(fullPath), TimeSpan.Zero),
+            Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant(),
+            totalLines,
+            expectedLength > 0 && lastByte == (byte)'\n',
+            prefixLength == prefix.Length
+                && prefix.SequenceEqual(new byte[] { 0xef, 0xbb, 0xbf }));
+        return new(metadata, contentStart ?? expectedLength, content.ToArray());
     }
 
     private static IOException NativeIOException(string operation)
@@ -1065,34 +1176,6 @@ internal static class FileTools
         [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
         ref OpenHow how,
         nuint size);
-
-    private static FileMetadata Metadata(string path, byte[] bytes) => new(
-        bytes.LongLength,
-        new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero),
-        Sha256(bytes),
-        CountLines(bytes),
-        bytes.Length > 0 && bytes[^1] == (byte)'\n',
-        bytes.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf }));
-
-    private static List<LineRange> FindLines(byte[] bytes)
-    {
-        var lines = new List<LineRange>();
-        var start = 0;
-        for (var index = 0; index < bytes.Length; index++)
-        {
-            if (bytes[index] != (byte)'\n') continue;
-            lines.Add(new LineRange(start, index + 1));
-            start = index + 1;
-        }
-        if (start < bytes.Length) lines.Add(new LineRange(start, bytes.Length));
-        return lines;
-    }
-
-    private static int CountLines(byte[] bytes)
-    {
-        var count = bytes.Count(value => value == (byte)'\n');
-        return bytes.Length > 0 && bytes[^1] != (byte)'\n' ? checked(count + 1) : count;
-    }
 
     private static int CountOccurrences(string content, string value)
     {
@@ -1291,5 +1374,9 @@ internal static class FileTools
         long? BytesWritten,
         string? Sha256,
         string? Error);
-    private sealed record LineRange(int Start, int End);
+    private sealed record ReadSnapshot(
+        FileMetadata Metadata,
+        long ContentStartByte,
+        byte[] ContentWindow);
+    private sealed class FileSizeLimitException(string message) : IOException(message);
 }

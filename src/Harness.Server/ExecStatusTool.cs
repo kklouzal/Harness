@@ -4,19 +4,21 @@ internal static class ExecStatusTool
 {
     internal const string Name = "exec_status";
 
+    internal static readonly JsonElement ArgumentsSchema = JsonSerializer.SerializeToElement(new
+    {
+        type = "object",
+        properties = new
+        {
+            job_id = new { type = "string", format = "uuid" }
+        },
+        required = new[] { "job_id" },
+        additionalProperties = false
+    });
+
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
         "Read the current state and bounded output tails of one background exec job in this conversation.",
-        JsonSerializer.SerializeToElement(new
-        {
-            type = "object",
-            properties = new
-            {
-                job_id = new { type = "string", format = "uuid" }
-            },
-            required = new[] { "job_id" },
-            additionalProperties = false
-        }));
+        ArgumentsSchema);
 
     internal static bool TryParseArguments(
         string json, out Guid jobId, out string? error, string operation = "status")

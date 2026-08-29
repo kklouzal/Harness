@@ -80,7 +80,9 @@ function decodeConfigurationFields(value: unknown[]): ProviderConfigurationField
         || !['string', 'httpUrl', 'integer', 'boolean'].includes(String(field.kind))
         || typeof field.required !== 'boolean'
         || (field.helpText !== null && typeof field.helpText !== 'string')
-        || (typeof field.helpText === 'string' && field.helpText.length > 500)
+        || (typeof field.helpText === 'string'
+          && (!field.helpText.trim() || field.helpText !== field.helpText.trim()
+            || field.helpText.length > 500))
         || !['baseUrl', 'embeddingDimensions', null].includes(field.projectionName as never)) {
       throw new Error('Provider plugin configuration field is invalid.')
     }
@@ -91,6 +93,7 @@ function decodeConfigurationFields(value: unknown[]): ProviderConfigurationField
     const projectionName = field.projectionName as ProviderConfigurationFieldDescriptor['projectionName']
     if (minimum !== null && maximum !== null && minimum > maximum
         || maximumLength !== null && (maximumLength < 1 || maximumLength > 65536)
+        || kind === 'httpUrl' && maximumLength !== null && maximumLength > 2000
         || (kind === 'string' || kind === 'httpUrl') && (minimum !== null || maximum !== null)
         || kind === 'integer' && maximumLength !== null
         || kind === 'boolean' && (minimum !== null || maximum !== null || maximumLength !== null)
@@ -190,12 +193,12 @@ const requireBoundedString = (value: unknown, field: string, maximum: number) =>
   return text
 }
 
-const requireHttpBaseUrl = (value: unknown) => {
+const requireHttpBaseUrl = (value: unknown, maximumLength = 2000) => {
   const text = requireBoundedString(value, 'base URL', 2000)
   try {
     const url = new URL(text)
     if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
-        || url.search || url.hash) throw new Error()
+        || url.search || url.hash || url.href.length > maximumLength) throw new Error()
   } catch {
     throw new Error('Provider base URL is invalid.')
   }
@@ -218,7 +221,9 @@ function decodeProviderConfiguration(
       if (field.required) throw new Error(`Provider configuration ${field.label} is required.`)
       continue
     }
-    if (field.kind === 'httpUrl') result[field.key] = requireHttpBaseUrl(raw)
+    if (field.kind === 'httpUrl') {
+      result[field.key] = requireHttpBaseUrl(raw, field.maximumLength ?? 2000)
+    }
     else if (field.kind === 'string') {
       const text = requireBoundedString(raw, field.label, field.maximumLength ?? 4096)
       result[field.key] = text
@@ -375,10 +380,11 @@ export function validateProviderDraft(
         }
       } else if (field.kind === 'httpUrl') {
         try {
-          if (text.length > (field.maximumLength ?? 2000)) throw new Error()
+          if (text.length > 2000) throw new Error()
           const url = new URL(text)
           if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
-              || url.search || url.hash) throw new Error()
+              || url.search || url.hash
+              || url.href.length > (field.maximumLength ?? 2000)) throw new Error()
         } catch {
           configurationErrors[field.key] = 'Enter an absolute HTTP(S) URL without credentials, query, or fragment.'
         }
@@ -442,6 +448,10 @@ export function reorderedProviderIds(providers: ProviderRecord[], providerId: st
   const index = ids.indexOf(providerId)
   const destination = index + direction
   if (index < 0 || destination < 0 || destination >= ids.length) return null
-  ;[ids[index], ids[destination]] = [ids[destination], ids[index]]
+  const selected = ids[index]
+  const adjacent = ids[destination]
+  if (selected === undefined || adjacent === undefined) return null
+  ids[index] = adjacent
+  ids[destination] = selected
   return ids
 }

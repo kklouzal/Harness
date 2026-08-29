@@ -67,9 +67,11 @@ internal static partial class ProviderConfiguration
                 case ProviderConfigurationFieldType.HttpUrl:
                     {
                         if (raw.ValueKind != JsonValueKind.String
-                            || !ProviderConfig.TryNormalizeBaseUrl(raw.GetString(), out var uri))
+                            || !ProviderConfig.TryNormalizeBaseUrl(raw.GetString(), out var uri)
+                            || uri!.AbsoluteUri.Length
+                                > (field.MaximumLength ?? ProviderConfig.MaxBaseUrlLength))
                             return InvalidField(field, out normalized, out error);
-                        value = uri!.AbsoluteUri;
+                        value = uri.AbsoluteUri;
                         if (field.Projection == ProviderConfigurationProjection.BaseUrl) baseUrl = uri;
                         break;
                     }
@@ -162,15 +164,26 @@ internal static partial class ProviderConfiguration
                 throw new InvalidOperationException(
                     $"Provider plugin '{descriptor.Type}' has an invalid or duplicate configuration key.");
             if (string.IsNullOrWhiteSpace(field.Label) || field.Label != field.Label.Trim()
-                || field.Label.Length > 100 || field.HelpText?.Length > 500)
+                || field.Label.Length > 100
+                || field.HelpText is { } helpText
+                    && (string.IsNullOrWhiteSpace(helpText)
+                        || helpText != helpText.Trim()
+                        || helpText.Length > 500))
                 throw new InvalidOperationException(
                     $"Provider plugin '{descriptor.Type}' has invalid configuration presentation metadata.");
-            if (field.Type is ProviderConfigurationFieldType.String or ProviderConfigurationFieldType.HttpUrl)
+            if (field.Type == ProviderConfigurationFieldType.String)
             {
                 if (field.Minimum is not null || field.Maximum is not null
                     || field.MaximumLength is <= 0 or > 65_536)
                     throw new InvalidOperationException(
                         $"Provider plugin '{descriptor.Type}' has invalid string configuration bounds.");
+            }
+            else if (field.Type == ProviderConfigurationFieldType.HttpUrl)
+            {
+                if (field.Minimum is not null || field.Maximum is not null
+                    || field.MaximumLength is <= 0 or > ProviderConfig.MaxBaseUrlLength)
+                    throw new InvalidOperationException(
+                        $"Provider plugin '{descriptor.Type}' has invalid URL configuration bounds.");
             }
             else if (field.Type == ProviderConfigurationFieldType.Integer)
             {

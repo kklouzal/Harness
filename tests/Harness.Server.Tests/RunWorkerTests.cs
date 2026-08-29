@@ -458,7 +458,12 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Null(requests[0].ContinuationId);
             Assert.Equal("thread-native-1", requests[1].ContinuationId);
             Assert.Equal(HarnessMessageKind.Instruction, requests[0].Messages[0].Kind);
+            Assert.Contains(
+                HarnessTranscript.CompactionAwarenessInstruction,
+                requests[0].Messages[0].Content,
+                StringComparison.Ordinal);
             Assert.Equal(HarnessMessageKind.User, requests[0].Messages[^1].Kind);
+            Assert.Single(requests[1].Messages);
             Assert.Equal("Follow up", requests[1].Messages[^1].Content);
 
             await using var verify = new NpgsqlConnection(fixture.ConnectionString);
@@ -1353,7 +1358,7 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(
                 new[]
                 {
-                    ("system", "Exact system prompt"),
+                    ("system", HarnessTranscript.WithCompactionAwareness("Exact system prompt")),
                     ("user", "First user"),
                     ("assistant", "Earlier assistant"),
                     ("user", "Second user")
@@ -1367,6 +1372,77 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(new[] { "First user", "Earlier assistant", "Second user", "Assistant answer" }, state.Messages);
             Assert.Equal(2, state.AssistantCount);
             Assert.Equal(fixture.RunId, state.PersistedAssistantRunId);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task RuntimeContextStatusIsInjectedOnceForTheRunAndNeverPersisted()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var observed = new List<HarnessTurnRequest>();
+            var executor = new DelegateTurnExecutor((_, request, _) =>
+            {
+                observed.Add(request);
+                return Task.FromResult(observed.Count == 1
+                    ? new HarnessTurnResult(
+                        null, null, null, null,
+                        [new HarnessToolCall("status-tool", ExecTool.Name, "{}")],
+                        new HarnessTurnUsage(120, 2, null),
+                        HarnessFinishReason.ToolCalls)
+                    : new HarnessTurnResult(
+                        null, null, "Status-aware answer", null, [],
+                        new HarnessTurnUsage(130, 2, null),
+                        HarnessFinishReason.Completed));
+            }, ProviderTypes.LlamaCpp);
+            var metrics = new RuntimeStatusPromptMetrics();
+            var capability = new RuntimeStatusCapability();
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                null,
+                Workspace(fixture),
+                null,
+                claim,
+                providerTurnExecutor: executor,
+                providerPromptMetrics: metrics,
+                providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50),
+                runtimeContextStatusService: new RuntimeContextStatusService(
+                    new CompactionPolicySettings(70)),
+                providerRuntimeSystemMessage: capability);
+
+            Assert.Equal(2, observed.Count);
+            var runtimeMessages = observed.Select(request => Assert.Single(
+                request.Messages,
+                message => message.Kind == HarnessMessageKind.RuntimeInstruction)).ToArray();
+            Assert.Contains("100 / 1,000 tokens (10.0%)", runtimeMessages[0].Content,
+                StringComparison.Ordinal);
+            Assert.Equal(runtimeMessages[0].Content, runtimeMessages[1].Content);
+            foreach (var request in observed)
+            {
+                var runtimeIndex = request.Messages.ToList().FindIndex(message =>
+                    message.Kind == HarnessMessageKind.RuntimeInstruction);
+                Assert.Equal(HarnessMessageKind.User, request.Messages[runtimeIndex + 1].Kind);
+                Assert.Equal("Second user", request.Messages[runtimeIndex + 1].Content);
+                Assert.Contains(
+                    HarnessTranscript.CompactionAwarenessInstruction,
+                    request.Messages[0].Content,
+                    StringComparison.Ordinal);
+            }
+            Assert.Equal(3, metrics.CountCalls);
+            Assert.Equal(1, capability.CallCount);
+
+            var state = await ReadState(
+                fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.DoesNotContain(state.Messages, message =>
+                message.Contains("[Harness context status]", StringComparison.Ordinal));
         }
         finally
         {
@@ -1785,14 +1861,22 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.StartsWith(".harness/exec-output/", path, StringComparison.Ordinal);
             Assert.EndsWith("/stdout.log", path, StringComparison.Ordinal);
             Assert.False(Path.IsPathFullyQualified(path));
-            Assert.Equal("/bin/bash --noprofile --norc -c",
+            Assert.Equal("/bin/bash",
                 payload.RootElement.GetProperty("environment").GetProperty("shell").GetString());
-            Assert.Equal("$WORKSPACE/.home",
-                payload.RootElement.GetProperty("environment").GetProperty("home").GetString());
-            Assert.Equal("002",
-                payload.RootElement.GetProperty("environment").GetProperty("umask").GetString());
-            Assert.False(payload.RootElement.GetProperty("environment").GetProperty("sourced_files").GetBoolean());
             var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            Assert.Equal(Path.Combine(workspace, ".home"),
+                payload.RootElement.GetProperty("environment").GetProperty("home").GetString());
+            Assert.Equal($"{Path.Combine(workspace, ".tools", "bin")}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                payload.RootElement.GetProperty("environment").GetProperty("path").GetString());
+            Assert.Equal(Path.Combine(workspace, ".tmp"),
+                payload.RootElement.GetProperty("environment").GetProperty("tmpdir").GetString());
+            Assert.DoesNotContain("$WORKSPACE", payload.RootElement.GetRawText(),
+                StringComparison.Ordinal);
+            Assert.Equal("/bin/bash --noprofile --norc -c",
+                payload.RootElement.GetProperty("execution").GetProperty("shell").GetString());
+            Assert.Equal("002",
+                payload.RootElement.GetProperty("execution").GetProperty("umask").GetString());
+            Assert.False(payload.RootElement.GetProperty("execution").GetProperty("sourced_files").GetBoolean());
             Assert.Equal(65_537, new FileInfo(Path.Combine(workspace, path)).Length);
 
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -4066,7 +4150,9 @@ public sealed class RunWorkerPostgreSqlTests
         IProviderPromptMetricsCapability? providerPromptMetrics = null,
         ProviderCapabilities providerCapabilities = ProviderCapabilities.None,
         string? providerDisplayName = null,
-        IExecRuntime? execRuntime = null)
+        IExecRuntime? execRuntime = null,
+        RuntimeContextStatusService? runtimeContextStatusService = null,
+        IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage = null)
     {
         ProviderPluginDescriptor? descriptor = null;
         if (providerTurnExecutor is null)
@@ -4102,7 +4188,7 @@ public sealed class RunWorkerPostgreSqlTests
             cancellationToken, memoryStore, memoryWikiStore, memoryWriteQueue,
             toolPairCompactionMaintenance, maintenanceAsOf, execJobStore, logger,
             runtimeSettingsAccessor, providerDisplayName, nativeContinuation,
-            execRuntime);
+            execRuntime, null, runtimeContextStatusService, providerRuntimeSystemMessage);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
@@ -4362,6 +4448,51 @@ public sealed class RunWorkerPostgreSqlTests
         public Task<int> CountPlainPromptTokensAsync(
             ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
+    }
+
+    private sealed class RuntimeStatusPromptMetrics : IProviderPromptMetricsCapability
+    {
+        public int CountCalls { get; private set; }
+
+        public Task<ProviderMetadata> GetMetadataAsync(
+            ProviderConfig provider,
+            CancellationToken cancellationToken) => GetOrchestrationMetadataAsync(
+                provider, cancellationToken);
+
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(
+            ProviderConfig provider,
+            CancellationToken cancellationToken) => Task.FromResult(new ProviderMetadata(
+                new ProviderContextCapability(ProviderContextState.Available, 1_000),
+                new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)));
+
+        public Task<int> CountPromptTokensAsync(
+            ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice toolChoice,
+            CancellationToken cancellationToken)
+        {
+            CountCalls++;
+            return Task.FromResult(messages.Any(message =>
+                message.Kind == HarnessMessageKind.RuntimeInstruction) ? 120 : 100);
+        }
+
+        public Task<int> CountPlainPromptTokensAsync(
+            ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed class RuntimeStatusCapability : IProviderRuntimeSystemMessageCapability
+    {
+        public int CallCount { get; private set; }
+
+        public Task<bool> ProbeRuntimeSystemMessageAsync(
+            ProviderConfig provider,
+            CancellationToken cancellationToken)
+        {
+            CallCount++;
+            return Task.FromResult(true);
+        }
     }
 
     private sealed class DelegateTurnExecutor(

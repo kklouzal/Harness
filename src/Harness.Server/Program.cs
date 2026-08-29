@@ -62,6 +62,7 @@ builder.Services.AddSingleton<ProviderCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<ToolPairCompactionMaintenance>();
 builder.Services.AddSingleton<ConversationCompactionMaintenance>();
+builder.Services.AddSingleton<RuntimeContextStatusService>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
 builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());

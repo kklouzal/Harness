@@ -82,6 +82,26 @@ test('provider plugin descriptors drive dynamic provider validation and capabili
     }],
   }]), /bounds are invalid/)
 
+  assert.throws(() => decodeProviderPlugins([{
+    type: 'invalid-url-bound', displayName: 'Invalid URL bound', capabilities: 0,
+    capabilityNames: [], supportedPurposes: [],
+    configurationFields: [{
+      key: 'endpoint', label: 'Endpoint', kind: 'httpUrl', required: true,
+      helpText: null, minimum: null, maximum: null, maximumLength: 2001,
+      projectionName: null,
+    }],
+  }]), /bounds are invalid/)
+
+  assert.throws(() => decodeProviderPlugins([{
+    type: 'blank-help', displayName: 'Blank help', capabilities: 0,
+    capabilityNames: [], supportedPurposes: [],
+    configurationFields: [{
+      key: 'label', label: 'Label', kind: 'string', required: false,
+      helpText: ' ', minimum: null, maximum: null, maximumLength: null,
+      projectionName: null,
+    }],
+  }]), /field is invalid/)
+
   const tooManyFields = Array.from({ length: 101 }, (_, index) => ({
     key: `field${index}`, label: `Field ${index}`, kind: 'string', required: false,
     helpText: null, minimum: null, maximum: null, maximumLength: 100,
@@ -155,6 +175,22 @@ test('provider decoding orders records and omits owner ids', () => {
 test('provider decoding accepts first-class vLLM records', () => {
   const [provider] = decodeProviders([rawProvider({ type: 'vllm' })])
   assert.equal(provider.type, 'vllm')
+})
+
+test('provider decoding enforces plugin-specific URL bounds', () => {
+  const boundedPlugins = decodeProviderPlugins([{
+    type: 'custom', displayName: 'Custom', capabilities: 0,
+    capabilityNames: [], supportedPurposes: [],
+    configurationFields: [{
+      key: 'endpoint', label: 'Endpoint', kind: 'httpUrl', required: true,
+      helpText: null, minimum: null, maximum: null, maximumLength: 20,
+      projectionName: null,
+    }],
+  }])
+  assert.throws(() => decodeProviderRecords([rawProvider({
+    type: 'custom', baseUrl: null, embeddingDimensions: null,
+    configuration: { endpoint: 'https://custom.invalid/api' },
+  })], boundedPlugins), /base URL is invalid/)
 })
 
 test('provider decoding accepts nullable local Codex records', () => {

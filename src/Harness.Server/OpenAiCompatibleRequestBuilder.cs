@@ -1,9 +1,24 @@
+using System.Net.Http.Headers;
 using System.Text.Json;
 
 internal readonly record struct OpenAiCompatibleCacheOptions(bool? CachePrompt = null);
 
 internal static class OpenAiCompatibleRequestBuilder
 {
+    internal static HttpRequestMessage JsonPost(
+        ProviderConfig provider,
+        string relativePath,
+        byte[] content)
+    {
+        var request = new HttpRequestMessage(
+            HttpMethod.Post, new Uri(provider.RequireBaseUrl(), relativePath))
+        {
+            Content = new ByteArrayContent(content)
+        };
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        return request;
+    }
+
     internal static byte[] SerializeChatRequest(
         string model,
         IReadOnlyList<HarnessMessage> messages,
@@ -53,6 +68,11 @@ internal static class OpenAiCompatibleRequestBuilder
             add_generation_prompt = true,
             add_special_tokens = false
         });
+
+    internal static byte[] SerializeVllmDetokenizeRequest(
+        string model,
+        IReadOnlyList<long> tokens) =>
+        SerializeAndBound(new { model, tokens });
 
     internal static byte[] SerializePlainChatRequest(
         string model,
@@ -125,6 +145,7 @@ internal static class OpenAiChatMessageTranslator
         return message.Kind switch
         {
             HarnessMessageKind.Instruction => Text("system", message.Content!),
+            HarnessMessageKind.RuntimeInstruction => Text("system", message.Content!),
             HarnessMessageKind.User => Text("user", message.Content!),
             HarnessMessageKind.Assistant => Assistant(message),
             HarnessMessageKind.ToolResult => new Dictionary<string, object?>

@@ -32,6 +32,20 @@ export function updateQueuedTurn(
   return queue.map((turn) => turn.id === turnId ? update(turn) : turn)
 }
 
+export function transitionQueuedTurn(
+  turn: QueuedTurn,
+  phase: QueuedTurn['phase'],
+  retryAfterRunId?: string | null,
+  error?: string,
+): QueuedTurn {
+  const result: QueuedTurn = { ...turn, phase }
+  delete result.retryAfterRunId
+  delete result.error
+  if (retryAfterRunId !== undefined) result.retryAfterRunId = retryAfterRunId
+  if (error !== undefined) result.error = error
+  return result
+}
+
 export function removeDispatchedHead(queue: QueuedTurn[], turnId: string): QueuedTurn[] {
   return queue[0]?.id === turnId ? queue.slice(1) : queue
 }
@@ -43,7 +57,8 @@ export function removeFailedHead(queue: QueuedTurn[], turnId: string): QueuedTur
 
 export function removeLocalQueuedTurn(queue: QueuedTurn[], turnId: string): QueuedTurn[] {
   const index = queue.findIndex((turn) => turn.id === turnId)
-  if (index < 0 || queue[index].phase === 'dispatching') return queue
+  const turn = queue[index]
+  if (!turn || turn.phase === 'dispatching') return queue
   return [...queue.slice(0, index), ...queue.slice(index + 1)]
 }
 

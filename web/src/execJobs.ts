@@ -97,7 +97,7 @@ export function safeExecJobRelativePath(path: string | null): string | null {
   if (!path || path.startsWith('/') || path.includes('\\') || path.includes('\0')) return null
   const segments = path.split('/')
   if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return null
-  if (/^[A-Za-z]:$/.test(segments[0])) return null
+  if (/^[A-Za-z]:$/.test(segments[0] ?? '')) return null
   return path
 }
 

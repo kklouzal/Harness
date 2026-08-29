@@ -129,6 +129,7 @@ export function deriveProviderSelection(
   const model = currentModel
     ?? catalog.models.find((item) => item.isDefault === true)
     ?? catalog.models[0]
+  if (!model) return null
   const efforts = model.supportedReasoningEfforts
   const reasoningEffort = currentModel && current
     && (current.reasoningEffort === null || efforts?.includes(current.reasoningEffort))

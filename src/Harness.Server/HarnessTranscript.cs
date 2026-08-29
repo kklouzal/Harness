@@ -5,6 +5,7 @@ using System.Text.Json;
 internal enum HarnessMessageKind
 {
     Instruction,
+    RuntimeInstruction,
     User,
     Assistant,
     ToolResult
@@ -186,6 +187,9 @@ internal sealed record HarnessMessage
     internal static HarnessMessage Instruction(string content) =>
         new(HarnessMessageKind.Instruction, RequireContent(content), null, []);
 
+    internal static HarnessMessage RuntimeInstruction(string content) =>
+        new(HarnessMessageKind.RuntimeInstruction, RequireContent(content), null, []);
+
     internal static HarnessMessage User(string content) =>
         new(HarnessMessageKind.User, RequireContent(content), null, []);
 
@@ -265,6 +269,11 @@ internal sealed record HarnessDurableToolExecution(
 
 internal static class HarnessTranscript
 {
+    internal const string CompactionAwarenessInstruction =
+        "Harness may automatically compact older conversation context as it grows. " +
+        "When genuinely durable facts, decisions, identifiers, unresolved blockers, or next steps " +
+        "might otherwise be lost, preserve them using the available durable-memory mechanism when " +
+        "appropriate. Do not write memory solely because compaction may occur.";
     internal const string ArchivedConversationSummaryPrefix =
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =
@@ -477,12 +486,49 @@ internal static class HarnessTranscript
         return result;
     }
 
+    internal static List<HarnessMessage> CreateConversation(
+        string instruction,
+        string? archiveSummary,
+        string? recentSummary,
+        IReadOnlyList<HarnessDurableMessage> durableMessages,
+        IReadOnlyList<HarnessDurableToolExecution> durableTools,
+        string? candidateUserMessage = null) => CreateCompacted(
+            WithCompactionAwareness(instruction),
+            archiveSummary,
+            recentSummary,
+            durableMessages,
+            durableTools,
+            candidateUserMessage);
+
+    internal static string WithCompactionAwareness(string instruction)
+    {
+        ArgumentNullException.ThrowIfNull(instruction);
+        if (instruction.Contains(CompactionAwarenessInstruction, StringComparison.Ordinal))
+            return instruction;
+        return instruction.Length == 0
+            ? CompactionAwarenessInstruction
+            : instruction + "\n\n" + CompactionAwarenessInstruction;
+    }
+
     internal static void Validate(IReadOnlyList<HarnessMessage> messages)
     {
         ArgumentNullException.ThrowIfNull(messages);
+        var runtimeInstructionCount = 0;
         var pendingCallIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var message in messages)
+        for (var index = 0; index < messages.Count; index++)
         {
+            var message = messages[index];
+            if (message.Kind == HarnessMessageKind.RuntimeInstruction)
+            {
+                runtimeInstructionCount++;
+                if (runtimeInstructionCount > 1
+                    || index + 1 >= messages.Count
+                    || messages[index + 1].Kind != HarnessMessageKind.User)
+                {
+                    throw new InvalidOperationException(
+                        "A Harness runtime instruction must appear exactly once immediately before a user message.");
+                }
+            }
             if (message.Kind == HarnessMessageKind.ToolResult)
             {
                 if (!pendingCallIds.Remove(message.ToolCallId!))
@@ -529,14 +575,20 @@ internal static class HarnessTranscript
 
     internal static void AddContextContentBytes(ref int aggregateBytes, string content)
     {
-        var contentBytes = System.Text.Encoding.UTF8.GetByteCount(content);
-        if (contentBytes > HarnessProviderLimits.MaxAggregateContextContentBytes - aggregateBytes)
+        if (!TryAddContextContentBytes(ref aggregateBytes, content))
         {
             throw new InvalidOperationException(
                 "Provider context exceeded the 1 MiB aggregate UTF-8 content limit.");
         }
+    }
 
+    internal static bool TryAddContextContentBytes(ref int aggregateBytes, string content)
+    {
+        var contentBytes = Encoding.UTF8.GetByteCount(content);
+        if (contentBytes > HarnessProviderLimits.MaxAggregateContextContentBytes - aggregateBytes)
+            return false;
         aggregateBytes += contentBytes;
+        return true;
     }
 
     internal static string SummaryResultContent(string summary) =>

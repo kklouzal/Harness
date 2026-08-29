@@ -120,6 +120,7 @@ export function insertCompactionBoundaries<
     let anchor = -1
     for (let index = result.length - 1; index >= 0; index -= 1) {
       const item = result[index]
+      if (!item) continue
       if (compaction.cutoffKind === 'run'
         ? runId(item) === compaction.cutoffSourceId
         : item.kind === 'message' && item.message.id === compaction.cutoffSourceId) {

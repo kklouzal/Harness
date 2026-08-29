@@ -485,6 +485,90 @@ public sealed class OpenAiCompatibleContextServiceTests
     }
 
     [Fact]
+    public async Task RuntimeSystemProbeUsesTheActualLlamaTemplateWithLateSystemOrdering()
+    {
+        string? body = null;
+        var service = CreateService(new RecordingHandler(async (request, _) =>
+        {
+            Assert.Equal("/prefix/apply-template", request.RequestUri!.AbsolutePath);
+            body = await request.Content!.ReadAsStringAsync();
+            return Json("{\"prompt\":\"Harness runtime-system-message capability probe base instruction. " +
+                "[Harness runtime-system-message capability probe: late instruction]\"}");
+        }));
+
+        Assert.True(await service.ProbeRuntimeSystemMessageAsync(
+            Provider(), isVllm: false, "llama.cpp", CancellationToken.None));
+
+        using var document = JsonDocument.Parse(body!);
+        Assert.Equal(
+            ["system", "user", "assistant", "system", "user"],
+            document.RootElement.GetProperty("messages").EnumerateArray()
+                .Select(message => message.GetProperty("role").GetString()));
+    }
+
+    [Fact]
+    public async Task RuntimeSystemProbeUsesVllmTokenizeAndTreatsTemplateRejectionAsUnsupported()
+    {
+        var paths = new List<string>();
+        var accepted = CreateService(new RecordingHandler(async (request, _) =>
+        {
+            paths.Add(request.RequestUri!.AbsolutePath);
+            if (request.RequestUri.AbsolutePath == "/prefix/detokenize")
+            {
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                Assert.Equal("selected", body.RootElement.GetProperty("model").GetString());
+                Assert.Equal(
+                    [11L, 12L, 13L],
+                    body.RootElement.GetProperty("tokens").EnumerateArray()
+                        .Select(token => token.GetInt64()));
+                return Json(
+                    "{\"prompt\":\"Harness runtime-system-message capability probe base instruction. " +
+                    "[Harness runtime-system-message capability probe: late instruction]\"}");
+            }
+            return request.RequestUri.AbsolutePath == "/prefix/tokenize"
+                ? Json("{\"count\":3,\"tokens\":[11,12,13]}")
+                : new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+        Assert.True(await accepted.ProbeRuntimeSystemMessageAsync(
+            Provider() with { Type = ProviderTypes.Vllm },
+            isVllm: true,
+            "vLLM",
+            CancellationToken.None));
+        Assert.Equal(["/prefix/tokenize", "/prefix/detokenize"], paths);
+
+        var rejected = CreateService(new RecordingHandler((_, _) => Task.FromResult(
+            new HttpResponseMessage(HttpStatusCode.UnprocessableEntity))));
+        Assert.False(await rejected.ProbeRuntimeSystemMessageAsync(
+            Provider(), isVllm: false, "llama.cpp", CancellationToken.None));
+
+        var ignored = CreateService(new RecordingHandler((_, _) => Task.FromResult(
+            Json("{\"prompt\":\"Only the base instruction survived.\"}"))));
+        Assert.False(await ignored.ProbeRuntimeSystemMessageAsync(
+            Provider(), isVllm: false, "llama.cpp", CancellationToken.None));
+
+        var vllmIgnored = CreateService(new RecordingHandler((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath == "/prefix/tokenize"
+                ? Json("{\"count\":1,\"tokens\":[42]}")
+                : Json("{\"prompt\":\"Only the base instruction survived.\"}"))));
+        Assert.False(await vllmIgnored.ProbeRuntimeSystemMessageAsync(
+            Provider() with { Type = ProviderTypes.Vllm },
+            isVllm: true,
+            "vLLM",
+            CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RuntimeSystemProbeDoesNotMisclassifyTransientProviderFailure()
+    {
+        var service = CreateService(new RecordingHandler((_, _) => Task.FromResult(
+            new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))));
+
+        await Assert.ThrowsAsync<ProviderContextUnavailableException>(() =>
+            service.ProbeRuntimeSystemMessageAsync(
+                Provider(), isVllm: false, "llama.cpp", CancellationToken.None));
+    }
+
+    [Fact]
     public void SharedGenerationAndTemplateRequestsAdvertiseIdenticalToolsAndChoice()
     {
         var messages = HarnessTranscript.Create("system", []);

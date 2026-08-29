@@ -10,6 +10,7 @@ import {
   removeLocalQueuedTurn,
   queuedTurnPreview,
   shouldWaitForTerminalAfterConflict,
+  transitionQueuedTurn,
   updateQueuedTurn,
   type QueuedTurn,
 } from './composerQueue.ts'
@@ -160,12 +161,25 @@ test('local discard protects dispatching turns and ignores stale item identities
 
 test('failed head remains retryable and locally discardable without overtaking', () => {
   const queue = [queued('first', 'failed'), queued('second')]
-  const retried = updateQueuedTurn(queue, 'first', (turn) => ({ ...turn, phase: 'pending', error: undefined }))
+  const retried = updateQueuedTurn(queue, 'first', (turn) => transitionQueuedTurn(turn, 'pending'))
   assert.equal(dispatchableHead(retried, {
     activeRun: false,
     latestRun: terminalRun,
   })?.id, 'first')
   assert.deepEqual(removeLocalQueuedTurn(queue, 'first').map((turn) => turn.id), ['second'])
+})
+
+test('queue transitions clear stale failure and conflict metadata', () => {
+  const failed: QueuedTurn = {
+    ...queued('first', 'failed'),
+    retryAfterRunId: 'run-old',
+    error: 'old failure',
+  }
+  assert.deepEqual(transitionQueuedTurn(failed, 'pending'), queued('first'))
+  assert.deepEqual(
+    transitionQueuedTurn(failed, 'waiting-for-terminal', 'run-new'),
+    { ...queued('first', 'waiting-for-terminal'), retryAfterRunId: 'run-new' },
+  )
 })
 
 test('queue preview normalizes whitespace and bounds rendered content', () => {

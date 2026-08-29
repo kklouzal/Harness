@@ -66,16 +66,8 @@ internal sealed class MemoryWikiStore
             FROM agent_memory_wiki_pages
             WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id AND path = @path;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        command.Parameters.AddWithValue("agent_id", agentId);
-        command.Parameters.AddWithValue("path", path);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken)
-            ? ReadPage(reader)
-            : null;
+        return await GetSingleAsync(
+            sql, ownerUserId, agentId, "path", path, cancellationToken);
     }
 
     internal async Task<WikiPage?> GetByIdAsync(
@@ -89,14 +81,8 @@ internal sealed class MemoryWikiStore
             FROM agent_memory_wiki_pages
             WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id AND id = @id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        command.Parameters.AddWithValue("agent_id", agentId);
-        command.Parameters.AddWithValue("id", id);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? ReadPage(reader) : null;
+        return await GetSingleAsync(
+            sql, ownerUserId, agentId, "id", id, cancellationToken);
     }
 
     internal async Task<IReadOnlyList<WikiPage>> ListRecentAsync(
@@ -162,6 +148,24 @@ internal sealed class MemoryWikiStore
     private static WikiPage ReadPage(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
         reader.GetDateTime(4), reader.GetDateTime(5));
+
+    private async Task<WikiPage?> GetSingleAsync(
+        string sql,
+        Guid ownerUserId,
+        Guid agentId,
+        string selectorName,
+        object selectorValue,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue(selectorName, selectorValue);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadPage(reader) : null;
+    }
 
     internal sealed record WikiSearchResult(
         Guid Id, string Path, string Title, string Snippet, DateTime CreatedAt, DateTime UpdatedAt);
@@ -291,12 +295,7 @@ internal sealed class MemoryWriteQueue
         CancellationToken cancellationToken = default)
     {
         if (candidates.Count == 0) return true;
-        var first = candidates[0];
-        var ids = candidates.Select(candidate => candidate.Id).ToArray();
-        if (ids.Distinct().Count() != candidates.Count
-            || candidates.Any(candidate => candidate.OwnerUserId != first.OwnerUserId
-                || candidate.AgentId != first.AgentId || candidate.LeaseId != first.LeaseId))
-            return false;
+        if (!TryGetBatchScope(candidates, out var first, out var ids)) return false;
         var contextByPath = suppliedContext.ToDictionary(page => page.Path, StringComparer.Ordinal);
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -464,12 +463,7 @@ internal sealed class MemoryWriteQueue
         CancellationToken cancellationToken)
     {
         if (candidates.Count == 0) return true;
-        var first = candidates[0];
-        var ids = candidates.Select(candidate => candidate.Id).ToArray();
-        if (ids.Distinct().Count() != candidates.Count
-            || candidates.Any(candidate => candidate.OwnerUserId != first.OwnerUserId
-                || candidate.AgentId != first.AgentId || candidate.LeaseId != first.LeaseId))
-            return false;
+        if (!TryGetBatchScope(candidates, out var first, out var ids)) return false;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -487,6 +481,19 @@ internal sealed class MemoryWriteQueue
         }
         await transaction.CommitAsync(cancellationToken);
         return true;
+    }
+
+    private static bool TryGetBatchScope(
+        IReadOnlyList<MemoryWriteCandidate> candidates,
+        out MemoryWriteCandidate first,
+        out Guid[] ids)
+    {
+        var scope = candidates[0];
+        first = scope;
+        ids = candidates.Select(candidate => candidate.Id).ToArray();
+        return ids.Distinct().Count() == candidates.Count
+            && candidates.All(candidate => candidate.OwnerUserId == scope.OwnerUserId
+                && candidate.AgentId == scope.AgentId && candidate.LeaseId == scope.LeaseId);
     }
 
     internal sealed record QueuedMemoryWrite(Guid Id, DateTime CreatedAt);

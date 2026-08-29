@@ -65,6 +65,39 @@ public sealed class WorkspaceSettingsTests : IDisposable
         }
     }
 
+    [Fact]
+    public void AgentWorkspaceMakesWorkspaceLocalToolLinksPortableAcrossMountsAndCopies()
+    {
+        var settings = Settings(_root);
+        var agentId = Guid.NewGuid();
+        var workspace = settings.EnsureAgentWorkspace(agentId);
+        var toolsBin = Path.Combine(workspace, ".tools", "bin");
+        var nodeDirectory = Path.Combine(workspace, ".tools", "node", "bin");
+        Directory.CreateDirectory(nodeDirectory);
+        File.WriteAllText(Path.Combine(nodeDirectory, "node"), "portable");
+
+        var remounted = Path.Combine(toolsBin, "remounted-node");
+        var copied = Path.Combine(toolsBin, "copied-node");
+        var relative = Path.Combine(toolsBin, "relative-node");
+        var system = Path.Combine(toolsBin, "system-env");
+        File.CreateSymbolicLink(remounted,
+            Path.Combine("/old-mount", agentId.ToString("D"), ".tools", "node", "bin", "node"));
+        File.CreateSymbolicLink(copied,
+            Path.Combine("/old-mount", Guid.NewGuid().ToString("D"), ".tools", "node", "bin", "node"));
+        File.CreateSymbolicLink(relative, Path.Combine("..", "node", "bin", "node"));
+        File.CreateSymbolicLink(system, "/usr/bin/env");
+
+        settings.EnsureAgentWorkspace(agentId);
+
+        var expected = Path.Combine("..", "node", "bin", "node");
+        Assert.Equal(expected, new FileInfo(remounted).LinkTarget);
+        Assert.Equal(expected, new FileInfo(copied).LinkTarget);
+        Assert.Equal(expected, new FileInfo(relative).LinkTarget);
+        Assert.Equal("/usr/bin/env", new FileInfo(system).LinkTarget);
+        Assert.Equal("portable", File.ReadAllText(remounted));
+        Assert.Equal("portable", File.ReadAllText(copied));
+    }
+
     private static WorkspaceSettings Settings(string root) => WorkspaceSettings.FromConfiguration(
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -316,6 +349,28 @@ public sealed class ExecToolTests : IDisposable
                     "login=1 interactive=1 tool=tool-ok"
                 }),
                 result.Stdout);
+
+            var transportOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            var transported = JsonSerializer.Deserialize<ExecTool.ExecResult>(
+                JsonSerializer.Serialize(result, transportOptions), transportOptions)!;
+            Assert.Equal(result.Environment, transported.Environment);
+            using var payload = JsonDocument.Parse(
+                JsonSerializer.Serialize(ExecTool.ToProviderPayload(transported)));
+            var reportedEnvironment = payload.RootElement.GetProperty("environment");
+            Assert.Equal("/bin/bash", reportedEnvironment.GetProperty("shell").GetString());
+            Assert.Equal($"{toolsBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                reportedEnvironment.GetProperty("path").GetString());
+            Assert.Equal(Path.Combine(_workspace, ".home"),
+                reportedEnvironment.GetProperty("home").GetString());
+            Assert.Equal(Path.Combine(_workspace, ".tmp"),
+                reportedEnvironment.GetProperty("tmpdir").GetString());
+            Assert.DoesNotContain("$WORKSPACE", payload.RootElement.GetRawText(),
+                StringComparison.Ordinal);
+            var execution = payload.RootElement.GetProperty("execution");
+            Assert.Equal("/bin/bash --noprofile --norc -c",
+                execution.GetProperty("shell").GetString());
+            Assert.Equal("002", execution.GetProperty("umask").GetString());
+            Assert.False(execution.GetProperty("sourced_files").GetBoolean());
         }
         finally
         {

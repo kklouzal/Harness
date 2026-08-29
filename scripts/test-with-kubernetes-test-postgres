@@ -73,7 +73,7 @@ EXPECTED_CONNECTION="$valid" run_case pass "$(make_secret "$valid")" true
 alias_valid='Server=db.example.test;Port=5432;DB=harness_test;User ID=test_user;Password="***"'
 EXPECTED_CONNECTION="$alias_valid" run_case pass "$(make_secret "$alias_valid")"
 
-quoted_semicolon='Host=db.example.test;Port=5432;Database=harness_test;Username=test_user;Password="***"'
+quoted_semicolon='Host=db.example.test;Port=5432;Database=harness_test;Username=test_user;Password="***;quoted"'
 EXPECTED_CONNECTION="$quoted_semicolon" run_case pass "$(make_secret "$quoted_semicolon")"
 
 for rejected in \

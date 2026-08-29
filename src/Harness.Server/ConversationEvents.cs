@@ -197,11 +197,11 @@ internal static class ConversationEvents
         var serialized = JsonSerializer.SerializeToUtf8Bytes(delta, JsonOptions);
         if (delta.Reset)
             await response.WriteAsync($"id: {baselineIds.Next()}\n", cancellationToken);
-        await response.WriteAsync(delta.Reset ? "event: assistant-reset\ndata: " : "event: assistant-delta\ndata: ", cancellationToken);
-        await response.Body.WriteAsync(serialized, cancellationToken);
-        await response.WriteAsync("\n\n", cancellationToken);
-        var flush = await response.BodyWriter.FlushAsync(cancellationToken);
-        if (flush.IsCanceled || flush.IsCompleted) throw new OperationCanceledException(cancellationToken);
+        await WriteEventAsync(
+            response,
+            delta.Reset ? "assistant-reset" : "assistant-delta",
+            serialized,
+            cancellationToken);
     }
 
     private static async Task WriteToolCallStartedAsync(
@@ -210,12 +210,8 @@ internal static class ConversationEvents
         CancellationToken cancellationToken)
     {
         var serialized = JsonSerializer.SerializeToUtf8Bytes(toolCall, JsonOptions);
-        await response.WriteAsync("event: tool-call-started\ndata: ", cancellationToken);
-        await response.Body.WriteAsync(serialized, cancellationToken);
-        await response.WriteAsync("\n\n", cancellationToken);
-        var flush = await response.BodyWriter.FlushAsync(cancellationToken);
-        if (flush.IsCanceled || flush.IsCompleted)
-            throw new OperationCanceledException(cancellationToken);
+        await WriteEventAsync(
+            response, "tool-call-started", serialized, cancellationToken);
     }
 
     private static async Task WriteProviderProgressAsync(
@@ -259,7 +255,17 @@ internal static class ConversationEvents
                 progress.ElapsedMilliseconds
             }, JsonOptions);
         }
-        await response.WriteAsync("event: provider-progress\ndata: ", cancellationToken);
+        await WriteEventAsync(
+            response, "provider-progress", serialized, cancellationToken);
+    }
+
+    private static async Task WriteEventAsync(
+        HttpResponse response,
+        string eventName,
+        ReadOnlyMemory<byte> serialized,
+        CancellationToken cancellationToken)
+    {
+        await response.WriteAsync($"event: {eventName}\ndata: ", cancellationToken);
         await response.Body.WriteAsync(serialized, cancellationToken);
         await response.WriteAsync("\n\n", cancellationToken);
         var flush = await response.BodyWriter.FlushAsync(cancellationToken);

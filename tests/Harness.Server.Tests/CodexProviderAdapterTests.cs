@@ -137,6 +137,10 @@ public sealed class CodexProviderAdapterTests
                 ProviderTypes.LlamaCpp).TurnExecutor.ProviderType);
         Assert.Throws<UnsupportedProviderCapabilityException>(() =>
             catalog.ResolveCapability<IProviderTextCompletionCapability>(ProviderTypes.Codex));
+        Assert.IsAssignableFrom<IProviderRuntimeSystemMessageCapability>(llamaCpp);
+        Assert.IsAssignableFrom<IProviderRuntimeSystemMessageCapability>(vllm);
+        Assert.False(catalog.TryResolveCapability<IProviderRuntimeSystemMessageCapability>(
+            ProviderTypes.Codex, out _));
     }
 
     [Fact]

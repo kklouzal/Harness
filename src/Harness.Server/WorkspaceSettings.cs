@@ -67,6 +67,67 @@ internal sealed record WorkspaceSettings(string RootPath)
         }
 
         Directory.CreateDirectory(toolsBin);
+        MakeWorkspaceToolLinksPortable(path, toolsBin);
         return path;
+    }
+
+    private static void MakeWorkspaceToolLinksPortable(string workspace, string toolsBin)
+    {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(
+                     toolsBin, "*", SearchOption.TopDirectoryOnly))
+        {
+            var linkTarget = new FileInfo(entry).LinkTarget;
+            if (linkTarget is null || !Path.IsPathFullyQualified(linkTarget)
+                                   || !TryGetWorkspaceToolTarget(linkTarget, out var toolTarget))
+                continue;
+
+            var remountedTarget = Path.Combine(workspace, ".tools", toolTarget);
+            var relativeTarget = Path.GetRelativePath(toolsBin, remountedTarget);
+            ReplaceSymbolicLink(entry, relativeTarget);
+        }
+    }
+
+    private static bool TryGetWorkspaceToolTarget(string linkTarget, out string toolTarget)
+    {
+        toolTarget = "";
+        string[] segments;
+        try
+        {
+            segments = Path.GetFullPath(linkTarget)
+                .Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException
+                                          or PathTooLongException)
+        {
+            return false;
+        }
+
+        for (var index = 1; index < segments.Length - 1; index++)
+        {
+            if (!string.Equals(segments[index], ".tools", StringComparison.Ordinal)
+                || !Guid.TryParseExact(segments[index - 1], "D", out _))
+                continue;
+
+            toolTarget = Path.Combine(segments[(index + 1)..]);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void ReplaceSymbolicLink(string path, string relativeTarget)
+    {
+        var temporaryLink = Path.Combine(
+            Path.GetDirectoryName(path)!,
+            $".{Path.GetFileName(path)}.harness-{Guid.NewGuid():N}");
+        try
+        {
+            File.CreateSymbolicLink(temporaryLink, relativeTarget);
+            File.Move(temporaryLink, path, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(temporaryLink);
+        }
     }
 }

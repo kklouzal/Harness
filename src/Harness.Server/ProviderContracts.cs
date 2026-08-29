@@ -11,6 +11,29 @@ internal interface IProviderTurnExecutor
         CancellationToken cancellationToken);
 }
 
+internal static class ProviderTurnRequestContract
+{
+    internal static void ValidateCore(
+        ProviderConfig provider,
+        HarnessTurnRequest request,
+        string providerType)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        ArgumentNullException.ThrowIfNull(request);
+        if (!string.Equals(provider.Type, providerType, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                "Provider type did not match the selected executor.");
+        if (string.IsNullOrWhiteSpace(request.SelectedModel))
+            throw new ArgumentException("Selected model is required.", nameof(request));
+        if (!string.Equals(request.SelectedModel, provider.Model, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                "Selected model did not match the provider configuration.");
+        if (request.Messages is not { Count: > 0 })
+            throw new ArgumentException(
+                "At least one ordered provider message is required.", nameof(request));
+    }
+}
+
 internal enum ProviderHealthState
 {
     Reachable,
@@ -285,10 +308,10 @@ internal static class ProviderResultContract
         }
     }
 
-    private static bool ValidOptionalText(string? value, int maximum) =>
+    internal static bool ValidOptionalText(string? value, int maximum) =>
         value is null || ValidText(value, maximum);
 
-    private static bool ValidText(string? value, int maximum) =>
+    internal static bool ValidText(string? value, int maximum) =>
         !string.IsNullOrWhiteSpace(value) && value.Length <= maximum
         && value == value.Trim();
 }

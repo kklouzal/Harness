@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
@@ -19,6 +20,174 @@ internal sealed class OpenAiCompatibleContextService
     internal const int MaxMetadataResponseBytes = 262_144;
     internal const int MaxTemplateResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
     private static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
+    private const string RuntimeProbeBaseInstruction =
+        "Harness runtime-system-message capability probe base instruction.";
+    private const string RuntimeProbeLateInstruction =
+        "[Harness runtime-system-message capability probe: late instruction]";
+
+    internal async Task<bool> ProbeRuntimeSystemMessageAsync(
+        ProviderConfig provider,
+        bool isVllm,
+        string providerLabel,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        ArgumentException.ThrowIfNullOrWhiteSpace(providerLabel);
+        IReadOnlyList<HarnessMessage> messages =
+        [
+            HarnessMessage.Instruction(RuntimeProbeBaseInstruction),
+            HarnessMessage.User("Earlier user message."),
+            HarnessMessage.Assistant("Earlier assistant message."),
+            HarnessMessage.RuntimeInstruction(RuntimeProbeLateInstruction),
+            HarnessMessage.User("Current user message.")
+        ];
+        var requestBytes = isVllm
+            ? OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
+                provider.Model, messages, "auto")
+            : OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
+        try
+        {
+            using var document = await SendRuntimeSystemProbeAsync(
+                provider,
+                isVllm ? "tokenize" : "apply-template",
+                requestBytes,
+                providerLabel,
+                timeout.Token);
+            if (document is null) return false;
+            if (isVllm)
+            {
+                var tokens = ParseVllmProbeTokens(document.RootElement);
+                var detokenizeBytes = OpenAiCompatibleRequestBuilder.SerializeVllmDetokenizeRequest(
+                    provider.Model, tokens);
+                using var detokenized = await SendRuntimeSystemProbeAsync(
+                    provider, "detokenize", detokenizeBytes, providerLabel, timeout.Token);
+                if (detokenized is null) return false;
+                if (!detokenized.RootElement.TryGetProperty("prompt", out var detokenizedPrompt)
+                    || detokenizedPrompt.ValueKind != JsonValueKind.String)
+                {
+                    throw new ProviderContextUnavailableException(
+                        "vLLM returned invalid runtime-system-message capability data.");
+                }
+                return ContainsOrderedProbeInstructions(detokenizedPrompt.GetString()!);
+            }
+
+            if (!document.RootElement.TryGetProperty("prompt", out var prompt)
+                || prompt.ValueKind != JsonValueKind.String)
+            {
+                throw new ProviderContextUnavailableException(
+                    "llama.cpp returned invalid runtime-system-message capability data.");
+            }
+            return ContainsOrderedProbeInstructions(prompt.GetString()!);
+        }
+        catch (ProviderContextUnavailableException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is HttpRequestException or JsonException or ResponseTooLargeException
+            || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ProviderContextUnavailableException(
+                $"{providerLabel} runtime-system-message capability was unavailable.", exception);
+        }
+    }
+
+    private async Task<JsonDocument?> SendRuntimeSystemProbeAsync(
+        ProviderConfig provider,
+        string endpoint,
+        byte[] requestBytes,
+        string providerLabel,
+        CancellationToken cancellationToken)
+    {
+        using var request = OpenAiCompatibleRequestBuilder.JsonPost(
+            provider, endpoint, requestBytes);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(
+            request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            if (IsDefinitiveTemplateRejection(response.StatusCode)) return null;
+            throw new ProviderContextUnavailableException(
+                $"{providerLabel} runtime-system-message capability was unavailable.");
+        }
+        if (!string.Equals(
+                response.Content.Headers.ContentType?.MediaType,
+                "application/json",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ProviderContextUnavailableException(
+                $"{providerLabel} returned invalid runtime-system-message capability data.");
+        }
+        if (response.Content.Headers.ContentLength is long length
+            && length > MaxTemplateResponseBytes)
+        {
+            throw new ProviderContextUnavailableException(
+                $"{providerLabel} runtime-system-message capability response exceeded its limit.");
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        await using var bounded = new BoundedReadStream(
+            stream, MaxTemplateResponseBytes, static () => new ResponseTooLargeException());
+        return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
+        {
+            AllowTrailingCommas = false,
+            CommentHandling = JsonCommentHandling.Disallow,
+            MaxDepth = 32
+        }, cancellationToken);
+    }
+
+    private static IReadOnlyList<long> ParseVllmProbeTokens(JsonElement root)
+    {
+        if (!root.TryGetProperty("count", out var count)
+            || count.ValueKind != JsonValueKind.Number
+            || !count.TryGetInt32(out var tokenCount)
+            || tokenCount < 0
+            || !root.TryGetProperty("tokens", out var tokensElement)
+            || tokensElement.ValueKind != JsonValueKind.Array)
+        {
+            throw new ProviderContextUnavailableException(
+                "vLLM returned invalid runtime-system-message capability data.");
+        }
+
+        // Do not preallocate from the untrusted declared count. The bounded response limits
+        // actual elements, and equality is validated after enumeration.
+        var tokens = new List<long>();
+        foreach (var token in tokensElement.EnumerateArray())
+        {
+            if (token.ValueKind != JsonValueKind.Number
+                || !token.TryGetInt64(out var tokenId)
+                || tokenId < 0)
+            {
+                throw new ProviderContextUnavailableException(
+                    "vLLM returned invalid runtime-system-message capability data.");
+            }
+            tokens.Add(tokenId);
+        }
+        if (tokens.Count != tokenCount)
+        {
+            throw new ProviderContextUnavailableException(
+                "vLLM returned invalid runtime-system-message capability data.");
+        }
+        return tokens;
+    }
+
+    private static bool ContainsOrderedProbeInstructions(string rendered)
+    {
+        var baseIndex = rendered.IndexOf(
+            RuntimeProbeBaseInstruction, StringComparison.Ordinal);
+        var lateIndex = rendered.IndexOf(
+            RuntimeProbeLateInstruction, StringComparison.Ordinal);
+        return baseIndex >= 0 && lateIndex > baseIndex;
+    }
+
+    private static bool IsDefinitiveTemplateRejection(HttpStatusCode statusCode) => statusCode is
+        HttpStatusCode.BadRequest or
+        HttpStatusCode.NotFound or
+        HttpStatusCode.MethodNotAllowed or
+        HttpStatusCode.UnsupportedMediaType or
+        HttpStatusCode.UnprocessableEntity;
 
     internal async Task<ProviderContextCapability> GetCapabilityAsync(
         ProviderConfig provider,
@@ -152,56 +321,27 @@ internal sealed class OpenAiCompatibleContextService
         }
     }
 
-    internal async Task<int> CountVllmPromptTokensAsync(
+    internal Task<int> CountVllmPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
-        CancellationToken cancellationToken)
-    {
-        var settings = new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
-        try
-        {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
-            var requestBytes = OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
-                provider.Model, messages, toolChoice);
-            using var document = await SendJsonAsync(
-                settings,
-                HttpMethod.Post,
-                "tokenize",
-                requestBytes,
-                MaxTemplateResponseBytes,
-                timeout.Token,
-                "vLLM");
-            if (!document.RootElement.TryGetProperty("count", out var count)
-                || count.ValueKind != JsonValueKind.Number
-                || !count.TryGetInt32(out var tokenCount)
-                || tokenCount < 0)
-            {
-                throw new ProviderContextUnavailableException("vLLM token counting was unavailable.");
-            }
+        CancellationToken cancellationToken) => CountVllmPromptTokensAsync(
+            provider,
+            () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
+                provider.Model, messages, toolChoice),
+            cancellationToken);
 
-            return tokenCount;
-        }
-        catch (ProviderContextUnavailableException)
-        {
-            throw;
-        }
-        catch (Exception exception) when (
-            exception is HttpRequestException
-                or TimeoutException
-                or JsonException
-                or OverflowException
-            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
-        {
-            throw new ProviderContextUnavailableException(
-                "vLLM exact prompt counting was unavailable.", exception);
-        }
-    }
-
-    internal async Task<int> CountPlainVllmPromptTokensAsync(
+    internal Task<int> CountPlainVllmPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
+        CancellationToken cancellationToken) => CountVllmPromptTokensAsync(
+            provider,
+            () => SerializePlainVllmTokenizeRequest(provider.Model, messages),
+            cancellationToken);
+
+    private async Task<int> CountVllmPromptTokensAsync(
+        ProviderConfig provider,
+        Func<byte[]> serializeRequest,
         CancellationToken cancellationToken)
     {
         var providerSettings = new OpenAiCompatibleEndpoint(
@@ -210,7 +350,7 @@ internal sealed class OpenAiCompatibleContextService
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
-            var requestBytes = SerializePlainVllmTokenizeRequest(provider.Model, messages);
+            var requestBytes = serializeRequest();
             using var document = await SendJsonAsync(
                 providerSettings,
                 HttpMethod.Post,

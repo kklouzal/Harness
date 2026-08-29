@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   applyAssistantDelta,
+  isAssistantDelta,
   reconcilePartialAssistant,
   retainPartialAssistantForRun,
   type AssistantDelta,
@@ -15,6 +16,16 @@ const event = (sequence: number, text: string | null, reset = false, complete = 
   text,
   reset,
   complete,
+})
+
+test('assistant delta validation rejects malformed and contradictory live events', () => {
+  assert.equal(isAssistantDelta(event(0, null, true), 'conversation'), true)
+  assert.equal(isAssistantDelta({ ...event(1, 'text'), reasoning: true }, 'conversation'), true)
+  assert.equal(isAssistantDelta(null, 'conversation'), false)
+  assert.equal(isAssistantDelta({ ...event(1, 'text'), runId: '' }, 'conversation'), false)
+  assert.equal(isAssistantDelta({ ...event(1, 'text'), sequence: 1.5 }, 'conversation'), false)
+  assert.equal(isAssistantDelta({ ...event(1, 'text'), complete: true }, 'conversation'), false)
+  assert.equal(isAssistantDelta({ ...event(1, 'text'), reasoning: 'yes' }, 'conversation'), false)
 })
 
 test('a fast partial survives the later creation response for its run only', () => {

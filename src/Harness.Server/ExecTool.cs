@@ -14,6 +14,7 @@ internal static class ExecTool
         RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds);
 
     private const string BashPath = "/bin/bash";
+    private const string BashInvocation = "/bin/bash --noprofile --norc -c";
     private const string SystemPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     private const string HomeDirectory = ".home";
     private const string OutputRoot = ".harness/exec-output";
@@ -250,6 +251,7 @@ internal static class ExecTool
             return Failure($"Required shell '{BashPath}' was not found.");
         }
 
+        ExecEnvironment? environment = null;
         try
         {
             using var process = new Process
@@ -257,11 +259,11 @@ internal static class ExecTool
                 StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command, writableSystem),
                 EnableRaisingEvents = true
             };
-            ApplyEnvironment(process.StartInfo, workingDirectory);
+            environment = ApplyEnvironment(process.StartInfo, workingDirectory);
 
             if (!process.Start())
             {
-                return Failure("Process could not be started.");
+                return Failure("Process could not be started.", environment);
             }
 
             var processGroupId = process.Id;
@@ -287,7 +289,7 @@ internal static class ExecTool
                 return Result(
                     "timed_out", null,
                     $"Foreground command exceeded the configured {FormatTimeout(appliedTimeout)} timeout.",
-                    stdout, stderr);
+                    stdout, stderr, environment);
             }
             catch (OperationCanceledException)
             {
@@ -311,14 +313,14 @@ internal static class ExecTool
                     Bound(
                         $"Command left background process(es) running in process group {processGroupId}; Harness terminated them.",
                         MaxErrorLength),
-                    stdout, stderr);
+                    stdout, stderr, environment);
             }
 
             return Result(
                 process.ExitCode == 0 ? "succeeded" : "failed",
                 process.ExitCode,
                 null,
-                stdout, stderr);
+                stdout, stderr, environment);
         }
         catch (OperationCanceledException)
         {
@@ -326,7 +328,7 @@ internal static class ExecTool
         }
         catch (Exception exception)
         {
-            return Failure($"Command execution failed: {exception.Message}");
+            return Failure($"Command execution failed: {exception.Message}", environment);
         }
     }
 
@@ -346,36 +348,49 @@ internal static class ExecTool
         stderr_spilled = result.StderrSpilled,
         stderr_spill_path = result.StderrSpillPath,
         stderr_spill_error = result.StderrSpillError,
-        environment = new
+        environment = result.Environment is null ? null : new
         {
-            shell = "/bin/bash --noprofile --norc -c",
-            path = "$WORKSPACE/.tools/bin:" + SystemPath,
-            home = "$WORKSPACE/.home",
-            lang = "C.UTF-8",
-            lc_all = "C.UTF-8",
-            debian_frontend = "noninteractive",
-            tmpdir = "$WORKSPACE/.tmp",
+            shell = result.Environment.Shell,
+            path = result.Environment.Path,
+            home = result.Environment.Home,
+            lang = result.Environment.Lang,
+            lc_all = result.Environment.LcAll,
+            debian_frontend = result.Environment.DebianFrontend,
+            tmpdir = result.Environment.Tmpdir
+        },
+        execution = result.Environment is null ? null : new
+        {
+            shell = BashInvocation,
             umask = "002",
             sourced_files = false
         },
         error = result.Error
     };
 
-    internal static void ApplyEnvironment(
+    internal static ExecEnvironment ApplyEnvironment(
         ProcessStartInfo startInfo,
         string workingDirectory)
     {
         var toolsBin = Path.Combine(workingDirectory, ".tools", "bin");
         var home = EnsureExecutionDirectories(workingDirectory);
         var temporary = Path.Combine(workingDirectory, ".tmp");
+        var environment = new ExecEnvironment(
+            BashPath,
+            $"{toolsBin}:{SystemPath}",
+            home,
+            "C.UTF-8",
+            "C.UTF-8",
+            "noninteractive",
+            temporary);
         startInfo.Environment.Clear();
-        startInfo.Environment["SHELL"] = BashPath;
-        startInfo.Environment["PATH"] = $"{toolsBin}:{SystemPath}";
-        startInfo.Environment["HOME"] = home;
-        startInfo.Environment["LANG"] = "C.UTF-8";
-        startInfo.Environment["LC_ALL"] = "C.UTF-8";
-        startInfo.Environment["DEBIAN_FRONTEND"] = "noninteractive";
-        startInfo.Environment["TMPDIR"] = temporary;
+        startInfo.Environment["SHELL"] = environment.Shell;
+        startInfo.Environment["PATH"] = environment.Path;
+        startInfo.Environment["HOME"] = environment.Home;
+        startInfo.Environment["LANG"] = environment.Lang;
+        startInfo.Environment["LC_ALL"] = environment.LcAll;
+        startInfo.Environment["DEBIAN_FRONTEND"] = environment.DebianFrontend;
+        startInfo.Environment["TMPDIR"] = environment.Tmpdir;
+        return environment;
     }
 
     internal static string EnsureExecutionDirectories(string workingDirectory)
@@ -389,12 +404,13 @@ internal static class ExecTool
         return home;
     }
 
-    private static ExecResult Failure(string error) => new(
+    private static ExecResult Failure(string error, ExecEnvironment? environment = null) => new(
         "execution_failed",
         "",
         "",
         null,
-        Bound(error, MaxErrorLength));
+        Bound(error, MaxErrorLength),
+        Environment: environment);
 
     internal static string FormatTimeout(TimeSpan timeout) =>
         $"{Math.Ceiling(timeout.TotalSeconds):0} second" + (Math.Ceiling(timeout.TotalSeconds) == 1 ? "" : "s");
@@ -404,7 +420,8 @@ internal static class ExecTool
         int? exitCode,
         string? error,
         BoundedUtf8Capture stdout,
-        BoundedUtf8Capture stderr)
+        BoundedUtf8Capture stderr,
+        ExecEnvironment environment)
     {
         var stdoutResult = stdout.GetResult();
         var stderrResult = stderr.GetResult();
@@ -423,7 +440,8 @@ internal static class ExecTool
             stderrResult.Truncated,
             stderrResult.Spilled,
             stderrResult.SpillPath,
-            stderrResult.SpillError);
+            stderrResult.SpillError,
+            environment);
     }
 
     internal static async Task TerminateProcessGroupAsync(int processGroupId)
@@ -566,7 +584,17 @@ internal static class ExecTool
         bool StderrTruncated = false,
         bool StderrSpilled = false,
         string? StderrSpillPath = null,
-        string? StderrSpillError = null);
+        string? StderrSpillError = null,
+        ExecEnvironment? Environment = null);
+
+    internal sealed record ExecEnvironment(
+        string Shell,
+        string Path,
+        string Home,
+        string Lang,
+        string LcAll,
+        string DebianFrontend,
+        string Tmpdir);
 
     private sealed class BoundedUtf8Capture(
         int maxBytes,

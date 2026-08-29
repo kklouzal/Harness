@@ -63,7 +63,7 @@ internal sealed class ConversationCompactionMaintenance(
                 currentUsage = ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetrics.CountPromptTokensAsync(
                         contextProvider,
-                        HarnessTranscript.CreateCompacted(
+                        HarnessTranscript.CreateConversation(
                             loaded.SystemPrompt,
                             loaded.ActiveCompaction?.ArchiveContent,
                             loaded.ActiveCompaction?.RecentContent,
@@ -77,7 +77,7 @@ internal sealed class ConversationCompactionMaintenance(
             {
                 contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
                 currentUsage = HarnessTranscript.MeasureUtf8(
-                    HarnessTranscript.CreateCompacted(
+                    HarnessTranscript.CreateConversation(
                         loaded.SystemPrompt,
                         loaded.ActiveCompaction?.ArchiveContent,
                         loaded.ActiveCompaction?.RecentContent,

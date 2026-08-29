@@ -154,6 +154,14 @@ internal interface IProviderRegistryReader
 
 internal sealed class ProviderRegistryStore(IConfiguration configuration) : IProviderRegistryReader
 {
+    private const string DefaultChatSelector = "d.default_chat_provider_id";
+    private const string DefaultCompactionSelector =
+        "COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)";
+    private const string DefaultEmbeddingSelector = "d.default_embedding_provider_id";
+    private const string DefaultMemoryCuratorSelector =
+        "COALESCE(d.default_memory_curator_provider_id, "
+        + "d.default_compaction_provider_id, d.default_chat_provider_id)";
+
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
@@ -173,81 +181,36 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
     }
 
-    internal async Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken)
-    {
-        const string sql = """
-            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
-                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
-                   p.configuration::text
-            FROM provider_defaults d
-            INNER JOIN providers p ON p.id = d.default_chat_provider_id AND p.owner_user_id = d.owner_user_id
-            WHERE d.owner_user_id = @owner_user_id;
-            """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
-    }
+    internal Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultChatSelector, ownerUserId, cancellationToken);
 
-    internal async Task<ProviderConfig?> GetDefaultCompactionAsync(
+    internal Task<ProviderConfig?> GetDefaultCompactionAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultCompactionSelector, ownerUserId, cancellationToken);
+
+    internal Task<ProviderConfig?> GetDefaultEmbeddingAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultEmbeddingSelector, ownerUserId, cancellationToken);
+
+    internal Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultMemoryCuratorSelector, ownerUserId, cancellationToken);
+
+    private async Task<ProviderConfig?> GetDefaultAsync(
+        string providerIdSelector,
         Guid ownerUserId,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $$"""
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
                    p.configuration::text
             FROM provider_defaults d
             INNER JOIN providers p
-                ON p.id = COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)
-               AND p.owner_user_id = d.owner_user_id
-            WHERE d.owner_user_id = @owner_user_id;
-            """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
-    }
-
-    internal async Task<ProviderConfig?> GetDefaultEmbeddingAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken)
-    {
-        const string sql = """
-            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
-                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
-                   p.configuration::text
-            FROM provider_defaults d
-            INNER JOIN providers p
-                ON p.id = d.default_embedding_provider_id
-               AND p.owner_user_id = d.owner_user_id
-            WHERE d.owner_user_id = @owner_user_id;
-            """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
-    }
-
-    internal async Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken)
-    {
-        const string sql = """
-            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
-                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
-                   p.configuration::text
-            FROM provider_defaults d
-            INNER JOIN providers p
-                ON p.id = COALESCE(d.default_memory_curator_provider_id,
-                                   d.default_compaction_provider_id,
-                                   d.default_chat_provider_id)
+                ON p.id = {{providerIdSelector}}
                AND p.owner_user_id = d.owner_user_id
             WHERE d.owner_user_id = @owner_user_id;
             """;

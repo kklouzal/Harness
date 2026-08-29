@@ -144,6 +144,12 @@ internal interface IProviderNativeContinuationCapability
 internal interface IProviderDeferredToolExecutionCapability;
 internal interface IProviderInlineToolExecutionCapability;
 internal interface IProviderPromptCachingCapability;
+internal interface IProviderRuntimeSystemMessageCapability
+{
+    Task<bool> ProbeRuntimeSystemMessageAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken);
+}
 
 internal sealed record ProviderAuthenticationStatus(
     bool Authenticated,
@@ -315,11 +321,11 @@ internal static class ProviderModelCatalogContract
         foreach (var model in models)
         {
             if (model is null
-                || !ValidText(model.Id, ProviderConfig.MaxModelLength)
+                || !ProviderResultContract.ValidText(model.Id, ProviderConfig.MaxModelLength)
                 || !ids.Add(model.Id)
-                || !ValidOptionalText(model.Name, 500)
-                || !ValidOptionalText(model.DisplayName, 500)
-                || !ValidOptionalText(model.Description, 10_000)
+                || !ProviderResultContract.ValidOptionalText(model.Name, 500)
+                || !ProviderResultContract.ValidOptionalText(model.DisplayName, 500)
+                || !ProviderResultContract.ValidOptionalText(model.Description, 10_000)
                 || model.ContextMaximum is <= 0
                 || !TryNormalizeStrings(model.InputModalities, out var modalities)
                 || !TryNormalizeStrings(
@@ -352,19 +358,13 @@ internal static class ProviderModelCatalogContract
         for (var index = 0; index < values.Count; index++)
         {
             var value = values[index];
-            if (!ValidText(value, 100) || !seen.Add(value)) return false;
+            if (!ProviderResultContract.ValidText(value, 100) || !seen.Add(value)) return false;
             copy[index] = value;
         }
         normalized = Array.AsReadOnly(copy);
         return true;
     }
 
-    private static bool ValidOptionalText(string? value, int maximum) =>
-        value is null || ValidText(value, maximum);
-
-    private static bool ValidText(string? value, int maximum) =>
-        !string.IsNullOrWhiteSpace(value) && value.Length <= maximum
-        && value == value.Trim();
 }
 
 internal sealed class ProviderModelCatalogException : ProviderProtocolException

@@ -222,6 +222,10 @@ internal static class ExecSandbox
             && string.Equals(Path.GetFileName(processPath), "dotnet", StringComparison.Ordinal))
             return processPath;
 
+        var runtimeHost = Path.GetFullPath(Path.Combine(
+            RuntimeEnvironment.GetRuntimeDirectory(), "..", "..", "..", "dotnet"));
+        if (File.Exists(runtimeHost)) return runtimeHost;
+
         const string conventionalHost = "/usr/share/dotnet/dotnet";
         if (File.Exists(conventionalHost)) return conventionalHost;
         throw new InvalidOperationException("The dotnet host path is unavailable for sandboxed execution.");

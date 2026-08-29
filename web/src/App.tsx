@@ -1,9 +1,9 @@
 import { FormEvent, KeyboardEvent, ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   applyAssistantDelta,
+  isAssistantDelta,
   reconcilePartialAssistant,
   retainPartialAssistantForRun,
-  type AssistantDelta,
   type PartialAssistant,
 } from './assistantDelta.ts'
 import {
@@ -22,10 +22,11 @@ import {
   removeLocalQueuedTurn,
   queuedTurnPreview,
   shouldWaitForTerminalAfterConflict,
+  transitionQueuedTurn,
   updateQueuedTurn,
   type QueuedTurn,
 } from './composerQueue.ts'
-import { composerDraft, removeComposerDraft, setComposerDraft } from './composerDrafts.ts'
+import { composerDraft, setComposerDraft } from './composerDrafts.ts'
 import { transcriptNodes } from './transcriptView.ts'
 import {
   COMPOSER_SESSION_KEY,
@@ -721,7 +722,7 @@ export function App() {
         compaction.triggerRunId === activeRun.id) ?? null
     : null
   const latestCompaction = compactions.length > 0 ? compactions[compactions.length - 1] : null
-  const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+  const latestRun = runs.at(-1) ?? null
   const latestFailedCompaction = latestCompaction?.status === 'failed'
     && latestCompaction.triggerRunId === (activeRun?.id ?? latestRun?.id)
     ? latestCompaction
@@ -850,7 +851,7 @@ export function App() {
   ) => setErrors((current) => setErrorChannel(
     current,
     channel,
-    error === null ? null : { message: error, scope },
+    error === null ? null : { message: error, ...(scope ? { scope } : {}) },
   ))
 
   useEffect(() => {
@@ -1139,7 +1140,8 @@ export function App() {
     setProvidersLoading(true)
     setProviderError(null)
     try {
-      const loaded = decodeProviders(await api<unknown>('/api/providers', { signal }), plugins)
+      const loaded = decodeProviders(await api<unknown>(
+        '/api/providers', signal ? { signal } : undefined), plugins)
       setProviders(loaded)
       setSelectedStatusProviderId((current) => loaded.some((provider) => provider.id === current)
         ? current
@@ -1152,7 +1154,8 @@ export function App() {
   }
 
   async function loadProviderPlugins(signal?: AbortSignal) {
-    const loaded = decodeProviderPlugins(await api<unknown>('/api/provider-plugins', { signal }))
+    const loaded = decodeProviderPlugins(await api<unknown>(
+      '/api/provider-plugins', signal ? { signal } : undefined))
     setProviderPlugins(loaded)
     return loaded
   }
@@ -1196,7 +1199,8 @@ export function App() {
     api<Agent[]>('/api/agents', { signal: controller.signal })
       .then((items) => {
         setAgents(items)
-        if (items.length > 0) setSelectedAgentId(items[0].id)
+        const firstAgent = items[0]
+        if (firstAgent) setSelectedAgentId(firstAgent.id)
       })
       .catch((reason: Error) => !controller.signal.aborted &&
         setChannelError('bootstrap', reason.message))
@@ -1420,7 +1424,10 @@ export function App() {
         )
         if (matchingPendingLoad) pendingUnsentNavigationRef.current = null
         if (target) setSelectedConversationId(target.conversationId)
-        else if (!matchingPendingLoad && items.length > 0) setSelectedConversationId(items[0].id)
+        else if (!matchingPendingLoad) {
+          const firstConversation = items[0]
+          if (firstConversation) setSelectedConversationId(firstConversation.id)
+        }
       })
       .catch((reason: Error) => !controller.signal.aborted &&
         setChannelError('conversation', reason.message))
@@ -1539,15 +1546,19 @@ export function App() {
       }
     }
     const consumeDelta = (event: MessageEvent, reset: boolean) => {
-      let delta: AssistantDelta
+      let parsed: unknown
       try {
-        delta = JSON.parse(event.data) as AssistantDelta
+        parsed = JSON.parse(event.data)
       } catch {
         resetPartial()
         return
       }
-      if (delta.conversationId !== conversationId || !isCurrentLifecycle()
-          || !Number.isSafeInteger(delta.sequence) || delta.sequence < 0) return
+      if (!isAssistantDelta(parsed, conversationId)) {
+        resetPartial()
+        return
+      }
+      const delta = parsed
+      if (!isCurrentLifecycle()) return
       setProviderProgress((current) => current?.runId === delta.runId ? null : current)
       if (delta.reasoning)
         setPartialReasoning((partial) => applyAssistantDelta(partial, delta, reset))
@@ -1671,7 +1682,7 @@ export function App() {
   useEffect(() => {
     if (!execJobsOpen || visibleExecJobs.length === 0) return
     if (!selectedExecJobId || !visibleExecJobs.some((job) => job.id === selectedExecJobId)) {
-      setSelectedExecJobId(visibleExecJobs[0].id)
+      setSelectedExecJobId(visibleExecJobs[0]?.id ?? null)
     }
   }, [execJobsOpen, visibleExecJobs, selectedExecJobId])
 
@@ -2083,11 +2094,8 @@ export function App() {
     dispatchingConversationIdsRef.current.add(conversationId)
     setQueuedTurnsByConversation((current) => ({
       ...current,
-      [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id, (item) => ({
-        ...item,
-        phase: 'dispatching',
-        error: undefined,
-      })),
+      [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id,
+        (item) => transitionQueuedTurn(item, 'dispatching')),
     }))
 
     void api<Turn>(
@@ -2125,18 +2133,18 @@ export function App() {
             [conversationId]: updateQueuedTurn(
               current[conversationId] ?? [],
               turn.id,
-              (item) => ({
-                ...item,
-                phase: disposition.wait
+              (item) => transitionQueuedTurn(
+                item,
+                disposition.wait
                   ? 'waiting-for-terminal'
                   : observedLatest?.id !== conflictedRunId
                     ? 'pending'
                     : 'failed',
-                retryAfterRunId: disposition.wait ? disposition.retryAfterRunId : undefined,
-                error: disposition.wait || observedLatest?.id !== conflictedRunId
+                disposition.wait ? disposition.retryAfterRunId : undefined,
+                disposition.wait || observedLatest?.id !== conflictedRunId
                   ? undefined
                   : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
-              }),
+              ),
             ),
           }))
         }).catch((refreshReason: unknown) => {
@@ -2145,13 +2153,14 @@ export function App() {
             [conversationId]: updateQueuedTurn(
               current[conversationId] ?? [],
               turn.id,
-              (item) => ({
-                ...item,
-                phase: 'failed',
-                error: refreshReason instanceof Error
+              (item) => transitionQueuedTurn(
+                item,
+                'failed',
+                undefined,
+                refreshReason instanceof Error
                   ? `Could not refresh active run state: ${refreshReason.message}`
                   : 'Could not refresh active run state.',
-              }),
+              ),
             ),
           }))
         }).finally(() => {
@@ -2161,14 +2170,14 @@ export function App() {
       }
       setQueuedTurnsByConversation((current) => ({
         ...current,
-        [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id, (item) => ({
-          ...item,
-          phase: 'failed',
-          retryAfterRunId: undefined,
-          error: reason instanceof Error
+        [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id,
+          (item) => transitionQueuedTurn(
+            item,
+            'failed',
+            undefined,
+            reason instanceof Error
             ? reason.message
-            : 'Could not send message and start assistant.',
-        })),
+            : 'Could not send message and start assistant.')),
       }))
       if (selectedConversationIdRef.current === conversationId) {
         setChannelError('mutation', null)
@@ -2187,7 +2196,7 @@ export function App() {
       [conversationId]: updateQueuedTurn(
         current[conversationId] ?? [],
         failedQueuedTurn.id,
-        (turn) => ({ ...turn, phase: 'pending', error: undefined }),
+        (turn) => transitionQueuedTurn(turn, 'pending'),
       ),
     }))
     setChannelError('mutation', null)

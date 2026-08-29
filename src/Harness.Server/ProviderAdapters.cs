@@ -41,19 +41,7 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
         HarnessTurnRequest request,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(provider);
-        ArgumentNullException.ThrowIfNull(request);
-        if (!string.Equals(provider.Type, ProviderType, StringComparison.Ordinal))
-            throw new InvalidOperationException(
-                "Provider type did not match the selected executor.");
-        if (string.IsNullOrWhiteSpace(request.SelectedModel))
-            throw new ArgumentException("Selected model is required.", nameof(request));
-        if (!string.Equals(request.SelectedModel, provider.Model, StringComparison.Ordinal))
-            throw new InvalidOperationException(
-                "Selected model did not match the provider configuration.");
-        if (request.Messages is not { Count: > 0 })
-            throw new ArgumentException(
-                "At least one ordered provider message is required.", nameof(request));
+        ProviderTurnRequestContract.ValidateCore(provider, request, ProviderType);
         if (request.ContinuationId is not null)
             throw new InvalidOperationException(
                 $"{ProviderType} does not support durable continuation IDs.");
@@ -80,8 +68,17 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     IProviderModelCatalogCapability, IProviderEmbeddingCapability,
     IProviderStreamingChatCapability, IProviderRequiredToolChoiceCapability,
     IProviderDeferredToolExecutionCapability,
-    IProviderPromptCachingCapability
+    IProviderPromptCachingCapability,
+    IProviderRuntimeSystemMessageCapability
 {
+    internal const ProviderCapabilities Capabilities =
+        ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
+        ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution |
+        ProviderCapabilities.RequiredToolChoice |
+        ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
+        ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
+        ProviderCapabilities.Health | ProviderCapabilities.PromptCaching;
+
     internal static readonly IReadOnlyList<ProviderConfigurationFieldDescriptor> ConfigurationFields =
     [
         new(
@@ -173,6 +170,12 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                 provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken),
         $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
 
+    public async Task<bool> ProbeRuntimeSystemMessageAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken) =>
+        await contextService.ProbeRuntimeSystemMessageAsync(
+            provider, IsVllm, Descriptor.DisplayName, cancellationToken);
+
     public Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
@@ -243,12 +246,7 @@ internal sealed class LlamaCppProviderAdapter(
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.LlamaCpp,
         "llama.cpp",
-        ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
-        ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution |
-        ProviderCapabilities.RequiredToolChoice |
-        ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
-        ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
-        ProviderCapabilities.Health | ProviderCapabilities.PromptCaching,
+        OpenAiCompatibleProviderAdapter.Capabilities,
         OpenAiCompatibleProviderAdapter.ConfigurationFields);
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
@@ -271,12 +269,7 @@ internal sealed class VllmProviderAdapter(
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.Vllm,
         "vLLM",
-        ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
-        ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution |
-        ProviderCapabilities.RequiredToolChoice |
-        ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
-        ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
-        ProviderCapabilities.Health | ProviderCapabilities.PromptCaching,
+        OpenAiCompatibleProviderAdapter.Capabilities,
         OpenAiCompatibleProviderAdapter.ConfigurationFields);
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;

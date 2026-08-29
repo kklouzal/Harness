@@ -7,6 +7,27 @@ namespace Harness.Server.Tests;
 public sealed class HarnessTranscriptTests
 {
     [Fact]
+    public void ConversationTranscriptAddsCompactionAwarenessOnceWithoutChangingGenericPrompts()
+    {
+        var conversation = HarnessTranscript.CreateConversation(
+            "agent policy", null, null, [], []);
+        var generic = HarnessTranscript.Create("summary policy", []);
+
+        var instruction = Assert.Single(conversation).Content!;
+        Assert.StartsWith("agent policy\n\n", instruction, StringComparison.Ordinal);
+        Assert.Equal(
+            1,
+            instruction.Split(
+                HarnessTranscript.CompactionAwarenessInstruction,
+                StringSplitOptions.None).Length - 1);
+        Assert.Equal(instruction, HarnessTranscript.WithCompactionAwareness(instruction));
+        Assert.DoesNotContain(
+            HarnessTranscript.CompactionAwarenessInstruction,
+            Assert.Single(generic).Content,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ContinuationFingerprintIsStableAndBindsProviderScopeConfigurationModelPromptAndToolContract()
     {
         var provider = Provider("codex", "model-a", "{}");

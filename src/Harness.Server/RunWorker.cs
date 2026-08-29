@@ -20,6 +20,7 @@ internal sealed class RunWorker(
     ExecJobStore execJobStore,
     IExecRuntime execRuntime,
     IRuntimeSettingsAccessor runtimeSettingsAccessor,
+    RuntimeContextStatusService runtimeContextStatusService,
     TimeProvider timeProvider,
     ILogger<RunWorker> logger) : BackgroundService
 {
@@ -121,6 +122,8 @@ internal sealed class RunWorker(
                 var providerPromptMetrics = providerPlugin as IProviderPromptMetricsCapability;
                 var providerNativeContinuation =
                     providerPlugin as IProviderNativeContinuationCapability;
+                var providerRuntimeSystemMessage =
+                    providerPlugin as IProviderRuntimeSystemMessageCapability;
                 if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
                     throw new InvalidOperationException(
                         "Assistant delta stream could not start for the active run.");
@@ -133,7 +136,9 @@ internal sealed class RunWorker(
                     toolPairCompactionMaintenance, timeProvider.GetUtcNow().UtcDateTime,
                     execJobStore, logger, runtimeSettingsAccessor, providerDisplayName,
                     providerNativeContinuation, execRuntime,
-                    conversationCompactionMaintenance);
+                    conversationCompactionMaintenance,
+                    runtimeContextStatusService,
+                    providerRuntimeSystemMessage);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -297,7 +302,9 @@ internal sealed class RunWorker(
         string providerDisplayName = "Provider",
         IProviderNativeContinuationCapability? providerNativeContinuation = null,
         IExecRuntime? execRuntime = null,
-        ConversationCompactionMaintenance? conversationCompactionMaintenance = null)
+        ConversationCompactionMaintenance? conversationCompactionMaintenance = null,
+        RuntimeContextStatusService? runtimeContextStatusService = null,
+        IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage = null)
     {
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -352,7 +359,9 @@ internal sealed class RunWorker(
                 continuationScope,
                 providerPromptMetrics,
                 providerDisplayName,
-                execRuntime);
+                execRuntime,
+                runtimeContextStatusService,
+                providerRuntimeSystemMessage);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -365,6 +374,20 @@ internal sealed class RunWorker(
         var usageAccumulator = new RunUsageAccumulator();
         var terminalPreambleRetries = 0;
         var requireToolOnNextTurn = false;
+        var promptMetrics = providerPromptMetrics
+            ?? throw new UnsupportedProviderCapabilityException(
+                provider.Type, nameof(IProviderPromptMetricsCapability));
+        var preparedPrompt = await PreparePromptAsync(
+            provider,
+            messages,
+            HarnessToolChoice.Auto,
+            promptMetrics,
+            runtimeSettingsAccessor,
+            runtimeContextStatusService,
+            providerRuntimeSystemMessage,
+            cancellationToken);
+        messages = preparedPrompt.Messages;
+        int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
 
         while (true)
         {
@@ -373,27 +396,17 @@ internal sealed class RunWorker(
                 ? HarnessToolChoice.Required
                 : HarnessToolChoice.Auto;
             int maxCompletionTokens;
-            if (providerPromptMetrics is { } promptMetrics)
+            if (preparedMaxCompletionTokens is int prepared
+                && toolChoice == HarnessToolChoice.Auto)
             {
-                var metadata = ProviderResultContract.Validate(
-                    await promptMetrics.GetOrchestrationMetadataAsync(
-                        provider, cancellationToken));
-                if (metadata.Capability.ContextMaximum is not int contextMaximum)
-                    throw new ProviderContextUnavailableException(
-                        "Provider context metadata was unavailable.");
-                var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics.CountPromptTokensAsync(
-                        provider, messages, toolChoice, cancellationToken));
-                var reservedHeadroom = (await (runtimeSettingsAccessor
-                        ?? throw new InvalidOperationException("Runtime settings are unavailable."))
-                    .GetAsync(cancellationToken)).ReservedCompletionTokens;
-                maxCompletionTokens = CalculateCompletionAdmission(
-                    contextMaximum, promptTokenCount, reservedHeadroom);
+                maxCompletionTokens = prepared;
+                preparedMaxCompletionTokens = null;
             }
             else
             {
-                throw new UnsupportedProviderCapabilityException(
-                    provider.Type, nameof(IProviderPromptMetricsCapability));
+                maxCompletionTokens = await CalculateCompletionAdmissionAsync(
+                    provider, messages, toolChoice, promptMetrics,
+                    runtimeSettingsAccessor, cancellationToken);
             }
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(provider.RequestTimeout);
@@ -659,7 +672,9 @@ internal sealed class RunWorker(
         string? continuationScope,
         IProviderPromptMetricsCapability? providerPromptMetrics,
         string providerDisplayName,
-        IExecRuntime? execRuntime)
+        IExecRuntime? execRuntime,
+        RuntimeContextStatusService? runtimeContextStatusService,
+        IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage)
     {
         var continuationId = supportsNativeContinuation
             ? context.ProviderContinuationId
@@ -689,6 +704,23 @@ internal sealed class RunWorker(
             ? SelectNativeTurnMessages(
                 context.Messages, context.CurrentRunMessages, continuationId)
             : context.Messages.ToList();
+        int? preparedMaxCompletionTokens = null;
+        if (!supportsNativeContinuation)
+        {
+            var preparedPrompt = await PreparePromptAsync(
+                provider,
+                messages,
+                HarnessToolChoice.Auto,
+                providerPromptMetrics
+                    ?? throw new UnsupportedProviderCapabilityException(
+                        provider.Type, nameof(IProviderPromptMetricsCapability)),
+                runtimeSettingsAccessor,
+                runtimeContextStatusService,
+                providerRuntimeSystemMessage,
+                cancellationToken);
+            messages = preparedPrompt.Messages;
+            preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
+        }
         var terminalPreambleRetries = 0;
         var usageAccumulator = new RunUsageAccumulator();
         var toolSequence = 0;
@@ -713,20 +745,17 @@ internal sealed class RunWorker(
                 var promptMetrics = providerPromptMetrics
                     ?? throw new UnsupportedProviderCapabilityException(
                         provider.Type, nameof(IProviderPromptMetricsCapability));
-                var metadata = ProviderResultContract.Validate(
-                    await promptMetrics.GetOrchestrationMetadataAsync(
-                        provider, cancellationToken));
-                if (metadata.Capability.ContextMaximum is not int contextMaximum)
-                    throw new ProviderContextUnavailableException(
-                        "Provider context metadata was unavailable.");
-                var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics.CountPromptTokensAsync(
-                        provider, messages, HarnessToolChoice.Auto, cancellationToken));
-                var reservedHeadroom = (await (runtimeSettingsAccessor
-                        ?? throw new InvalidOperationException("Runtime settings are unavailable."))
-                    .GetAsync(cancellationToken)).ReservedCompletionTokens;
-                maxCompletionTokens = CalculateCompletionAdmission(
-                    contextMaximum, promptTokenCount, reservedHeadroom);
+                if (preparedMaxCompletionTokens is int prepared)
+                {
+                    maxCompletionTokens = prepared;
+                    preparedMaxCompletionTokens = null;
+                }
+                else
+                {
+                    maxCompletionTokens = await CalculateCompletionAdmissionAsync(
+                        provider, messages, HarnessToolChoice.Auto, promptMetrics,
+                        runtimeSettingsAccessor, cancellationToken);
+                }
             }
             using var callbackGate = new SemaphoreSlim(1, 1);
             async Task<HarnessToolResult> HandleToolAsync(
@@ -1432,7 +1461,10 @@ internal sealed class RunWorker(
                 && !string.Equals(existingThreadId, continuationId, StringComparison.Ordinal))
                 throw new InvalidOperationException(
                     "Provider continuation ID did not match the conversation's durable state.");
-            if (!string.Equals(reader.GetString(1), expectedSystemPrompt, StringComparison.Ordinal))
+            if (!string.Equals(
+                    HarnessTranscript.WithCompactionAwareness(reader.GetString(1)),
+                    expectedSystemPrompt,
+                    StringComparison.Ordinal))
                 throw new InvalidOperationException(
                     "Agent system prompt changed while the native provider turn was running.");
         }
@@ -1544,6 +1576,75 @@ internal sealed class RunWorker(
         var calculated = MaxProviderResponseBytes
             + (long)maxCompletionTokens * ProviderStreamBytesPerCompletionToken;
         return (int)Math.Min(calculated, MaxProviderStreamBytes);
+    }
+
+    internal static async Task<PreparedPrompt> PreparePromptAsync(
+        ProviderConfig provider,
+        List<HarnessMessage> messages,
+        HarnessToolChoice toolChoice,
+        IProviderPromptMetricsCapability promptMetrics,
+        IRuntimeSettingsAccessor? runtimeSettingsAccessor,
+        RuntimeContextStatusService? runtimeContextStatusService,
+        IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage,
+        CancellationToken cancellationToken)
+    {
+        var metadata = ProviderResultContract.Validate(
+            await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
+        if (metadata.Capability.ContextMaximum is not int contextMaximum)
+            throw new ProviderContextUnavailableException(
+                "Provider context metadata was unavailable.");
+        var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
+            await promptMetrics.CountPromptTokensAsync(
+                provider, messages, toolChoice, cancellationToken));
+        var reservedHeadroom = (await (runtimeSettingsAccessor
+                ?? throw new InvalidOperationException("Runtime settings are unavailable."))
+            .GetAsync(cancellationToken)).ReservedCompletionTokens;
+        var maxCompletionTokens = CalculateCompletionAdmission(
+            contextMaximum, promptTokenCount, reservedHeadroom);
+        if (runtimeContextStatusService is not null
+            && providerRuntimeSystemMessage is not null
+            && await runtimeContextStatusService.IsSupportedAsync(
+                provider, providerRuntimeSystemMessage, cancellationToken)
+            && RuntimeContextStatusService.TryProject(
+                messages,
+                runtimeContextStatusService.Create(promptTokenCount, contextMaximum),
+                out var projected))
+        {
+            var projectedPromptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
+                await promptMetrics.CountPromptTokensAsync(
+                    provider, projected, toolChoice, cancellationToken));
+            if ((long)contextMaximum - projectedPromptTokenCount - reservedHeadroom >= 1)
+            {
+                messages = projected;
+                maxCompletionTokens = CalculateCompletionAdmission(
+                    contextMaximum, projectedPromptTokenCount, reservedHeadroom);
+            }
+        }
+
+        return new PreparedPrompt(messages, maxCompletionTokens);
+    }
+
+    private static async Task<int> CalculateCompletionAdmissionAsync(
+        ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages,
+        HarnessToolChoice toolChoice,
+        IProviderPromptMetricsCapability promptMetrics,
+        IRuntimeSettingsAccessor? runtimeSettingsAccessor,
+        CancellationToken cancellationToken)
+    {
+        var metadata = ProviderResultContract.Validate(
+            await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
+        if (metadata.Capability.ContextMaximum is not int contextMaximum)
+            throw new ProviderContextUnavailableException(
+                "Provider context metadata was unavailable.");
+        var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
+            await promptMetrics.CountPromptTokensAsync(
+                provider, messages, toolChoice, cancellationToken));
+        var reservedHeadroom = (await (runtimeSettingsAccessor
+                ?? throw new InvalidOperationException("Runtime settings are unavailable."))
+            .GetAsync(cancellationToken)).ReservedCompletionTokens;
+        return CalculateCompletionAdmission(
+            contextMaximum, promptTokenCount, reservedHeadroom);
     }
 
     internal static int CalculateCompletionAdmission(
@@ -1789,7 +1890,7 @@ internal sealed class RunWorker(
             durableMessages, durableTools, compaction);
         return new RunContext(
             agentId,
-            HarnessTranscript.CreateCompacted(
+            HarnessTranscript.CreateConversation(
                 systemPrompt, compaction?.ArchiveContent, compaction?.RecentContent,
                 projected.Messages, projected.Tools),
             durableMessages
@@ -2532,6 +2633,9 @@ internal sealed class RunWorker(
         List<HarnessMessage> CurrentRunMessages,
         string? ProviderContinuationId,
         string? ProviderContinuationFingerprint);
+    internal sealed record PreparedPrompt(
+        List<HarnessMessage> Messages,
+        int MaxCompletionTokens);
     private sealed record ToolCall(string ProviderCallId, string Name, string ArgumentsJson);
     private sealed record ParsedToolCall(
         ToolCall Call,

@@ -70,6 +70,22 @@ public sealed class ProviderRegistryTests
             "{\"endpoint\":\"https://custom.invalid/api/\",\"batchSize\":8,\"trace\":false,\"label\":\"local\"}",
             input.ConfigurationJson);
 
+        var shortUrlDescriptor = descriptor with
+        {
+            ConfigurationFields =
+            [
+                new("endpoint", "Endpoint", ProviderConfigurationFieldType.HttpUrl,
+                    Required: true, MaximumLength: 20,
+                    Projection: ProviderConfigurationProjection.BaseUrl)
+            ]
+        };
+        using var longEndpoint = JsonDocument.Parse(
+            "{\"endpoint\":\"https://custom.invalid/api\"}");
+        Assert.False(ProviderConfig.TryNormalize(
+            "Custom", "custom", "model", 30, true, 0, longEndpoint.RootElement,
+            shortUrlDescriptor, out _, out error));
+        Assert.Contains("Endpoint", error, StringComparison.Ordinal);
+
         using var unknown = JsonDocument.Parse(
             "{\"endpoint\":\"https://custom.invalid\",\"providerSpecificSecret\":true}");
         Assert.False(ProviderConfig.TryNormalize(

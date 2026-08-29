@@ -122,6 +122,26 @@ public sealed class CodexAuthEndpointTests
         Assert.DoesNotContain("credential", text, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task Start_ValidatesExpiryAgainstTheInjectedClock()
+    {
+        var now = new DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var service = new StubAccountService
+        {
+            StartLogin = _ => Task.FromResult(new CodexDeviceCodeLogin(
+                "opaque-login-id", "https://auth.example.test/device", "ABCD-EFGH",
+                now.AddMinutes(1)))
+        };
+        await using var factory = new CodexAuthFactory(
+            service, timeProvider: new StaticTimeProvider(now));
+        using var client = factory.CreateClient();
+
+        using var response = await client.PostAsync(
+            "/api/provider-plugins/codex/authentication/login", null);
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
     [Theory]
     [InlineData("Pending", HttpStatusCode.OK, "pending")]
     [InlineData("Succeeded", HttpStatusCode.OK, "succeeded")]
@@ -286,7 +306,8 @@ public sealed class CodexAuthEndpointTests
 
     private sealed class CodexAuthFactory(
         ICodexAccountService accountService,
-        ICodexProviderReconciler? providerReconciler = null)
+        ICodexProviderReconciler? providerReconciler = null,
+        TimeProvider? timeProvider = null)
         : WebApplicationFactory<Program>
     {
         internal static CurrentUser User { get; } =
@@ -309,8 +330,18 @@ public sealed class CodexAuthEndpointTests
                 services.AddSingleton(accountService);
                 services.RemoveAll<ICodexProviderReconciler>();
                 services.AddSingleton(providerReconciler ?? new StubProviderReconciler());
+                if (timeProvider is not null)
+                {
+                    services.RemoveAll<TimeProvider>();
+                    services.AddSingleton(timeProvider);
+                }
             });
         }
+    }
+
+    private sealed class StaticTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
     }
 
     private sealed class StubProviderReconciler : ICodexProviderReconciler

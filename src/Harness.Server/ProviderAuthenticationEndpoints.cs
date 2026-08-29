@@ -45,6 +45,7 @@ internal static class ProviderAuthenticationEndpoints
         string providerType,
         HttpContext context,
         ProviderAdapterCatalog adapters,
+        TimeProvider timeProvider,
         CancellationToken cancellationToken)
     {
         PreventCaching(context);
@@ -55,7 +56,7 @@ internal static class ProviderAuthenticationEndpoints
         {
             var challenge = ProviderResultContract.Validate(
                 await authentication!.StartAuthenticationAsync(cancellationToken),
-                DateTimeOffset.UtcNow);
+                timeProvider.GetUtcNow());
             return Results.Json(new
             {
                 challenge.LoginId,

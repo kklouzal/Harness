@@ -135,13 +135,13 @@ public sealed class ContextEstimateEndpointTests
             AssertEstimateCalls(handler.Requests[candidateStart..], exactCounts: 2);
             Assert.Contains(handler.AppliedMessages, messages => messages.SequenceEqual(new[]
             {
-                ("system", "Exact system"),
+                ("system", HarnessTranscript.WithCompactionAwareness("Exact system")),
                 ("user", "First"),
                 ("user", "Second")
             }));
             Assert.Contains(handler.AppliedMessages, messages => messages.SequenceEqual(new[]
             {
-                ("system", "Exact system"),
+                ("system", HarnessTranscript.WithCompactionAwareness("Exact system")),
                 ("user", "First"),
                 ("user", "Second"),
                 ("user", "Candidate")

@@ -309,6 +309,39 @@ public sealed class ProviderCapabilityTests
                     new DescriptorOnlyPlugin(invalidProjection)
                 ])).Message, StringComparison.Ordinal);
 
+        var oversizedUrlBound = descriptor with
+        {
+            Type = "oversized-url-bound",
+            DisplayName = "Oversized URL bound",
+            Capabilities = ProviderCapabilities.None,
+            ConfigurationFields =
+            [
+                new("endpoint", "Endpoint", ProviderConfigurationFieldType.HttpUrl,
+                    MaximumLength: ProviderConfig.MaxBaseUrlLength + 1)
+            ]
+        };
+        Assert.Contains("invalid URL configuration bounds",
+            Assert.Throws<InvalidOperationException>(() =>
+                new ProviderPluginDescriptorCatalog([
+                    new DescriptorOnlyPlugin(oversizedUrlBound)
+                ])).Message, StringComparison.Ordinal);
+
+        var blankHelpText = oversizedUrlBound with
+        {
+            Type = "blank-help-text",
+            DisplayName = "Blank help text",
+            ConfigurationFields =
+            [
+                new("label", "Label", ProviderConfigurationFieldType.String,
+                    HelpText: " ")
+            ]
+        };
+        Assert.Contains("invalid configuration presentation metadata",
+            Assert.Throws<InvalidOperationException>(() =>
+                new ProviderPluginDescriptorCatalog([
+                    new DescriptorOnlyPlugin(blankHelpText)
+                ])).Message, StringComparison.Ordinal);
+
         var unsupportedEmbeddingProjection = invalidProjection with
         {
             Type = "unsupported-embedding-projection",

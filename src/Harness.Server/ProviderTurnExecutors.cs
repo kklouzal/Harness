@@ -386,16 +386,7 @@ internal sealed class CodexProviderAdapter(
 
     private static void ValidateRequest(ProviderConfig provider, HarnessTurnRequest request)
     {
-        ArgumentNullException.ThrowIfNull(provider);
-        ArgumentNullException.ThrowIfNull(request);
-        if (!string.Equals(provider.Type, ProviderTypes.Codex, StringComparison.Ordinal))
-            throw new InvalidOperationException("Codex executor requires a Codex provider configuration.");
-        if (string.IsNullOrWhiteSpace(request.SelectedModel))
-            throw new ArgumentException("Selected model is required.", nameof(request));
-        if (!string.Equals(request.SelectedModel, provider.Model, StringComparison.Ordinal))
-            throw new InvalidOperationException("Selected model did not match the provider configuration.");
-        if (request.Messages is not { Count: > 0 })
-            throw new ArgumentException("At least one ordered provider message is required.", nameof(request));
+        ProviderTurnRequestContract.ValidateCore(provider, request, ProviderTypes.Codex);
         if (request.Tools is { Count: > 0 }
             && request.ToolCallback is null
             && request.OrderedToolCallback is null)

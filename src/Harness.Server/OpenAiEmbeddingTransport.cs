@@ -1,4 +1,3 @@
-using System.Net.Http.Headers;
 using System.Text.Json;
 
 internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFactory)
@@ -21,13 +20,8 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
-        using var request = new HttpRequestMessage(
-            HttpMethod.Post,
-            new Uri(provider.RequireBaseUrl(), "v1/embeddings"))
-        {
-            Content = new ByteArrayContent(requestBytes)
-        };
-        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        using var request = OpenAiCompatibleRequestBuilder.JsonPost(
+            provider, "v1/embeddings", requestBytes);
         using var client = httpClientFactory.CreateClient(HttpClientName);
         using var response = await client.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);

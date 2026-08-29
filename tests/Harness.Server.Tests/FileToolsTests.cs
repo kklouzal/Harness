@@ -151,6 +151,42 @@ public sealed class FileToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task LargeFilesAreStreamedForReadsAndRejectedBeforeMutationBuffering()
+    {
+        var path = Path("large-sparse.txt");
+        await using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+            stream.SetLength(FileTools.MaxMutationFileBytes + 1L);
+
+        var read = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("large-sparse.txt", 1, null), _workspace);
+        var edit = await Edit(
+            "large-sparse.txt", "target", "replacement", new string('0', 64));
+        var replace = await Create(
+            "large-sparse.txt", "replacement", new string('0', 64));
+
+        Assert.Equal(("success", "truncated", FileTools.MaxReadContentBytes),
+            (read.Outcome, read.Code, Encoding.UTF8.GetByteCount(read.Content)));
+        Assert.Equal(FileTools.MaxMutationFileBytes + 1L, read.Metadata!.SizeBytes);
+        Assert.Equal(("error", "file_too_large"), (edit.Outcome, edit.Code));
+        Assert.Equal(("error", "file_too_large"), (replace.Outcome, replace.Code));
+    }
+
+    [Fact]
+    public async Task ReadNeverReturnsMoreThanTheDocumentedByteLimit()
+    {
+        await File.WriteAllBytesAsync(
+            Path("one-byte-over-limit.txt"),
+            new byte[FileTools.MaxReadContentBytes + 1]);
+
+        var result = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("one-byte-over-limit.txt", 1, null), _workspace);
+
+        Assert.Equal(("success", "truncated"), (result.Outcome, result.Code));
+        Assert.Equal(FileTools.MaxReadContentBytes, Encoding.UTF8.GetByteCount(result.Content));
+        Assert.Equal(FileTools.MaxReadContentBytes, result.NextByte);
+    }
+
+    [Fact]
     public async Task ReadByteContinuationExactlyReconstructsOversizedAsciiLine()
     {
         var bytes = Encoding.UTF8.GetBytes(new string('x', FileTools.MaxReadContentBytes * 2 + 17));

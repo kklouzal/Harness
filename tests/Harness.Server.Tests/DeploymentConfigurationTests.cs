@@ -34,4 +34,23 @@ public sealed class DeploymentConfigurationTests
                 RegexOptions.IgnoreCase | RegexOptions.Multiline),
             init);
     }
+
+    [Fact]
+    public void KubernetesPersistentStorageHasUniformDeploymentProvenance()
+    {
+        var yaml = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "deploy/kubernetes/workspace-storage.yaml"));
+        var resources = yaml.Split("---", StringSplitOptions.TrimEntries);
+
+        Assert.Equal(4, resources.Length);
+        var versions = resources.Select(resource => Regex.Match(
+            resource, "app\\.kubernetes\\.io/version: \\\"(?<value>[0-9a-f]{7})\\\""));
+        var commits = resources.Select(resource => Regex.Match(
+            resource, "harness\\.openclaw\\.dev/source-commit: (?<value>[0-9a-f]{40})"));
+
+        Assert.All(versions, match => Assert.True(match.Success));
+        Assert.All(commits, match => Assert.True(match.Success));
+        Assert.Single(versions.Select(match => match.Groups["value"].Value).Distinct());
+        Assert.Single(commits.Select(match => match.Groups["value"].Value).Distinct());
+    }
 }
