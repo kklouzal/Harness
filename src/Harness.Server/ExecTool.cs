@@ -297,7 +297,7 @@ internal static class ExecTool
             catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested
                                                      && !cancellationToken.IsCancellationRequested)
             {
-                await TerminateProcessGroupAsync(processGroupId);
+                await TerminateExecutionAsync(process, processGroupId);
                 await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
                 var appliedTimeout = timeout ?? Timeout;
                 return Result(
@@ -307,13 +307,13 @@ internal static class ExecTool
             }
             catch (OperationCanceledException)
             {
-                await TerminateProcessGroupAsync(processGroupId);
+                await TerminateExecutionAsync(process, processGroupId);
                 await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
                 throw;
             }
             catch
             {
-                await TerminateProcessGroupAsync(processGroupId);
+                await TerminateExecutionAsync(process, processGroupId);
                 await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
                 throw;
             }
@@ -493,6 +493,23 @@ internal static class ExecTool
 
         SignalProcessGroup(processGroupId, SigKill);
         await WaitForProcessGroupExitAsync(processGroupId, ProcessGroupShutdownGrace);
+    }
+
+    internal static async Task TerminateExecutionAsync(Process process, int processGroupId)
+    {
+        try
+        {
+            process.Kill(entireProcessTree: true);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException
+                                          or System.ComponentModel.Win32Exception
+                                          or NotSupportedException)
+        {
+            // The process may already have exited; process-group cleanup below still
+            // handles descendants that outlived it.
+        }
+
+        await TerminateProcessGroupAsync(processGroupId);
     }
 
     internal static async Task<bool> TerminateRemainingProcessGroupAsync(int processGroupId)

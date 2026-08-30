@@ -678,6 +678,31 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
+    public async Task TerminateExecutionKillsLauncherBeforeItCreatesProcessGroup()
+    {
+        var marker = Path.Combine(_workspace, "launcher-leak-marker");
+        using var process = new System.Diagnostics.Process
+        {
+            StartInfo = new System.Diagnostics.ProcessStartInfo("/bin/bash")
+            {
+                UseShellExecute = false,
+                WorkingDirectory = _workspace
+            }
+        };
+        process.StartInfo.ArgumentList.Add("--noprofile");
+        process.StartInfo.ArgumentList.Add("--norc");
+        process.StartInfo.ArgumentList.Add("-c");
+        process.StartInfo.ArgumentList.Add("(sleep 1; printf leaked > launcher-leak-marker) & wait");
+
+        Assert.True(process.Start());
+        await ExecTool.TerminateExecutionAsync(process, process.Id);
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        await Task.Delay(TimeSpan.FromMilliseconds(1_300));
+
+        Assert.False(File.Exists(marker));
+    }
+
+    [Fact]
     public async Task ExecuteFailsAndKillsRedirectedBackgroundChildAfterShellExit()
     {
         var marker = Path.Combine(_workspace, "redirected-leak-marker");

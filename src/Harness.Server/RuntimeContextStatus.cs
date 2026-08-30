@@ -1,9 +1,13 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Text.Json;
 
-internal sealed class RuntimeContextStatusService(CompactionPolicySettings compactionSettings)
+internal sealed class RuntimeContextStatusService(
+    CompactionPolicySettings compactionSettings,
+    TimeProvider? timeProvider = null)
 {
     private readonly ConcurrentDictionary<ProviderIdentity, Lazy<Task<bool>>> support = new();
+    private readonly TimeProvider timeProvider = timeProvider ?? TimeProvider.System;
 
     internal async Task<bool> IsSupportedAsync(
         ProviderConfig provider,
@@ -45,15 +49,28 @@ internal sealed class RuntimeContextStatusService(CompactionPolicySettings compa
         }
     }
 
-    internal string Create(int promptTokens, int contextMaximum)
+    internal string Create(
+        ProviderConfig provider,
+        string? reasoningEffort,
+        int promptTokens,
+        int contextMaximum)
     {
+        ArgumentNullException.ThrowIfNull(provider);
         ArgumentOutOfRangeException.ThrowIfNegative(promptTokens);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximum);
         var threshold = ConversationCompactionPlanner.TriggerTokens(
             contextMaximum, compactionSettings.TriggerPercentage);
         var percentage = 100d * promptTokens / contextMaximum;
+        var thinking = reasoningEffort is null
+            ? "provider-default"
+            : JsonSerializer.Serialize(reasoningEffort);
         var status =
             "[Harness context status]\n" +
+            $"Runtime: provider={JsonSerializer.Serialize(provider.Name)} " +
+            $"(type={JsonSerializer.Serialize(provider.Type)}); " +
+            $"model={JsonSerializer.Serialize(provider.Model)}; thinking={thinking}.\n" +
+            $"Turn started: {timeProvider.GetUtcNow().ToString(
+                "yyyy-MM-dd'T'HH:mm'Z'", CultureInfo.InvariantCulture)}.\n" +
             $"Turn-start prompt (excluding this message): {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
             $"{contextMaximum.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
             $"({percentage.ToString("0.0", CultureInfo.InvariantCulture)}%).\n";

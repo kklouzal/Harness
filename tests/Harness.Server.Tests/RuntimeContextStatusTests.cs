@@ -7,13 +7,23 @@ public sealed class RuntimeContextStatusTests
     [Fact]
     public void CreateReportsThresholdDistanceAndReachedStatePrecisely()
     {
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings(70));
+        var service = new RuntimeContextStatusService(
+            new CompactionPolicySettings(70),
+            new StaticTimeProvider(new DateTimeOffset(
+                2026, 8, 30, 20, 45, 59, TimeSpan.Zero)));
 
-        var below = service.Create(141_516, 262_144);
-        var reached = service.Create(183_501, 262_144);
+        var below = service.Create(Provider(), "high", 141_516, 262_144);
+        var reached = service.Create(Provider(), null, 183_501, 262_144);
 
+        Assert.Contains(
+            "Runtime: provider=\"Provider\" (type=\"llama.cpp\"); " +
+            "model=\"model\"; thinking=\"high\".",
+            below, StringComparison.Ordinal);
+        Assert.Contains("Turn started: 2026-08-30T20:45Z.", below,
+            StringComparison.Ordinal);
         Assert.Contains("141,516 / 262,144 tokens (54.0%)", below, StringComparison.Ordinal);
         Assert.Contains("183,501 tokens (70%); 41,985 remain", below, StringComparison.Ordinal);
+        Assert.Contains("thinking=provider-default", reached, StringComparison.Ordinal);
         Assert.Contains("threshold reached", reached, StringComparison.Ordinal);
         Assert.DoesNotContain("tokens remain", reached, StringComparison.Ordinal);
     }
@@ -355,5 +365,10 @@ public sealed class RuntimeContextStatusTests
             ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages,
             CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed class StaticTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
     }
 }

@@ -1514,7 +1514,10 @@ public sealed class RunWorkerPostgreSqlTests
             }, ProviderTypes.LlamaCpp);
             var metrics = new RuntimeStatusPromptMetrics();
             var capability = new RuntimeStatusCapability();
-            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
+            {
+                ProviderReasoningEffort = "high"
+            };
 
             await ExecuteClaimedRunAsync(
                 fixture.ConnectionString,
@@ -1535,6 +1538,14 @@ public sealed class RunWorkerPostgreSqlTests
                 request.Messages,
                 message => message.Kind == HarnessMessageKind.RuntimeInstruction)).ToArray();
             Assert.Contains("100 / 1,000 tokens (10.0%)", runtimeMessages[0].Content,
+                StringComparison.Ordinal);
+            Assert.Contains(
+                $"provider={JsonSerializer.Serialize(claim.ProviderName)} " +
+                $"(type={JsonSerializer.Serialize(claim.ProviderType)}); " +
+                $"model={JsonSerializer.Serialize(claim.ProviderModel)}; thinking=\"high\".",
+                runtimeMessages[0].Content,
+                StringComparison.Ordinal);
+            Assert.Contains("Turn started: ", runtimeMessages[0].Content,
                 StringComparison.Ordinal);
             Assert.Equal(runtimeMessages[0].Content, runtimeMessages[1].Content);
             foreach (var request in observed)

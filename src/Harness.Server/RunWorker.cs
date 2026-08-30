@@ -426,7 +426,8 @@ internal sealed class RunWorker(
             runtimeSettingsAccessor,
             runtimeContextStatusService,
             providerRuntimeSystemMessage,
-            cancellationToken);
+            cancellationToken,
+            claim.ProviderReasoningEffort);
         messages = preparedPrompt.Messages;
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
 
@@ -768,7 +769,8 @@ internal sealed class RunWorker(
                 runtimeSettingsAccessor,
                 runtimeContextStatusService,
                 providerRuntimeSystemMessage,
-                cancellationToken);
+                cancellationToken,
+                claim.ProviderReasoningEffort);
             messages = preparedPrompt.Messages;
             preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         }
@@ -2013,7 +2015,8 @@ internal sealed class RunWorker(
         IRuntimeSettingsAccessor? runtimeSettingsAccessor,
         RuntimeContextStatusService? runtimeContextStatusService,
         IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? reasoningEffort = null)
     {
         var metadata = ProviderResultContract.Validate(
             await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
@@ -2035,7 +2038,8 @@ internal sealed class RunWorker(
                 provider, providerRuntimeSystemMessage, cancellationToken);
             if (RuntimeContextStatusService.TryProject(
                     messages,
-                    runtimeContextStatusService.Create(promptTokenCount, contextMaximum),
+                    runtimeContextStatusService.Create(
+                        provider, reasoningEffort, promptTokenCount, contextMaximum),
                     useSystemRole,
                     out var projected))
             {

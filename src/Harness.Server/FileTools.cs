@@ -91,7 +91,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
-        "Search matching lines in UTF-8 workspace files. Literal and case-sensitive by default; optional .NET nonbacktracking regex (not rg syntax) and * or ? path glob; symlinks are never followed.",
+        "Search UTF-8 lines. Literal/case-sensitive default; optional .NET nonbacktracking regex (not rg syntax) and relative * or ? filter. Hidden paths require include_hidden unless path is explicit. No symlinks.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -530,7 +530,8 @@ internal static class FileTools
             foreach (var entry in EnumerateWorkspaceEntries(
                          fullPath!, workspace, recursive,
                          arguments.IncludeHidden, state, cancellationToken,
-                         includeRootFile: true))
+                         includeRootFile: true,
+                         breadthFirst: true))
             {
                 if (entry.Type != "file" || !MatchesGlob(arguments.Glob, entry.MatchRelativePath))
                     continue;
@@ -614,11 +615,16 @@ internal static class FileTools
             }
             truncated |= state.LimitReached;
             skippedFiles += state.SkippedEntries;
+            var warning = truncated
+                ? "Search was incomplete because a scan or result bound was reached. " +
+                  "Narrow path, glob, or query and retry before treating omitted matches as absent."
+                : null;
             return new SearchFileResult(
                 "success", truncated ? "truncated" : "ok", arguments.Path,
                 arguments.Query, arguments.Glob, arguments.Regex,
-                arguments.CaseSensitive, matches, truncated, arguments.Limit,
-                scannedFiles, scannedBytes, skippedFiles, null);
+                arguments.CaseSensitive, arguments.IncludeHidden,
+                matches, truncated, arguments.Limit,
+                scannedFiles, scannedBytes, skippedFiles, warning, null);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -1193,6 +1199,7 @@ internal static class FileTools
         glob = result.Glob,
         regex = result.Regex,
         case_sensitive = result.CaseSensitive,
+        include_hidden = result.IncludeHidden,
         matches = result.Matches.Select(match => new
         {
             path = match.Path,
@@ -1204,6 +1211,7 @@ internal static class FileTools
         scanned_files = result.ScannedFiles,
         scanned_bytes = result.ScannedBytes,
         skipped_files = result.SkippedFiles,
+        warning = result.Warning,
         error = result.Error
     });
 
@@ -1246,8 +1254,8 @@ internal static class FileTools
         string code,
         string error) =>
         new("error", code, arguments.Path, arguments.Query, arguments.Glob,
-            arguments.Regex, arguments.CaseSensitive, [], false,
-            arguments.Limit, 0, 0, 0, error);
+            arguments.Regex, arguments.CaseSensitive, arguments.IncludeHidden,
+            [], false, arguments.Limit, 0, 0, 0, null, error);
 
     private static bool TryResolveDiscoveryPath(
         string relativePath,
@@ -1300,7 +1308,8 @@ internal static class FileTools
         bool includeHidden,
         WorkspaceScanState state,
         CancellationToken cancellationToken,
-        bool includeRootFile = false)
+        bool includeRootFile = false,
+        bool breadthFirst = false)
     {
         var workspaceRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
         if (File.Exists(fullPath))
@@ -1314,9 +1323,9 @@ internal static class FileTools
         }
 
         var rootRelative = NormalizeRelativePath(Path.GetRelativePath(workspaceRoot, fullPath));
-        var stack = new Stack<WorkspaceEntry>();
-        PushChildren(rootRelative, "");
-        while (stack.Count > 0)
+        var pending = new LinkedList<WorkspaceEntry>();
+        AddChildren(rootRelative, "");
+        while (pending.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (state.VisitedEntries == MaxVisitedEntries)
@@ -1325,7 +1334,8 @@ internal static class FileTools
                 yield break;
             }
 
-            var entry = stack.Pop();
+            var entry = pending.First!.Value;
+            pending.RemoveFirst();
             state.VisitedEntries++;
             if (!includeHidden && entry.Name.StartsWith(".", StringComparison.Ordinal))
                 continue;
@@ -1333,10 +1343,10 @@ internal static class FileTools
             yield return entry;
 
             if (recursive && entry.Type == "directory")
-                PushChildren(entry.WorkspaceRelativePath, entry.MatchRelativePath);
+                AddChildren(entry.WorkspaceRelativePath, entry.MatchRelativePath);
         }
 
-        void PushChildren(string workspaceRelativeDirectory, string matchRelativeDirectory)
+        void AddChildren(string workspaceRelativeDirectory, string matchRelativeDirectory)
         {
             var descriptor = -1;
             var entries = new List<WorkspaceEntry>();
@@ -1387,8 +1397,15 @@ internal static class FileTools
 
             entries.Sort(static (left, right) =>
                 StringComparer.Ordinal.Compare(left.Name, right.Name));
-            for (var index = entries.Count - 1; index >= 0; index--)
-                stack.Push(entries[index]);
+            if (breadthFirst)
+            {
+                foreach (var entry in entries) pending.AddLast(entry);
+            }
+            else
+            {
+                for (var index = entries.Count - 1; index >= 0; index--)
+                    pending.AddFirst(entries[index]);
+            }
         }
     }
 
@@ -2150,12 +2167,14 @@ internal static class FileTools
         string? Glob,
         bool Regex,
         bool CaseSensitive,
+        bool IncludeHidden,
         IReadOnlyList<SearchFileMatch> Matches,
         bool Truncated,
         int Limit,
         int ScannedFiles,
         long ScannedBytes,
         int SkippedFiles,
+        string? Warning,
         string? Error);
     private sealed record WorkspaceEntry(
         string WorkspaceRelativePath,

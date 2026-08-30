@@ -567,7 +567,7 @@ internal static class ExecFileExecution
         catch (OperationCanceledException) when (
             timeoutSource?.IsCancellationRequested == true && !cancellationToken.IsCancellationRequested)
         {
-            await ExecTool.TerminateProcessGroupAsync(processGroupId);
+            await ExecTool.TerminateExecutionAsync(process, processGroupId);
             await ExecTool.FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
             await stdout.FlushAsync(CancellationToken.None);
             await stderr.FlushAsync(CancellationToken.None);
@@ -580,13 +580,13 @@ internal static class ExecFileExecution
         }
         catch (OperationCanceledException)
         {
-            await ExecTool.TerminateProcessGroupAsync(processGroupId);
+            await ExecTool.TerminateExecutionAsync(process, processGroupId);
             await ExecTool.FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
             throw;
         }
         catch
         {
-            await ExecTool.TerminateProcessGroupAsync(processGroupId);
+            await ExecTool.TerminateExecutionAsync(process, processGroupId);
             await ExecTool.FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
             throw;
         }

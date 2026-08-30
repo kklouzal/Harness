@@ -242,6 +242,44 @@ public sealed class FileToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task SearchHiddenPathsAreExplicitAndBroadTraversalDoesNotStarveShallowSiblings()
+    {
+        Directory.CreateDirectory(Path(".harness/logs"));
+        Directory.CreateDirectory(Path(".tmp"));
+        await File.WriteAllTextAsync(
+            Path(".harness/logs/earlier.txt"), "hidden needle", new UTF8Encoding(false));
+        await File.WriteAllTextAsync(
+            Path(".tmp/a13-smoke.txt"), "hidden needle", new UTF8Encoding(false));
+
+        var ordinary = await FileTools.SearchAsync(
+            new FileTools.SearchFileArguments(
+                "hidden needle", ".", null, false, true, false, 10),
+            _workspace);
+        var explicitHiddenRoot = await FileTools.SearchAsync(
+            new FileTools.SearchFileArguments(
+                "hidden needle", ".tmp", null, false, true, false, 10),
+            _workspace);
+        var broadHidden = await FileTools.SearchAsync(
+            new FileTools.SearchFileArguments(
+                "hidden needle", ".", "**", false, true, true, 1),
+            _workspace);
+
+        Assert.Empty(ordinary.Matches);
+        Assert.False(ordinary.IncludeHidden);
+        Assert.Equal(".tmp/a13-smoke.txt", Assert.Single(explicitHiddenRoot.Matches).Path);
+        Assert.Equal(".tmp/a13-smoke.txt", Assert.Single(broadHidden.Matches).Path);
+        Assert.True(broadHidden.IncludeHidden);
+        Assert.True(broadHidden.Truncated);
+        Assert.Contains("Search was incomplete", broadHidden.Warning,
+            StringComparison.Ordinal);
+
+        using var provider = JsonDocument.Parse(FileTools.ProviderContent(broadHidden));
+        Assert.True(provider.RootElement.GetProperty("include_hidden").GetBoolean());
+        Assert.Contains("Narrow path", provider.RootElement.GetProperty("warning").GetString(),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task SearchRejectsEscapesAndDoesNotFollowOutsideSymbolicLinks()
     {
         var privateDirectory = System.IO.Path.Combine(
