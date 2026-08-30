@@ -31,7 +31,13 @@ public sealed class ExecInteractiveToolTests
                 .GetProperty("maxLength").GetInt32());
         Assert.Equal(0, schema.GetProperty("properties").GetProperty("input")
             .GetProperty("minLength").GetInt32());
-        Assert.Contains("Submitted as one terminal line", schema.GetProperty("properties")
+        Assert.Equal(ExecInteractiveTool.MaxInputHexCharacters,
+            schema.GetProperty("properties").GetProperty("input_hex")
+                .GetProperty("maxLength").GetInt32());
+        Assert.Contains("Ctrl-C 03", schema.GetProperty("properties")
+            .GetProperty("input_hex").GetProperty("description").GetString(),
+            StringComparison.Ordinal);
+        Assert.Contains("Adds LF", schema.GetProperty("properties")
             .GetProperty("input").GetProperty("description").GetString(),
             StringComparison.Ordinal);
         Assert.False(schema.GetProperty("properties").GetProperty("raw")
@@ -39,7 +45,7 @@ public sealed class ExecInteractiveToolTests
         Assert.Contains("TERM defaults to xterm-256color", schema.GetProperty("properties")
             .GetProperty("command").GetProperty("description").GetString(),
             StringComparison.Ordinal);
-        Assert.Contains("Use exec for ordinary commands", ExecInteractiveTool.ToolDefinition.Description,
+        Assert.Contains("prefer exec", ExecInteractiveTool.ToolDefinition.Description,
             StringComparison.Ordinal);
     }
 
@@ -54,6 +60,7 @@ public sealed class ExecInteractiveToolTests
         Assert.Null(error);
         Assert.Equal("start", arguments!.Action);
         Assert.Equal("python3", arguments.Command);
+        Assert.Null(arguments.InputHex);
         Assert.False(arguments.Raw);
         Assert.Equal(ExecInteractiveTool.DefaultWaitSeconds, arguments.WaitSeconds);
         Assert.Equal(40, ExecInteractiveTool.DefaultRows);
@@ -79,6 +86,7 @@ public sealed class ExecInteractiveToolTests
         Assert.Null(error);
         Assert.Equal(sessionId, arguments!.SessionId);
         Assert.Equal("next\n", arguments.Input);
+        Assert.Null(arguments.InputHex);
         Assert.False(arguments.Raw);
         Assert.Equal(30, arguments.WaitSeconds);
         Assert.Equal(40, arguments.Rows);
@@ -100,9 +108,38 @@ public sealed class ExecInteractiveToolTests
         Assert.True(raw!.Raw);
         Assert.Equal("pwd", raw.Input);
 
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            """{"action":"interact","input":"\u0003","raw":true}""",
+            out var control, out error), error);
+        Assert.Equal("\u0003", control!.Input);
+
         Assert.False(ExecInteractiveTool.TryParseArguments(
             """{"action":"interact","raw":true}""", out _, out error));
         Assert.Contains("requires nonempty 'input'", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void InteractAcceptsExactHexBytesWithoutAmbiguousStringEscaping()
+    {
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            """{"action":"interact","input_hex":"00030Dff"}""",
+            out var bytes, out var error), error);
+        Assert.Equal("00030Dff", bytes!.InputHex);
+        Assert.Null(bytes.Input);
+        Assert.False(bytes.Raw);
+
+        foreach (var json in new[]
+                 {
+                     """{"action":"interact","input_hex":""}""",
+                     """{"action":"interact","input_hex":"0"}""",
+                     """{"action":"interact","input_hex":"0g"}""",
+                     """{"action":"interact","input":"x","input_hex":"78"}""",
+                     """{"action":"interact","input_hex":"78","raw":false}"""
+                 })
+        {
+            Assert.False(ExecInteractiveTool.TryParseArguments(json, out _, out error));
+            Assert.False(string.IsNullOrWhiteSpace(error));
+        }
     }
 
     [Fact]
@@ -197,7 +234,7 @@ public sealed class ExecInteractiveToolTests
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
         session.Start();
         var result = await session.InteractAsync(new ExecInteractiveTool.Arguments(
-            "interact", null, session.SessionId, "echo ping", false, 2, null, null),
+            "interact", null, session.SessionId, "echo ping", null, false, 2, null, null),
             TestContext.Current.CancellationToken);
 
         Assert.Contains("echo ping", result.Output, StringComparison.Ordinal);
@@ -235,10 +272,54 @@ public sealed class ExecInteractiveToolTests
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
         session.Start();
         var result = await session.InteractAsync(new ExecInteractiveTool.Arguments(
-            "interact", null, session.SessionId, "pwd", true, 2, null, null),
+            "interact", null, session.SessionId, "pwd", null, true, 2, null, null),
             TestContext.Current.CancellationToken);
 
         Assert.Equal("707764", result.Output);
+        Assert.Equal("succeeded", result.Status);
+    }
+
+    [Fact]
+    public async Task HexInputIsForwardedAsExactBytes()
+    {
+        var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = "python3",
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-u");
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add("""
+            import sys
+            header = sys.stdin.buffer.read(5)
+            size = int.from_bytes(header[1:5], "big")
+            payload = sys.stdin.buffer.read(size)
+            sys.stdout.buffer.write(payload.hex().encode())
+            sys.stdout.buffer.flush()
+            """);
+        Assert.True(helper.Start());
+
+        await using var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
+        session.Start();
+        Assert.True(ExecInteractiveTool.TryParseArguments(JsonSerializer.Serialize(new
+        {
+            action = "interact",
+            session_id = session.SessionId,
+            input_hex = "00030Dff",
+            wait_seconds = 2
+        }), out var arguments, out var error), error);
+        var result = await session.InteractAsync(arguments!,
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal("00030dff", result.Output);
         Assert.Equal("succeeded", result.Status);
     }
 
@@ -254,6 +335,7 @@ public sealed class ExecInteractiveToolTests
             "",
             null,
             null,
+            null,
             0,
             null,
             null,
@@ -261,8 +343,33 @@ public sealed class ExecInteractiveToolTests
 
         Assert.NotNull(arguments);
         Assert.Null(arguments.Input);
+        Assert.Null(arguments.InputHex);
         Assert.False(arguments.Raw);
         Assert.Equal(0, arguments.WaitSeconds);
+    }
+
+    [Fact]
+    public void RuntimeValidationPreservesExactHexInput()
+    {
+        var arguments = ExecRuntimeHost.ValidateInteractive(new InteractiveRuntimeRequest(
+            "interact",
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            null,
+            Guid.NewGuid(),
+            null,
+            "1b5B41",
+            null,
+            null,
+            1,
+            null,
+            null,
+            null));
+
+        Assert.NotNull(arguments);
+        Assert.Equal("1b5B41", arguments.InputHex);
+        Assert.Null(arguments.Input);
+        Assert.False(arguments.Raw);
     }
 
     [Theory]
@@ -309,6 +416,19 @@ public sealed class ExecInteractiveToolTests
             action = "interact",
             session_id = sessionId,
             input = boundaryInput + "x"
+        }), out _, out _));
+        var boundaryHex = new string('a', ExecInteractiveTool.MaxInputHexCharacters);
+        Assert.True(ExecInteractiveTool.TryParseArguments(JsonSerializer.Serialize(new
+        {
+            action = "interact",
+            session_id = sessionId,
+            input_hex = boundaryHex
+        }), out _, out _));
+        Assert.False(ExecInteractiveTool.TryParseArguments(JsonSerializer.Serialize(new
+        {
+            action = "interact",
+            session_id = sessionId,
+            input_hex = boundaryHex + "00"
         }), out _, out _));
 
         var multibyte = new string('€', ExecInteractiveTool.MaxInputBytes / 3 + 1);

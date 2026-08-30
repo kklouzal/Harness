@@ -333,6 +333,7 @@ internal sealed class InteractiveSession : IAsyncDisposable
         try
         {
             if (IsTerminal && (arguments.Input is not null
+                               || arguments.InputHex is not null
                                || arguments.Rows is not null
                                || arguments.Columns is not null))
                 return ErrorResult(_modelOffset,
@@ -348,17 +349,26 @@ internal sealed class InteractiveSession : IAsyncDisposable
                     _columns = nextColumns;
                 }
             }
-            if (arguments.Input is not null)
+            if (arguments.Input is not null || arguments.InputHex is not null)
             {
                 if (IsTerminal)
                     return ErrorResult(_modelOffset,
                         "Interactive session is already terminal and cannot accept input.");
-                var input = arguments.Raw || arguments.Input[^1] is '\n' or '\r'
-                    ? arguments.Input
-                    : arguments.Input + "\n";
-                await SendFrameAsync(InputOperation, Encoding.UTF8.GetBytes(input), cancellationToken);
+                byte[] input;
+                if (arguments.InputHex is not null)
+                {
+                    input = Convert.FromHexString(arguments.InputHex);
+                }
+                else
+                {
+                    var text = arguments.Input!;
+                    if (!arguments.Raw && text[^1] is not ('\n' or '\r'))
+                        text += "\n";
+                    input = Encoding.UTF8.GetBytes(text);
+                }
+                await SendFrameAsync(InputOperation, input, cancellationToken);
             }
-            var result = arguments.Input is null
+            var result = arguments.Input is null && arguments.InputHex is null
                 ? await ReadAsync(_modelOffset, arguments.WaitSeconds, cancellationToken)
                 : await ReadAfterInputAsync(_modelOffset, arguments.WaitSeconds, cancellationToken);
             _modelOffset = result.NextOffset;
@@ -868,6 +878,7 @@ internal sealed record InteractiveRuntimeRequest(
     string? Command,
     Guid? SessionId,
     string? Input,
+    string? InputHex,
     bool? Raw,
     long? Offset,
     int? WaitSeconds,

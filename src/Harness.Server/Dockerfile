@@ -64,6 +64,8 @@ RUN apt-get update \
         tree \
         unzip \
         valgrind \
+        wget \
+        xxd \
         xz-utils \
         zip \
         zstd \

@@ -11,6 +11,7 @@ internal static class ExecInteractiveTool
     internal const int DefaultWaitSeconds = 30;
     internal const int MaximumWaitSeconds = 30;
     internal const int MaxInputBytes = 16 * 1024;
+    internal const int MaxInputHexCharacters = MaxInputBytes * 2;
     internal const int MaxResultOutputBytes = 32 * 1024;
     internal const int MaxSessionOutputBytes = 1024 * 1024;
     internal const int MaxTotalSessions = 32;
@@ -19,10 +20,9 @@ internal static class ExecInteractiveTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "PTY for commands needing a terminal or ongoing stdin. Use exec for ordinary commands. Actions: " +
-        "start(command), interact(input/raw/wait/size), and close. Input submits one line by " +
-        "default; set raw=true for exact keystrokes. Omit session_id only when one " +
-        "session is available.",
+        "PTY for terminal programs or ongoing stdin; prefer exec otherwise. Actions: start(command), " +
+        "interact(input or input_hex, optional raw/wait/size), close. Text submits a line; raw omits " +
+        "the added LF; input_hex sends exact bytes. Omit session_id only when one session exists.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -52,13 +52,21 @@ internal static class ExecInteractiveTool
                     type = "string",
                     minLength = 0,
                     maxLength = MaxInputBytes,
-                    description = "Submitted as one terminal line by default. Existing trailing \\n or \\r is preserved. Omit or use empty input to poll. Set raw=true for exact bytes such as partial input, escape sequences, \\u0003 (Ctrl-C), or \\u0004 (Ctrl-D)."
+                    description = "UTF-8 text. Adds LF unless raw=true or input ends in LF/CR. Empty or omitted polls."
+                },
+                input_hex = new
+                {
+                    type = "string",
+                    minLength = 2,
+                    maxLength = MaxInputHexCharacters,
+                    pattern = "^[0-9A-Fa-f]+$",
+                    description = "Exact hex bytes; do not combine with input/raw. CR 0d; LF 0a; Ctrl-C 03; Ctrl-D 04; Tab 09; Up 1b5b41."
                 },
                 raw = new
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Send nonempty input exactly instead of appending a line feed when needed."
+                    description = "Send nonempty input without adding LF; input only."
                 },
                 wait_seconds = new
                 {
@@ -117,6 +125,7 @@ internal static class ExecInteractiveTool
             string? command = null;
             Guid? sessionId = null;
             string? input = null;
+            string? inputHex = null;
             var raw = false;
             var waitSeconds = DefaultWaitSeconds;
             int? rows = null;
@@ -150,6 +159,11 @@ internal static class ExecInteractiveTool
                         if (property.Value.ValueKind != JsonValueKind.String)
                             return Invalid("Interactive exec argument 'input' must be a string.");
                         input = property.Value.GetString();
+                        break;
+                    case "input_hex":
+                        if (property.Value.ValueKind != JsonValueKind.String)
+                            return Invalid("Interactive exec argument 'input_hex' must be a string.");
+                        inputHex = property.Value.GetString();
                         break;
                     case "raw":
                         if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -188,13 +202,23 @@ internal static class ExecInteractiveTool
                 if (Encoding.UTF8.GetByteCount(input) + appendedBytes > MaxInputBytes)
                     return Invalid($"Interactive exec argument 'input' must contain at most {MaxInputBytes} UTF-8 bytes after line submission.");
             }
+            if (inputHex is not null
+                && (inputHex.Length is 0 or > MaxInputHexCharacters
+                    || inputHex.Length % 2 != 0
+                    || !inputHex.All(IsHexCharacter)))
+                return Invalid($"Interactive exec argument 'input_hex' must contain 1 to {MaxInputBytes} bytes as hexadecimal pairs.");
+            if (seen.Contains("input") && seen.Contains("input_hex"))
+                return Invalid("Interactive exec arguments 'input' and 'input_hex' are mutually exclusive.");
+            if (seen.Contains("raw") && seen.Contains("input_hex"))
+                return Invalid("Interactive exec arguments 'raw' and 'input_hex' are mutually exclusive.");
 
             if (action == "start")
             {
                 if (command is null)
                     return Invalid("Interactive exec action 'start' requires 'command'.");
-                if (sessionId is not null || seen.Contains("input") || seen.Contains("raw"))
-                    return Invalid("Interactive exec action 'start' does not accept 'session_id', 'input', or 'raw'.");
+                if (sessionId is not null || seen.Contains("input") || seen.Contains("input_hex")
+                                          || seen.Contains("raw"))
+                    return Invalid("Interactive exec action 'start' does not accept 'session_id', 'input', 'input_hex', or 'raw'.");
             }
             else
             {
@@ -202,10 +226,11 @@ internal static class ExecInteractiveTool
                     return Invalid($"Interactive exec action '{action}' does not accept 'command'.");
             }
 
-            if (action == "close" && (seen.Contains("input") || seen.Contains("raw")
+            if (action == "close" && (seen.Contains("input") || seen.Contains("input_hex")
+                                      || seen.Contains("raw")
                                       || rows is not null || columns is not null
                                       || seen.Contains("wait_seconds")))
-                return Invalid("Interactive exec action 'close' does not accept 'input', 'raw', 'rows', 'columns', or 'wait_seconds'.");
+                return Invalid("Interactive exec action 'close' does not accept 'input', 'input_hex', 'raw', 'rows', 'columns', or 'wait_seconds'.");
 
             if (seen.Contains("raw") && string.IsNullOrEmpty(input))
                 return Invalid("Interactive exec argument 'raw' requires nonempty 'input'.");
@@ -217,6 +242,7 @@ internal static class ExecInteractiveTool
                 command,
                 sessionId,
                 input,
+                inputHex,
                 raw,
                 waitSeconds,
                 rows,
@@ -256,6 +282,9 @@ internal static class ExecInteractiveTool
                && dimension is >= MinimumDimension and <= MaximumDimension;
     }
 
+    private static bool IsHexCharacter(char value) =>
+        value is >= '0' and <= '9' or >= 'A' and <= 'F' or >= 'a' and <= 'f';
+
     private static string Bound(string value) =>
         value.Length <= 100 ? value : value[..100];
 
@@ -264,6 +293,7 @@ internal static class ExecInteractiveTool
         string? Command,
         Guid? SessionId,
         string? Input,
+        string? InputHex,
         bool Raw,
         int WaitSeconds,
         int? Rows,

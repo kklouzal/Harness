@@ -139,6 +139,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             arguments.Command,
             arguments.SessionId,
             arguments.Input,
+            arguments.InputHex,
             arguments.Input is null ? null : arguments.Raw,
             null,
             arguments.Action == "close" ? null : arguments.WaitSeconds,
@@ -154,7 +155,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         int waitSeconds,
         CancellationToken cancellationToken) =>
         PostJsonAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
-            "read", agentId, runId, null, sessionId, null, null,
+            "read", agentId, runId, null, sessionId, null, null, null,
             offset, waitSeconds, null, null, null),
             cancellationToken,
             waitForAvailability: false);
@@ -166,7 +167,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         await PostJsonAsync<InteractiveSessionSummary[]>(
             "v1/interactive",
             new InteractiveRuntimeRequest(
-                "list", agentId, runId, null, null, null, null,
+                "list", agentId, runId, null, null, null, null, null,
                 null, null, null, null, null),
             cancellationToken);
 
@@ -177,7 +178,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         _ = await PostJsonAsync<InteractiveCloseResponse>(
             "v1/interactive",
             new InteractiveRuntimeRequest(
-                "close_run", agentId, runId, null, null, null, null,
+                "close_run", agentId, runId, null, null, null, null, null,
                 null, null, null, null, null),
             cancellationToken);
 
@@ -185,7 +186,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         _ = await PostJsonAsync<InteractiveCloseResponse>(
             "v1/interactive",
             new InteractiveRuntimeRequest(
-                "close_all", Guid.Empty, Guid.Empty, null, null, null, null,
+                "close_all", Guid.Empty, Guid.Empty, null, null, null, null, null,
                 null, null, null, null, null),
             cancellationToken);
 
@@ -449,7 +450,8 @@ internal static class ExecRuntimeHost
                 || request.Offset is < 0 or > ExecInteractiveTool.MaxSessionOutputBytes
                 || request.WaitSeconds is < 0 or > ExecInteractiveTool.MaximumWaitSeconds
                 || request.Offset is null || request.WaitSeconds is null
-                || request.Command is not null || request.Input is not null || request.Raw is not null
+                || request.Command is not null || request.Input is not null
+                || request.InputHex is not null || request.Raw is not null
                 || request.Rows is not null || request.Columns is not null
                 || request.ActiveSessionLimit is not null)
                 throw new ArgumentException("Interactive read metadata is invalid.");
@@ -474,6 +476,7 @@ internal static class ExecRuntimeHost
             command = request.Command,
             session_id = request.SessionId,
             input = request.Input,
+            input_hex = request.InputHex,
             raw = request.Raw,
             wait_seconds = request.WaitSeconds,
             rows = request.Rows,

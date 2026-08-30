@@ -63,7 +63,8 @@ public sealed class DeploymentConfigurationTests
 
         foreach (var package in new[]
                  {
-                     "ccache", "cmake", "fzf", "gdb", "git-lfs", "jq", "ripgrep", "sqlite3", "tmux", "unzip"
+                     "ccache", "cmake", "ffmpeg", "fzf", "gdb", "gdbserver", "git-lfs", "jq",
+                     "ripgrep", "sqlite3", "strace", "tmux", "unzip", "valgrind", "wget", "xxd"
                  })
             Assert.Matches($@"(?m)^\s+{Regex.Escape(package)}\s*\\?$", dockerfile);
     }
