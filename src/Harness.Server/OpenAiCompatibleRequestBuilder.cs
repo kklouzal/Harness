@@ -79,7 +79,9 @@ internal static class OpenAiCompatibleRequestBuilder
         IReadOnlyList<HarnessMessage> messages,
         int maxCompletionTokens,
         double? temperature = null,
-        OpenAiCompatibleCacheOptions cacheOptions = default)
+        OpenAiCompatibleCacheOptions cacheOptions = default,
+        bool disableThinking = false,
+        HarnessJsonSchema? jsonSchema = null)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -91,6 +93,26 @@ internal static class OpenAiCompatibleRequestBuilder
         if (temperature is not null) payload["temperature"] = temperature.Value;
         if (cacheOptions.CachePrompt is bool cachePrompt)
             payload["cache_prompt"] = cachePrompt;
+        if (disableThinking)
+            payload["chat_template_kwargs"] = new { enable_thinking = false };
+        if (jsonSchema is not null)
+        {
+            if (string.IsNullOrWhiteSpace(jsonSchema.Name)
+                || jsonSchema.Name.Length > 100
+                || jsonSchema.Schema.ValueKind != JsonValueKind.Object)
+                throw new ArgumentException("A structured completion requires a valid JSON schema.",
+                    nameof(jsonSchema));
+            payload["response_format"] = new
+            {
+                type = "json_schema",
+                json_schema = new
+                {
+                    name = jsonSchema.Name,
+                    strict = true,
+                    schema = jsonSchema.Schema
+                }
+            };
+        }
         return SerializeAndBound(payload);
     }
 

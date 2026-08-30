@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 internal static class FileTools
@@ -11,7 +13,20 @@ internal static class FileTools
     internal const string ReadName = "file_read";
     internal const string EditName = "file_edit";
     internal const string CreateName = "file_create";
+    internal const string ListName = "file_list";
+    internal const string SearchName = "file_search";
     internal const int MaxPathLength = 4_096;
+    internal const int MaxGlobLength = 512;
+    internal const int MaxSearchQueryLength = 1_024;
+    internal const int DefaultListLimit = 100;
+    internal const int MaxListLimit = 200;
+    internal const int DefaultSearchLimit = 50;
+    internal const int MaxSearchLimit = 100;
+    internal const int MaxVisitedEntries = 100_000;
+    internal const int MaxSearchFiles = 10_000;
+    internal const int MaxSearchFileBytes = 4 * 1_024 * 1_024;
+    internal const int MaxSearchAggregateBytes = 32 * 1_024 * 1_024;
+    internal const int MaxSearchLineCharacters = 1_000;
     internal const int MaxEditTextLength = 30_000;
     internal const int MaxCreateContentLength = 30_000;
     internal const int MaxReadContentBytes = 131_072;
@@ -32,9 +47,9 @@ internal static class FileTools
 
     internal static int PathLockCount => PathLocks.Count;
 
-    internal static readonly HarnessToolDefinition ReadToolDefinition = new(
-        ReadName,
-        "Read exact UTF-8 text from a file relative to this agent's workspace. Line numbers are 1-based; content is returned without line-number prefixes. Use start_byte instead of line ranges to continue a truncated oversized line.",
+    internal static readonly HarnessToolDefinition ListToolDefinition = new(
+        ListName,
+        "List sorted workspace paths. Optional recursive and * or ? glob; discovered hidden names are excluded by default; symlinks are listed, never followed.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -45,25 +60,118 @@ internal static class FileTools
                     type = "string",
                     minLength = 1,
                     maxLength = MaxPathLength,
-                    description = "File path relative to the agent workspace."
+                    @default = "."
+                },
+                glob = new
+                {
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxGlobLength
+                },
+                recursive = new
+                {
+                    type = "boolean",
+                    @default = false
+                },
+                include_hidden = new
+                {
+                    type = "boolean",
+                    @default = false
+                },
+                limit = new
+                {
+                    type = "integer",
+                    minimum = 1,
+                    maximum = MaxListLimit,
+                    @default = DefaultListLimit
+                }
+            },
+            additionalProperties = false
+        }));
+
+    internal static readonly HarnessToolDefinition SearchToolDefinition = new(
+        SearchName,
+        "Search matching lines in UTF-8 workspace files. Literal and case-sensitive by default; optional nonbacktracking regex and * or ? path glob; symlinks are never followed.",
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            properties = new
+            {
+                query = new
+                {
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxSearchQueryLength
+                },
+                path = new
+                {
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxPathLength,
+                    @default = "."
+                },
+                glob = new
+                {
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxGlobLength
+                },
+                regex = new
+                {
+                    type = "boolean",
+                    @default = false
+                },
+                case_sensitive = new
+                {
+                    type = "boolean",
+                    @default = true
+                },
+                include_hidden = new
+                {
+                    type = "boolean",
+                    @default = false
+                },
+                limit = new
+                {
+                    type = "integer",
+                    minimum = 1,
+                    maximum = MaxSearchLimit,
+                    @default = DefaultSearchLimit
+                }
+            },
+            required = new[] { "query" },
+            additionalProperties = false
+        }));
+
+    internal static readonly HarnessToolDefinition ReadToolDefinition = new(
+        ReadName,
+        "Read exact UTF-8 workspace text. Lines are 1-based. Results include SHA-256; continue truncation by passing next_byte as start_byte.",
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            properties = new
+            {
+                path = new
+                {
+                    type = "string",
+                    minLength = 1,
+                    maxLength = MaxPathLength
                 },
                 start_line = new
                 {
                     type = "integer",
-                    minimum = 1,
-                    description = "First line to return; defaults to 1."
+                    minimum = 1
                 },
                 end_line = new
                 {
                     type = "integer",
-                    minimum = 1,
-                    description = "Last line to return, inclusive; omit to read until the output bound or end of file."
+                    minimum = 1
                 },
                 start_byte = new
                 {
                     type = "integer",
                     minimum = 0,
-                    description = "Zero-based UTF-8 byte offset for bounded continuation mode. Must be a code-point boundary and cannot be combined with start_line or end_line."
+                    description = "Cannot be combined with start_line or end_line."
                 }
             },
             required = new[] { "path" },
@@ -72,7 +180,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        $"Replace exactly one ordinal old_text occurrence in a UTF-8 file of at most {MaxMutationFileBytes} bytes relative to this agent's workspace. If expected_sha256 is stale, the edit proceeds only when old_text is still unique.",
+        $"Replace one exact old_text occurrence in a UTF-8 workspace file up to {MaxMutationFileBytes} bytes. A stale expected_sha256 is safe only when old_text remains unique.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -82,29 +190,25 @@ internal static class FileTools
                 {
                     type = "string",
                     minLength = 1,
-                    maxLength = MaxPathLength,
-                    description = "File path relative to the agent workspace."
+                    maxLength = MaxPathLength
                 },
                 old_text = new
                 {
                     type = "string",
                     minLength = 1,
-                    maxLength = MaxEditTextLength,
-                    description = "Exact nonempty text to replace once."
+                    maxLength = MaxEditTextLength
                 },
                 new_text = new
                 {
                     type = "string",
-                    maxLength = MaxEditTextLength,
-                    description = "Exact replacement text."
+                    maxLength = MaxEditTextLength
                 },
                 expected_sha256 = new
                 {
                     type = "string",
                     minLength = 64,
                     maxLength = 64,
-                    pattern = "^[0-9a-f]{64}$",
-                    description = "Lowercase SHA-256 from file_read; stale revisions use exact unique relocation only."
+                    pattern = "^[0-9a-f]{64}$"
                 }
             },
             required = new[] { "path", "old_text", "new_text", "expected_sha256" },
@@ -113,7 +217,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition CreateToolDefinition = new(
         CreateName,
-        $"Atomically create a UTF-8 text file relative to this agent's workspace, creating safe missing parent directories. Without expected_sha256, an existing target is rejected. Supply expected_sha256 to replace only that exact existing revision when it is at most {MaxMutationFileBytes} bytes.",
+        $"Atomically create UTF-8 workspace text and safe parents. Existing files require their expected_sha256 and may be up to {MaxMutationFileBytes} bytes.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -123,22 +227,19 @@ internal static class FileTools
                 {
                     type = "string",
                     minLength = 1,
-                    maxLength = MaxPathLength,
-                    description = "File path relative to the agent workspace."
+                    maxLength = MaxPathLength
                 },
                 content = new
                 {
                     type = "string",
-                    maxLength = MaxCreateContentLength,
-                    description = "Complete UTF-8 text content to write."
+                    maxLength = MaxCreateContentLength
                 },
                 expected_sha256 = new
                 {
                     type = "string",
                     minLength = 64,
                     maxLength = 64,
-                    pattern = "^[0-9a-f]{64}$",
-                    description = "Optional lowercase SHA-256 of the existing UTF-8 file; stale or missing revisions are not overwritten."
+                    pattern = "^[0-9a-f]{64}$"
                 }
             },
             required = new[] { "path", "content" },
@@ -275,6 +376,254 @@ internal static class FileTools
 
             arguments = new CreateFileArguments(path!, content!, expectedHash);
             return true;
+        }
+    }
+
+    internal static bool TryParseListArguments(
+        string json,
+        out ListFileArguments? arguments,
+        out string? error)
+    {
+        arguments = null;
+        if (!TryParseObject(json, ListName, out var document, out error)) return false;
+        using (document)
+        {
+            var allowed = new HashSet<string>(StringComparer.Ordinal)
+                { "path", "glob", "recursive", "include_hidden", "limit" };
+            if (!ValidateProperties(document.RootElement, ListName, allowed, out error)
+                || !TryOptionalString(
+                    document.RootElement, ListName, "path", MaxPathLength, ".", out var path, out error)
+                || !TryOptionalString(
+                    document.RootElement, ListName, "glob", MaxGlobLength, null, out var glob, out error)
+                || !TryOptionalBool(
+                    document.RootElement, ListName, "recursive", false, out var recursive, out error)
+                || !TryOptionalBool(
+                    document.RootElement, ListName, "include_hidden", false, out var includeHidden, out error)
+                || !TryOptionalBoundedInt(
+                    document.RootElement, ListName, "limit", 1, MaxListLimit,
+                    DefaultListLimit, out var limit, out error))
+                return false;
+
+            arguments = new ListFileArguments(path!, glob, recursive, includeHidden, limit);
+            return true;
+        }
+    }
+
+    internal static bool TryParseSearchArguments(
+        string json,
+        out SearchFileArguments? arguments,
+        out string? error)
+    {
+        arguments = null;
+        if (!TryParseObject(json, SearchName, out var document, out error)) return false;
+        using (document)
+        {
+            var allowed = new HashSet<string>(StringComparer.Ordinal)
+                { "query", "path", "glob", "regex", "case_sensitive", "include_hidden", "limit" };
+            if (!ValidateProperties(document.RootElement, SearchName, allowed, out error)
+                || !TryRequiredString(
+                    document.RootElement, SearchName, "query", MaxSearchQueryLength,
+                    allowEmpty: false, out var query, out error)
+                || !TryOptionalString(
+                    document.RootElement, SearchName, "path", MaxPathLength, ".", out var path, out error)
+                || !TryOptionalString(
+                    document.RootElement, SearchName, "glob", MaxGlobLength, null, out var glob, out error)
+                || !TryOptionalBool(
+                    document.RootElement, SearchName, "regex", false, out var regex, out error)
+                || !TryOptionalBool(
+                    document.RootElement, SearchName, "case_sensitive", true,
+                    out var caseSensitive, out error)
+                || !TryOptionalBool(
+                    document.RootElement, SearchName, "include_hidden", false,
+                    out var includeHidden, out error)
+                || !TryOptionalBoundedInt(
+                    document.RootElement, SearchName, "limit", 1, MaxSearchLimit,
+                    DefaultSearchLimit, out var limit, out error))
+                return false;
+            if (query!.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            {
+                error = "file_search argument 'query' must be one line and cannot contain NUL.";
+                return false;
+            }
+
+            arguments = new SearchFileArguments(
+                query, path!, glob, regex, caseSensitive, includeHidden, limit);
+            return true;
+        }
+    }
+
+    internal static ListFileResult List(
+        ListFileArguments arguments,
+        string workspace,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryResolveDiscoveryPath(
+                arguments.Path, workspace, requireDirectory: true,
+                out var fullPath, out var code, out var message))
+            return ListError(arguments, code!, message!);
+
+        try
+        {
+            var state = new WorkspaceScanState();
+            var entries = new List<ListFileEntry>(arguments.Limit);
+            var truncated = false;
+            foreach (var entry in EnumerateWorkspaceEntries(
+                         fullPath!, workspace, arguments.Recursive,
+                         arguments.IncludeHidden, state, cancellationToken))
+            {
+                if (!MatchesGlob(arguments.Glob, entry.MatchRelativePath)) continue;
+                if (entries.Count == arguments.Limit)
+                {
+                    truncated = true;
+                    break;
+                }
+                entries.Add(new ListFileEntry(entry.WorkspaceRelativePath, entry.Type));
+            }
+            truncated |= state.LimitReached;
+            return new ListFileResult(
+                "success", truncated ? "truncated" : "ok", arguments.Path,
+                entries, truncated, arguments.Limit, state.VisitedEntries,
+                state.SkippedEntries, null);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return ListError(arguments, "list_failed", Bound(exception.Message));
+        }
+    }
+
+    internal static async Task<SearchFileResult> SearchAsync(
+        SearchFileArguments arguments,
+        string workspace,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryResolveDiscoveryPath(
+                arguments.Path, workspace, requireDirectory: false,
+                out var fullPath, out var code, out var message))
+            return SearchError(arguments, code!, message!);
+
+        Regex? expression = null;
+        if (arguments.Regex)
+        {
+            try
+            {
+                var options = RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
+                if (!arguments.CaseSensitive) options |= RegexOptions.IgnoreCase;
+                expression = new Regex(
+                    arguments.Query, options, TimeSpan.FromMilliseconds(100));
+            }
+            catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
+            {
+                return SearchError(arguments, "invalid_regex", Bound(exception.Message));
+            }
+        }
+
+        try
+        {
+            var state = new WorkspaceScanState();
+            var matches = new List<SearchFileMatch>(arguments.Limit);
+            long scannedBytes = 0;
+            var scannedFiles = 0;
+            var skippedFiles = 0;
+            var truncated = false;
+            var recursive = Directory.Exists(fullPath);
+            foreach (var entry in EnumerateWorkspaceEntries(
+                         fullPath!, workspace, recursive,
+                         arguments.IncludeHidden, state, cancellationToken,
+                         includeRootFile: true))
+            {
+                if (entry.Type != "file" || !MatchesGlob(arguments.Glob, entry.MatchRelativePath))
+                    continue;
+                if (scannedFiles == MaxSearchFiles)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                try
+                {
+                    await using var stream = OpenWorkspaceFileForRead(
+                        entry.WorkspaceRelativePath, workspace);
+                    var length = stream.Length;
+                    if (length > MaxSearchFileBytes)
+                    {
+                        skippedFiles++;
+                        continue;
+                    }
+                    if (scannedBytes + length > MaxSearchAggregateBytes)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    var (text, actualBytes) = await ReadSearchTextAsync(stream, cancellationToken);
+                    if (scannedBytes + actualBytes > MaxSearchAggregateBytes)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    scannedFiles++;
+                    scannedBytes += actualBytes;
+                    using var reader = new StringReader(text);
+                    var lineNumber = 0;
+                    while (reader.ReadLine() is { } line)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        lineNumber++;
+                        int matchIndex;
+                        if (expression is null)
+                        {
+                            matchIndex = line.IndexOf(
+                                arguments.Query,
+                                arguments.CaseSensitive
+                                    ? StringComparison.Ordinal
+                                    : StringComparison.OrdinalIgnoreCase);
+                        }
+                        else
+                        {
+                            var match = expression.Match(line);
+                            matchIndex = match.Success ? match.Index : -1;
+                        }
+                        if (matchIndex < 0) continue;
+                        if (matches.Count == arguments.Limit)
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        matches.Add(new SearchFileMatch(
+                            entry.WorkspaceRelativePath, lineNumber,
+                            SearchLine(line, matchIndex)));
+                    }
+                    if (truncated) break;
+                }
+                catch (DecoderFallbackException)
+                {
+                    skippedFiles++;
+                }
+                catch (FileSizeLimitException)
+                {
+                    skippedFiles++;
+                }
+                catch (RegexMatchTimeoutException exception)
+                {
+                    return SearchError(arguments, "regex_timeout", Bound(exception.Message));
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    skippedFiles++;
+                }
+            }
+            truncated |= state.LimitReached;
+            skippedFiles += state.SkippedEntries;
+            return new SearchFileResult(
+                "success", truncated ? "truncated" : "ok", arguments.Path,
+                arguments.Query, arguments.Glob, arguments.Regex,
+                arguments.CaseSensitive, matches, truncated, arguments.Limit,
+                scannedFiles, scannedBytes, skippedFiles, null);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return SearchError(arguments, "search_failed", Bound(exception.Message));
         }
     }
 
@@ -818,6 +1167,46 @@ internal static class FileTools
         error = result.Error
     });
 
+    internal static string ProviderContent(ListFileResult result) => JsonSerializer.Serialize(new
+    {
+        outcome = result.Outcome,
+        code = result.Code,
+        path = result.Path,
+        entries = result.Entries.Select(entry => new
+        {
+            path = entry.Path,
+            type = entry.Type
+        }),
+        truncated = result.Truncated,
+        limit = result.Limit,
+        scanned_entries = result.ScannedEntries,
+        skipped_entries = result.SkippedEntries,
+        error = result.Error
+    });
+
+    internal static string ProviderContent(SearchFileResult result) => JsonSerializer.Serialize(new
+    {
+        outcome = result.Outcome,
+        code = result.Code,
+        path = result.Path,
+        query = result.Query,
+        glob = result.Glob,
+        regex = result.Regex,
+        case_sensitive = result.CaseSensitive,
+        matches = result.Matches.Select(match => new
+        {
+            path = match.Path,
+            line = match.Line,
+            text = match.Text
+        }),
+        truncated = result.Truncated,
+        limit = result.Limit,
+        scanned_files = result.ScannedFiles,
+        scanned_bytes = result.ScannedBytes,
+        skipped_files = result.SkippedFiles,
+        error = result.Error
+    });
+
     private static ReadFileResult ReadError(
         ReadFileArguments arguments,
         string code,
@@ -845,6 +1234,251 @@ internal static class FileTools
         string? currentHash = null) =>
         new("error", code, arguments.Path, arguments.ExpectedSha256, currentHash,
             null, null, null, error);
+
+    private static ListFileResult ListError(
+        ListFileArguments arguments,
+        string code,
+        string error) =>
+        new("error", code, arguments.Path, [], false, arguments.Limit, 0, 0, error);
+
+    private static SearchFileResult SearchError(
+        SearchFileArguments arguments,
+        string code,
+        string error) =>
+        new("error", code, arguments.Path, arguments.Query, arguments.Glob,
+            arguments.Regex, arguments.CaseSensitive, [], false,
+            arguments.Limit, 0, 0, 0, error);
+
+    private static bool TryResolveDiscoveryPath(
+        string relativePath,
+        string workspace,
+        bool requireDirectory,
+        out string? fullPath,
+        out string? code,
+        out string? message)
+    {
+        if (!TryResolveCandidate(relativePath, workspace, out fullPath, out code, out message))
+            return false;
+        try
+        {
+            if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
+            {
+                code = "not_found";
+                message = "Path does not exist.";
+                fullPath = null;
+                return false;
+            }
+            if (requireDirectory && !Directory.Exists(fullPath))
+            {
+                code = "not_directory";
+                message = "Path identifies a file, not a directory.";
+                fullPath = null;
+                return false;
+            }
+            if (HasReparsePoint(fullPath!, workspace))
+            {
+                code = "invalid_path";
+                message = "Path contains a symbolic link or reparse point.";
+                fullPath = null;
+                return false;
+            }
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            code = "invalid_path";
+            message = Bound(exception.Message);
+            fullPath = null;
+            return false;
+        }
+    }
+
+    private static IEnumerable<WorkspaceEntry> EnumerateWorkspaceEntries(
+        string fullPath,
+        string workspace,
+        bool recursive,
+        bool includeHidden,
+        WorkspaceScanState state,
+        CancellationToken cancellationToken,
+        bool includeRootFile = false)
+    {
+        var workspaceRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
+        if (File.Exists(fullPath))
+        {
+            if (!includeRootFile) yield break;
+            state.VisitedEntries++;
+            var relative = NormalizeRelativePath(Path.GetRelativePath(workspaceRoot, fullPath));
+            yield return new WorkspaceEntry(
+                relative, Path.GetFileName(fullPath), Path.GetFileName(fullPath), "file");
+            yield break;
+        }
+
+        var rootRelative = NormalizeRelativePath(Path.GetRelativePath(workspaceRoot, fullPath));
+        var stack = new Stack<WorkspaceEntry>();
+        PushChildren(rootRelative, "");
+        while (stack.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (state.VisitedEntries == MaxVisitedEntries)
+            {
+                state.LimitReached = true;
+                yield break;
+            }
+
+            var entry = stack.Pop();
+            state.VisitedEntries++;
+            if (!includeHidden && entry.Name.StartsWith(".", StringComparison.Ordinal))
+                continue;
+
+            yield return entry;
+
+            if (recursive && entry.Type == "directory")
+                PushChildren(entry.WorkspaceRelativePath, entry.MatchRelativePath);
+        }
+
+        void PushChildren(string workspaceRelativeDirectory, string matchRelativeDirectory)
+        {
+            var descriptor = -1;
+            var entries = new List<WorkspaceEntry>();
+            try
+            {
+                descriptor = OpenWorkspacePathDescriptor(
+                    workspaceRelativeDirectory, workspace, OPath | ODirectory | OCloexec);
+                var children = new DirectoryInfo($"/proc/self/fd/{descriptor}")
+                    .EnumerateFileSystemInfos()
+                    .ToArray();
+                entries.Capacity = children.Length;
+                foreach (var child in children)
+                {
+                    FileAttributes attributes;
+                    try
+                    {
+                        attributes = child.Attributes;
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        state.SkippedEntries++;
+                        continue;
+                    }
+                    var type = (attributes & FileAttributes.ReparsePoint) != 0
+                        ? "symlink"
+                        : (attributes & FileAttributes.Directory) != 0
+                            ? "directory"
+                            : "file";
+                    var workspaceRelative = workspaceRelativeDirectory == "."
+                        ? child.Name
+                        : $"{workspaceRelativeDirectory}/{child.Name}";
+                    var matchRelative = string.IsNullOrEmpty(matchRelativeDirectory)
+                        ? child.Name
+                        : $"{matchRelativeDirectory}/{child.Name}";
+                    entries.Add(new WorkspaceEntry(
+                        workspaceRelative, matchRelative, child.Name, type));
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                state.SkippedEntries++;
+                return;
+            }
+            finally
+            {
+                if (descriptor >= 0) _ = Close(descriptor);
+            }
+
+            entries.Sort(static (left, right) =>
+                StringComparer.Ordinal.Compare(left.Name, right.Name));
+            for (var index = entries.Count - 1; index >= 0; index--)
+                stack.Push(entries[index]);
+        }
+    }
+
+    private static bool MatchesGlob(string? glob, string path) =>
+        glob is null || FileSystemName.MatchesSimpleExpression(
+            glob.AsSpan(), path.AsSpan(), ignoreCase: false);
+
+    private static string NormalizeRelativePath(string path) =>
+        path.Replace(Path.DirectorySeparatorChar, '/');
+
+    private static async Task<(string Text, int Bytes)> ReadSearchTextAsync(
+        FileStream stream,
+        CancellationToken cancellationToken)
+    {
+        using var content = new MemoryStream(
+            stream.Length <= MaxSearchFileBytes ? checked((int)stream.Length) : 0);
+        var buffer = new byte[81_920];
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer, cancellationToken);
+            if (read == 0) break;
+            if (content.Length + read > MaxSearchFileBytes)
+                throw new FileSizeLimitException(
+                    $"File exceeds the {MaxSearchFileBytes}-byte search limit.");
+            await content.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+        }
+        var bytes = content.ToArray();
+        var start = bytes.Length >= 3
+                    && bytes[0] == 0xef
+                    && bytes[1] == 0xbb
+                    && bytes[2] == 0xbf
+            ? 3
+            : 0;
+        return (StrictUtf8.GetString(bytes, start, bytes.Length - start), bytes.Length);
+    }
+
+    private static string SearchLine(string line, int matchIndex)
+    {
+        var totalRunes = RuneCount(line);
+        if (totalRunes <= MaxSearchLineCharacters) return line;
+
+        var matchRune = RuneCount(line.AsSpan(0, matchIndex));
+        var preferredStart = Math.Max(0, matchRune - MaxSearchLineCharacters / 3);
+        bool prefix;
+        bool suffix;
+        int contentRunes;
+        int startRune;
+        if (preferredStart == 0)
+        {
+            prefix = false;
+            suffix = true;
+            contentRunes = MaxSearchLineCharacters - 1;
+            startRune = 0;
+        }
+        else if (preferredStart + MaxSearchLineCharacters - 1 >= totalRunes)
+        {
+            prefix = true;
+            suffix = false;
+            contentRunes = MaxSearchLineCharacters - 1;
+            startRune = totalRunes - contentRunes;
+        }
+        else
+        {
+            prefix = true;
+            suffix = true;
+            contentRunes = MaxSearchLineCharacters - 2;
+            startRune = preferredStart;
+        }
+        var builder = new StringBuilder(MaxSearchLineCharacters);
+        if (prefix) builder.Append('…');
+        var enumerator = line.EnumerateRunes().GetEnumerator();
+        var index = 0;
+        var appended = 0;
+        while (enumerator.MoveNext())
+        {
+            if (index++ < startRune) continue;
+            if (appended == contentRunes) break;
+            builder.Append(enumerator.Current);
+            appended++;
+        }
+        if (suffix) builder.Append('…');
+        return builder.ToString();
+    }
+
+    private static int RuneCount(ReadOnlySpan<char> value)
+    {
+        var count = 0;
+        foreach (var _ in value.EnumerateRunes()) count++;
+        return count;
+    }
 
     private static bool TryResolveFile(
         string relativePath,
@@ -953,7 +1587,8 @@ internal static class FileTools
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
             var candidate = Path.GetFullPath(Path.Combine(root, relativePath));
             var prefix = root + Path.DirectorySeparatorChar;
-            if (!candidate.StartsWith(prefix, StringComparison.Ordinal))
+            if (!string.Equals(candidate, root, StringComparison.Ordinal)
+                && !candidate.StartsWith(prefix, StringComparison.Ordinal))
             {
                 code = "path_outside_workspace";
                 message = "Path escapes the agent workspace.";
@@ -1023,6 +1658,16 @@ internal static class FileTools
 
     private static FileStream OpenWorkspaceFileForRead(string relativePath, string workspace)
     {
+        var descriptor = OpenWorkspacePathDescriptor(relativePath, workspace, OCloexec);
+        return new FileStream(
+            new SafeFileHandle((IntPtr)descriptor, ownsHandle: true), FileAccess.Read);
+    }
+
+    private static int OpenWorkspacePathDescriptor(
+        string relativePath,
+        string workspace,
+        int flags)
+    {
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException(
                 "Workspace file reads require Linux openat2 path confinement.");
@@ -1037,7 +1682,7 @@ internal static class FileTools
         {
             var how = new OpenHow
             {
-                Flags = (ulong)OCloexec,
+                Flags = (ulong)flags,
                 Resolve = ResolveNoCrossDevice | ResolveNoMagicLinks |
                           ResolveNoSymbolicLinks | ResolveBeneath
             };
@@ -1049,7 +1694,7 @@ internal static class FileTools
                 (nuint)Marshal.SizeOf<OpenHow>());
             if (descriptor < 0)
                 throw NativeIOException("Could not safely open the requested workspace file");
-            return new FileStream(new SafeFileHandle((IntPtr)descriptor, ownsHandle: true), FileAccess.Read);
+            return descriptor;
         }
         finally
         {
@@ -1296,6 +1941,92 @@ internal static class FileTools
         return true;
     }
 
+    private static bool TryOptionalString(
+        JsonElement root,
+        string toolName,
+        string name,
+        int maxLength,
+        string? defaultValue,
+        out string? value,
+        out string? error)
+    {
+        if (!root.TryGetProperty(name, out var element))
+        {
+            value = defaultValue;
+            error = null;
+            return true;
+        }
+        if (element.ValueKind != JsonValueKind.String)
+        {
+            value = null;
+            error = $"{toolName} argument '{name}' must be a string.";
+            return false;
+        }
+        value = element.GetString()!;
+        if (value.Length is 0 || value.Length > maxLength || value.Contains('\0'))
+        {
+            value = null;
+            error = $"{toolName} argument '{name}' must contain 1 to {maxLength} non-NUL characters.";
+            return false;
+        }
+        error = null;
+        return true;
+    }
+
+    private static bool TryOptionalBool(
+        JsonElement root,
+        string toolName,
+        string name,
+        bool defaultValue,
+        out bool value,
+        out string? error)
+    {
+        if (!root.TryGetProperty(name, out var element))
+        {
+            value = defaultValue;
+            error = null;
+            return true;
+        }
+        if (element.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            value = defaultValue;
+            error = $"{toolName} argument '{name}' must be a boolean.";
+            return false;
+        }
+        value = element.GetBoolean();
+        error = null;
+        return true;
+    }
+
+    private static bool TryOptionalBoundedInt(
+        JsonElement root,
+        string toolName,
+        string name,
+        int minimum,
+        int maximum,
+        int defaultValue,
+        out int value,
+        out string? error)
+    {
+        if (!root.TryGetProperty(name, out var element))
+        {
+            value = defaultValue;
+            error = null;
+            return true;
+        }
+        if (element.ValueKind != JsonValueKind.Number
+            || !element.TryGetInt32(out value)
+            || value < minimum
+            || value > maximum)
+        {
+            value = defaultValue;
+            error = $"{toolName} argument '{name}' must be a whole number from {minimum} to {maximum}.";
+            return false;
+        }
+        error = null;
+        return true;
+    }
+
     private static bool TryOptionalPositiveInt(
         JsonElement root,
         string toolName,
@@ -1337,6 +2068,20 @@ internal static class FileTools
         int? StartByte = null);
     internal sealed record EditFileArguments(string Path, string OldText, string NewText, string ExpectedSha256);
     internal sealed record CreateFileArguments(string Path, string Content, string? ExpectedSha256 = null);
+    internal sealed record ListFileArguments(
+        string Path,
+        string? Glob,
+        bool Recursive,
+        bool IncludeHidden,
+        int Limit);
+    internal sealed record SearchFileArguments(
+        string Query,
+        string Path,
+        string? Glob,
+        bool Regex,
+        bool CaseSensitive,
+        bool IncludeHidden,
+        int Limit);
     internal sealed record FileMetadata(
         long SizeBytes,
         DateTimeOffset ModifiedUtc,
@@ -1385,6 +2130,44 @@ internal static class FileTools
         long? BytesWritten,
         string? Sha256,
         string? Error);
+    internal sealed record ListFileEntry(string Path, string Type);
+    internal sealed record ListFileResult(
+        string Outcome,
+        string Code,
+        string Path,
+        IReadOnlyList<ListFileEntry> Entries,
+        bool Truncated,
+        int Limit,
+        int ScannedEntries,
+        int SkippedEntries,
+        string? Error);
+    internal sealed record SearchFileMatch(string Path, int Line, string Text);
+    internal sealed record SearchFileResult(
+        string Outcome,
+        string Code,
+        string Path,
+        string Query,
+        string? Glob,
+        bool Regex,
+        bool CaseSensitive,
+        IReadOnlyList<SearchFileMatch> Matches,
+        bool Truncated,
+        int Limit,
+        int ScannedFiles,
+        long ScannedBytes,
+        int SkippedFiles,
+        string? Error);
+    private sealed record WorkspaceEntry(
+        string WorkspaceRelativePath,
+        string MatchRelativePath,
+        string Name,
+        string Type);
+    private sealed class WorkspaceScanState
+    {
+        internal int VisitedEntries { get; set; }
+        internal int SkippedEntries { get; set; }
+        internal bool LimitReached { get; set; }
+    }
     private sealed record ReadSnapshot(
         FileMetadata Metadata,
         long ContentStartByte,

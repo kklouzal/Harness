@@ -18,7 +18,7 @@ public sealed class HarnessTranscriptTests
         Assert.Equal(
             [
                 "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
-                "file_read", "file_edit", "file_create",
+                "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "memory_search", "memory_get", "memory_edit",
                 "cron_list", "cron_edit"
             ],

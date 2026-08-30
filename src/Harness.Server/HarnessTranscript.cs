@@ -68,6 +68,8 @@ internal static class HarnessToolCatalog
         ExecStatusTool.ToolDefinition,
         ExecHistoryTool.ToolDefinition,
         ExecCancelTool.ToolDefinition,
+        FileTools.ListToolDefinition,
+        FileTools.SearchToolDefinition,
         FileTools.ReadToolDefinition,
         FileTools.EditToolDefinition,
         FileTools.CreateToolDefinition,

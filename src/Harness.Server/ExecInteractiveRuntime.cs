@@ -151,7 +151,7 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
             var startInfo = ExecSandbox.BuildInteractiveStartInfo(
                 workspace, arguments.Command!, rows, columns);
             ExecTool.ApplyEnvironment(startInfo, workspace);
-            startInfo.Environment["TERM"] = "dumb";
+            startInfo.Environment["TERM"] = "xterm-256color";
             process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
             if (!process.Start())
             {

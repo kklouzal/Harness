@@ -55,6 +55,14 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
             var prompt = Assert.Single(observedPrompts);
             using (prompt)
             {
+                Assert.Equal(MemoryMaintenanceCoordinator.MaxDreamCompletionTokens,
+                    prompt.RootElement.GetProperty("max_tokens").GetInt32());
+                Assert.False(prompt.RootElement.GetProperty("chat_template_kwargs")
+                    .GetProperty("enable_thinking").GetBoolean());
+                var responseFormat = prompt.RootElement.GetProperty("response_format");
+                Assert.Equal("json_schema", responseFormat.GetProperty("type").GetString());
+                Assert.Equal(MemoryCompletionSchemas.Dream.Name,
+                    responseFormat.GetProperty("json_schema").GetProperty("name").GetString());
                 var requestMessages = prompt.RootElement.GetProperty("messages");
                 Assert.Equal(MemoryMaintenanceCoordinator.DreamSystemPrompt,
                     requestMessages[0].GetProperty("content").GetString());
@@ -87,6 +95,102 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task FailedDreamCompletionStillConsumesItsProviderCallBudget()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"maintenance-failure-{Guid.NewGuid():N}",
+            "Maintenance Failure"));
+        try
+        {
+            using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            using var response = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/messages",
+                new { content = "This message exercises failed dreaming." });
+            Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+            var coordinator = Coordinator(owner.Id, request => Task.FromResult(
+                request.RequestUri!.AbsolutePath.EndsWith(
+                    "/v1/chat/completions", StringComparison.Ordinal)
+                    ? Json("""
+                        {"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"not json"}}]}
+                        """)
+                    : Admission(request)));
+
+            var result = await coordinator.ProcessOneAsync();
+
+            Assert.True(result.Claimed);
+            Assert.False(result.GeneratedCandidates);
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT status, provider_calls, attempts, last_error
+                FROM memory_maintenance_runs
+                WHERE owner_user_id = @owner AND agent_id = @agent AND kind = 'dream';
+                """, connection);
+            command.Parameters.AddWithValue("owner", owner.Id);
+            command.Parameters.AddWithValue("agent", conversation.AgentId);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("pending", reader.GetString(0));
+            Assert.Equal(1, reader.GetInt32(1));
+            Assert.Equal(1, reader.GetInt32(2));
+            Assert.Equal("provider_protocol", reader.GetString(3));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ProviderCallRegistrationIsLeaseGuardedAndTerminatesAtCycleBudget()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"maintenance-budget-{Guid.NewGuid():N}",
+            "Maintenance Budget"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent);
+            var store = new MemoryMaintenanceStore(connectionString);
+            await store.EnsureDueRunsAsync();
+            var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
+                await store.ClaimAsync());
+            for (var expected = 1;
+                 expected <= MemoryMaintenanceStore.MaxProviderCallsPerCycle;
+                 expected++)
+            {
+                run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
+                    await store.RegisterProviderCallAsync(run));
+                Assert.Equal(expected, run.ProviderCalls);
+            }
+            Assert.Null(await store.RegisterProviderCallAsync(run));
+            Assert.True(await store.FailOrRetryAsync(run, "provider_protocol"));
+
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT status, provider_calls, attempts, last_error
+                FROM memory_maintenance_runs WHERE id = @id;
+                """, connection);
+            command.Parameters.AddWithValue("id", run.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("failed", reader.GetString(0));
+            Assert.Equal(MemoryMaintenanceStore.MaxProviderCallsPerCycle, reader.GetInt32(1));
+            Assert.Equal(1, reader.GetInt32(2));
+            Assert.Equal("provider_protocol", reader.GetString(3));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task CoordinatorConsolidationDeletesOnlyVersionMatchedSuppliedPage()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -99,9 +203,15 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
             var wiki = new MemoryWikiStore(connectionString);
             var keep = await wiki.UpsertAsync(owner.Id, agent, "preferences/editor", "Editor", "The user prefers Vim.");
             var remove = await wiki.UpsertAsync(owner.Id, agent, "preferences/vim", "Vim", "The preferred editor is Vim.");
-            var coordinator = Coordinator(owner.Id, request => Task.FromResult(
-                request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal)
-                    ? Completion(new
+            JsonDocument? observedPrompt = null;
+            var coordinator = Coordinator(owner.Id, async request =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith(
+                        "/v1/chat/completions", StringComparison.Ordinal))
+                {
+                    observedPrompt = JsonDocument.Parse(
+                        await request.Content!.ReadAsByteArrayAsync());
+                    return Completion(new
                     {
                         groups = new[]
                         {
@@ -111,12 +221,25 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
                                 deletePageIds = new[] { remove.Id.ToString("D") }
                             }
                         }
-                    })
-                    : Admission(request)));
+                    });
+                }
+                return Admission(request);
+            });
 
             Assert.False((await coordinator.ProcessOneAsync()).GeneratedCandidates); // empty dream cycle
             Assert.False((await coordinator.ProcessOneAsync()).GeneratedCandidates); // consolidation
 
+            using (observedPrompt)
+            {
+                Assert.NotNull(observedPrompt);
+                Assert.Equal(MemoryMaintenanceCoordinator.MaxConsolidationCompletionTokens,
+                    observedPrompt.RootElement.GetProperty("max_tokens").GetInt32());
+                Assert.False(observedPrompt.RootElement.GetProperty("chat_template_kwargs")
+                    .GetProperty("enable_thinking").GetBoolean());
+                Assert.Equal(MemoryCompletionSchemas.Consolidation.Name,
+                    observedPrompt.RootElement.GetProperty("response_format")
+                        .GetProperty("json_schema").GetProperty("name").GetString());
+            }
             Assert.NotNull(await wiki.GetByIdAsync(owner.Id, agent, keep.Id));
             Assert.Null(await wiki.GetByIdAsync(owner.Id, agent, remove.Id));
         }
@@ -149,6 +272,9 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
             var run = await store.ClaimAsync();
             Assert.NotNull(run);
             Assert.Equal(MemoryMaintenanceStore.MaintenanceKind.Dream, run.Kind);
+            run = await store.RegisterProviderCallAsync(run);
+            Assert.NotNull(run);
+            Assert.Equal(1, run.ProviderCalls);
             var messages = await store.LoadDreamMessagesAsync(run, 10);
             Assert.Contains(messages, item => item.Id == sourceMessage.Id);
             var admitted = messages.Where(item => item.Id == sourceMessage.Id).ToArray();

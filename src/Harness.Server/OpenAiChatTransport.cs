@@ -100,11 +100,14 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
         double? temperature,
         int maxResponseBytes,
         CancellationToken cancellationToken,
-        OpenAiCompatibleCacheOptions cacheOptions = default)
+        OpenAiCompatibleCacheOptions cacheOptions = default,
+        bool disableThinking = false,
+        HarnessJsonSchema? jsonSchema = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
         var requestBytes = OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
-            provider.Model, messages, maxCompletionTokens, temperature, cacheOptions);
+            provider.Model, messages, maxCompletionTokens, temperature, cacheOptions,
+            disableThinking, jsonSchema);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         using var request = OpenAiCompatibleRequestBuilder.JsonPost(

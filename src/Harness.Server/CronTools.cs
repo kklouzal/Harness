@@ -28,7 +28,7 @@ internal static class CronTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Create, edit, or remove this agent's scheduled jobs. Create requires prompt and interval_seconds and inherits this run's provider/model/thinking. Edit/remove require job_id and expected_revision from cron_list; edit accepts only changed fields. Durations use seconds. isolated starts fresh context; one_shot removes the job and history after its run. Create only when requested or genuinely necessary.",
+        "Create, edit, or remove this agent's scheduled jobs. Create requires prompt and interval_seconds and inherits this run's provider/model/thinking. Intervals are exact seconds from 60 through 31536000; the first run uses Harness's hidden UTC stagger, then advances by that cadence. Edit/remove require job_id and expected_revision from cron_list; edit accepts only changed fields. isolated starts fresh context; one_shot removes the job and history after its run. Create only when requested or genuinely necessary.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

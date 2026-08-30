@@ -59,9 +59,26 @@ public sealed class MemoryCuratorWorkerTests
         using var payload = JsonDocument.Parse(observedBody!);
         Assert.Equal("curator-model", payload.RootElement.GetProperty("model").GetString());
         Assert.False(payload.RootElement.GetProperty("stream").GetBoolean());
-        Assert.Equal(4096, payload.RootElement.GetProperty("max_tokens").GetInt32());
+        Assert.Equal(MemoryCuratorWorker.MaxCompletionTokens,
+            payload.RootElement.GetProperty("max_tokens").GetInt32());
         Assert.Equal(0, payload.RootElement.GetProperty("temperature").GetDouble());
         Assert.False(payload.RootElement.TryGetProperty("tools", out _));
+        var responseFormat = payload.RootElement.GetProperty("response_format");
+        Assert.Equal("json_schema", responseFormat.GetProperty("type").GetString());
+        Assert.Equal(MemoryCompletionSchemas.Curator.Name,
+            responseFormat.GetProperty("json_schema").GetProperty("name").GetString());
+        var schema = responseFormat.GetProperty("json_schema").GetProperty("schema");
+        Assert.Equal(JsonValueKind.Object, schema.ValueKind);
+        var variants = schema.GetProperty("properties").GetProperty("operations")
+            .GetProperty("items").GetProperty("oneOf");
+        Assert.Equal(2, variants.GetArrayLength());
+        Assert.Equal(["string", "null"], variants[0].GetProperty("properties")
+            .GetProperty("existingPageId").GetProperty("type")
+            .EnumerateArray().Select(value => value.GetString()));
+        Assert.Equal(providerType == ProviderTypes.Vllm,
+            payload.RootElement.TryGetProperty("chat_template_kwargs", out var template));
+        if (providerType == ProviderTypes.Vllm)
+            Assert.False(template.GetProperty("enable_thinking").GetBoolean());
         var messages = payload.RootElement.GetProperty("messages");
         Assert.Equal(MemoryCuratorWorker.SystemPrompt, messages[0].GetProperty("content").GetString());
         Assert.Equal("{\"editRequests\":[]}", messages[1].GetProperty("content").GetString());

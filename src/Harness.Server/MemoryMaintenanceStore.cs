@@ -6,6 +6,7 @@ using NpgsqlTypes;
 internal sealed class MemoryMaintenanceStore
 {
     internal const int MaxProviderCallsPerCycle = 6;
+    internal const int MaxAttempts = 5;
     internal static readonly TimeSpan CycleInterval = TimeSpan.FromDays(1);
     private readonly string _connectionString;
 
@@ -146,6 +147,27 @@ internal sealed class MemoryMaintenanceStore
         return messages;
     }
 
+    internal async Task<MaintenanceRun?> RegisterProviderCallAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            UPDATE memory_maintenance_runs
+            SET provider_calls = provider_calls + 1, updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
+              AND status = 'processing' AND lease_id = @lease_id
+              AND provider_calls < @maximum_provider_calls
+            RETURNING provider_calls;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        AddScopeParameters(command, run);
+        command.Parameters.AddWithValue("maximum_provider_calls", MaxProviderCallsPerCycle);
+        var result = await command.ExecuteScalarAsync(cancellationToken);
+        return result is int providerCalls ? run with { ProviderCalls = providerCalls } : null;
+    }
+
     internal async Task<bool> RecordDreamChunkAsync(
         MaintenanceRun run,
         IReadOnlyList<DreamMessage> messages,
@@ -194,9 +216,9 @@ internal sealed class MemoryMaintenanceStore
             await transaction.RollbackAsync(cancellationToken);
             return false;
         }
-        var terminal = run.ProviderCalls + 1 >= MaxProviderCallsPerCycle;
+        var terminal = run.ProviderCalls >= MaxProviderCallsPerCycle;
         var changed = await AdvanceRunAsync(connection, transaction, run,
-            providerCallUsed: true, processed: messages.Count, skipped: 0,
+            processed: messages.Count, skipped: 0,
             cursorPath: run.CursorPath, terminal, cancellationToken);
         if (!changed) return false;
         await transaction.CommitAsync(cancellationToken);
@@ -219,7 +241,7 @@ internal sealed class MemoryMaintenanceStore
             return false;
         }
         var changed = await AdvanceRunAsync(connection, transaction, run,
-            providerCallUsed: false, processed: 0, skipped: 1,
+            processed: 0, skipped: 1,
             cursorPath: run.CursorPath, terminal: false, cancellationToken);
         if (!changed) return false;
         await transaction.CommitAsync(cancellationToken);
@@ -263,7 +285,7 @@ internal sealed class MemoryMaintenanceStore
         IReadOnlyList<MemoryWikiStore.WikiPage> suppliedPages,
         IReadOnlyList<Guid> deletePageIds,
         string? cursorPath,
-        bool providerCallUsed,
+        bool providerCallRegistered,
         int? processedCount = null,
         CancellationToken cancellationToken = default)
     {
@@ -322,8 +344,9 @@ internal sealed class MemoryMaintenanceStore
                 return false;
             }
         }
-        var terminal = providerCallUsed && run.ProviderCalls + 1 >= MaxProviderCallsPerCycle;
-        var changed = await AdvanceRunAsync(connection, transaction, run, providerCallUsed,
+        var terminal = providerCallRegistered
+            && run.ProviderCalls >= MaxProviderCallsPerCycle;
+        var changed = await AdvanceRunAsync(connection, transaction, run,
             processedCount ?? suppliedPages.Count, 0, cursorPath, terminal, cancellationToken);
         if (!changed) return false;
         await transaction.CommitAsync(cancellationToken);
@@ -340,7 +363,7 @@ internal sealed class MemoryMaintenanceStore
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         var changed = await AdvanceRunAsync(connection, transaction, run,
-            providerCallUsed: false, processed: 0, skipped: 1,
+            processed: 0, skipped: 1,
             cursorPath: page.Path, terminal: false, cancellationToken);
         if (!changed) return false;
         await transaction.CommitAsync(cancellationToken);
@@ -366,25 +389,46 @@ internal sealed class MemoryMaintenanceStore
               AND status = 'processing' AND lease_id = @lease_id;
             """, cancellationToken);
 
-    internal Task<bool> FailOrRetryAsync(
-        MaintenanceRun run, string error, CancellationToken cancellationToken = default) =>
-        TransitionAsync(run, error, run.Attempts + 1 >= 5 ? """
+    internal async Task<bool> FailOrRetryAsync(
+        MaintenanceRun run,
+        string error,
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
             UPDATE memory_maintenance_runs
-            SET status = 'failed', attempts = attempts + 1, completed_at = clock_timestamp(),
+            SET status = CASE
+                    WHEN attempts + 1 >= @maximum_attempts
+                         OR provider_calls >= @maximum_provider_calls THEN 'failed'
+                    ELSE 'pending'
+                END,
+                attempts = attempts + 1,
+                completed_at = CASE
+                    WHEN attempts + 1 >= @maximum_attempts
+                         OR provider_calls >= @maximum_provider_calls
+                        THEN clock_timestamp()
+                    ELSE NULL
+                END,
+                available_at = CASE
+                    WHEN attempts + 1 >= @maximum_attempts
+                         OR provider_calls >= @maximum_provider_calls THEN available_at
+                    ELSE clock_timestamp()
+                        + make_interval(secs => LEAST(900, (attempts + 1) * 30))
+                END,
                 locked_at = NULL, lease_id = NULL, last_error = @error,
                 updated_at = clock_timestamp()
             WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
               AND status = 'processing' AND lease_id = @lease_id;
-            """ : """
-            UPDATE memory_maintenance_runs
-            SET status = 'pending', attempts = attempts + 1,
-                available_at = clock_timestamp()
-                    + make_interval(secs => LEAST(900, (attempts + 1) * 30)),
-                locked_at = NULL, lease_id = NULL, last_error = @error,
-                updated_at = clock_timestamp()
-            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
-              AND status = 'processing' AND lease_id = @lease_id;
-            """, cancellationToken);
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        AddScopeParameters(command, run);
+        command.Parameters.AddWithValue("error",
+            error.Length <= 1_000 ? error : error[..1_000]);
+        command.Parameters.AddWithValue("maximum_attempts", MaxAttempts);
+        command.Parameters.AddWithValue("maximum_provider_calls", MaxProviderCallsPerCycle);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
 
     internal async Task<MaintenanceStatus> GetStatusAsync(
         Guid ownerUserId,
@@ -500,7 +544,6 @@ internal sealed class MemoryMaintenanceStore
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         MaintenanceRun run,
-        bool providerCallUsed,
         int processed,
         int skipped,
         string? cursorPath,
@@ -510,7 +553,6 @@ internal sealed class MemoryMaintenanceStore
         await using var command = new NpgsqlCommand("""
             UPDATE memory_maintenance_runs
             SET status = CASE WHEN @terminal THEN 'succeeded' ELSE 'pending' END,
-                provider_calls = provider_calls + CASE WHEN @provider_call_used THEN 1 ELSE 0 END,
                 processed_count = processed_count + @processed,
                 skipped_count = skipped_count + @skipped,
                 cursor_path = @cursor_path,
@@ -521,7 +563,6 @@ internal sealed class MemoryMaintenanceStore
               AND status = 'processing' AND lease_id = @lease_id;
             """, connection, transaction);
         command.Parameters.AddWithValue("terminal", terminal);
-        command.Parameters.AddWithValue("provider_call_used", providerCallUsed);
         command.Parameters.AddWithValue("processed", processed);
         command.Parameters.AddWithValue("skipped", skipped);
         command.Parameters.AddWithValue("cursor_path", NpgsqlDbType.Text,

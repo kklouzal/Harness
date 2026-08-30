@@ -16,7 +16,8 @@ internal sealed class MemoryMaintenanceCoordinator(
     internal const int MaxConsolidationGroups = 5;
     internal const int MaxConsolidationDeletes = 10;
     internal const int MaxSourceUtf8Bytes = 131_072;
-    internal const int MaxCompletionTokens = 4_096;
+    internal const int MaxDreamCompletionTokens = 16_384;
+    internal const int MaxConsolidationCompletionTokens = 4_096;
     internal const int MaxResponseBytes = 131_072;
 
     internal const string DreamSystemPrompt =
@@ -94,10 +95,12 @@ internal sealed class MemoryMaintenanceCoordinator(
 
         var source = SerializeDreamSource(admitted);
         var completion = await CompleteVerifiedAsync(
-            provider, DreamSystemPrompt, source, cancellationToken);
-        var edits = ParseDreamDecision(completion, admitted);
+            run, provider, DreamSystemPrompt, source, MaxDreamCompletionTokens,
+            MemoryCompletionSchemas.Dream, cancellationToken);
+        var edits = ParseDreamDecision(completion.Content, admitted);
         await RequireTransitionAsync(
-            store.RecordDreamChunkAsync(run, admitted, edits, cancellationToken), run.Id);
+            store.RecordDreamChunkAsync(
+                completion.Run, admitted, edits, cancellationToken), run.Id);
         return edits.Count > 0;
     }
 
@@ -126,7 +129,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         {
             await RequireTransitionAsync(store.ApplyConsolidationAsync(
                 run, byteBounded, exactDeletes, run.CursorPath,
-                providerCallUsed: false, processedCount: 0,
+                providerCallRegistered: false, processedCount: 0,
                 cancellationToken: cancellationToken), run.Id);
             return false;
         }
@@ -142,11 +145,13 @@ internal sealed class MemoryMaintenanceCoordinator(
 
         var source = SerializeConsolidationSource(admitted);
         var completion = await CompleteVerifiedAsync(
-            provider, ConsolidationSystemPrompt, source, cancellationToken);
-        var modelDeletes = ParseConsolidationDecision(completion, admitted);
+            run, provider, ConsolidationSystemPrompt, source,
+            MaxConsolidationCompletionTokens, MemoryCompletionSchemas.Consolidation,
+            cancellationToken);
+        var modelDeletes = ParseConsolidationDecision(completion.Content, admitted);
         await RequireTransitionAsync(store.ApplyConsolidationAsync(
-            run, admitted, modelDeletes, admitted[^1].Path,
-            providerCallUsed: true, cancellationToken: cancellationToken), run.Id);
+            completion.Run, admitted, modelDeletes, admitted[^1].Path,
+            providerCallRegistered: true, cancellationToken: cancellationToken), run.Id);
         return false;
     }
 
@@ -174,7 +179,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     {
         var count = await LargestFittingPrefixAsync(provider, candidates.Count,
             length => SerializeDreamSource(candidates.Take(length).ToArray()),
-            DreamSystemPrompt, cancellationToken);
+            DreamSystemPrompt, MaxDreamCompletionTokens, cancellationToken);
         return candidates.Take(count).ToArray();
     }
 
@@ -185,7 +190,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     {
         var count = await LargestFittingPrefixAsync(provider, candidates.Count,
             length => SerializeConsolidationSource(candidates.Take(length).ToArray()),
-            ConsolidationSystemPrompt, cancellationToken);
+            ConsolidationSystemPrompt, MaxConsolidationCompletionTokens, cancellationToken);
         return candidates.Take(count).ToArray();
     }
 
@@ -194,6 +199,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         int count,
         Func<int, string> serialize,
         string systemPrompt,
+        int maxCompletionTokens,
         CancellationToken cancellationToken)
     {
         var metrics = providerAdapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
@@ -209,7 +215,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             var messages = Prompt(systemPrompt, serialize(length));
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(provider, messages, cancellationToken));
-            return (long)promptTokens + MaxCompletionTokens <= contextMaximum;
+            return (long)promptTokens + maxCompletionTokens <= contextMaximum;
         }
 
         if (await Fits(count)) return count;
@@ -235,20 +241,30 @@ internal sealed class MemoryMaintenanceCoordinator(
         return best;
     }
 
-    private async Task<string> CompleteVerifiedAsync(
+    private async Task<VerifiedCompletion> CompleteVerifiedAsync(
+        MemoryMaintenanceStore.MaintenanceRun run,
         ProviderConfig provider,
         string systemPrompt,
         string source,
+        int maxCompletionTokens,
+        HarnessJsonSchema jsonSchema,
         CancellationToken cancellationToken)
     {
         var completionAdapter = providerAdapters
             .ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
+        var registeredRun = await store.RegisterProviderCallAsync(run, cancellationToken)
+            ?? throw new InvalidOperationException(
+                $"Memory maintenance lease {run.Id:D} could not register its provider call.");
         var completion = ProviderResultContract.ValidateTextCompletion(
             await completionAdapter.CompleteNonStreamingAsync(
-                provider, Prompt(systemPrompt, source), MaxCompletionTokens, 0,
-                MaxResponseBytes, HarnessPromptCaching.PreferReuse, cancellationToken),
+                provider, Prompt(systemPrompt, source), maxCompletionTokens, 0,
+                MaxResponseBytes, HarnessPromptCaching.PreferReuse,
+                new HarnessTextCompletionOptions(
+                    DisableThinking: true, JsonSchema: jsonSchema),
+                cancellationToken),
             MaxResponseBytes);
-        return MemoryCuratorWorker.ReadCompletionContent(completion);
+        return new VerifiedCompletion(
+            registeredRun, MemoryCuratorWorker.ReadCompletionContent(completion));
     }
 
     internal static IReadOnlyList<MemoryMaintenanceStore.DreamMessage>
@@ -446,6 +462,9 @@ internal sealed class MemoryMaintenanceCoordinator(
     }
 
     internal sealed record MaintenanceWorkResult(bool Claimed, bool GeneratedCandidates);
+    private sealed record VerifiedCompletion(
+        MemoryMaintenanceStore.MaintenanceRun Run,
+        string Content);
     private sealed record DreamMessagePayload(
         [property: JsonPropertyName("id")] string Id,
         [property: JsonPropertyName("conversationId")] string ConversationId,

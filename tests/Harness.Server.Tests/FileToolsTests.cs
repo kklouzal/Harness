@@ -66,6 +66,196 @@ public sealed class FileToolsTests : IDisposable
     }
 
     [Fact]
+    public void DiscoveryArgumentsApplySmallDefaultsAndRejectMalformedInput()
+    {
+        Assert.True(FileTools.TryParseListArguments("{}", out var list, out var listError));
+        Assert.Null(listError);
+        Assert.Equal(
+            new FileTools.ListFileArguments(
+                ".", null, false, false, FileTools.DefaultListLimit),
+            list);
+
+        Assert.True(FileTools.TryParseSearchArguments(
+            """{"query":"needle"}""", out var search, out var searchError));
+        Assert.Null(searchError);
+        Assert.Equal(
+            new FileTools.SearchFileArguments(
+                "needle", ".", null, false, true, false, FileTools.DefaultSearchLimit),
+            search);
+
+        foreach (var json in new[]
+                 {
+                     "{\"path\":\"\"}",
+                     "{\"recursive\":1}",
+                     "{\"limit\":0}",
+                     $"{{\"limit\":{FileTools.MaxListLimit + 1}}}",
+                     "{\"extra\":true}",
+                     "{\"path\":\".\",\"path\":\"src\"}"
+                 })
+        {
+            Assert.False(FileTools.TryParseListArguments(json, out _, out var error));
+            Assert.False(string.IsNullOrWhiteSpace(error));
+        }
+
+        foreach (var json in new[]
+                 {
+                     "{}",
+                     "{\"query\":\"\"}",
+                     "{\"query\":\"two\\nlines\"}",
+                     "{\"query\":\"x\",\"regex\":1}",
+                     "{\"query\":\"x\",\"limit\":0}",
+                     $"{{\"query\":\"x\",\"limit\":{FileTools.MaxSearchLimit + 1}}}",
+                     "{\"query\":\"x\",\"extra\":true}",
+                     "{\"query\":\"x\",\"query\":\"y\"}"
+                 })
+        {
+            Assert.False(FileTools.TryParseSearchArguments(json, out _, out var error));
+            Assert.False(string.IsNullOrWhiteSpace(error));
+        }
+    }
+
+    [Fact]
+    public async Task ListIsSortedBoundedAndNeverFollowsSymbolicLinks()
+    {
+        Directory.CreateDirectory(Path("src/nested"));
+        Directory.CreateDirectory(Path(".private"));
+        await File.WriteAllTextAsync(Path("alpha.txt"), "alpha");
+        await File.WriteAllTextAsync(Path("src/zeta.cs"), "zeta");
+        await File.WriteAllTextAsync(Path("src/nested/beta.cs"), "beta");
+        await File.WriteAllTextAsync(Path(".private/hidden.txt"), "hidden");
+        Directory.CreateSymbolicLink(Path("src-link"), Path("src"));
+
+        var immediate = FileTools.List(
+            new FileTools.ListFileArguments(".", null, false, false, 100), _workspace);
+        Assert.Equal("success", immediate.Outcome);
+        Assert.Equal(
+            [
+                new FileTools.ListFileEntry("alpha.txt", "file"),
+                new FileTools.ListFileEntry("src", "directory"),
+                new FileTools.ListFileEntry("src-link", "symlink")
+            ],
+            immediate.Entries);
+
+        var recursive = FileTools.List(
+            new FileTools.ListFileArguments(".", "*.cs", true, false, 100), _workspace);
+        Assert.Equal(
+            [
+                new FileTools.ListFileEntry("src/nested/beta.cs", "file"),
+                new FileTools.ListFileEntry("src/zeta.cs", "file")
+            ],
+            recursive.Entries);
+        Assert.DoesNotContain(recursive.Entries, entry => entry.Path.StartsWith("src-link/"));
+
+        var bounded = FileTools.List(
+            new FileTools.ListFileArguments(".", null, true, true, 2), _workspace);
+        Assert.Equal(("success", "truncated", true, 2),
+            (bounded.Outcome, bounded.Code, bounded.Truncated, bounded.Entries.Count));
+
+        var outside = FileTools.List(
+            new FileTools.ListFileArguments("../", null, false, false, 100), _workspace);
+        var file = FileTools.List(
+            new FileTools.ListFileArguments("alpha.txt", null, false, false, 100), _workspace);
+        Assert.Equal(("error", "path_outside_workspace"), (outside.Outcome, outside.Code));
+        Assert.Equal(("error", "not_directory"), (file.Outcome, file.Code));
+    }
+
+    [Fact]
+    public async Task SearchSupportsLiteralRegexGlobAndTextSafetyBounds()
+    {
+        Directory.CreateDirectory(Path("src/nested"));
+        Directory.CreateDirectory(Path(".private"));
+        await File.WriteAllTextAsync(
+            Path("src/alpha.cs"), "Needle one\nnone\nneedle two\n", new UTF8Encoding(false));
+        await File.WriteAllBytesAsync(
+            Path("src/nested/bom.cs"),
+            [0xef, 0xbb, 0xbf, .. Encoding.UTF8.GetBytes("Needle three\n")]);
+        await File.WriteAllTextAsync(Path("src/ignored.txt"), "Needle ignored");
+        await File.WriteAllTextAsync(
+            Path("src/long.cs"), new string('x', 2_000) + "Needle tail");
+        await File.WriteAllTextAsync(Path(".private/hidden.cs"), "Needle hidden");
+        await File.WriteAllBytesAsync(Path("src/invalid.cs"), [0xff, 0xfe]);
+        await using (var oversized = new FileStream(Path("src/oversized.cs"), FileMode.CreateNew))
+            oversized.SetLength(FileTools.MaxSearchFileBytes + 1L);
+
+        var literal = await FileTools.SearchAsync(
+            new FileTools.SearchFileArguments(
+                "needle", ".", "*.cs", false, false, false, 100),
+            _workspace);
+        Assert.Equal(("success", "ok", false),
+            (literal.Outcome, literal.Code, literal.Truncated));
+        Assert.Equal(
+            [
+                ("src/alpha.cs", 1),
+                ("src/alpha.cs", 3),
+                ("src/long.cs", 1),
+                ("src/nested/bom.cs", 1)
+            ],
+            literal.Matches.Select(match => (match.Path, match.Line)));
+        Assert.Equal("Needle one", literal.Matches[0].Text);
+        Assert.Equal("needle two", literal.Matches[1].Text);
+        Assert.Equal("Needle three", literal.Matches[3].Text);
+        var longMatch = literal.Matches.Single(match => match.Path == "src/long.cs");
+        Assert.Contains("Needle tail", longMatch.Text, StringComparison.Ordinal);
+        Assert.StartsWith("…", longMatch.Text, StringComparison.Ordinal);
+        Assert.InRange(longMatch.Text.EnumerateRunes().Count(), 1, FileTools.MaxSearchLineCharacters);
+        Assert.Equal(2, literal.SkippedFiles);
+
+        var regex = await FileTools.SearchAsync(
+            new FileTools.SearchFileArguments(
+                "^Needle (one|three)$", "src", "*.cs", true, true, false, 100),
+            _workspace);
+        Assert.Equal(2, regex.Matches.Count);
+
+        var bounded = await FileTools.SearchAsync(
+            new FileTools.SearchFileArguments(
+                "needle", ".", "*.cs", false, false, false, 1),
+            _workspace);
+        Assert.Equal(("success", "truncated", true, 1),
+            (bounded.Outcome, bounded.Code, bounded.Truncated, bounded.Matches.Count));
+
+        var invalidRegex = await FileTools.SearchAsync(
+            new FileTools.SearchFileArguments(
+                "(?=unsupported)", ".", null, true, true, false, 10),
+            _workspace);
+        Assert.Equal(("error", "invalid_regex"),
+            (invalidRegex.Outcome, invalidRegex.Code));
+
+        using var provider = JsonDocument.Parse(FileTools.ProviderContent(literal));
+        Assert.Equal(4, provider.RootElement.GetProperty("matches").GetArrayLength());
+        Assert.Equal(2, provider.RootElement.GetProperty("skipped_files").GetInt32());
+    }
+
+    [Fact]
+    public async Task SearchRejectsEscapesAndDoesNotFollowOutsideSymbolicLinks()
+    {
+        var privateDirectory = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), "harness-search-private", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(privateDirectory);
+        await File.WriteAllTextAsync(
+            System.IO.Path.Combine(privateDirectory, "secret.txt"), "private needle");
+        Directory.CreateSymbolicLink(Path("outside"), privateDirectory);
+        try
+        {
+            var search = await FileTools.SearchAsync(
+                new FileTools.SearchFileArguments(
+                    "needle", ".", null, false, true, true, 100),
+                _workspace);
+            var escaped = await FileTools.SearchAsync(
+                new FileTools.SearchFileArguments(
+                    "needle", "../", null, false, true, false, 100),
+                _workspace);
+
+            Assert.Empty(search.Matches);
+            Assert.Equal(("error", "path_outside_workspace"),
+                (escaped.Outcome, escaped.Code));
+        }
+        finally
+        {
+            Directory.Delete(privateDirectory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task ReadDefaultsRangesAndReportsWholeFileMetadataExactly()
     {
         var bytes = Encoding.UTF8.GetBytes("alpha\r\nbéta\r\nlast");

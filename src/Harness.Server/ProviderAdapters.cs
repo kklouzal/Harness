@@ -198,6 +198,26 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             CacheOptionsFor(promptCaching)),
         $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
 
+    public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
+        ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages,
+        int maxCompletionTokens,
+        double? temperature,
+        int maxResponseBytes,
+        HarnessPromptCaching promptCaching,
+        HarnessTextCompletionOptions options,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return await OpenAiCompatibleFailureBoundary.InvokeAsync(
+            () => chatTransport.CompleteNonStreamingAsync(
+            provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
+            maxResponseBytes, cancellationToken, CacheOptionsFor(promptCaching),
+            disableThinking: IsVllm && options.DisableThinking,
+            jsonSchema: options.JsonSchema),
+            $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
+    }
+
     public async Task<HarnessTurnResult> CompleteChatAsync(
         ProviderConfig provider,
         HarnessTurnRequest request,

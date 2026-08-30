@@ -31,11 +31,14 @@ RUN apt-get update \
         bash \
         build-essential \
         ca-certificates \
+        ccache \
+        cmake \
         curl \
         dnsutils \
         fd-find \
         file \
         fzf \
+        gdb \
         git \
         git-lfs \
         iproute2 \

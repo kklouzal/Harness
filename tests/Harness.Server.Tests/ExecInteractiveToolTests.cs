@@ -31,6 +31,12 @@ public sealed class ExecInteractiveToolTests
                 .GetProperty("maxLength").GetInt32());
         Assert.Equal(0, schema.GetProperty("properties").GetProperty("input")
             .GetProperty("minLength").GetInt32());
+        Assert.Contains("Append \\n or \\r", schema.GetProperty("properties")
+            .GetProperty("input").GetProperty("description").GetString(),
+            StringComparison.Ordinal);
+        Assert.Contains("TERM defaults to xterm-256color", schema.GetProperty("properties")
+            .GetProperty("command").GetProperty("description").GetString(),
+            StringComparison.Ordinal);
         Assert.Contains("Use exec for ordinary commands", ExecInteractiveTool.ToolDefinition.Description,
             StringComparison.Ordinal);
     }
@@ -47,6 +53,8 @@ public sealed class ExecInteractiveToolTests
         Assert.Equal("start", arguments!.Action);
         Assert.Equal("python3", arguments.Command);
         Assert.Equal(ExecInteractiveTool.DefaultWaitSeconds, arguments.WaitSeconds);
+        Assert.Equal(40, ExecInteractiveTool.DefaultRows);
+        Assert.Equal(120, ExecInteractiveTool.DefaultColumns);
         Assert.Null(arguments.SessionId);
         Assert.Null(arguments.Rows);
         Assert.Null(arguments.Columns);

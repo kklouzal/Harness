@@ -4,8 +4,8 @@ using System.Text.Json;
 internal static class ExecInteractiveTool
 {
     internal const string Name = "exec_interactive";
-    internal const int DefaultRows = 24;
-    internal const int DefaultColumns = 80;
+    internal const int DefaultRows = 40;
+    internal const int DefaultColumns = 120;
     internal const int MinimumDimension = 1;
     internal const int MaximumDimension = 500;
     internal const int DefaultWaitSeconds = 30;
@@ -38,7 +38,7 @@ internal static class ExecInteractiveTool
                     type = "string",
                     minLength = 1,
                     maxLength = ExecTool.MaxCommandLength,
-                    description = "Bash command required only for start. TERM defaults to dumb."
+                    description = "Bash command required only for start. TERM defaults to xterm-256color."
                 },
                 session_id = new
                 {
@@ -51,7 +51,7 @@ internal static class ExecInteractiveTool
                     type = "string",
                     minLength = 0,
                     maxLength = MaxInputBytes,
-                    description = "Send once; omit or use empty input to poll. Immediate output is coalesced. \\u0003 is Ctrl-C; \\u0004 is Ctrl-D."
+                    description = "Sent verbatim. Append \\n or \\r to submit a terminal line; omit or use empty input to poll. Immediate output is coalesced. \\u0003 is Ctrl-C; \\u0004 is Ctrl-D."
                 },
                 wait_seconds = new
                 {

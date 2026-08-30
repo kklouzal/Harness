@@ -61,7 +61,10 @@ public sealed class DeploymentConfigurationTests
             @"(?s)name: HARNESS_EXEC_LOCALE\s+value: en_US\.UTF-8.*name: HARNESS_EXEC_TIME_ZONE\s+value: America/Phoenix",
             kubernetes);
 
-        foreach (var package in new[] { "fzf", "git-lfs", "jq", "ripgrep", "sqlite3", "tmux", "unzip" })
+        foreach (var package in new[]
+                 {
+                     "ccache", "cmake", "fzf", "gdb", "git-lfs", "jq", "ripgrep", "sqlite3", "tmux", "unzip"
+                 })
             Assert.Matches($@"(?m)^\s+{Regex.Escape(package)}\s*\\?$", dockerfile);
     }
 

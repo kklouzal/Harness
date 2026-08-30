@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 internal enum ProviderPurpose
 {
     Chat,
@@ -288,7 +290,25 @@ internal interface IProviderTextCompletionCapability
         int maxResponseBytes,
         HarnessPromptCaching promptCaching,
         CancellationToken cancellationToken);
+
+    Task<HarnessTextCompletion> CompleteNonStreamingAsync(
+        ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages,
+        int maxCompletionTokens,
+        double? temperature,
+        int maxResponseBytes,
+        HarnessPromptCaching promptCaching,
+        HarnessTextCompletionOptions options,
+        CancellationToken cancellationToken) => CompleteNonStreamingAsync(
+            provider, messages, maxCompletionTokens, temperature, maxResponseBytes,
+            promptCaching, cancellationToken);
 }
+
+internal sealed record HarnessTextCompletionOptions(
+    bool DisableThinking,
+    HarnessJsonSchema? JsonSchema = null);
+
+internal sealed record HarnessJsonSchema(string Name, JsonElement Schema);
 
 internal sealed record ProviderModel(
     string Id,

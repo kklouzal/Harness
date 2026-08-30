@@ -245,6 +245,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             ExecStatusTool.Name,
             ExecHistoryTool.Name,
             ExecCancelTool.Name,
+            FileTools.ListName,
+            FileTools.SearchName,
             FileTools.ReadName,
             FileTools.EditName,
             FileTools.CreateName,

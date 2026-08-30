@@ -1065,6 +1065,24 @@ internal sealed class RunWorker(
                     ExecCancelJobId: jobId)
                 : Malformed(error);
         }
+        if (call.Name == FileTools.ListName)
+        {
+            return FileTools.TryParseListArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    FileList: arguments)
+                : Malformed(error);
+        }
+        if (call.Name == FileTools.SearchName)
+        {
+            return FileTools.TryParseSearchArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    FileSearch: arguments)
+                : Malformed(error);
+        }
         if (call.Name == FileTools.ReadName)
         {
             return FileTools.TryParseReadArguments(
@@ -1299,6 +1317,22 @@ internal sealed class RunWorker(
                 content = JsonSerializer.Serialize(payload);
                 status = "succeeded";
                 error = null;
+            }
+            else if (call.FileList is not null)
+            {
+                var result = FileTools.List(
+                    call.FileList, context.Workspace, cancellationToken);
+                content = FileTools.ProviderContent(result);
+                status = result.Outcome == "success" ? "succeeded" : "execution_failed";
+                error = result.Outcome == "success" ? null : result.Error ?? result.Code;
+            }
+            else if (call.FileSearch is not null)
+            {
+                var result = await FileTools.SearchAsync(
+                    call.FileSearch, context.Workspace, cancellationToken);
+                content = FileTools.ProviderContent(result);
+                status = result.Outcome == "success" ? "succeeded" : "execution_failed";
+                error = result.Outcome == "success" ? null : result.Error ?? result.Code;
             }
             else if (call.ReadFile is not null)
             {
@@ -3074,7 +3108,9 @@ internal sealed class RunWorker(
         ExecHistoryTool.Arguments? ExecHistory = null,
         ExecInteractiveTool.Arguments? Interactive = null,
         CronTools.ListArguments? CronList = null,
-        CronTools.EditArguments? CronEdit = null);
+        CronTools.EditArguments? CronEdit = null,
+        FileTools.ListFileArguments? FileList = null,
+        FileTools.SearchFileArguments? FileSearch = null);
     private sealed record ExecutedToolResult(string Content, bool Success);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record MemorySearchPayload(string Id, string Snippet);
