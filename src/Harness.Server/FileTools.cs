@@ -91,7 +91,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
-        "Search matching lines in UTF-8 workspace files. Literal and case-sensitive by default; optional nonbacktracking regex and * or ? path glob; symlinks are never followed.",
+        "Search matching lines in UTF-8 workspace files. Literal and case-sensitive by default; optional .NET nonbacktracking regex (not rg syntax) and * or ? path glob; symlinks are never followed.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -795,10 +795,10 @@ internal static class FileTools
                     occurrences == 0
                         ? exactRevision
                             ? "old_text was not found exactly; read the file and provide an exact unique target."
-                            : "expected_sha256 is stale and old_text is no longer present; read the current file and retry with its current_sha256."
+                            : "expected_sha256 is stale and old_text is no longer present; read the current file and retry with its current SHA-256."
                         : exactRevision
                             ? "old_text occurs more than once; provide a longer exact unique target."
-                            : "expected_sha256 is stale and old_text now occurs more than once; read the current file and retry with a longer exact unique target and its current_sha256.");
+                            : "expected_sha256 is stale and old_text now occurs more than once; read the current file and retry with a longer exact unique target and its current SHA-256.");
             }
 
             if (arguments.OldText == arguments.NewText)
@@ -1145,8 +1145,8 @@ internal static class FileTools
         code = result.Code,
         path = result.Path,
         expected_sha256 = result.ExpectedSha256,
-        current_sha256 = result.CurrentSha256,
-        new_sha256 = result.NewSha256,
+        before_sha256 = result.CurrentSha256,
+        after_sha256 = result.NewSha256,
         strategy = result.Strategy,
         changed = result.Changed,
         old_bytes = result.OldBytes,

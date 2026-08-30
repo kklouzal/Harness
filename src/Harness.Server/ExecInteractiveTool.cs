@@ -20,7 +20,8 @@ internal static class ExecInteractiveTool
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
         "PTY for commands needing a terminal or ongoing stdin. Use exec for ordinary commands. Actions: " +
-        "start(command), interact(input/wait/size), and close. Omit session_id only when one " +
+        "start(command), interact(input/raw/wait/size), and close. Input submits one line by " +
+        "default; set raw=true for exact keystrokes. Omit session_id only when one " +
         "session is available.",
         JsonSerializer.SerializeToElement(new
         {
@@ -51,7 +52,13 @@ internal static class ExecInteractiveTool
                     type = "string",
                     minLength = 0,
                     maxLength = MaxInputBytes,
-                    description = "Sent verbatim. Append \\n or \\r to submit a terminal line; omit or use empty input to poll. Immediate output is coalesced. \\u0003 is Ctrl-C; \\u0004 is Ctrl-D."
+                    description = "Submitted as one terminal line by default. Existing trailing \\n or \\r is preserved. Omit or use empty input to poll. Set raw=true for exact bytes such as partial input, escape sequences, \\u0003 (Ctrl-C), or \\u0004 (Ctrl-D)."
+                },
+                raw = new
+                {
+                    type = "boolean",
+                    @default = false,
+                    description = "Send nonempty input exactly instead of appending a line feed when needed."
                 },
                 wait_seconds = new
                 {
@@ -110,6 +117,7 @@ internal static class ExecInteractiveTool
             string? command = null;
             Guid? sessionId = null;
             string? input = null;
+            var raw = false;
             var waitSeconds = DefaultWaitSeconds;
             int? rows = null;
             int? columns = null;
@@ -143,6 +151,11 @@ internal static class ExecInteractiveTool
                             return Invalid("Interactive exec argument 'input' must be a string.");
                         input = property.Value.GetString();
                         break;
+                    case "raw":
+                        if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                            return Invalid("Interactive exec argument 'raw' must be a boolean.");
+                        raw = property.Value.GetBoolean();
+                        break;
                     case "wait_seconds":
                         if (property.Value.ValueKind != JsonValueKind.Number
                             || !property.Value.TryGetInt32(out waitSeconds)
@@ -169,15 +182,19 @@ internal static class ExecInteractiveTool
             if (command is not null
                 && (string.IsNullOrWhiteSpace(command) || command.Length > ExecTool.MaxCommandLength))
                 return Invalid($"Interactive exec argument 'command' must be nonblank and no longer than {ExecTool.MaxCommandLength} characters.");
-            if (input is not null && Encoding.UTF8.GetByteCount(input) > MaxInputBytes)
-                return Invalid($"Interactive exec argument 'input' must contain at most {MaxInputBytes} UTF-8 bytes.");
+            if (input is not null)
+            {
+                var appendedBytes = !raw && input.Length > 0 && input[^1] is not ('\n' or '\r') ? 1 : 0;
+                if (Encoding.UTF8.GetByteCount(input) + appendedBytes > MaxInputBytes)
+                    return Invalid($"Interactive exec argument 'input' must contain at most {MaxInputBytes} UTF-8 bytes after line submission.");
+            }
 
             if (action == "start")
             {
                 if (command is null)
                     return Invalid("Interactive exec action 'start' requires 'command'.");
-                if (sessionId is not null || seen.Contains("input"))
-                    return Invalid("Interactive exec action 'start' does not accept 'session_id' or 'input'.");
+                if (sessionId is not null || seen.Contains("input") || seen.Contains("raw"))
+                    return Invalid("Interactive exec action 'start' does not accept 'session_id', 'input', or 'raw'.");
             }
             else
             {
@@ -185,9 +202,13 @@ internal static class ExecInteractiveTool
                     return Invalid($"Interactive exec action '{action}' does not accept 'command'.");
             }
 
-            if (action == "close" && (seen.Contains("input") || rows is not null || columns is not null
+            if (action == "close" && (seen.Contains("input") || seen.Contains("raw")
+                                      || rows is not null || columns is not null
                                       || seen.Contains("wait_seconds")))
-                return Invalid("Interactive exec action 'close' does not accept 'input', 'rows', 'columns', or 'wait_seconds'.");
+                return Invalid("Interactive exec action 'close' does not accept 'input', 'raw', 'rows', 'columns', or 'wait_seconds'.");
+
+            if (seen.Contains("raw") && string.IsNullOrEmpty(input))
+                return Invalid("Interactive exec argument 'raw' requires nonempty 'input'.");
 
             if (input?.Length == 0) input = null;
 
@@ -196,6 +217,7 @@ internal static class ExecInteractiveTool
                 command,
                 sessionId,
                 input,
+                raw,
                 waitSeconds,
                 rows,
                 columns);
@@ -242,6 +264,7 @@ internal static class ExecInteractiveTool
         string? Command,
         Guid? SessionId,
         string? Input,
+        bool Raw,
         int WaitSeconds,
         int? Rows,
         int? Columns);

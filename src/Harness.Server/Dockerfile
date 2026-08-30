@@ -35,10 +35,12 @@ RUN apt-get update \
         cmake \
         curl \
         dnsutils \
+        ffmpeg \
         fd-find \
         file \
         fzf \
         gdb \
+        gdbserver \
         git \
         git-lfs \
         iproute2 \
@@ -56,10 +58,12 @@ RUN apt-get update \
         ripgrep \
         rsync \
         sqlite3 \
+        strace \
         tmux \
         tzdata \
         tree \
         unzip \
+        valgrind \
         xz-utils \
         zip \
         zstd \

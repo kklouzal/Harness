@@ -282,6 +282,16 @@ internal static class ExecTool
             try
             {
                 await process.WaitForExitAsync(linked.Token);
+                if (await TerminateRemainingProcessGroupAsync(processGroupId))
+                {
+                    await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+                    return Result(
+                        "execution_failed", null,
+                        Bound(
+                            $"Command left background process(es) running in process group {processGroupId}; Harness terminated them.",
+                            MaxErrorLength),
+                        stdout, stderr, environment);
+                }
                 await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(linked.Token);
             }
             catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested
@@ -306,18 +316,6 @@ internal static class ExecTool
                 await TerminateProcessGroupAsync(processGroupId);
                 await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
                 throw;
-            }
-
-            var remaining = GetLiveProcessGroupMembers(processGroupId);
-            if (remaining.Count > 0)
-            {
-                await TerminateProcessGroupAsync(processGroupId);
-                return Result(
-                    "execution_failed", null,
-                    Bound(
-                        $"Command left background process(es) running in process group {processGroupId}; Harness terminated them.",
-                        MaxErrorLength),
-                    stdout, stderr, environment);
             }
 
             return Result(
@@ -495,6 +493,14 @@ internal static class ExecTool
 
         SignalProcessGroup(processGroupId, SigKill);
         await WaitForProcessGroupExitAsync(processGroupId, ProcessGroupShutdownGrace);
+    }
+
+    internal static async Task<bool> TerminateRemainingProcessGroupAsync(int processGroupId)
+    {
+        if (GetLiveProcessGroupMembers(processGroupId).Count == 0)
+            return false;
+        await TerminateProcessGroupAsync(processGroupId);
+        return true;
     }
 
     private static async Task<bool> WaitForProcessGroupExitAsync(int processGroupId, TimeSpan timeout)

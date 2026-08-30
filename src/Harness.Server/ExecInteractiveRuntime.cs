@@ -353,7 +353,10 @@ internal sealed class InteractiveSession : IAsyncDisposable
                 if (IsTerminal)
                     return ErrorResult(_modelOffset,
                         "Interactive session is already terminal and cannot accept input.");
-                await SendFrameAsync(InputOperation, Encoding.UTF8.GetBytes(arguments.Input), cancellationToken);
+                var input = arguments.Raw || arguments.Input[^1] is '\n' or '\r'
+                    ? arguments.Input
+                    : arguments.Input + "\n";
+                await SendFrameAsync(InputOperation, Encoding.UTF8.GetBytes(input), cancellationToken);
             }
             var result = arguments.Input is null
                 ? await ReadAsync(_modelOffset, arguments.WaitSeconds, cancellationToken)
@@ -865,6 +868,7 @@ internal sealed record InteractiveRuntimeRequest(
     string? Command,
     Guid? SessionId,
     string? Input,
+    bool? Raw,
     long? Offset,
     int? WaitSeconds,
     int? Rows,

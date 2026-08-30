@@ -206,6 +206,22 @@ public sealed class FileToolsTests : IDisposable
             _workspace);
         Assert.Equal(2, regex.Matches.Count);
 
+        await File.WriteAllTextAsync(Path("src/regex.cs"), "R4G-D ground truth\n");
+        var wordClasses = await FileTools.SearchAsync(
+            new FileTools.SearchFileArguments(
+                @"R4G-\w+ \w+", "src/regex.cs", null, true, true, false, 10),
+            _workspace);
+        var extraHyphen = await FileTools.SearchAsync(
+            new FileTools.SearchFileArguments(
+                @"R4G-\w+- \w+", "src/regex.cs", null, true, true, false, 10),
+            _workspace);
+        Assert.Single(wordClasses.Matches);
+        Assert.Empty(extraHyphen.Matches);
+        Assert.Contains(".NET nonbacktracking regex", FileTools.SearchToolDefinition.Description,
+            StringComparison.Ordinal);
+        Assert.Contains("not rg syntax", FileTools.SearchToolDefinition.Description,
+            StringComparison.Ordinal);
+
         var bounded = await FileTools.SearchAsync(
             new FileTools.SearchFileArguments(
                 "needle", ".", "*.cs", false, false, false, 1),
@@ -509,6 +525,15 @@ public sealed class FileToolsTests : IDisposable
             (result.Outcome, result.Code, result.Strategy, result.Changed));
         Assert.Equal(Sha(original), result.CurrentSha256);
         Assert.Equal(result.NewSha256, Sha(actual));
+        using (var provider = JsonDocument.Parse(FileTools.ProviderContent(result)))
+        {
+            Assert.Equal(Sha(original),
+                provider.RootElement.GetProperty("before_sha256").GetString());
+            Assert.Equal(Sha(actual),
+                provider.RootElement.GetProperty("after_sha256").GetString());
+            Assert.False(provider.RootElement.TryGetProperty("current_sha256", out _));
+            Assert.False(provider.RootElement.TryGetProperty("new_sha256", out _));
+        }
         Assert.Equal("\ufeffAlpha\r\nBÉTA\r\nlast", Encoding.UTF8.GetString(actual));
         Assert.False(actual[^1] == (byte)'\n');
         if (!OperatingSystem.IsWindows())

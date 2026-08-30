@@ -642,16 +642,18 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
-    public async Task ExecuteTimesOutBackgroundChildThatKeepsInheritedPipes()
+    public async Task ExecuteFailsFastAndKillsBackgroundChildThatKeepsInheritedPipes()
     {
         var marker = Path.Combine(_workspace, "pipe-leak-marker");
-        var result = await ExecTool.ExecuteAsync(
+        var execution = ExecTool.ExecuteAsync(
             "(sleep 1; printf leaked > pipe-leak-marker) &",
             _workspace,
-            TimeSpan.FromMilliseconds(100));
+            TimeSpan.FromSeconds(5));
+        var result = await execution.WaitAsync(TimeSpan.FromSeconds(2));
 
-        Assert.Equal("timed_out", result.Status);
+        Assert.Equal("execution_failed", result.Status);
         Assert.Null(result.ExitCode);
+        Assert.Contains("background process", result.Error, StringComparison.Ordinal);
         await Task.Delay(TimeSpan.FromMilliseconds(1_300));
         Assert.False(File.Exists(marker));
     }
@@ -688,6 +690,27 @@ public sealed class ExecToolTests : IDisposable
         Assert.Null(result.ExitCode);
         Assert.Contains("background process", result.Error, StringComparison.Ordinal);
         await Task.Delay(TimeSpan.FromMilliseconds(1_300));
+        Assert.False(File.Exists(marker));
+    }
+
+    [Fact]
+    public async Task FileExecutionFailsFastAndKillsBackgroundChildThatKeepsInheritedPipes()
+    {
+        var marker = Path.Combine(_workspace, "file-pipe-leak-marker");
+        var execution = ExecFileExecution.ExecuteAsync(
+            "(sleep 1; printf leaked > file-pipe-leak-marker) &",
+            _workspace,
+            ".harness/test-job/stdout.log",
+            ".harness/test-job/stderr.log",
+            TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken,
+            useTrustedLauncher: false);
+        var result = await execution.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal("execution_failed", result.Status);
+        Assert.Null(result.ExitCode);
+        Assert.Contains("background process", result.Error, StringComparison.Ordinal);
+        await Task.Delay(TimeSpan.FromMilliseconds(1_300), TestContext.Current.CancellationToken);
         Assert.False(File.Exists(marker));
     }
 

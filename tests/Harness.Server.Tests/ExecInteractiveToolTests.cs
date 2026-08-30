@@ -31,9 +31,11 @@ public sealed class ExecInteractiveToolTests
                 .GetProperty("maxLength").GetInt32());
         Assert.Equal(0, schema.GetProperty("properties").GetProperty("input")
             .GetProperty("minLength").GetInt32());
-        Assert.Contains("Append \\n or \\r", schema.GetProperty("properties")
+        Assert.Contains("Submitted as one terminal line", schema.GetProperty("properties")
             .GetProperty("input").GetProperty("description").GetString(),
             StringComparison.Ordinal);
+        Assert.False(schema.GetProperty("properties").GetProperty("raw")
+            .GetProperty("default").GetBoolean());
         Assert.Contains("TERM defaults to xterm-256color", schema.GetProperty("properties")
             .GetProperty("command").GetProperty("description").GetString(),
             StringComparison.Ordinal);
@@ -52,6 +54,7 @@ public sealed class ExecInteractiveToolTests
         Assert.Null(error);
         Assert.Equal("start", arguments!.Action);
         Assert.Equal("python3", arguments.Command);
+        Assert.False(arguments.Raw);
         Assert.Equal(ExecInteractiveTool.DefaultWaitSeconds, arguments.WaitSeconds);
         Assert.Equal(40, ExecInteractiveTool.DefaultRows);
         Assert.Equal(120, ExecInteractiveTool.DefaultColumns);
@@ -76,9 +79,30 @@ public sealed class ExecInteractiveToolTests
         Assert.Null(error);
         Assert.Equal(sessionId, arguments!.SessionId);
         Assert.Equal("next\n", arguments.Input);
+        Assert.False(arguments.Raw);
         Assert.Equal(30, arguments.WaitSeconds);
         Assert.Equal(40, arguments.Rows);
         Assert.Null(arguments.Columns);
+    }
+
+    [Fact]
+    public void InteractDefaultsToLineInputAndAcceptsExplicitRawInput()
+    {
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            """{"action":"interact","input":"pwd"}""",
+            out var line, out var error), error);
+        Assert.False(line!.Raw);
+        Assert.Equal("pwd", line.Input);
+
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            """{"action":"interact","input":"pwd","raw":true}""",
+            out var raw, out error), error);
+        Assert.True(raw!.Raw);
+        Assert.Equal("pwd", raw.Input);
+
+        Assert.False(ExecInteractiveTool.TryParseArguments(
+            """{"action":"interact","raw":true}""", out _, out error));
+        Assert.Contains("requires nonempty 'input'", error, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -134,7 +158,7 @@ public sealed class ExecInteractiveToolTests
     }
 
     [Fact]
-    public async Task InputInteractionCoalescesEchoAndImmediateResponse()
+    public async Task InputInteractionSubmitsLineAndCoalescesEchoAndImmediateResponse()
     {
         var helper = new Process
         {
@@ -173,11 +197,49 @@ public sealed class ExecInteractiveToolTests
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
         session.Start();
         var result = await session.InteractAsync(new ExecInteractiveTool.Arguments(
-            "interact", null, session.SessionId, "echo ping\n", 2, null, null),
+            "interact", null, session.SessionId, "echo ping", false, 2, null, null),
             TestContext.Current.CancellationToken);
 
         Assert.Contains("echo ping", result.Output, StringComparison.Ordinal);
         Assert.Contains("command-output\nprompt$ ", result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RawInputIsForwardedWithoutInventingALineEnding()
+    {
+        var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = "python3",
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-u");
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add("""
+            import sys
+            header = sys.stdin.buffer.read(5)
+            size = int.from_bytes(header[1:5], "big")
+            payload = sys.stdin.buffer.read(size)
+            sys.stdout.buffer.write(payload.hex().encode())
+            sys.stdout.buffer.flush()
+            """);
+        Assert.True(helper.Start());
+
+        await using var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
+        session.Start();
+        var result = await session.InteractAsync(new ExecInteractiveTool.Arguments(
+            "interact", null, session.SessionId, "pwd", true, 2, null, null),
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal("707764", result.Output);
+        Assert.Equal("succeeded", result.Status);
     }
 
     [Fact]
@@ -191,6 +253,7 @@ public sealed class ExecInteractiveToolTests
             Guid.NewGuid(),
             "",
             null,
+            null,
             0,
             null,
             null,
@@ -198,6 +261,7 @@ public sealed class ExecInteractiveToolTests
 
         Assert.NotNull(arguments);
         Assert.Null(arguments.Input);
+        Assert.False(arguments.Raw);
         Assert.Equal(0, arguments.WaitSeconds);
     }
 
@@ -227,11 +291,18 @@ public sealed class ExecInteractiveToolTests
     {
         var sessionId = Guid.NewGuid();
         var boundaryInput = new string('x', ExecInteractiveTool.MaxInputBytes);
-        Assert.True(ExecInteractiveTool.TryParseArguments(JsonSerializer.Serialize(new
+        Assert.False(ExecInteractiveTool.TryParseArguments(JsonSerializer.Serialize(new
         {
             action = "interact",
             session_id = sessionId,
             input = boundaryInput
+        }), out _, out _));
+        Assert.True(ExecInteractiveTool.TryParseArguments(JsonSerializer.Serialize(new
+        {
+            action = "interact",
+            session_id = sessionId,
+            input = boundaryInput,
+            raw = true
         }), out _, out _));
         Assert.False(ExecInteractiveTool.TryParseArguments(JsonSerializer.Serialize(new
         {

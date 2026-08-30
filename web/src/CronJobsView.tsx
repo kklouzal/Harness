@@ -385,7 +385,7 @@ export function CronJobsView({
                 {selectionError && <small className="field-error">{selectionError}</small>}
               </section>
               <section className={`${workspaceClasses.surface} cron-timing-controls`}>
-                <div className="surface-header"><div><strong>Timing</strong><small>UTC staggering is automatic. Only cadence and maximum execution duration are configurable.</small></div></div>
+                <div className="surface-header"><div><strong>Timing</strong><small>The first due time is globally staggered within the next UTC day; recurring runs then use the exact cadence.</small></div></div>
                 <DurationFields id="cron-cadence" label="Run every" value={cadence} onChange={setCadence} />
                 {cadenceError && <small className="field-error">{cadenceError}</small>}
                 <DurationFields id="cron-duration" label="Maximum run duration" value={maximumDuration} onChange={setMaximumDuration} />

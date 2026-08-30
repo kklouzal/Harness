@@ -2590,7 +2590,9 @@ public sealed class RunWorkerPostgreSqlTests
                 Assert.Equal("missing_match", result.RootElement.GetProperty("code").GetString());
                 Assert.Equal("exact_revision", result.RootElement.GetProperty("strategy").GetString());
                 Assert.Equal(exactMissingHash,
-                    result.RootElement.GetProperty("current_sha256").GetString());
+                    result.RootElement.GetProperty("before_sha256").GetString());
+                Assert.Equal(JsonValueKind.Null,
+                    result.RootElement.GetProperty("after_sha256").ValueKind);
                 Assert.Contains("read the file", result.RootElement.GetProperty("error").GetString(),
                     StringComparison.Ordinal);
             }
@@ -2601,7 +2603,9 @@ public sealed class RunWorkerPostgreSqlTests
                 Assert.Equal("duplicate_match", result.RootElement.GetProperty("code").GetString());
                 Assert.Equal("unique_relocation", result.RootElement.GetProperty("strategy").GetString());
                 Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(duplicateBefore))
-                    .ToLowerInvariant(), result.RootElement.GetProperty("current_sha256").GetString());
+                    .ToLowerInvariant(), result.RootElement.GetProperty("before_sha256").GetString());
+                Assert.Equal(JsonValueKind.Null,
+                    result.RootElement.GetProperty("after_sha256").ValueKind);
                 Assert.Contains("longer exact unique target", result.RootElement.GetProperty("error").GetString(),
                     StringComparison.Ordinal);
             }
