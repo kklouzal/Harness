@@ -339,7 +339,7 @@ public sealed class ExecToolTests : IDisposable
             Environment.SetEnvironmentVariable(ExecTool.LocaleEnvironmentVariable, "C");
             Environment.SetEnvironmentVariable(ExecTool.TimeZoneEnvironmentVariable, "Etc/GMT+5");
             var result = await ExecTool.ExecuteAsync(
-                "printf '%s\\n' \"$SHELL\" \"$PATH\" \"$HOME\" \"$LANG\" \"$LC_ALL\" \"$TZ\" \"$DEBIAN_FRONTEND\" \"$TMPDIR\"; " +
+                "printf '%s\\n' \"$SHELL\" \"$PATH\" \"$HOME\" \"$LANG\" \"$LC_ALL\" \"$TZ\" \"$DEBIAN_FRONTEND\" \"$TMPDIR\" \"$TMUX_TMPDIR\"; " +
                 "umask; printf '%s\\n' \"${SOURCED_BASH_ENV-unset}\" \"${SOURCED_ENV-unset}\" \"${HARNESS_EXEC_UNEXPECTED-unset}\"; " +
                 "shopt -q login_shell; printf 'login=%s interactive=%s tool=' \"$?\" \"$([[ $- == *i* ]]; echo $?)\"; workspace-tool",
                 _workspace);
@@ -355,6 +355,7 @@ public sealed class ExecToolTests : IDisposable
                     "C",
                     "Etc/GMT+5",
                     "noninteractive",
+                    Path.Combine(_workspace, ".tmp"),
                     Path.Combine(_workspace, ".tmp"),
                     "0002",
                     "unset",
@@ -381,6 +382,8 @@ public sealed class ExecToolTests : IDisposable
             Assert.Equal("Etc/GMT+5", reportedEnvironment.GetProperty("tz").GetString());
             Assert.Equal(Path.Combine(_workspace, ".tmp"),
                 reportedEnvironment.GetProperty("tmpdir").GetString());
+            Assert.Equal(Path.Combine(_workspace, ".tmp"),
+                reportedEnvironment.GetProperty("tmux_tmpdir").GetString());
             Assert.DoesNotContain("$WORKSPACE", payload.RootElement.GetRawText(),
                 StringComparison.Ordinal);
             var execution = payload.RootElement.GetProperty("execution");

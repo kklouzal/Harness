@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Diagnostics;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -28,6 +29,8 @@ public sealed class ExecInteractiveToolTests
         Assert.Equal(ExecInteractiveTool.MaxInputBytes,
             schema.GetProperty("properties").GetProperty("input")
                 .GetProperty("maxLength").GetInt32());
+        Assert.Equal(0, schema.GetProperty("properties").GetProperty("input")
+            .GetProperty("minLength").GetInt32());
         Assert.Contains("Use exec for ordinary commands", ExecInteractiveTool.ToolDefinition.Description,
             StringComparison.Ordinal);
     }
@@ -120,6 +123,53 @@ public sealed class ExecInteractiveToolTests
         Assert.False(ExecInteractiveTool.TryParseArguments(
             """{"action":"close","input":""}""",
             out _, out _));
+    }
+
+    [Fact]
+    public async Task InputInteractionCoalescesEchoAndImmediateResponse()
+    {
+        var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = "python3",
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-u");
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add("""
+            import sys, time
+            while True:
+                header = sys.stdin.buffer.read(5)
+                if not header:
+                    break
+                size = int.from_bytes(header[1:5], "big")
+                payload = sys.stdin.buffer.read(size)
+                if header[0] == 1:
+                    sys.stdout.buffer.write(payload)
+                    sys.stdout.buffer.flush()
+                    time.sleep(0.1)
+                    sys.stdout.buffer.write(b"command-output\nprompt$ ")
+                    sys.stdout.buffer.flush()
+                elif header[0] == 3:
+                    break
+            """);
+        Assert.True(helper.Start());
+
+        await using var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
+        session.Start();
+        var result = await session.InteractAsync(new ExecInteractiveTool.Arguments(
+            "interact", null, session.SessionId, "echo ping\n", 2, null, null),
+            TestContext.Current.CancellationToken);
+
+        Assert.Contains("echo ping", result.Output, StringComparison.Ordinal);
+        Assert.Contains("command-output\nprompt$ ", result.Output, StringComparison.Ordinal);
     }
 
     [Fact]

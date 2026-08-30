@@ -361,7 +361,8 @@ internal static class ExecTool
             lc_all = result.Environment.LcAll,
             tz = result.Environment.TimeZone,
             debian_frontend = result.Environment.DebianFrontend,
-            tmpdir = result.Environment.Tmpdir
+            tmpdir = result.Environment.Tmpdir,
+            tmux_tmpdir = result.Environment.TmuxTmpdir
         },
         execution = result.Environment is null ? null : new
         {
@@ -389,6 +390,7 @@ internal static class ExecTool
             locale,
             timeZone,
             "noninteractive",
+            temporary,
             temporary);
         startInfo.Environment.Clear();
         startInfo.Environment["SHELL"] = environment.Shell;
@@ -399,6 +401,7 @@ internal static class ExecTool
         startInfo.Environment["TZ"] = environment.TimeZone;
         startInfo.Environment["DEBIAN_FRONTEND"] = environment.DebianFrontend;
         startInfo.Environment["TMPDIR"] = environment.Tmpdir;
+        startInfo.Environment["TMUX_TMPDIR"] = environment.TmuxTmpdir;
         return environment;
     }
 
@@ -633,7 +636,8 @@ internal static class ExecTool
         string LcAll,
         string TimeZone,
         string DebianFrontend,
-        string Tmpdir);
+        string Tmpdir,
+        string TmuxTmpdir);
 
     private sealed class BoundedUtf8Capture(
         int maxBytes,

@@ -355,7 +355,9 @@ internal sealed class InteractiveSession : IAsyncDisposable
                         "Interactive session is already terminal and cannot accept input.");
                 await SendFrameAsync(InputOperation, Encoding.UTF8.GetBytes(arguments.Input), cancellationToken);
             }
-            var result = await ReadAsync(_modelOffset, arguments.WaitSeconds, cancellationToken);
+            var result = arguments.Input is null
+                ? await ReadAsync(_modelOffset, arguments.WaitSeconds, cancellationToken)
+                : await ReadAfterInputAsync(_modelOffset, arguments.WaitSeconds, cancellationToken);
             _modelOffset = result.NextOffset;
             return result;
         }
@@ -432,6 +434,63 @@ internal sealed class InteractiveSession : IAsyncDisposable
             catch (TimeoutException)
             {
                 return Snapshot(offset);
+            }
+        }
+    }
+
+    private async Task<InteractiveResult> ReadAfterInputAsync(
+        long offset,
+        int waitSeconds,
+        CancellationToken cancellationToken)
+    {
+        if (!IsValidOffset(offset))
+            return ErrorResult(offset,
+                $"Output offset {offset} is beyond the current {OutputLength()}-byte terminal stream.");
+        if (waitSeconds == 0)
+            return Snapshot(offset);
+
+        var wait = TimeSpan.FromSeconds(waitSeconds);
+        var started = Stopwatch.GetTimestamp();
+        var lastOutputAt = started;
+        var observedLength = offset;
+        var observedOutput = false;
+        while (true)
+        {
+            Task signal;
+            lock (_stateGate)
+            {
+                var snapshot = SnapshotLocked(offset);
+                if (_output.Length > observedLength)
+                {
+                    observedLength = _output.Length;
+                    observedOutput = true;
+                    lastOutputAt = Stopwatch.GetTimestamp();
+                }
+                if (snapshot.Status != "running"
+                    || Stopwatch.GetElapsedTime(started) >= wait
+                    || (observedOutput
+                        && Stopwatch.GetElapsedTime(lastOutputAt)
+                            >= ExecInteractiveTool.InputObservationQuietPeriod))
+                    return snapshot;
+                signal = _changed.Task;
+            }
+
+            var remaining = wait - Stopwatch.GetElapsedTime(started);
+            if (observedOutput)
+            {
+                var untilQuiet = ExecInteractiveTool.InputObservationQuietPeriod
+                                 - Stopwatch.GetElapsedTime(lastOutputAt);
+                if (untilQuiet < remaining) remaining = untilQuiet;
+            }
+            if (remaining <= TimeSpan.Zero)
+                continue;
+            try
+            {
+                await signal.WaitAsync(remaining, cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                // Recheck the overall deadline and quiet boundary under the state lock.
             }
         }
     }

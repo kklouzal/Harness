@@ -14,6 +14,7 @@ internal static class ExecInteractiveTool
     internal const int MaxResultOutputBytes = 32 * 1024;
     internal const int MaxSessionOutputBytes = 1024 * 1024;
     internal const int MaxTotalSessions = 32;
+    internal static readonly TimeSpan InputObservationQuietPeriod = TimeSpan.FromMilliseconds(250);
     internal static readonly TimeSpan MaxSessionLifetime = TimeSpan.FromHours(1);
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
@@ -48,8 +49,9 @@ internal static class ExecInteractiveTool
                 input = new
                 {
                     type = "string",
+                    minLength = 0,
                     maxLength = MaxInputBytes,
-                    description = "Text to send once; omit or use empty input to poll. Echo may precede command output. \\u0003 is Ctrl-C; \\u0004 is Ctrl-D."
+                    description = "Send once; omit or use empty input to poll. Immediate output is coalesced. \\u0003 is Ctrl-C; \\u0004 is Ctrl-D."
                 },
                 wait_seconds = new
                 {
@@ -57,7 +59,7 @@ internal static class ExecInteractiveTool
                     minimum = 0,
                     maximum = MaximumWaitSeconds,
                     @default = DefaultWaitSeconds,
-                    description = "Wait for new output/state; echo may arrive first. 0 polls immediately."
+                    description = "Maximum output/state wait; 0 returns immediately."
                 },
                 rows = new
                 {

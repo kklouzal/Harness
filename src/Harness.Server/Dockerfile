@@ -53,6 +53,7 @@ RUN apt-get update \
         ripgrep \
         rsync \
         sqlite3 \
+        tmux \
         tzdata \
         tree \
         unzip \
