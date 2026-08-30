@@ -250,7 +250,9 @@ public sealed class OpenAiCompatibleContextServiceTests
             FileTools.CreateName,
             MemoryTools.SearchName,
             MemoryTools.GetName,
-            MemoryTools.EditName
+            MemoryTools.EditName,
+            CronTools.ListName,
+            CronTools.EditName
         }, tools.Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
         Assert.Equal(
             HarnessToolCatalog.All.Select(definition => definition.InputSchema.GetRawText()),

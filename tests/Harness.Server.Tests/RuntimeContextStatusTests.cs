@@ -19,7 +19,7 @@ public sealed class RuntimeContextStatusTests
     }
 
     [Fact]
-    public void ProjectReplacesAnyPriorStatusImmediatelyBeforeTheActiveUser()
+    public void SystemProjectionReplacesAnyPriorStatusImmediatelyBeforeTheActiveUser()
     {
         IReadOnlyList<HarnessMessage> original =
         [
@@ -30,9 +30,9 @@ public sealed class RuntimeContextStatusTests
         ];
 
         Assert.True(RuntimeContextStatusService.TryProject(
-            original, "old status", out var first));
+            original, "old status", useSystemRole: true, out var first));
         Assert.True(RuntimeContextStatusService.TryProject(
-            first, "new status", out var second));
+            first, "new status", useSystemRole: true, out var second));
 
         Assert.DoesNotContain(original, message =>
             message.Kind == HarnessMessageKind.RuntimeInstruction);
@@ -45,7 +45,36 @@ public sealed class RuntimeContextStatusTests
     }
 
     [Fact]
-    public void ProjectionDeclinesWhenTheOptionalStatusWouldExceedTheContentLimit()
+    public void UserFallbackPrependsStatusToTheActiveTurnWithoutAddingASecondUserRole()
+    {
+        IReadOnlyList<HarnessMessage> original =
+        [
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("old question"),
+            HarnessMessage.Assistant("old answer"),
+            HarnessMessage.User("current question")
+        ];
+
+        Assert.True(RuntimeContextStatusService.TryProject(
+            original, "new status", useSystemRole: false, out var projected));
+
+        Assert.Equal(original.Count, projected.Count);
+        Assert.DoesNotContain(projected, message =>
+            message.Kind == HarnessMessageKind.RuntimeInstruction);
+        Assert.Equal("old question", projected[1].Content);
+        Assert.Equal("new status\n\ncurrent question", projected[^1].Content);
+        Assert.Equal("current question", original[^1].Content);
+        Assert.Equal(
+            ["system", "user", "assistant", "user"],
+            OpenAiChatMessageTranslator.Translate(projected)
+                .Select(message => ((Dictionary<string, object?>)message)["role"]));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ProjectionDeclinesWhenTheOptionalStatusWouldExceedTheContentLimit(
+        bool useSystemRole)
     {
         var user = "current question";
         IReadOnlyList<HarnessMessage> messages =
@@ -56,7 +85,7 @@ public sealed class RuntimeContextStatusTests
         ];
 
         Assert.False(RuntimeContextStatusService.TryProject(
-            messages, "status", out _));
+            messages, "status", useSystemRole, out _));
         Assert.DoesNotContain(messages, message =>
             message.Kind == HarnessMessageKind.RuntimeInstruction);
     }
@@ -202,10 +231,48 @@ public sealed class RuntimeContextStatusTests
     }
 
     [Fact]
-    public async Task RunAdmissionOmitsTheOptionalSnapshotWhenItWouldConsumeAllCompletionRoom()
+    public async Task RunAdmissionUsesCachedUserFallbackWhenLateSystemRoleIsUnsupported()
     {
         var status = new RuntimeContextStatusService(new CompactionPolicySettings(70));
-        var capability = new RecordingCapability(_ => Task.FromResult(true));
+        var capability = new RecordingCapability(_ => Task.FromResult(false));
+        var metrics = new RecordingMetrics();
+        var messages = new List<HarnessMessage>
+        {
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("current question")
+        };
+
+        var first = await RunWorker.PreparePromptAsync(
+            Provider(), messages, HarnessToolChoice.Auto, metrics,
+            new StaticRuntimeSettingsAccessor(50), status, capability,
+            CancellationToken.None);
+        var second = await RunWorker.PreparePromptAsync(
+            Provider(), messages, HarnessToolChoice.Auto, metrics,
+            new StaticRuntimeSettingsAccessor(50), status, capability,
+            CancellationToken.None);
+
+        Assert.Equal(830, first.MaxCompletionTokens);
+        Assert.Equal(830, second.MaxCompletionTokens);
+        Assert.Equal(4, metrics.CountCalls);
+        Assert.Equal(1, capability.CallCount);
+        Assert.DoesNotContain(first.Messages, message =>
+            message.Kind == HarnessMessageKind.RuntimeInstruction);
+        Assert.StartsWith(
+            "[Harness context status]", first.Messages[^1].Content,
+            StringComparison.Ordinal);
+        Assert.EndsWith("\n\ncurrent question", first.Messages[^1].Content,
+            StringComparison.Ordinal);
+        Assert.Equal("current question", messages[^1].Content);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RunAdmissionOmitsTheOptionalSnapshotWhenItWouldConsumeAllCompletionRoom(
+        bool supportsSystemRole)
+    {
+        var status = new RuntimeContextStatusService(new CompactionPolicySettings(70));
+        var capability = new RecordingCapability(_ => Task.FromResult(supportsSystemRole));
         var metrics = new RecordingMetrics(contextMaximum: 160);
         var messages = new List<HarnessMessage>
         {
@@ -220,7 +287,9 @@ public sealed class RuntimeContextStatusTests
 
         Assert.Equal(10, prepared.MaxCompletionTokens);
         Assert.DoesNotContain(prepared.Messages, message =>
-            message.Kind == HarnessMessageKind.RuntimeInstruction);
+            message.Kind == HarnessMessageKind.RuntimeInstruction
+            || message.Content?.Contains(
+                "[Harness context status]", StringComparison.Ordinal) == true);
         Assert.Equal(2, metrics.CountCalls);
         Assert.Equal(1, capability.CallCount);
     }
@@ -278,7 +347,8 @@ public sealed class RuntimeContextStatusTests
         {
             CountCalls++;
             return Task.FromResult(messages.Any(message =>
-                message.Kind == HarnessMessageKind.RuntimeInstruction) ? 120 : 100);
+                message.Content?.Contains(
+                    "[Harness context status]", StringComparison.Ordinal) == true) ? 120 : 100);
         }
 
         public Task<int> CountPlainPromptTokensAsync(

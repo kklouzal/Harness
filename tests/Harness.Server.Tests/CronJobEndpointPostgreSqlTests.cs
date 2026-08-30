@@ -44,6 +44,8 @@ public sealed class CronJobEndpointPostgreSqlTests
                     prompt = "Inspect the workspace.",
                     intervalSeconds = 3_600,
                     maxRunDurationSeconds = 600,
+                    isolated = true,
+                    oneShot = true,
                     providerId = provider.Id,
                     model = provider.Model,
                     reasoningEffort = (string?)null
@@ -54,6 +56,8 @@ public sealed class CronJobEndpointPostgreSqlTests
             Assert.False(created.RootElement.TryGetProperty("scheduleOffsetSeconds", out _));
             Assert.Equal("Inspect the workspace.",
                 created.RootElement.GetProperty("prompt").GetString());
+            Assert.True(created.RootElement.GetProperty("isolated").GetBoolean());
+            Assert.True(created.RootElement.GetProperty("oneShot").GetBoolean());
 
             await using (var otherFactory = new DatabaseApplicationFactory(
                 connectionString, other))
@@ -72,6 +76,8 @@ public sealed class CronJobEndpointPostgreSqlTests
                 prompt = "Inspect and report.",
                 intervalSeconds = 7_200,
                 maxRunDurationSeconds = 1_200,
+                isolated = false,
+                oneShot = false,
                 providerId = provider.Id,
                 model = provider.Model,
                 reasoningEffort = (string?)null,
@@ -80,6 +86,8 @@ public sealed class CronJobEndpointPostgreSqlTests
             Assert.Equal(HttpStatusCode.OK, update.StatusCode);
             using var updated = JsonDocument.Parse(await update.Content.ReadAsStringAsync());
             Assert.Equal(1, updated.RootElement.GetProperty("revision").GetInt64());
+            Assert.False(updated.RootElement.GetProperty("isolated").GetBoolean());
+            Assert.False(updated.RootElement.GetProperty("oneShot").GetBoolean());
 
             using var list = await client.GetAsync($"/api/agents/{agent.Id}/cron-jobs");
             Assert.Equal(HttpStatusCode.OK, list.StatusCode);

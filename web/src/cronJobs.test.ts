@@ -32,7 +32,7 @@ test('status exposes one pending occurrence and active state without hidden phas
   const job: CronJob = {
     id: 'job', ownerUserId: 'owner', agentId: 'agent', prompt: '  inspect\ncarefully  ',
     intervalSeconds: 60, maxRunDurationSeconds: 60, nextRunAt: '2026-08-30T00:00:00Z',
-    pending: true, revision: 0, createdAt: '2026-08-30T00:00:00Z',
+    isolated: false, oneShot: false, pending: true, revision: 0, createdAt: '2026-08-30T00:00:00Z',
     updatedAt: '2026-08-30T00:00:00Z', providerId: 'provider', providerName: 'Provider',
     selectedModel: 'model', reasoningEffort: null, lastRun: null,
   }

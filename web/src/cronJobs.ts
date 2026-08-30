@@ -23,6 +23,8 @@ export type CronJob = {
   prompt: string
   intervalSeconds: number
   maxRunDurationSeconds: number
+  isolated: boolean
+  oneShot: boolean
   nextRunAt: string
   pending: boolean
   revision: number

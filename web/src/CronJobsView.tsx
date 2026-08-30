@@ -78,6 +78,8 @@ export function CronJobsView({
   const [selection, setSelection] = useState<ConversationProviderSelection | null>(null)
   const [cadence, setCadence] = useState<DurationParts>({ days: 1, hours: 0, minutes: 0 })
   const [maximumDuration, setMaximumDuration] = useState<DurationParts>({ days: 0, hours: 1, minutes: 0 })
+  const [isolated, setIsolated] = useState(false)
+  const [oneShot, setOneShot] = useState(false)
   const [catalog, setCatalog] = useState<ProviderModelCatalog | null>(null)
   const [catalogLoading, setCatalogLoading] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -200,6 +202,8 @@ export function CronJobsView({
     setPrompt('')
     setCadence({ days: 1, hours: 0, minutes: 0 })
     setMaximumDuration({ days: 0, hours: 1, minutes: 0 })
+    setIsolated(false)
+    setOneShot(false)
     setSelection(provider ? { providerId: provider.id, model: provider.model, reasoningEffort: null } : null)
     defaultSelectionOnCatalog.current = Boolean(provider)
     setFormMode('create')
@@ -212,6 +216,8 @@ export function CronJobsView({
     setPrompt(job.prompt)
     setCadence(durationParts(job.intervalSeconds))
     setMaximumDuration(durationParts(job.maxRunDurationSeconds))
+    setIsolated(job.isolated)
+    setOneShot(job.oneShot)
     setSelection({
       providerId: job.providerId,
       model: job.selectedModel,
@@ -259,6 +265,8 @@ export function CronJobsView({
       prompt,
       intervalSeconds,
       maxRunDurationSeconds,
+      isolated,
+      oneShot,
       providerId: selection.providerId,
       model: selection.model,
       reasoningEffort: selection.reasoningEffort,
@@ -337,7 +345,7 @@ export function CronJobsView({
           {agent && !loading && jobs.length === 0 && <p className="muted">No cron jobs yet.</p>}
           {jobs.map((job) => (
             <button aria-current={job.id === selectedJobId ? 'true' : undefined} className={`${workspaceClasses.row} cron-job-row`} key={job.id} onClick={() => openEdit(job)} type="button">
-              <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)} · every {formatCronDuration(job.intervalSeconds)}</small></span>
+              <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)} · {job.isolated ? 'isolated' : 'continuous'} · {job.oneShot ? 'one-shot' : `every ${formatCronDuration(job.intervalSeconds)}`}</small></span>
             </button>
           ))}
         </div>
@@ -382,7 +390,15 @@ export function CronJobsView({
                 {cadenceError && <small className="field-error">{cadenceError}</small>}
                 <DurationFields id="cron-duration" label="Maximum run duration" value={maximumDuration} onChange={setMaximumDuration} />
                 {maximumDurationError && <small className="field-error">{maximumDurationError}</small>}
-                <p className="muted">A running job never overlaps itself. At most one missed occurrence waits; additional missed occurrences are skipped.</p>
+                <label className="cron-option-control" htmlFor="cron-isolated">
+                  <input checked={isolated} disabled={saving} id="cron-isolated" onChange={(event) => setIsolated(event.target.checked)} type="checkbox" />
+                  <span><strong>Isolated</strong><small>Start every occurrence with a fresh model context. Prior runs remain available as job history but are not sent to the provider.</small></span>
+                </label>
+                <label className="cron-option-control" htmlFor="cron-one-shot">
+                  <input checked={oneShot} disabled={saving} id="cron-one-shot" onChange={(event) => setOneShot(event.target.checked)} type="checkbox" />
+                  <span><strong>One-shot</strong><small>Run once at its automatically staggered first-run time, then remove this job and its private execution history.</small></span>
+                </label>
+                <p className="muted">{oneShot ? 'Cadence is retained only if this job is changed back to recurring before it runs.' : 'A running job never overlaps itself. At most one missed occurrence waits; additional missed occurrences are skipped.'}</p>
               </section>
               {selectedJob?.lastRun && <section className={`${workspaceClasses.surface} cron-last-run`}>
                 <div className="surface-header"><div><strong>Latest run</strong><small>Scheduled {new Date(selectedJob.lastRun.scheduledFor).toLocaleString()}</small></div><span className={`job-status ${selectedJob.lastRun.status}`}>{selectedJob.lastRun.status === 'running' && selectedJob.lastRun.timedOutAt ? 'timing out' : selectedJob.lastRun.status === 'running' && selectedJob.lastRun.cancellationRequestedAt ? 'cancelling' : selectedJob.lastRun.timedOutAt ? 'timed out' : selectedJob.lastRun.status}</span></div>

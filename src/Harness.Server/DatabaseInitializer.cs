@@ -1233,6 +1233,9 @@ internal sealed class DatabaseInitializer(
                 interval_seconds BETWEEN 60 AND 31536000),
             max_run_duration_seconds integer NOT NULL CHECK (
                 max_run_duration_seconds BETWEEN 60 AND 2592000),
+            isolated boolean NOT NULL DEFAULT false,
+            one_shot boolean NOT NULL DEFAULT false,
+            one_shot_run_id uuid,
             schedule_offset_seconds integer NOT NULL CHECK (
                 schedule_offset_seconds BETWEEN 0 AND 86399),
             next_run_at timestamp with time zone NOT NULL,
@@ -1254,6 +1257,21 @@ internal sealed class DatabaseInitializer(
 
         CREATE INDEX IF NOT EXISTS cron_jobs_due_idx
             ON cron_jobs (next_run_at, id);
+
+        ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS isolated boolean;
+        UPDATE cron_jobs SET isolated=false WHERE isolated IS NULL;
+        ALTER TABLE cron_jobs ALTER COLUMN isolated SET DEFAULT false;
+        ALTER TABLE cron_jobs ALTER COLUMN isolated SET NOT NULL;
+
+        ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS one_shot boolean;
+        ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS one_shot_run_id uuid;
+        UPDATE cron_jobs SET one_shot=false WHERE one_shot IS NULL;
+        ALTER TABLE cron_jobs ALTER COLUMN one_shot SET DEFAULT false;
+        ALTER TABLE cron_jobs ALTER COLUMN one_shot SET NOT NULL;
+        DO $$ BEGIN
+            ALTER TABLE cron_jobs ADD CONSTRAINT cron_jobs_one_shot_run_check CHECK (
+                one_shot_run_id IS NULL OR one_shot);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
         CREATE TABLE IF NOT EXISTS cron_job_runs (
             cron_job_id uuid NOT NULL,

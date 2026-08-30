@@ -23,10 +23,25 @@ public sealed class CronJobStorePostgreSqlTests
             var store = new CronJobStore(configuration);
             var now = DateTime.UtcNow;
             var input = new CronJobInput(
-                "Initial prompt.", 60, 60, provider!, provider!.Model, null);
+                "Initial prompt.", 60, 60, false, false, provider!, provider!.Model, null);
             var created = await store.CreateAsync(
                 owner.Id, agentId, input, now, TestContext.Current.CancellationToken);
             Assert.Equal(CronMutationStatus.Succeeded, created.Status);
+            var otherAgentId = Guid.NewGuid();
+            await InsertAgent(connectionString, owner.Id, otherAgentId);
+            Assert.Empty((await store.ListForToolAsync(
+                owner.Id,
+                otherAgentId,
+                new CronTools.ListArguments(created.Job!.Id, 1, 0),
+                TestContext.Current.CancellationToken))!.Jobs);
+            Assert.Equal(CronMutationStatus.NotFound, (await store.UpdateAsync(
+                owner.Id,
+                created.Job.Id,
+                created.Job.Revision,
+                input with { Prompt = "Wrong agent." },
+                now,
+                TestContext.Current.CancellationToken,
+                otherAgentId)).Status);
 
             var updated = await store.UpdateAsync(
                 owner.Id, created.Job!.Id, created.Job.Revision,
@@ -66,6 +81,162 @@ public sealed class CronJobStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task IsolatedQueueClearsProviderContinuationAndSnapshotsFreshContextMode()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"cron-isolated-{Guid.NewGuid():N}", "Cron Isolated User");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var provider = await new ProviderRegistryStore(configuration)
+                .GetDefaultChatAsync(owner.Id, TestContext.Current.CancellationToken);
+            Assert.NotNull(provider);
+            var agentId = Guid.NewGuid();
+            await InsertAgent(connectionString, owner.Id, agentId);
+            var store = new CronJobStore(configuration);
+            var now = DateTime.UtcNow;
+            var created = await store.CreateAsync(
+                owner.Id,
+                agentId,
+                new CronJobInput(
+                    "Start fresh.", 60, 60, true, false, provider!, provider!.Model, null),
+                now,
+                TestContext.Current.CancellationToken);
+            Assert.Equal(CronMutationStatus.Succeeded, created.Status);
+            Assert.True(created.Job!.Isolated);
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var command = new NpgsqlCommand("""
+                    UPDATE conversations c
+                    SET provider_continuation_id='stale-thread',
+                        provider_continuation_fingerprint=repeat('0', 64)
+                    FROM cron_jobs j
+                    WHERE j.id=@job_id AND c.id=j.conversation_id;
+                    UPDATE cron_jobs SET next_run_at=@due WHERE id=@job_id;
+                    """, connection);
+                command.Parameters.AddWithValue("job_id", created.Job.Id);
+                command.Parameters.AddWithValue("due", now.AddMinutes(-1));
+                await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            }
+
+            var queued = await store.ProcessOneAsync(now, TestContext.Current.CancellationToken);
+            Assert.NotNull(queued.QueuedRunId);
+            var claim = await RunWorker.ClaimAsync(
+                connectionString, TestContext.Current.CancellationToken);
+            Assert.NotNull(claim);
+            Assert.Equal(queued.QueuedRunId, claim.Id);
+            Assert.True(claim.Isolated);
+
+            await using var verify = new NpgsqlConnection(connectionString);
+            await verify.OpenAsync(TestContext.Current.CancellationToken);
+            await using var query = new NpgsqlCommand("""
+                SELECT c.provider_continuation_id, c.provider_continuation_fingerprint
+                FROM conversations c
+                INNER JOIN cron_jobs j ON j.conversation_id=c.id
+                WHERE j.id=@job_id;
+                """, verify);
+            query.Parameters.AddWithValue("job_id", created.Job.Id);
+            await using var reader = await query.ExecuteReaderAsync(
+                TestContext.Current.CancellationToken);
+            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+            Assert.True(reader.IsDBNull(0));
+            Assert.True(reader.IsDBNull(1));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task OneShotQueuesOnceThenRemovesItsPrivateHistoryAndRestaggers()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"cron-one-shot-{Guid.NewGuid():N}", "Cron One Shot User");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var provider = await new ProviderRegistryStore(configuration)
+                .GetDefaultChatAsync(owner.Id, TestContext.Current.CancellationToken);
+            Assert.NotNull(provider);
+            var agentId = Guid.NewGuid();
+            await InsertAgent(connectionString, owner.Id, agentId);
+            var store = new CronJobStore(configuration);
+            var now = DateTime.UtcNow;
+            var oneShot = await store.CreateAsync(
+                owner.Id,
+                agentId,
+                new CronJobInput(
+                    "Run once.", 60, 60, true, true,
+                    provider!, provider!.Model, null),
+                now,
+                TestContext.Current.CancellationToken);
+            var recurring = await store.CreateAsync(
+                owner.Id,
+                agentId,
+                new CronJobInput(
+                    "Keep running.", 60, 60, false, false,
+                    provider, provider.Model, null),
+                now,
+                TestContext.Current.CancellationToken);
+            Assert.True(oneShot.Job!.OneShot);
+            await ForceDue(connectionString, oneShot.Job.Id, now.AddMinutes(-1));
+
+            var queued = await store.ProcessOneAsync(now, TestContext.Current.CancellationToken);
+            Assert.NotNull(queued.QueuedRunId);
+            await ForceDue(connectionString, oneShot.Job.Id, now.AddMinutes(-1));
+            Assert.False((await store.ProcessOneAsync(
+                now, TestContext.Current.CancellationToken)).Progressed);
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var command = new NpgsqlCommand("""
+                    SELECT one_shot_run_id FROM cron_jobs WHERE id=@job_id;
+                    UPDATE runs
+                    SET status='failed', started_at=created_at, completed_at=clock_timestamp(),
+                        error='Expected test failure.'
+                    WHERE id=@run_id;
+                    """, connection);
+                command.Parameters.AddWithValue("job_id", oneShot.Job.Id);
+                command.Parameters.AddWithValue("run_id", queued.QueuedRunId!.Value);
+                Assert.Equal(
+                    queued.QueuedRunId,
+                    (Guid?)await command.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+            }
+
+            Assert.True((await store.ProcessOneAsync(
+                now, TestContext.Current.CancellationToken)).Progressed);
+
+            await using var verify = new NpgsqlConnection(connectionString);
+            await verify.OpenAsync(TestContext.Current.CancellationToken);
+            await using var query = new NpgsqlCommand("""
+                SELECT
+                    (SELECT count(*) FROM cron_jobs WHERE id=@one_shot_id),
+                    (SELECT count(*) FROM runs WHERE id=@run_id),
+                    (SELECT schedule_offset_seconds FROM cron_jobs WHERE id=@recurring_id);
+                """, verify);
+            query.Parameters.AddWithValue("one_shot_id", oneShot.Job.Id);
+            query.Parameters.AddWithValue("run_id", queued.QueuedRunId.Value);
+            query.Parameters.AddWithValue("recurring_id", recurring.Job!.Id);
+            await using var reader = await query.ExecuteReaderAsync(
+                TestContext.Current.CancellationToken);
+            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+            Assert.Equal(0, reader.GetInt64(0));
+            Assert.Equal(0, reader.GetInt64(1));
+            Assert.Equal(0, reader.GetInt32(2));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task TimeoutKeepsRunActiveUntilWorkerUnwindsThenStartsOnePendingRun()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -84,7 +255,8 @@ public sealed class CronJobStorePostgreSqlTests
             var now = DateTime.UtcNow;
             var created = await store.CreateAsync(
                 owner.Id, agentId,
-                new CronJobInput("Run for a while.", 60, 60, provider!, provider!.Model, null),
+                new CronJobInput(
+                    "Run for a while.", 60, 60, false, false, provider!, provider!.Model, null),
                 now, TestContext.Current.CancellationToken);
             Assert.Equal(CronMutationStatus.Succeeded, created.Status);
             await ForceDue(connectionString, created.Job!.Id, now.AddMinutes(-1));
@@ -163,7 +335,7 @@ public sealed class CronJobStorePostgreSqlTests
             var store = new CronJobStore(configuration);
             var now = new DateTime(2026, 8, 30, 1, 0, 0, DateTimeKind.Utc);
             var input = new CronJobInput(
-                "Check the workspace.", 60, 60, provider!, provider!.Model, null);
+                "Check the workspace.", 60, 60, false, false, provider!, provider!.Model, null);
             var first = await store.CreateAsync(
                 owner.Id, agentId, input, now, TestContext.Current.CancellationToken);
             var second = await store.CreateAsync(

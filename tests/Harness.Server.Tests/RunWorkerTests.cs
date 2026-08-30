@@ -519,6 +519,100 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task IsolatedCronRunUsesOnlyItsOwnTranscriptAndStartsANewNativeContext()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var cronJobId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    UPDATE conversations
+                    SET provider_continuation_id='prior-native-thread',
+                        provider_continuation_fingerprint=repeat('0', 64)
+                    WHERE id=@conversation_id AND owner_user_id=@owner_user_id;
+                    INSERT INTO cron_jobs (
+                        id, owner_user_id, agent_id, conversation_id, prompt,
+                        interval_seconds, max_run_duration_seconds, isolated,
+                        schedule_offset_seconds, next_run_at)
+                    VALUES (
+                        @job_id, @owner_user_id, @agent_id, @conversation_id,
+                        'Second user', 3600, 600, true, 0, clock_timestamp());
+                    INSERT INTO cron_job_runs (
+                        cron_job_id, run_id, owner_user_id, agent_id,
+                        conversation_id, scheduled_for)
+                    VALUES (
+                        @job_id, @run_id, @owner_user_id, @agent_id,
+                        @conversation_id, clock_timestamp());
+                    """, connection);
+                command.Parameters.AddWithValue("job_id", cronJobId);
+                command.Parameters.AddWithValue("run_id", fixture.RunId);
+                command.Parameters.AddWithValue("owner_user_id", fixture.UserId);
+                command.Parameters.AddWithValue("agent_id", fixture.AgentId);
+                command.Parameters.AddWithValue("conversation_id", fixture.ConversationId);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            HarnessTurnRequest? captured = null;
+            var executor = new DelegateTurnExecutor((_, request, _) =>
+            {
+                captured = request;
+                return Task.FromResult(new HarnessTurnResult(
+                    "fresh-native-thread",
+                    "fresh-native-turn",
+                    "Isolated answer",
+                    null,
+                    [],
+                    new HarnessTurnUsage(null, null, null),
+                    HarnessFinishReason.Completed));
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException(
+                    "Codex run used the legacy HTTP transport.")));
+
+            var claim = Assert.IsType<RunWorker.RunClaim>(
+                await RunWorker.ClaimAsync(fixture.ConnectionString));
+            Assert.True(claim.Isolated);
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(
+                    new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation
+                    | ProviderCapabilities.InlineToolExecution);
+
+            Assert.NotNull(captured);
+            Assert.Null(captured.ContinuationId);
+            Assert.Equal(2, captured.Messages.Count);
+            Assert.Equal(HarnessMessageKind.Instruction, captured.Messages[0].Kind);
+            Assert.Equal(HarnessMessageKind.User, captured.Messages[1].Kind);
+            Assert.Equal("Second user", captured.Messages[1].Content);
+            Assert.DoesNotContain(captured.Messages, message =>
+                message.Content is "First user" or "Earlier assistant");
+
+            await using var verify = new NpgsqlConnection(fixture.ConnectionString);
+            await verify.OpenAsync();
+            await using var query = new NpgsqlCommand("""
+                SELECT count(*) FROM messages
+                WHERE conversation_id=@conversation_id
+                  AND content IN ('First user', 'Earlier assistant');
+                """, verify);
+            query.Parameters.AddWithValue("conversation_id", fixture.ConversationId);
+            Assert.Equal(2L, await query.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task InlineToolCallStartsFreshTransientAssistantSegmentAfterDurablePrecedingOutput()
     {
         var fixture = await CreateFixture();
@@ -624,7 +718,8 @@ public sealed class RunWorkerPostgreSqlTests
                     new[]
                     {
                         "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel", "file_read", "file_edit",
-                        "file_create", "memory_search", "memory_get", "memory_edit"
+                        "file_create", "memory_search", "memory_get", "memory_edit",
+                        "cron_list", "cron_edit"
                     },
                     request.Tools!.Select(tool => tool.Name));
                 Assert.NotNull(request.ToolCallback);
@@ -1332,7 +1427,7 @@ public sealed class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel", "file_read", "file_edit", "file_create", "memory_search", "memory_get", "memory_edit"
+                "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel", "file_read", "file_edit", "file_create", "memory_search", "memory_get", "memory_edit", "cron_list", "cron_edit"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -3312,6 +3407,107 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task CronToolsCreateListEditAndRemoveOnlyForTheExecutingAgent()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = fixture.ConnectionString
+                })
+                .Build();
+            var store = new CronJobStore(configuration);
+            var registry = new ProviderRegistryStore(configuration);
+            using var wakeSignal = new CronJobWakeSignal();
+            var providerCalls = 0;
+            Guid jobId = default;
+            using var client = new HttpClient(new StubHandler(async _ =>
+            {
+                providerCalls++;
+                if (providerCalls == 1)
+                {
+                    return Sse(HttpStatusCode.OK, ToolStream(
+                        "cron-create", CronTools.EditName,
+                        "{\"action\":\"create\",\"prompt\":\"Inspect once.\",\"interval_seconds\":3600,\"isolated\":true,\"one_shot\":true}"));
+                }
+
+                var jobs = await store.ListAsync(fixture.UserId, fixture.AgentId, default);
+                var job = jobs?.SingleOrDefault();
+                if (job is not null) jobId = job.Id;
+                if (providerCalls == 2)
+                {
+                    Assert.NotNull(job);
+                    return Sse(HttpStatusCode.OK, ToolStream(
+                        "cron-edit", CronTools.EditName,
+                        JsonSerializer.Serialize(new
+                        {
+                            action = "edit",
+                            job_id = job.Id,
+                            expected_revision = job.Revision,
+                            prompt = "Inspect once, carefully."
+                        })));
+                }
+                if (providerCalls == 3)
+                {
+                    Assert.NotNull(job);
+                    return Sse(HttpStatusCode.OK, ToolStream(
+                        "cron-list", CronTools.ListName,
+                        JsonSerializer.Serialize(new { job_id = job.Id })));
+                }
+                if (providerCalls == 4)
+                {
+                    Assert.NotNull(job);
+                    return Sse(HttpStatusCode.OK, ToolStream(
+                        "cron-remove", CronTools.EditName,
+                        JsonSerializer.Serialize(new
+                        {
+                            action = "remove",
+                            job_id = job.Id,
+                            expected_revision = job.Revision
+                        })));
+                }
+                return Sse(HttpStatusCode.OK, TextStream("done"));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(
+                    new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerContextService: CreateProviderContextService(),
+                cronJobStore: store,
+                providerRegistry: registry,
+                cronJobWakeSignal: wakeSignal);
+
+            Assert.NotEqual(Guid.Empty, jobId);
+            Assert.Empty((await store.ListAsync(
+                fixture.UserId, fixture.AgentId, default))!);
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(4, executions.Length);
+            Assert.All(executions, execution => Assert.Equal("succeeded", execution.Status));
+            using var createReceipt = JsonDocument.Parse(executions[0].ProviderResultContent!);
+            var createdJob = createReceipt.RootElement.GetProperty("job");
+            Assert.True(createdJob.GetProperty("isolated").GetBoolean());
+            Assert.True(createdJob.GetProperty("one_shot").GetBoolean());
+            Assert.Equal("test-model", createdJob.GetProperty("model").GetString());
+            using var listReceipt = JsonDocument.Parse(executions[2].ProviderResultContent!);
+            Assert.True(listReceipt.RootElement.GetProperty("found").GetBoolean());
+            Assert.Equal(
+                "Inspect once, carefully.",
+                listReceipt.RootElement.GetProperty("job").GetProperty("prompt").GetString());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderToolLoopCanContinueWithoutArbitraryRunWideLimit()
     {
         var fixture = await CreateFixture();
@@ -4396,7 +4592,11 @@ public sealed class RunWorkerPostgreSqlTests
         string? providerDisplayName = null,
         IExecRuntime? execRuntime = null,
         RuntimeContextStatusService? runtimeContextStatusService = null,
-        IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage = null)
+        IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage = null,
+        CronJobStore? cronJobStore = null,
+        IProviderRegistryReader? providerRegistry = null,
+        CronJobWakeSignal? cronJobWakeSignal = null,
+        TimeProvider? timeProvider = null)
     {
         ProviderPluginDescriptor? descriptor = null;
         if (providerTurnExecutor is null)
@@ -4432,7 +4632,8 @@ public sealed class RunWorkerPostgreSqlTests
             cancellationToken, memoryStore, memoryWikiStore, memoryEditQueue,
             toolPairCompactionMaintenance, maintenanceAsOf, execJobStore, logger,
             runtimeSettingsAccessor, providerDisplayName, nativeContinuation,
-            execRuntime, null, runtimeContextStatusService, providerRuntimeSystemMessage);
+            execRuntime, null, runtimeContextStatusService, providerRuntimeSystemMessage,
+            cronJobStore, providerRegistry, cronJobWakeSignal, timeProvider);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime

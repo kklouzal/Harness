@@ -70,6 +70,7 @@ internal sealed class RuntimeContextStatusService(CompactionPolicySettings compa
     internal static bool TryProject(
         IReadOnlyList<HarnessMessage> messages,
         string status,
+        bool useSystemRole,
         out List<HarnessMessage> projected)
     {
         ArgumentNullException.ThrowIfNull(messages);
@@ -81,7 +82,11 @@ internal sealed class RuntimeContextStatusService(CompactionPolicySettings compa
         if (userIndex < 0)
             throw new InvalidOperationException(
                 "Runtime context status requires an active Harness user message.");
-        projected.Insert(userIndex, HarnessMessage.RuntimeInstruction(status));
+        if (useSystemRole)
+            projected.Insert(userIndex, HarnessMessage.RuntimeInstruction(status));
+        else
+            projected[userIndex] = HarnessMessage.User(
+                status + "\n\n" + projected[userIndex].Content);
 
         var aggregateBytes = 0;
         foreach (var message in projected)

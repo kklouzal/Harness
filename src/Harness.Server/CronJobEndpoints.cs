@@ -207,6 +207,7 @@ internal static class CronJobEndpoints
 
         return new(new CronJobInput(
             request.Prompt, request.IntervalSeconds, request.MaxRunDurationSeconds,
+            request.Isolated, request.OneShot,
             provider, request.Model!, request.ReasoningEffort), null);
     }
 
@@ -219,6 +220,8 @@ internal static class CronJobEndpoints
         string? Prompt,
         int IntervalSeconds,
         int MaxRunDurationSeconds,
+        bool Isolated,
+        bool OneShot,
         Guid ProviderId,
         string? Model,
         string? ReasoningEffort,

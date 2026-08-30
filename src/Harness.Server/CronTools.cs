@@ -1,0 +1,348 @@
+using System.Text.Json;
+
+internal static class CronTools
+{
+    internal const string ListName = "cron_list";
+    internal const string EditName = "cron_edit";
+    internal const int DefaultLimit = 20;
+    internal const int MaxLimit = 50;
+    internal const int MaxOffset = 10_000;
+    internal const int MaxPromptLength = 20_000;
+    internal const int PromptPreviewLength = 240;
+    private const int MaxArgumentsLength = 24_000;
+
+    internal static readonly HarnessToolDefinition ListToolDefinition = new(
+        ListName,
+        "List this agent's scheduled jobs. job_id returns one full definition; otherwise use next_offset when has_more is true.",
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            properties = new
+            {
+                job_id = new { type = "string" },
+                limit = new { type = "integer" },
+                offset = new { type = "integer" }
+            },
+            additionalProperties = false
+        }));
+
+    internal static readonly HarnessToolDefinition EditToolDefinition = new(
+        EditName,
+        "Create, edit, or remove this agent's scheduled jobs. Create requires prompt and interval_seconds and inherits this run's provider/model/thinking. Edit/remove require job_id and expected_revision from cron_list; edit accepts only changed fields. Durations use seconds. isolated starts fresh context; one_shot removes the job and history after its run. Create only when requested or genuinely necessary.",
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            properties = new
+            {
+                action = new { type = "string", @enum = new[] { "create", "edit", "remove" } },
+                job_id = new { type = "string" },
+                expected_revision = new { type = "integer" },
+                prompt = new { type = "string" },
+                interval_seconds = new { type = "integer" },
+                max_run_duration_seconds = new { type = "integer" },
+                isolated = new { type = "boolean" },
+                one_shot = new { type = "boolean" }
+            },
+            required = new[] { "action" },
+            additionalProperties = false
+        }));
+
+    internal static bool IsKnown(string name) => name is ListName or EditName;
+
+    internal static bool TryParseListArguments(
+        string json,
+        out ListArguments? arguments,
+        out string? error)
+    {
+        arguments = null;
+        if (!TryParseObject(json, out var document, out error)) return false;
+        using (var parsedDocument = document!)
+        {
+            if (!TryValidateProperties(
+                    parsedDocument.RootElement,
+                    ["job_id", "limit", "offset"],
+                    ListName,
+                    out error))
+                return false;
+
+            Guid? jobId = null;
+            if (parsedDocument.RootElement.TryGetProperty("job_id", out var jobIdValue))
+            {
+                if (jobIdValue.ValueKind != JsonValueKind.String
+                    || !Guid.TryParseExact(jobIdValue.GetString(), "D", out var parsedJobId)
+                    || parsedJobId == Guid.Empty)
+                {
+                    error = "cron_list job_id must be a canonical non-empty UUID.";
+                    return false;
+                }
+                jobId = parsedJobId;
+            }
+
+            var limit = DefaultLimit;
+            if (parsedDocument.RootElement.TryGetProperty("limit", out var limitValue)
+                && (limitValue.ValueKind != JsonValueKind.Number
+                    || !limitValue.TryGetInt32(out limit)
+                    || limit is < 1 or > MaxLimit))
+            {
+                error = $"cron_list limit must be an integer from 1 to {MaxLimit}.";
+                return false;
+            }
+
+            var offset = 0;
+            if (parsedDocument.RootElement.TryGetProperty("offset", out var offsetValue)
+                && (offsetValue.ValueKind != JsonValueKind.Number
+                    || !offsetValue.TryGetInt32(out offset)
+                    || offset is < 0 or > MaxOffset))
+            {
+                error = $"cron_list offset must be an integer from 0 to {MaxOffset}.";
+                return false;
+            }
+            if (jobId is not null && (offset != 0 || parsedDocument.RootElement.TryGetProperty("limit", out _)))
+            {
+                error = "cron_list job_id cannot be combined with limit or offset.";
+                return false;
+            }
+
+            arguments = new(jobId, limit, offset);
+            return true;
+        }
+    }
+
+    internal static bool TryParseEditArguments(
+        string json,
+        out EditArguments? arguments,
+        out string? error)
+    {
+        arguments = null;
+        if (!TryParseObject(json, out var document, out error)) return false;
+        using (var parsedDocument = document!)
+        {
+            var root = parsedDocument.RootElement;
+            if (!TryValidateProperties(
+                    root,
+                    ["action", "job_id", "expected_revision", "prompt", "interval_seconds",
+                        "max_run_duration_seconds", "isolated", "one_shot"],
+                    EditName,
+                    out error))
+                return false;
+            if (!root.TryGetProperty("action", out var actionValue)
+                || actionValue.ValueKind != JsonValueKind.String
+                || actionValue.GetString() is not ("create" or "edit" or "remove"))
+            {
+                error = "cron_edit action must be exactly 'create', 'edit', or 'remove'.";
+                return false;
+            }
+            var action = actionValue.GetString()!;
+
+            Guid? jobId = null;
+            if (root.TryGetProperty("job_id", out var jobIdValue))
+            {
+                if (jobIdValue.ValueKind != JsonValueKind.String
+                    || !Guid.TryParseExact(jobIdValue.GetString(), "D", out var parsedJobId)
+                    || parsedJobId == Guid.Empty)
+                {
+                    error = "cron_edit job_id must be a canonical non-empty UUID.";
+                    return false;
+                }
+                jobId = parsedJobId;
+            }
+
+            long? expectedRevision = null;
+            if (root.TryGetProperty("expected_revision", out var revisionValue))
+            {
+                if (revisionValue.ValueKind != JsonValueKind.Number
+                    || !revisionValue.TryGetInt64(out var parsedRevision)
+                    || parsedRevision < 0)
+                {
+                    error = "cron_edit expected_revision must be a nonnegative integer.";
+                    return false;
+                }
+                expectedRevision = parsedRevision;
+            }
+
+            string? prompt = null;
+            if (root.TryGetProperty("prompt", out var promptValue))
+            {
+                if (promptValue.ValueKind != JsonValueKind.String
+                    || string.IsNullOrWhiteSpace(promptValue.GetString())
+                    || promptValue.GetString()!.Length > MaxPromptLength)
+                {
+                    error = $"cron_edit prompt must contain 1 to {MaxPromptLength} characters.";
+                    return false;
+                }
+                prompt = promptValue.GetString();
+            }
+
+            if (!TryOptionalInt32(
+                    root, "interval_seconds", CronSchedule.MinimumIntervalSeconds,
+                    CronSchedule.MaximumIntervalSeconds, out var intervalSeconds, out error)
+                || !TryOptionalInt32(
+                    root, "max_run_duration_seconds", CronSchedule.MinimumRunDurationSeconds,
+                    CronSchedule.MaximumRunDurationSeconds, out var maxRunDurationSeconds, out error)
+                || !TryOptionalBoolean(root, "isolated", out var isolated, out error)
+                || !TryOptionalBoolean(root, "one_shot", out var oneShot, out error))
+                return false;
+
+            var definitionFields = new[]
+            {
+                prompt is not null,
+                intervalSeconds is not null,
+                maxRunDurationSeconds is not null,
+                isolated is not null,
+                oneShot is not null
+            };
+            if (action == "create"
+                && (jobId is not null || expectedRevision is not null
+                    || prompt is null || intervalSeconds is null))
+            {
+                error = "cron_edit create requires prompt and interval_seconds, and does not accept job_id or expected_revision.";
+                return false;
+            }
+            if (action == "edit"
+                && (jobId is null || expectedRevision is null || !definitionFields.Any(value => value)))
+            {
+                error = "cron_edit edit requires job_id, expected_revision, and at least one changed field.";
+                return false;
+            }
+            if (action == "remove"
+                && (jobId is null || expectedRevision is null || definitionFields.Any(value => value)))
+            {
+                error = "cron_edit remove requires only job_id and expected_revision in addition to action.";
+                return false;
+            }
+
+            arguments = new(
+                action, jobId, expectedRevision, prompt, intervalSeconds,
+                maxRunDurationSeconds, isolated, oneShot);
+            return true;
+        }
+    }
+
+    internal static string PromptPreview(string prompt)
+    {
+        var compact = CompactPrompt(prompt);
+        return compact.Length <= PromptPreviewLength
+            ? compact
+            : $"{compact[..(PromptPreviewLength - 1)]}…";
+    }
+
+    internal static bool PromptPreviewIsTruncated(string prompt) =>
+        CompactPrompt(prompt).Length > PromptPreviewLength;
+
+    private static string CompactPrompt(string prompt) => string.Join(' ', prompt.Split(
+        (char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+
+    private static bool TryParseObject(
+        string json,
+        out JsonDocument? document,
+        out string? error)
+    {
+        document = null;
+        error = null;
+        try
+        {
+            if (json.Length > MaxArgumentsLength)
+            {
+                error = "Cron tool arguments exceed the bounded size.";
+                return false;
+            }
+            document = JsonDocument.Parse(json, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = false,
+                CommentHandling = JsonCommentHandling.Disallow,
+                MaxDepth = 4
+            });
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                error = "Cron tool arguments must be a JSON object.";
+                document.Dispose();
+                document = null;
+                return false;
+            }
+            return true;
+        }
+        catch (JsonException)
+        {
+            error = "Cron tool arguments were not valid JSON.";
+            document?.Dispose();
+            document = null;
+            return false;
+        }
+    }
+
+    private static bool TryValidateProperties(
+        JsonElement root,
+        IReadOnlyCollection<string> allowed,
+        string toolName,
+        out string? error)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var property in root.EnumerateObject())
+        {
+            if (!allowed.Contains(property.Name))
+            {
+                error = $"{toolName} arguments contain unsupported property '{property.Name}'.";
+                return false;
+            }
+            if (!seen.Add(property.Name))
+            {
+                error = $"{toolName} arguments contain duplicate property '{property.Name}'.";
+                return false;
+            }
+        }
+        error = null;
+        return true;
+    }
+
+    private static bool TryOptionalInt32(
+        JsonElement root,
+        string name,
+        int minimum,
+        int maximum,
+        out int? value,
+        out string? error)
+    {
+        value = null;
+        error = null;
+        if (!root.TryGetProperty(name, out var element)) return true;
+        if (element.ValueKind != JsonValueKind.Number
+            || !element.TryGetInt32(out var parsed)
+            || parsed < minimum || parsed > maximum)
+        {
+            error = $"cron_edit {name} must be an integer from {minimum} to {maximum}.";
+            return false;
+        }
+        value = parsed;
+        return true;
+    }
+
+    private static bool TryOptionalBoolean(
+        JsonElement root,
+        string name,
+        out bool? value,
+        out string? error)
+    {
+        value = null;
+        error = null;
+        if (!root.TryGetProperty(name, out var element)) return true;
+        if (element.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            error = $"cron_edit {name} must be a boolean.";
+            return false;
+        }
+        value = element.GetBoolean();
+        return true;
+    }
+
+    internal sealed record ListArguments(Guid? JobId, int Limit, int Offset);
+
+    internal sealed record EditArguments(
+        string Action,
+        Guid? JobId,
+        long? ExpectedRevision,
+        string? Prompt,
+        int? IntervalSeconds,
+        int? MaxRunDurationSeconds,
+        bool? Isolated,
+        bool? OneShot);
+}

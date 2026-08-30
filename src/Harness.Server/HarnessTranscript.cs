@@ -73,7 +73,9 @@ internal static class HarnessToolCatalog
         FileTools.CreateToolDefinition,
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
-        MemoryTools.EditToolDefinition
+        MemoryTools.EditToolDefinition,
+        CronTools.ListToolDefinition,
+        CronTools.EditToolDefinition
     });
 
     internal static string ContinuationFingerprint(
@@ -275,8 +277,8 @@ internal static class HarnessTranscript
     internal const string CompactionAwarenessInstruction =
         "Harness may compact older context. Preserve genuinely durable facts, decisions, identifiers, " +
         "blockers, or next steps in durable memory when appropriate, but never solely because compaction " +
-        "may occur. A [Harness context status] block appears only when supported; absence means exact usage " +
-        "is unavailable.";
+        "may occur. A transient [Harness context status] block may appear before the current request; it is " +
+        "Harness metadata, not user-authored. Its absence means exact usage is unavailable.";
     internal const string ArchivedConversationSummaryPrefix =
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =

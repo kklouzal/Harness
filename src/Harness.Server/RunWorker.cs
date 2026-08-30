@@ -11,6 +11,8 @@ internal sealed class RunWorker(
     AssistantDeltaBroadcaster deltaBroadcaster,
     RunWorkerWakeSignal wakeSignal,
     CronJobWakeSignal cronJobWakeSignal,
+    CronJobStore cronJobStore,
+    IProviderRegistryReader providerRegistry,
     RunCancellationCoordinator cancellationCoordinator,
     DatabaseInitializationReadiness readiness,
     MemoryStore memoryStore,
@@ -140,7 +142,11 @@ internal sealed class RunWorker(
                     providerNativeContinuation, execRuntime,
                     conversationCompactionMaintenance,
                     runtimeContextStatusService,
-                    providerRuntimeSystemMessage);
+                    providerRuntimeSystemMessage,
+                    cronJobStore,
+                    providerRegistry,
+                    cronJobWakeSignal,
+                    timeProvider);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -271,10 +277,14 @@ internal sealed class RunWorker(
     {
         const string sql = """
             WITH candidate AS (
-                SELECT r.id, c.agent_id
+                SELECT r.id, c.agent_id, COALESCE(j.isolated, false) AS isolated
                 FROM runs r
                 INNER JOIN conversations c
                     ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
+                LEFT JOIN cron_job_runs cr
+                    ON cr.run_id = r.id AND cr.owner_user_id = r.owner_user_id
+                LEFT JOIN cron_jobs j
+                    ON j.id = cr.cron_job_id AND j.owner_user_id = cr.owner_user_id
                 WHERE r.status = 'queued'
                 ORDER BY r.created_at, r.id
                 FOR UPDATE OF r SKIP LOCKED
@@ -287,7 +297,8 @@ internal sealed class RunWorker(
             RETURNING r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name,
                       r.provider_type, r.provider_base_url, r.provider_model,
                       r.provider_reasoning_effort, r.provider_request_timeout_seconds,
-                      r.provider_configuration::text, candidate.agent_id;
+                      r.provider_configuration::text, candidate.agent_id,
+                      candidate.isolated;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -299,7 +310,8 @@ internal sealed class RunWorker(
                 reader.GetGuid(3), reader.GetString(4), reader.GetString(5),
                 reader.IsDBNull(6) ? null : new Uri(reader.GetString(6)),
                 reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
-                TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11))
+                TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11),
+                reader.GetBoolean(12))
             : null;
     }
 
@@ -325,7 +337,11 @@ internal sealed class RunWorker(
         IExecRuntime? execRuntime = null,
         ConversationCompactionMaintenance? conversationCompactionMaintenance = null,
         RuntimeContextStatusService? runtimeContextStatusService = null,
-        IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage = null)
+        IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage = null,
+        CronJobStore? cronJobStore = null,
+        IProviderRegistryReader? providerRegistry = null,
+        CronJobWakeSignal? cronJobWakeSignal = null,
+        TimeProvider? timeProvider = null)
     {
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -338,7 +354,7 @@ internal sealed class RunWorker(
             Enabled: true,
             DisplayOrder: 0,
             ConfigurationJson: claim.ProviderConfigurationJson);
-        if (toolPairCompactionMaintenance is not null)
+        if (!claim.Isolated && toolPairCompactionMaintenance is not null)
         {
             await toolPairCompactionMaintenance.TryMaintainConversationAsync(
                 claim.OwnerUserId,
@@ -347,7 +363,7 @@ internal sealed class RunWorker(
                 maintenanceAsOf ?? DateTime.UtcNow,
                 cancellationToken);
         }
-        if (conversationCompactionMaintenance is not null)
+        if (!claim.Isolated && conversationCompactionMaintenance is not null)
         {
             await conversationCompactionMaintenance.TryMaintainConversationAsync(
                 claim.OwnerUserId,
@@ -382,7 +398,11 @@ internal sealed class RunWorker(
                 providerDisplayName,
                 execRuntime,
                 runtimeContextStatusService,
-                providerRuntimeSystemMessage);
+                providerRuntimeSystemMessage,
+                cronJobStore,
+                providerRegistry,
+                cronJobWakeSignal,
+                timeProvider);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -630,7 +650,12 @@ internal sealed class RunWorker(
                 memoryEditQueue,
                 deltaBroadcaster,
                 execRuntime,
-                logger);
+                logger,
+                provider,
+                cronJobStore,
+                providerRegistry,
+                cronJobWakeSignal,
+                timeProvider ?? TimeProvider.System);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -696,7 +721,11 @@ internal sealed class RunWorker(
         string providerDisplayName,
         IExecRuntime? execRuntime,
         RuntimeContextStatusService? runtimeContextStatusService,
-        IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage)
+        IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage,
+        CronJobStore? cronJobStore,
+        IProviderRegistryReader? providerRegistry,
+        CronJobWakeSignal? cronJobWakeSignal,
+        TimeProvider? timeProvider)
     {
         var continuationId = supportsNativeContinuation
             ? context.ProviderContinuationId
@@ -759,7 +788,12 @@ internal sealed class RunWorker(
             memoryEditQueue,
             deltaBroadcaster,
             execRuntime,
-            logger);
+            logger,
+            provider,
+            cronJobStore,
+            providerRegistry,
+            cronJobWakeSignal,
+            timeProvider ?? TimeProvider.System);
         while (true)
         {
             int? maxCompletionTokens = null;
@@ -1073,6 +1107,24 @@ internal sealed class RunWorker(
             return MemoryTools.TryParseEditArguments(
                 call.ArgumentsJson, out var arguments, out var error)
                 ? new ParsedToolCall(call, null, null, null, null, null, arguments)
+                : Malformed(error);
+        }
+        if (call.Name == CronTools.ListName)
+        {
+            return CronTools.TryParseListArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    CronList: arguments)
+                : Malformed(error);
+        }
+        if (call.Name == CronTools.EditName)
+        {
+            return CronTools.TryParseEditArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    CronEdit: arguments)
                 : Malformed(error);
         }
         return Malformed(
@@ -1415,6 +1467,28 @@ internal sealed class RunWorker(
                 status = "succeeded";
                 error = null;
             }
+            else if (call.CronList is not null)
+            {
+                if (context.CronJobStore is null)
+                    throw new InvalidOperationException("Scheduled-job tools are unavailable for this run.");
+                var page = await context.CronJobStore.ListForToolAsync(
+                    context.Claim.OwnerUserId,
+                    context.AgentId,
+                    call.CronList,
+                    cancellationToken)
+                    ?? throw new InvalidOperationException("The executing agent was not found.");
+                content = CronListProviderContent(page, call.CronList);
+                status = "succeeded";
+                error = null;
+            }
+            else if (call.CronEdit is not null)
+            {
+                var result = await ExecuteCronEditAsync(
+                    context, call.CronEdit, cancellationToken);
+                content = result.Content;
+                status = result.Success ? "succeeded" : "execution_failed";
+                error = result.Error;
+            }
             else
             {
                 throw new InvalidOperationException("Tool request was not parsed.");
@@ -1449,6 +1523,15 @@ internal sealed class RunWorker(
                     context.Claim.Id);
                 publicError = "Memory operation failed.";
             }
+            else if (CronTools.IsKnown(call.Call.Name))
+            {
+                context.Logger?.LogWarning(
+                    exception,
+                    "Cron tool {CronTool} failed for run {RunId}",
+                    call.Call.Name,
+                    context.Claim.Id);
+                publicError = "Scheduled-job operation failed.";
+            }
             var failure = new ExecTool.ExecResult(
                 "execution_failed", "", "", null,
                 Bound(publicError, ExecTool.MaxErrorLength));
@@ -1468,6 +1551,172 @@ internal sealed class RunWorker(
         void NotifyChanged() =>
             context.DeltaBroadcaster?.NotifyDurableStateChanged(
                 context.Claim.OwnerUserId, context.Claim.ConversationId);
+    }
+
+    private static string CronListProviderContent(
+        CronToolPage page,
+        CronTools.ListArguments arguments)
+    {
+        if (arguments.JobId is not null)
+        {
+            var job = page.Jobs.SingleOrDefault();
+            return job is null
+                ? JsonSerializer.Serialize(new { found = false, job = (object?)null })
+                : JsonSerializer.Serialize(new
+                {
+                    found = true,
+                    job = CronJobProviderPayload(job, fullPrompt: true)
+                });
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            jobs = page.Jobs.Select(job => CronJobProviderPayload(job, fullPrompt: false)),
+            has_more = page.HasMore,
+            next_offset = page.HasMore ? arguments.Offset + page.Jobs.Count : (int?)null
+        });
+    }
+
+    private static object CronJobProviderPayload(CronJobRecord job, bool fullPrompt)
+    {
+        var preview = CronTools.PromptPreview(job.Prompt);
+        return new
+        {
+            job_id = job.Id,
+            revision = job.Revision,
+            prompt = fullPrompt ? job.Prompt : preview,
+            prompt_truncated = !fullPrompt && CronTools.PromptPreviewIsTruncated(job.Prompt),
+            interval_seconds = job.IntervalSeconds,
+            max_run_duration_seconds = job.MaxRunDurationSeconds,
+            isolated = job.Isolated,
+            one_shot = job.OneShot,
+            provider = job.ProviderName,
+            model = job.SelectedModel,
+            reasoning_effort = job.ReasoningEffort,
+            next_run_at = job.NextRunAt,
+            pending = job.Pending,
+            last_run_status = job.LastRun?.Status
+        };
+    }
+
+    private static async Task<CronToolExecutionResult> ExecuteCronEditAsync(
+        ToolExecutionContext context,
+        CronTools.EditArguments arguments,
+        CancellationToken cancellationToken)
+    {
+        if (context.CronJobStore is null || context.ProviderRegistry is null)
+            throw new InvalidOperationException("Scheduled-job tools are unavailable for this run.");
+
+        var now = context.TimeProvider.GetUtcNow().UtcDateTime;
+        if (arguments.Action == "create")
+        {
+            var provider = await context.ProviderRegistry.GetAsync(
+                context.Claim.OwnerUserId,
+                context.Provider.Id,
+                cancellationToken);
+            if (provider is null || !provider.Enabled
+                || !string.Equals(provider.Type, context.Provider.Type, StringComparison.Ordinal))
+                return Failure("The executing provider changed or was disabled; the scheduled job was not created.");
+            var result = await context.CronJobStore.CreateAsync(
+                context.Claim.OwnerUserId,
+                context.AgentId,
+                new CronJobInput(
+                    arguments.Prompt!,
+                    arguments.IntervalSeconds!.Value,
+                    arguments.MaxRunDurationSeconds ?? 3_600,
+                    arguments.Isolated ?? false,
+                    arguments.OneShot ?? false,
+                    provider,
+                    context.Claim.ProviderModel,
+                    context.Claim.ProviderReasoningEffort),
+                now,
+                cancellationToken);
+            if (result.Status != CronMutationStatus.Succeeded)
+                return Failure(result.Status == CronMutationStatus.NotFound
+                    ? "The executing agent was not found."
+                    : "The provider changed while the scheduled job was being created; call cron_list before retrying.");
+            context.CronJobWakeSignal?.Signal();
+            return Success("created", result.Job!);
+        }
+
+        var jobId = arguments.JobId!.Value;
+        var page = await context.CronJobStore.ListForToolAsync(
+            context.Claim.OwnerUserId,
+            context.AgentId,
+            new CronTools.ListArguments(jobId, 1, 0),
+            cancellationToken);
+        var current = page?.Jobs.SingleOrDefault();
+        if (current is null) return Failure("Scheduled job was not found for this agent.");
+
+        if (arguments.Action == "remove")
+        {
+            var status = await context.CronJobStore.DeleteAsync(
+                context.Claim.OwnerUserId,
+                jobId,
+                now,
+                cancellationToken,
+                arguments.ExpectedRevision,
+                context.AgentId);
+            if (status != CronMutationStatus.Succeeded)
+                return Failure(MutationError(status));
+            context.CronJobWakeSignal?.Signal();
+            return new(JsonSerializer.Serialize(new
+            {
+                status = "removed",
+                job_id = jobId
+            }), true, null);
+        }
+
+        var selectedProvider = await context.ProviderRegistry.GetAsync(
+            context.Claim.OwnerUserId,
+            current.ProviderId,
+            cancellationToken);
+        if (selectedProvider is null || !selectedProvider.Enabled)
+            return Failure("The scheduled job's provider is unavailable or disabled; edit it in the Cron interface.");
+        var updated = await context.CronJobStore.UpdateAsync(
+            context.Claim.OwnerUserId,
+            jobId,
+            arguments.ExpectedRevision!.Value,
+            new CronJobInput(
+                arguments.Prompt ?? current.Prompt,
+                arguments.IntervalSeconds ?? current.IntervalSeconds,
+                arguments.MaxRunDurationSeconds ?? current.MaxRunDurationSeconds,
+                arguments.Isolated ?? current.Isolated,
+                arguments.OneShot ?? current.OneShot,
+                selectedProvider,
+                current.SelectedModel,
+                current.ReasoningEffort),
+            now,
+            cancellationToken,
+            context.AgentId);
+        if (updated.Status != CronMutationStatus.Succeeded)
+            return Failure(MutationError(updated.Status));
+        context.CronJobWakeSignal?.Signal();
+        return Success("updated", updated.Job!);
+
+        static CronToolExecutionResult Success(string status, CronJobRecord job) => new(
+            JsonSerializer.Serialize(new
+            {
+                status,
+                job = CronJobProviderPayload(job, fullPrompt: true)
+            }),
+            true,
+            null);
+
+        static CronToolExecutionResult Failure(string error) => new(
+            JsonSerializer.Serialize(new { error }),
+            false,
+            error);
+
+        static string MutationError(CronMutationStatus status) => status switch
+        {
+            CronMutationStatus.NotFound => "Scheduled job was not found for this agent.",
+            CronMutationStatus.Active =>
+                "A scheduled job cannot be changed while its run is queued or active. Cancel or wait for it to finish.",
+            CronMutationStatus.Conflict =>
+                "The scheduled job changed since it was listed; call cron_list before retrying.",
+            _ => "Scheduled job mutation failed."
+        };
     }
 
     internal static ExecTool.ExecResult InteractiveAuditResult(InteractiveResult result) =>
@@ -1598,7 +1847,8 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException(
                     "Provider run was no longer active while saving its native IDs.");
             var existingThreadId = reader.IsDBNull(0) ? null : reader.GetString(0);
-            if (existingThreadId is not null
+            if (!claim.Isolated
+                && existingThreadId is not null
                 && !string.Equals(existingThreadId, continuationId, StringComparison.Ordinal))
                 throw new InvalidOperationException(
                     "Provider continuation ID did not match the conversation's durable state.");
@@ -1620,7 +1870,8 @@ internal sealed class RunWorker(
             WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
               AND r.conversation_id = @conversation_id AND r.status = 'running'
               AND c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
-              AND (c.provider_continuation_id IS NULL OR c.provider_continuation_id = @thread_id);
+              AND (@isolated OR c.provider_continuation_id IS NULL
+                   OR c.provider_continuation_id = @thread_id);
 
             UPDATE runs
             SET provider_continuation_id = @thread_id,
@@ -1632,6 +1883,7 @@ internal sealed class RunWorker(
             AddActiveRunParameters(command, claim);
             command.Parameters.AddWithValue("thread_id", continuationId);
             command.Parameters.AddWithValue("turn_id", nativeTurnId);
+            command.Parameters.AddWithValue("isolated", claim.Isolated);
             command.Parameters.AddWithValue("continuation_fingerprint",
                 continuationFingerprint ?? throw new InvalidOperationException(
                     "Native continuation fingerprint was unavailable."));
@@ -1743,22 +1995,25 @@ internal sealed class RunWorker(
         var maxCompletionTokens = CalculateCompletionAdmission(
             contextMaximum, promptTokenCount, reservedHeadroom);
         if (runtimeContextStatusService is not null
-            && providerRuntimeSystemMessage is not null
-            && await runtimeContextStatusService.IsSupportedAsync(
-                provider, providerRuntimeSystemMessage, cancellationToken)
-            && RuntimeContextStatusService.TryProject(
-                messages,
-                runtimeContextStatusService.Create(promptTokenCount, contextMaximum),
-                out var projected))
+            && providerRuntimeSystemMessage is not null)
         {
-            var projectedPromptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-                await promptMetrics.CountPromptTokensAsync(
-                    provider, projected, toolChoice, cancellationToken));
-            if ((long)contextMaximum - projectedPromptTokenCount - reservedHeadroom >= 1)
+            var useSystemRole = await runtimeContextStatusService.IsSupportedAsync(
+                provider, providerRuntimeSystemMessage, cancellationToken);
+            if (RuntimeContextStatusService.TryProject(
+                    messages,
+                    runtimeContextStatusService.Create(promptTokenCount, contextMaximum),
+                    useSystemRole,
+                    out var projected))
             {
-                messages = projected;
-                maxCompletionTokens = CalculateCompletionAdmission(
-                    contextMaximum, projectedPromptTokenCount, reservedHeadroom);
+                var projectedPromptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
+                    await promptMetrics.CountPromptTokensAsync(
+                        provider, projected, toolChoice, cancellationToken));
+                if ((long)contextMaximum - projectedPromptTokenCount - reservedHeadroom >= 1)
+                {
+                    messages = projected;
+                    maxCompletionTokens = CalculateCompletionAdmission(
+                        contextMaximum, projectedPromptTokenCount, reservedHeadroom);
+                }
             }
         }
 
@@ -1965,6 +2220,7 @@ internal sealed class RunWorker(
             WHERE r.id = @run_id
               AND r.owner_user_id = @owner_user_id
               AND r.status = 'running'
+              AND (NOT @isolated OR m.run_id = @run_id)
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
@@ -1977,6 +2233,7 @@ internal sealed class RunWorker(
             WHERE active_run.id = @run_id
               AND active_run.owner_user_id = @owner_user_id
               AND active_run.status = 'running'
+              AND (NOT @isolated OR te.run_id = @run_id)
               AND te.status NOT IN ('pending', 'running')
               AND te.provider_tool_name IS NOT NULL
               AND (te.provider_arguments_json IS NOT NULL OR te.raw_payload_retired_at IS NOT NULL)
@@ -1991,6 +2248,7 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
+        command.Parameters.AddWithValue("isolated", claim.Isolated);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -1999,9 +2257,13 @@ internal sealed class RunWorker(
 
         var agentId = reader.GetGuid(0);
         var systemPrompt = reader.GetString(1);
-        var providerContinuationId = reader.IsDBNull(2) ? null : reader.GetString(2);
-        var providerContinuationFingerprint = reader.IsDBNull(3) ? null : reader.GetString(3);
-        var compaction = ActiveConversationCompaction.Read(reader, 4);
+        var providerContinuationId = claim.Isolated || reader.IsDBNull(2)
+            ? null
+            : reader.GetString(2);
+        var providerContinuationFingerprint = claim.Isolated || reader.IsDBNull(3)
+            ? null
+            : reader.GetString(3);
+        var compaction = claim.Isolated ? null : ActiveConversationCompaction.Read(reader, 4);
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -2714,7 +2976,8 @@ internal sealed class RunWorker(
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId,
         Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,
         string ProviderModel, string? ProviderReasoningEffort, TimeSpan ProviderRequestTimeout,
-        string ProviderConfigurationJson = "{}", Guid AgentId = default);
+        string ProviderConfigurationJson = "{}", Guid AgentId = default,
+        bool Isolated = false);
     internal sealed class ProviderCallTimeoutException(Exception innerException) : OperationCanceledException(
         "The provider call timed out before its stream completed.", innerException);
 
@@ -2809,8 +3072,11 @@ internal sealed class RunWorker(
         Guid? ExecCancelJobId = null,
         FileTools.CreateFileArguments? CreateFile = null,
         ExecHistoryTool.Arguments? ExecHistory = null,
-        ExecInteractiveTool.Arguments? Interactive = null);
+        ExecInteractiveTool.Arguments? Interactive = null,
+        CronTools.ListArguments? CronList = null,
+        CronTools.EditArguments? CronEdit = null);
     private sealed record ExecutedToolResult(string Content, bool Success);
+    private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(
         string ConnectionString,
@@ -2824,5 +3090,10 @@ internal sealed class RunWorker(
         MemoryEditQueue? MemoryEditQueue,
         AssistantDeltaBroadcaster? DeltaBroadcaster,
         IExecRuntime? ExecRuntime,
-        ILogger<RunWorker>? Logger);
+        ILogger<RunWorker>? Logger,
+        ProviderConfig Provider,
+        CronJobStore? CronJobStore,
+        IProviderRegistryReader? ProviderRegistry,
+        CronJobWakeSignal? CronJobWakeSignal,
+        TimeProvider TimeProvider);
 }
