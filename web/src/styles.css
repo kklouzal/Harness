@@ -281,6 +281,24 @@ h3 { margin: 0; color: #c7d5d1; font-size: 0.78rem; letter-spacing: 0.08em; text
 .wiki-page table { width: 100%; border-collapse: collapse; }
 .wiki-page th, .wiki-page td { padding: 0.45rem; border: 1px solid var(--color-border); text-align: left; }
 .wiki-error { margin: var(--space-3); }
+.cron-job-row { grid-template-columns: minmax(0, 1fr); }
+.cron-editor { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
+.cron-editor-body { display: grid; width: 100%; max-width: 70rem; margin-inline: auto; gap: var(--space-3); align-content: start; }
+.cron-editor textarea { width: 100%; min-height: 12rem; resize: vertical; }
+.cron-provider-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); }
+.cron-provider-controls .surface-header, .cron-timing-controls .surface-header { grid-column: 1 / -1; }
+.cron-provider-controls label { display: grid; gap: 0.35rem; }
+.cron-provider-controls select { width: 100%; }
+.cron-provider-controls > .field-error { grid-column: 1 / -1; }
+.cron-timing-controls { display: grid; gap: var(--space-3); }
+.cron-duration-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); margin: 0; padding: var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
+.cron-duration-fields legend { padding-inline: 0.35rem; color: var(--color-text-soft); font-size: 0.75rem; font-weight: 800; }
+.cron-duration-fields label { display: grid; gap: 0.35rem; color: var(--color-muted); font-size: 0.7rem; }
+.cron-duration-fields input { width: 100%; margin: 0; }
+.cron-last-run { display: grid; }
+.cron-danger-zone { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-4); border: 1px solid #6c2833; border-radius: 0.55rem; background: #281217; }
+.cron-danger-zone p { margin: 0.25rem 0 0; color: var(--color-muted); font-size: 0.72rem; }
+.cron-danger-zone .danger-button { flex: none; }
 
 label { display: block; margin-bottom: var(--space-3); color: #9fb0ac; font-size: 0.75rem; font-weight: 700; }
 input, textarea, select { display: block; width: 100%; min-height: var(--control-height); margin-top: 0.3rem; padding: var(--space-2) 0.55rem; border: 1px solid #304740; border-radius: var(--radius-control); outline: none; color: #edf5f3; background: #08110f; }
@@ -550,6 +568,8 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
   .agent-editor-body { display: flex; flex-direction: column; }
   .agent-prompt-surface { min-height: 16rem; }
   .workspace-toolbar > span { display: none; }
+  .cron-provider-controls { grid-template-columns: minmax(0, 1fr); }
+  .cron-provider-controls .surface-header { grid-column: auto; }
 }
 
 @media (max-width: 560px) {
@@ -573,8 +593,8 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
   .conversation-controls > summary { display: flex; align-items: center; min-height: 2.75rem; padding: var(--space-2) 0.6rem; }
   .conversation-controls[open] { grid-column: 1 / -1; }
   .conversation-controls[open] + .conversation-controls { border-left: 0; }
-  [data-view="agents"] .workspace-rail, [data-view="memory-wiki"] .workspace-rail, [data-view="settings"] .workspace-rail { max-height: 15rem; overflow-y: auto; }
-  [data-view="agents"] .workspace-list { max-height: 8rem; flex: none; }
+  [data-view="cron"] .workspace-rail, [data-view="agents"] .workspace-rail, [data-view="memory-wiki"] .workspace-rail, [data-view="settings"] .workspace-rail { max-height: 15rem; overflow-y: auto; }
+  [data-view="cron"] .workspace-list, [data-view="agents"] .workspace-list { max-height: 8rem; flex: none; }
   [data-view="agents"] .workspace-content { min-height: 32rem; }
   [data-view="settings"] .workspace-content { min-height: 28rem; }
   [data-view="settings"] .provider-rail-list { overflow: visible; }
@@ -585,6 +605,9 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
   .agent-prompt-surface textarea { min-height: 11rem; }
   .agent-danger-zone > div { align-items: stretch; flex-direction: column; }
   .agent-danger-zone .danger-button { width: 100%; }
+  .cron-duration-fields { grid-template-columns: minmax(0, 1fr); }
+  .cron-danger-zone { align-items: stretch; flex-direction: column; }
+  .cron-danger-zone .danger-button { width: 100%; }
   .settings-body { max-width: none; overflow: visible; }
   .provider-auth-error, .provider-auth-connected { align-items: stretch; flex-direction: column; }
   .provider-auth-error button { width: 100%; }

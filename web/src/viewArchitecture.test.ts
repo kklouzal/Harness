@@ -9,7 +9,7 @@ import {
 } from './viewArchitecture.ts'
 
 test('every current view follows the canonical rail-content workspace frame', () => {
-  assert.deepEqual(workspaceViewIds, ['chat', 'agents', 'memory-wiki', 'settings'])
+  assert.deepEqual(workspaceViewIds, ['chat', 'cron', 'agents', 'memory-wiki', 'settings'])
   for (const viewId of workspaceViewIds) {
     assert.equal(workspaceViews[viewId].frame, 'rail-content')
     assert.ok(workspaceViews[viewId].label)
@@ -36,6 +36,7 @@ test('the canonical view renderer is exhaustive and evaluates only the active wo
   const rendered: string[] = []
   const renderers: WorkspaceViewRenderers<string> = {
     chat: () => { rendered.push('chat'); return 'Chat workspace' },
+    cron: () => { rendered.push('cron'); return 'Cron workspace' },
     agents: () => { rendered.push('agents'); return 'Agents workspace' },
     'memory-wiki': () => { rendered.push('memory-wiki'); return 'Memory Wiki workspace' },
     settings: () => { rendered.push('settings'); return 'Settings workspace' },

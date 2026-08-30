@@ -1,0 +1,228 @@
+internal static class CronJobEndpoints
+{
+    private const int MaximumPromptLength = 20_000;
+
+    internal static void MapCronJobs(this WebApplication app)
+    {
+        app.MapGet("/api/agents/{agentId:guid}/cron-jobs", ListAsync);
+        app.MapPost("/api/agents/{agentId:guid}/cron-jobs", CreateAsync);
+        app.MapPut("/api/cron-jobs/{jobId:guid}", UpdateAsync);
+        app.MapDelete("/api/cron-jobs/{jobId:guid}", DeleteAsync);
+        app.MapPost("/api/cron-jobs/{jobId:guid}/cancel", CancelAsync);
+    }
+
+    private static async Task<IResult> ListAsync(
+        Guid agentId,
+        CronJobStore store,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var jobs = await store.ListAsync(
+            currentIdentity.User.Id, agentId, cancellationToken);
+        return jobs is null ? Results.NotFound() : Results.Ok(jobs);
+    }
+
+    private static async Task<IResult> CreateAsync(
+        Guid agentId,
+        CronJobMutationRequest request,
+        CronJobStore store,
+        IProviderRegistryReader providerRegistry,
+        ProviderAdapterCatalog providerAdapters,
+        ProviderPluginDescriptorCatalog providerPlugins,
+        CurrentIdentity currentIdentity,
+        CronJobWakeSignal wakeSignal,
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
+    {
+        var validation = await ValidateAsync(
+            request, providerRegistry, providerAdapters, providerPlugins,
+            currentIdentity.User.Id, cancellationToken);
+        if (validation.Error is not null) return validation.Error;
+
+        var result = await store.CreateAsync(
+            currentIdentity.User.Id, agentId, validation.Input!,
+            timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
+        if (result.Status == CronMutationStatus.NotFound) return Results.NotFound();
+        if (result.Status != CronMutationStatus.Succeeded)
+            return Results.Conflict(new
+            {
+                error = "Provider configuration changed while the scheduled job was being saved. Retry."
+            });
+        wakeSignal.Signal();
+        return Results.Created($"/api/cron-jobs/{result.Job!.Id}", result.Job);
+    }
+
+    private static async Task<IResult> UpdateAsync(
+        Guid jobId,
+        CronJobMutationRequest request,
+        CronJobStore store,
+        IProviderRegistryReader providerRegistry,
+        ProviderAdapterCatalog providerAdapters,
+        ProviderPluginDescriptorCatalog providerPlugins,
+        CurrentIdentity currentIdentity,
+        CronJobWakeSignal wakeSignal,
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
+    {
+        if (request.ExpectedRevision is null or < 0)
+            return Results.BadRequest(new { error = "Expected revision must be non-negative." });
+        var validation = await ValidateAsync(
+            request, providerRegistry, providerAdapters, providerPlugins,
+            currentIdentity.User.Id, cancellationToken);
+        if (validation.Error is not null) return validation.Error;
+
+        var result = await store.UpdateAsync(
+            currentIdentity.User.Id, jobId, request.ExpectedRevision.Value,
+            validation.Input!, timeProvider.GetUtcNow().UtcDateTime,
+            cancellationToken);
+        if (result.Status == CronMutationStatus.NotFound) return Results.NotFound();
+        if (result.Status == CronMutationStatus.Active)
+            return Results.Conflict(new
+            {
+                error = "A scheduled job cannot be edited while its run is queued or active. Cancel or wait for it to finish."
+            });
+        if (result.Status == CronMutationStatus.Conflict)
+            return Results.Conflict(new
+            {
+                error = "The scheduled job or provider changed since it was loaded. Refresh and try again."
+            });
+        wakeSignal.Signal();
+        return Results.Ok(result.Job);
+    }
+
+    private static async Task<IResult> DeleteAsync(
+        Guid jobId,
+        CronJobStore store,
+        CurrentIdentity currentIdentity,
+        CronJobWakeSignal wakeSignal,
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
+    {
+        var result = await store.DeleteAsync(
+            currentIdentity.User.Id, jobId,
+            timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
+        if (result == CronMutationStatus.NotFound) return Results.NotFound();
+        if (result == CronMutationStatus.Active)
+            return Results.Conflict(new
+            {
+                error = "A scheduled job cannot be deleted while its run is queued or active. Cancel or wait for it to finish."
+            });
+        wakeSignal.Signal();
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> CancelAsync(
+        Guid jobId,
+        CronJobStore store,
+        CurrentIdentity currentIdentity,
+        RunCancellationCoordinator cancellationCoordinator,
+        AssistantDeltaBroadcaster deltaBroadcaster,
+        CronJobWakeSignal wakeSignal,
+        CancellationToken cancellationToken)
+    {
+        var action = await store.CancelActiveAsync(
+            currentIdentity.User.Id, jobId, cancellationToken);
+        if (action is null) return Results.NotFound();
+        if (!action.Progressed)
+            return Results.Conflict(new { error = "This scheduled job has no active run." });
+        if (action.CancelledRunId is Guid runId)
+            cancellationCoordinator.Cancel(runId);
+        if (action.OwnerUserId is Guid ownerUserId
+            && action.ConversationId is Guid conversationId)
+        {
+            deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+        }
+        wakeSignal.Signal();
+        return Results.NoContent();
+    }
+
+    private static async Task<CronValidationResult> ValidateAsync(
+        CronJobMutationRequest request,
+        IProviderRegistryReader providerRegistry,
+        ProviderAdapterCatalog providerAdapters,
+        ProviderPluginDescriptorCatalog providerPlugins,
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.Prompt)
+            || request.Prompt.Length > MaximumPromptLength)
+            return Invalid($"Prompt must contain 1 to {MaximumPromptLength} characters.");
+        if (request.IntervalSeconds is < CronSchedule.MinimumIntervalSeconds
+            or > CronSchedule.MaximumIntervalSeconds)
+            return Invalid("Cadence must be from 1 minute to 365 days.");
+        if (request.MaxRunDurationSeconds is < CronSchedule.MinimumRunDurationSeconds
+            or > CronSchedule.MaximumRunDurationSeconds)
+            return Invalid("Maximum run duration must be from 1 minute to 30 days.");
+        if (request.ProviderId == Guid.Empty)
+            return Invalid("Provider ID is required.");
+        if (string.IsNullOrWhiteSpace(request.Model)
+            || request.Model.Length > ProviderConfig.MaxModelLength
+            || request.Model != request.Model.Trim())
+            return Invalid("Model must contain 1 to 500 characters without leading or trailing whitespace.");
+        if (request.ReasoningEffort is not null
+            && (string.IsNullOrWhiteSpace(request.ReasoningEffort)
+                || request.ReasoningEffort.Length > 100
+                || request.ReasoningEffort != request.ReasoningEffort.Trim()))
+            return Invalid("Thinking level must be null or contain 1 to 100 characters without surrounding whitespace.");
+
+        var provider = await providerRegistry.GetAsync(
+            ownerUserId, request.ProviderId, cancellationToken);
+        if (provider is null) return new(null, Results.NotFound());
+        if (!provider.Enabled)
+            return Invalid("A disabled provider cannot be selected for a scheduled job.", conflict: true);
+        if (!providerPlugins.TryGet(provider.Type, out var descriptor)
+            || !descriptor.Supports(ProviderPurpose.Chat))
+            return Invalid("This provider does not support Harness chat orchestration.", conflict: true);
+        if (request.ReasoningEffort is not null
+            && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
+            return Invalid("This provider does not support thinking-level selection.");
+
+        IReadOnlyList<ProviderModel> models;
+        try
+        {
+            models = await providerAdapters.ListModelsAsync(provider, cancellationToken);
+        }
+        catch (Exception exception) when (
+            exception is UnsupportedProviderCapabilityException
+                or UnsupportedProviderTypeException
+                or ProviderUnavailableException
+                or ProviderProtocolException
+                or ProviderModelCatalogException
+            || (exception is OperationCanceledException
+                && !cancellationToken.IsCancellationRequested))
+        {
+            return new(null, Results.Json(
+                new { error = "Provider model catalog is unavailable; the scheduled job was not saved." },
+                statusCode: StatusCodes.Status503ServiceUnavailable));
+        }
+        var model = models.SingleOrDefault(item =>
+            string.Equals(item.Id, request.Model, StringComparison.Ordinal));
+        if (model is null)
+            return Invalid("The selected model is not present in the provider model catalog.");
+        if (request.ReasoningEffort is not null
+            && (model.SupportedReasoningEfforts is null
+                || !model.SupportedReasoningEfforts.Contains(
+                    request.ReasoningEffort, StringComparer.Ordinal)))
+            return Invalid("The selected thinking level is not supported by the selected model.");
+
+        return new(new CronJobInput(
+            request.Prompt, request.IntervalSeconds, request.MaxRunDurationSeconds,
+            provider, request.Model!, request.ReasoningEffort), null);
+    }
+
+    private static CronValidationResult Invalid(string error, bool conflict = false) =>
+        new(null, conflict
+            ? Results.Conflict(new { error })
+            : Results.BadRequest(new { error }));
+
+    private sealed record CronJobMutationRequest(
+        string? Prompt,
+        int IntervalSeconds,
+        int MaxRunDurationSeconds,
+        Guid ProviderId,
+        string? Model,
+        string? ReasoningEffort,
+        long? ExpectedRevision);
+
+    private sealed record CronValidationResult(CronJobInput? Input, IResult? Error);
+}

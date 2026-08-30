@@ -969,6 +969,8 @@ internal static class FeatureEndpoints
                    c.selected_model, c.reasoning_effort
             FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
             WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id
+              AND NOT EXISTS (
+                  SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
             ORDER BY title, id;
             """;
 
@@ -1000,7 +1002,13 @@ internal static class FeatureEndpoints
     }
 
     private static async Task<IResult> DeleteAgentAsync(
-        Guid agentId, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+        Guid agentId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CronJobStore cronJobStore,
+        CronJobWakeSignal cronJobWakeSignal,
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
     {
         const string lockAgentSql = "SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string lockConversationsSql = "SELECT id FROM conversations WHERE agent_id = @agent_id AND owner_user_id = @owner_user_id ORDER BY id FOR UPDATE";
@@ -1018,6 +1026,8 @@ internal static class FeatureEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await cronJobStore.LockScheduleForMutationAsync(
+            connection, transaction, cancellationToken);
         await using (var command = new NpgsqlCommand(lockAgentSql, connection, transaction))
         {
             command.Parameters.AddWithValue("agent_id", agentId);
@@ -1043,7 +1053,11 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
+        await cronJobStore.RebalanceLockedAsync(
+            connection, transaction, timeProvider.GetUtcNow().UtcDateTime,
+            cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        cronJobWakeSignal.Signal();
         return Results.NoContent();
     }
 

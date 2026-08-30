@@ -69,8 +69,11 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
 builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());
 builder.Services.AddSingleton<RunWorkerWakeSignal>();
+builder.Services.AddSingleton<CronJobWakeSignal>();
 builder.Services.AddSingleton<RunCancellationCoordinator>();
+builder.Services.AddSingleton<CronJobStore>();
 builder.Services.AddHostedService<RunWorker>();
+builder.Services.AddHostedService<CronJobWorker>();
 builder.Services.AddSingleton<ExecJobWakeSignal>();
 builder.Services.AddSingleton<ExecJobCancellationCoordinator>();
 builder.Services.AddSingleton<ExecJobStore>();
@@ -266,6 +269,7 @@ app.MapPut("/api/settings", async (
 });
 
 app.MapHarnessFeatures();
+app.MapCronJobs();
 app.MapMemoryWiki();
 app.MapProviderAuthentication();
 

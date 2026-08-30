@@ -64,6 +64,7 @@ import {
 } from './contextEstimate.ts'
 import { createdConversationNavigation } from './conversationCreation.ts'
 import { MessageBody } from './messageBody.ts'
+import { CronJobsView } from './CronJobsView.tsx'
 import {
   MEMORY_WIKI_QUERY_MAX_LENGTH,
   normalizeMemoryWikiQuery,
@@ -2926,6 +2927,15 @@ export function App() {
       )}
 
       {renderWorkspaceView(activeView, {
+        cron: () => (
+          <CronJobsView
+            agent={selectedAgent}
+            onOpenAgents={() => selectView('agents')}
+            providerPlugins={providerPlugins}
+            providers={providers}
+            request={api}
+          />
+        ),
         'memory-wiki': () => (
           <WorkspaceFrame
             labelledBy="memory-wiki-title"

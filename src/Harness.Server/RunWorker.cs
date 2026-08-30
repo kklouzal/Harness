@@ -10,6 +10,7 @@ internal sealed class RunWorker(
     WorkspaceSettings workspaceSettings,
     AssistantDeltaBroadcaster deltaBroadcaster,
     RunWorkerWakeSignal wakeSignal,
+    CronJobWakeSignal cronJobWakeSignal,
     RunCancellationCoordinator cancellationCoordinator,
     DatabaseInitializationReadiness readiness,
     MemoryStore memoryStore,
@@ -167,6 +168,7 @@ internal sealed class RunWorker(
             }
             finally
             {
+                cronJobWakeSignal.Signal();
                 using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(7));
                 try
                 {
@@ -1857,9 +1859,17 @@ internal sealed class RunWorker(
             WHERE run_id = @id AND status IN ('pending', 'running')
               AND EXISTS (SELECT 1 FROM runs WHERE runs.id = @id AND runs.status = 'running');
 
-            WITH failed AS (
+            WITH disposition AS (
+                SELECT EXISTS (
+                    SELECT 1 FROM cron_job_runs
+                    WHERE run_id=@id AND cancellation_requested_at IS NOT NULL
+                ) AS cancelled
+            ), failed AS (
                 UPDATE runs
-                SET status = 'failed', completed_at = GREATEST(clock_timestamp(), started_at), error = @error
+                SET status = CASE WHEN disposition.cancelled THEN 'cancelled' ELSE 'failed' END,
+                    completed_at = GREATEST(clock_timestamp(), started_at),
+                    error = CASE WHEN disposition.cancelled THEN NULL ELSE @error END
+                FROM disposition
                 WHERE id = @id AND status = 'running'
                 RETURNING owner_user_id, conversation_id
             )

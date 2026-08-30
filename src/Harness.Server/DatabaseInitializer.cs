@@ -1222,6 +1222,85 @@ internal sealed class DatabaseInitializer(
         END
         $migration$;
 
+        CREATE TABLE IF NOT EXISTS cron_jobs (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            prompt text NOT NULL CHECK (
+                btrim(prompt) <> '' AND char_length(prompt) <= 20000),
+            interval_seconds integer NOT NULL CHECK (
+                interval_seconds BETWEEN 60 AND 31536000),
+            max_run_duration_seconds integer NOT NULL CHECK (
+                max_run_duration_seconds BETWEEN 60 AND 2592000),
+            schedule_offset_seconds integer NOT NULL CHECK (
+                schedule_offset_seconds BETWEEN 0 AND 86399),
+            next_run_at timestamp with time zone NOT NULL,
+            pending_due_at timestamp with time zone,
+            revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (agent_id, owner_user_id)
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (conversation_id, owner_user_id, agent_id)
+                REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
+            UNIQUE (conversation_id),
+            UNIQUE (id, owner_user_id, agent_id, conversation_id),
+            CHECK (updated_at >= created_at)
+        );
+
+        CREATE INDEX IF NOT EXISTS cron_jobs_owner_agent_created_idx
+            ON cron_jobs (owner_user_id, agent_id, created_at, id);
+
+        CREATE INDEX IF NOT EXISTS cron_jobs_due_idx
+            ON cron_jobs (next_run_at, id);
+
+        CREATE TABLE IF NOT EXISTS cron_job_runs (
+            cron_job_id uuid NOT NULL,
+            run_id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL,
+            agent_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            scheduled_for timestamp with time zone NOT NULL,
+            cancellation_requested_at timestamp with time zone,
+            timed_out_at timestamp with time zone,
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (cron_job_id, owner_user_id, agent_id, conversation_id)
+                REFERENCES cron_jobs (id, owner_user_id, agent_id, conversation_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            CONSTRAINT cron_job_runs_cancellation_requested_check CHECK (
+                cancellation_requested_at IS NULL
+                OR cancellation_requested_at >= created_at),
+            CONSTRAINT cron_job_runs_timeout_request_check CHECK (
+                timed_out_at IS NULL OR (
+                    cancellation_requested_at IS NOT NULL
+                    AND timed_out_at >= cancellation_requested_at))
+        );
+
+        ALTER TABLE cron_job_runs
+            ADD COLUMN IF NOT EXISTS cancellation_requested_at timestamp with time zone;
+        UPDATE cron_job_runs
+        SET cancellation_requested_at=timed_out_at
+        WHERE timed_out_at IS NOT NULL AND cancellation_requested_at IS NULL;
+        DO $$ BEGIN
+            ALTER TABLE cron_job_runs
+                ADD CONSTRAINT cron_job_runs_cancellation_requested_check CHECK (
+                    cancellation_requested_at IS NULL
+                    OR cancellation_requested_at >= created_at);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE cron_job_runs
+                ADD CONSTRAINT cron_job_runs_timeout_request_check CHECK (
+                    timed_out_at IS NULL OR (
+                        cancellation_requested_at IS NOT NULL
+                        AND timed_out_at >= cancellation_requested_at));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+        CREATE INDEX IF NOT EXISTS cron_job_runs_job_created_idx
+            ON cron_job_runs (cron_job_id, created_at DESC, run_id DESC);
+
         ALTER TABLE messages ADD COLUMN IF NOT EXISTS owner_user_id uuid;
 
         UPDATE messages m
