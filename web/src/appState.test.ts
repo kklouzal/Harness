@@ -270,6 +270,19 @@ test('conversation-state validation accepts a bounded run-scoped interactive ses
     startedAt: '2026-01-01T00:00:01Z',
     completedAt: null,
     error: null,
+  }, {
+    sessionId: 'session-b',
+    agentId: 'agent-a',
+    runId: 'run-a',
+    command: 'bash',
+    status: 'running',
+    exitCode: null,
+    outputBytes: 64,
+    rows: 40,
+    columns: 120,
+    startedAt: '2026-01-01T00:00:02Z',
+    completedAt: null,
+    error: null,
   }]
   assert.equal(isConversationState(state, 'conversation-a'), true)
   assert.equal(isConversationState({
@@ -393,12 +406,12 @@ test('conversation-state validation accepts a pending tool with a request time b
 
 test('tool bubble presentation retains provider-neutral names across durable lifecycle states', () => {
   assert.deepEqual(toolBubblePresentation({
-    status: 'pending', exitCode: null, providerToolName: 'read_file', command: 'notes.md',
+    status: 'pending', exitCode: null, providerToolName: 'file_read', command: 'notes.md',
   }), {
-    ariaLabel: 'read_file tool pending',
+    ariaLabel: 'file_read tool pending',
     open: true,
     phaseNote: 'Arguments received; waiting for Harness to start this tool.',
-    summary: 'read_file · queued · notes.md',
+    summary: 'file_read · queued · notes.md',
   })
   assert.deepEqual(toolBubblePresentation({
     status: 'running', exitCode: null, providerToolName: 'exec', command: 'pwd',
@@ -460,7 +473,7 @@ test('tool group presentation describes processing and terminal outcomes', () =>
 test('tool-call start events validate, deduplicate, and remain in provider order', () => {
   const second = {
     conversationId: 'conversation-a', runId: 'run-a', sequence: 2,
-    providerCallId: 'call-b', name: 'read_file',
+    providerCallId: 'call-b', name: 'file_read',
   }
   const first = {
     conversationId: 'conversation-a', runId: 'run-a', sequence: 1,
@@ -484,7 +497,7 @@ test('durable tool state replaces its provisional bubble and terminal runs clear
     providerCallId: 'call-a', name: 'exec',
   }, {
     conversationId: 'conversation-a', runId: 'run-a', sequence: 2,
-    providerCallId: 'call-b', name: 'read_file',
+    providerCallId: 'call-b', name: 'file_read',
   }]
   assert.deepEqual(reconcileToolCallStarts(
     starts,
@@ -501,7 +514,7 @@ test('durable tool state replaces its provisional bubble and terminal runs clear
 test('a fast tool start survives the later creation response for its run only', () => {
   const starts = [{
     conversationId: 'conversation-a', runId: 'run-new', sequence: 1,
-    providerCallId: 'call-new', name: 'read_file',
+    providerCallId: 'call-new', name: 'file_read',
   }, {
     conversationId: 'conversation-a', runId: 'run-stale', sequence: 1,
     providerCallId: 'call-stale', name: 'exec',

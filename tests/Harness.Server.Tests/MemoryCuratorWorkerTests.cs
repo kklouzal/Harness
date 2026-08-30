@@ -33,7 +33,7 @@ public sealed class MemoryCuratorWorkerTests
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(
-                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"operations\\\":[]}\"}}]}")
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"operations\\\":[],\\\"suppressMemoryIds\\\":[]}\"}}]}")
                 {
                     Headers = { ContentType = new MediaTypeHeaderValue("application/json") }
                 }
@@ -52,9 +52,9 @@ public sealed class MemoryCuratorWorkerTests
             TimeSpan.FromSeconds(30), true, 0);
 
         var content = await MemoryCuratorWorker.CompleteAsync(
-            catalog, provider, "{\"candidates\":[]}", CancellationToken.None);
+            catalog, provider, "{\"editRequests\":[]}", CancellationToken.None);
 
-        Assert.Equal("{\"operations\":[]}", content);
+        Assert.Equal("{\"operations\":[],\"suppressMemoryIds\":[]}", content);
         Assert.Equal("/prefix/v1/chat/completions", observedRequest!.RequestUri!.AbsolutePath);
         using var payload = JsonDocument.Parse(observedBody!);
         Assert.Equal("curator-model", payload.RootElement.GetProperty("model").GetString());
@@ -64,7 +64,7 @@ public sealed class MemoryCuratorWorkerTests
         Assert.False(payload.RootElement.TryGetProperty("tools", out _));
         var messages = payload.RootElement.GetProperty("messages");
         Assert.Equal(MemoryCuratorWorker.SystemPrompt, messages[0].GetProperty("content").GetString());
-        Assert.Equal("{\"candidates\":[]}", messages[1].GetProperty("content").GetString());
+        Assert.Equal("{\"editRequests\":[]}", messages[1].GetProperty("content").GetString());
     }
 
     [Fact]
@@ -83,15 +83,22 @@ public sealed class MemoryCuratorWorkerTests
                 new string('a', MemoryCuratorWorker.MaxResponseBytes + 1),
                 HarnessFinishReason.Completed, null)));
         Assert.Throws<ProviderProtocolException>(() =>
-            MemoryCuratorWorker.ParseOperations("not JSON"));
+            MemoryCuratorWorker.ParseDecision("not JSON"));
     }
 
     [Fact]
     public void Operations_RequireExactShapeIdentityContractAndUniqueNormalizedPaths()
     {
         var existing = Parse(Operation("notes/page", $"\"{Id}\"", $"\"{Timestamp}\""));
-        Assert.Equal(Guid.Parse(Id), Assert.Single(existing).ExistingPageId);
-        Assert.True(Parse(Operation("new/page", "null", "null")).Single().ExistingPageId is null);
+        Assert.Equal(Guid.Parse(Id), Assert.Single(existing.Operations).ExistingPageId);
+        Assert.True(Parse(Operation("new/page", "null", "null")).Operations.Single().ExistingPageId is null);
+        var deleted = Parse(DeleteOperation("notes/page", Id, Timestamp));
+        Assert.Equal(CuratorPageAction.Delete, Assert.Single(deleted.Operations).Action);
+        AssertInvalid(DeleteOperation("notes/page", "null", "null"));
+
+        var suppressed = Parse($"{{\"operations\":[],\"suppressMemoryIds\":[\"{Id}\"]}}");
+        Assert.Equal(Guid.Parse(Id), Assert.Single(suppressed.SuppressedMemoryIds));
+        AssertInvalid($"{{\"operations\":[],\"suppressMemoryIds\":[\"{Id}\",\"{Id}\"]}}");
 
         AssertInvalid(Operation("page", "null", $"\"{Timestamp}\""));
         AssertInvalid(Operation("page", $"\"{Id}\"", "null"));
@@ -100,13 +107,13 @@ public sealed class MemoryCuratorWorkerTests
         AssertInvalid(Operation("page", $"\"{Id}\"", "\"2026-08-21T13:57:00Z\""));
         AssertInvalid(Operation("page", "null", "null", ",\"extra\":true"));
         AssertInvalid("{\"operations\":[],\"extra\":true}");
-        AssertInvalid("{\"operations\":[],\"operations\":[]}");
+        AssertInvalid("{\"operations\":[],\"operations\":[],\"suppressMemoryIds\":[]}");
         AssertInvalid("{\"operations\":[" + string.Join(',', Enumerable.Range(0, 6)
-            .Select(index => OperationObject($"page-{index}", "null", "null"))) + "]}");
+            .Select(index => OperationObject($"page-{index}", "null", "null"))) + "],\"suppressMemoryIds\":[]}");
         AssertInvalid("{\"operations\":[" + OperationObject("Mixed/Path", "null", "null") + "," +
-            OperationObject("mixed/path", "null", "null") + "]}");
+            OperationObject("mixed/path", "null", "null") + "],\"suppressMemoryIds\":[]}");
         AssertInvalid("{\"operations\":[" + OperationObject("same", "null", "null") + "," +
-            OperationObject("same", "null", "null") + "]}");
+            OperationObject("same", "null", "null") + "],\"suppressMemoryIds\":[]}");
     }
 
     [Fact]
@@ -116,14 +123,14 @@ public sealed class MemoryCuratorWorkerTests
         AssertInvalid(Operation(new string('a', MemoryWikiValidation.MaxPathLength + 1), "null", "null"));
         AssertInvalid(Operation("page", "null", "null", title: new string('t', MemoryWikiValidation.MaxTitleLength + 1)));
         Assert.Single(Parse(Operation("unicode-title", "null", "null", title:
-            string.Concat(Enumerable.Repeat("😀", MemoryWikiValidation.MaxTitleLength)))));
+            string.Concat(Enumerable.Repeat("😀", MemoryWikiValidation.MaxTitleLength)))).Operations);
         AssertInvalid(Operation("unicode-title", "null", "null", title:
             string.Concat(Enumerable.Repeat("😀", MemoryWikiValidation.MaxTitleLength + 1))));
-        Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseOperations(
-            "{\"operations\":[]}" + new string(' ', 1_048_577)));
-        var deep = "{\"operations\":[],\"x\":" + string.Concat(Enumerable.Repeat("[", 20)) + "0" +
+        Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(
+            "{\"operations\":[],\"suppressMemoryIds\":[]}" + new string(' ', 1_048_577)));
+        var deep = "{\"operations\":[],\"suppressMemoryIds\":[],\"x\":" + string.Concat(Enumerable.Repeat("[", 20)) + "0" +
             string.Concat(Enumerable.Repeat("]", 20)) + "}";
-        Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseOperations(deep));
+        Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(deep));
     }
 
     [Theory]
@@ -159,6 +166,83 @@ public sealed class MemoryCuratorWorkerTests
     }
 
     [Fact]
+    public void ContextQueries_AreIntentAwareBoundedAndFairAcrossRequests()
+    {
+        var longRevision = new string('x', MemoryTools.MaxQueryLength - 1) + "😀tail";
+
+        var exactBoundary = MemoryCuratorWorker.BuildReconciliationQuery(
+            [Request(MemoryEditAction.Revise, longRevision)]);
+        var mixed = MemoryCuratorWorker.BuildReconciliationQuery([
+            Request(MemoryEditAction.Remember, "new durable fact"),
+            Request(MemoryEditAction.Revise, longRevision),
+            Request(MemoryEditAction.Forget, "obsolete fact")
+        ]);
+
+        Assert.Equal(new string('x', MemoryTools.MaxQueryLength - 1), exactBoundary);
+        Assert.NotNull(mixed);
+        Assert.DoesNotContain("new durable fact", mixed, StringComparison.Ordinal);
+        Assert.Contains("obsolete fact", mixed, StringComparison.Ordinal);
+        Assert.True(mixed.EnumerateRunes().Count() <= MemoryTools.MaxQueryLength);
+        Assert.Null(MemoryCuratorWorker.BuildReconciliationQuery(
+            [Request(MemoryEditAction.Remember, "only remember")]));
+        var pageQuery = MemoryCuratorWorker.BuildPageQuery([
+            Request(MemoryEditAction.Remember, "new durable fact"),
+            Request(MemoryEditAction.Forget, "obsolete fact")
+        ]);
+        Assert.Contains("new", pageQuery, StringComparison.Ordinal);
+        Assert.Contains("durable", pageQuery, StringComparison.Ordinal);
+        Assert.Contains("fact", pageQuery, StringComparison.Ordinal);
+        var manyRequests = Enumerable.Range(0, MemoryCuratorWorker.BatchSize - 1)
+            .Select(index => Request(MemoryEditAction.Remember,
+                $"common filler alpha{index} beta{index} gamma{index} delta{index}"))
+            .Append(Request(MemoryEditAction.Remember, "zebra final target"))
+            .ToArray();
+        Assert.Contains("zebra", MemoryCuratorWorker.BuildPageQuery(manyRequests),
+            StringComparison.Ordinal);
+        Assert.Throws<ArgumentException>(() => MemoryCuratorWorker.BuildPageQuery([]));
+    }
+
+    [Fact]
+    public void ExistingMemorySelection_NeverTruncatesContentAndUsesBoundedUtf8Json()
+    {
+        var tooLarge = new string('x', MemoryCuratorWorker.MaxMemoryContextUtf8Bytes);
+        var complete = new MemoryCuratorWorker.ContextMemoryPayload(Guid.NewGuid().ToString("D"), "complete");
+        var later = new MemoryCuratorWorker.ContextMemoryPayload(Guid.NewGuid().ToString("D"), "later");
+
+        var selected = MemoryCuratorWorker.SelectContextMemories([
+            new(Guid.NewGuid().ToString("D"), tooLarge),
+            complete,
+            later
+        ]);
+
+        Assert.Equal([complete, later], selected);
+        Assert.True(JsonSerializer.SerializeToUtf8Bytes(selected).Length
+            <= MemoryCuratorWorker.MaxMemoryContextUtf8Bytes);
+    }
+
+    [Fact]
+    public void ExistingMemoryMerge_InterleavesSourcesAndDeduplicatesIds()
+    {
+        var duplicateId = Guid.NewGuid().ToString("D");
+        var explicitMemories = Enumerable.Range(0, MemoryCuratorWorker.MaxContextMemories)
+            .Select(index => new MemoryCuratorWorker.ContextMemoryPayload(
+                index == 1 ? duplicateId : Guid.NewGuid().ToString("D"), $"explicit-{index}"))
+            .ToArray();
+        var conversationMemories = Enumerable.Range(0, MemoryCuratorWorker.MaxContextMemories)
+            .Select(index => new MemoryCuratorWorker.ContextMemoryPayload(
+                index == 0 ? duplicateId : Guid.NewGuid().ToString("D"), $"conversation-{index}"))
+            .ToArray();
+
+        var selected = MemoryCuratorWorker.SelectContextMemories(
+            MemoryCuratorWorker.MergeContextMemories(explicitMemories, conversationMemories));
+
+        Assert.Equal(MemoryCuratorWorker.MaxContextMemories, selected.Count);
+        Assert.Equal(selected.Count, selected.Select(memory => memory.Id).Distinct().Count());
+        Assert.Contains(selected, memory => memory.Content.StartsWith("explicit-", StringComparison.Ordinal));
+        Assert.Contains(selected, memory => memory.Content.StartsWith("conversation-", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task DatabaseReadiness_PropagatesInitializationFailure()
     {
         var readiness = new DatabaseInitializationReadiness();
@@ -169,24 +253,44 @@ public sealed class MemoryCuratorWorkerTests
         Assert.Same(failure, observed);
     }
 
-    private static IReadOnlyList<MemoryWriteQueue.CuratorUpsert> Parse(string json) =>
-        MemoryCuratorWorker.ParseOperations(json);
+    private static MemoryCuratorWorker.ParsedCuratorDecision Parse(string json) =>
+        MemoryCuratorWorker.ParseDecision(json);
 
     private static MemoryWikiStore.WikiPage Page(string path, string markdown, DateTime updatedAt) =>
         new(Guid.NewGuid(), path, "Title", markdown, updatedAt.AddDays(-1), updatedAt);
+
+    private static MemoryEditQueue.MemoryEditRequest Request(MemoryEditAction action, string content) =>
+        new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), action, content, 0,
+            DateTime.UtcNow, DateTime.UtcNow, Guid.NewGuid());
 
     private static void AssertInvalid(string json) => Assert.ThrowsAny<Exception>(() => Parse(json));
 
     private static string Operation(
         string path, string existingPageId, string existingUpdatedAt,
         string extra = "", string title = "Title", string markdown = "body") =>
-        "{\"operations\":[" + OperationObject(path, existingPageId, existingUpdatedAt, extra, title, markdown) + "]}";
+        "{\"operations\":[" + OperationObject(path, existingPageId, existingUpdatedAt, extra, title, markdown) + "],\"suppressMemoryIds\":[]}";
 
     private static string OperationObject(
         string path, string existingPageId, string existingUpdatedAt,
         string extra = "", string title = "Title", string markdown = "body") =>
-        JsonSerializer.Serialize(new { path, title, markdown })[..^1] +
+        JsonSerializer.Serialize(new { action = "upsert", path, title, markdown })[..^1] +
         $",\"existingPageId\":{existingPageId},\"existingUpdatedAt\":{existingUpdatedAt}{extra}}}";
+
+    private static string DeleteOperation(string path, string existingPageId, string existingUpdatedAt) =>
+        JsonSerializer.Serialize(new
+        {
+            operations = new[]
+            {
+                new
+                {
+                    action = "delete",
+                    path,
+                    existingPageId,
+                    existingUpdatedAt
+                }
+            },
+            suppressMemoryIds = Array.Empty<string>()
+        });
 
     private static HttpResponseMessage Json(string json) => new(HttpStatusCode.OK)
     {

@@ -20,6 +20,16 @@ internal sealed class MemoryWikiStore
         Guid agentId,
         string query,
         int limit,
+        CancellationToken cancellationToken = default) =>
+        (await SearchPagesAsync(ownerUserId, agentId, query, limit, cancellationToken))
+        .Select(page => new StoredMemorySearchResult(page.Id, page.Markdown))
+        .ToArray();
+
+    internal async Task<IReadOnlyList<WikiPage>> SearchPagesAsync(
+        Guid ownerUserId,
+        Guid agentId,
+        string query,
+        int limit,
         CancellationToken cancellationToken = default)
     {
         const string sql = """
@@ -42,13 +52,13 @@ internal sealed class MemoryWikiStore
                 WHERE page.owner_user_id = @owner_user_id
                   AND page.agent_id = @agent_id
             )
-            SELECT id, markdown
+            SELECT id, path, title, markdown, created_at, updated_at
             FROM scored
             WHERE lexical_score > 0
             ORDER BY lexical_score DESC, updated_at DESC, path, id
             LIMIT @limit;
             """;
-        var results = new List<StoredMemorySearchResult>();
+        var results = new List<WikiPage>();
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
@@ -59,7 +69,7 @@ internal sealed class MemoryWikiStore
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            results.Add(new StoredMemorySearchResult(reader.GetGuid(0), reader.GetString(1)));
+            results.Add(ReadPage(reader));
         }
         return results;
     }
@@ -180,56 +190,63 @@ internal sealed class MemoryWikiStore
         Guid Id, string Path, string Title, string Markdown, DateTime CreatedAt, DateTime UpdatedAt);
 }
 
-internal sealed class MemoryWriteQueue
+internal sealed class MemoryEditQueue
 {
     private readonly string _connectionString;
 
-    internal MemoryWriteQueue(IConfiguration configuration)
+    internal MemoryEditQueue(IConfiguration configuration)
     {
         _connectionString = configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     }
 
-    internal MemoryWriteQueue(string connectionString) => _connectionString = connectionString;
+    internal MemoryEditQueue(string connectionString) => _connectionString = connectionString;
 
-    internal async Task<QueuedMemoryWrite> EnqueueAsync(
+    internal async Task<QueuedMemoryEdit> EnqueueAsync(
         Guid ownerUserId,
         Guid agentId,
+        MemoryEditAction action,
         string content,
         CancellationToken cancellationToken = default)
     {
         const string sql = """
             INSERT INTO memory_write_candidates (
-                id, owner_user_id, agent_id, content, content_hash)
-            SELECT gen_random_uuid(), @owner_user_id, @agent_id, @content, @content_hash
+                id, owner_user_id, agent_id, action, content, content_hash,
+                origin, effective_at, evidence_message_ids)
+            SELECT gen_random_uuid(), @owner_user_id, @agent_id, @action, @content, @content_hash,
+                   'explicit', clock_timestamp(), ARRAY[]::uuid[]
             FROM agents
             WHERE id = @agent_id AND owner_user_id = @owner_user_id
             ON CONFLICT (
                 owner_user_id,
                 agent_id,
+                origin,
+                action,
                 content_hash)
                 WHERE status IN ('pending', 'processing')
             DO UPDATE SET id = memory_write_candidates.id
-            RETURNING id, content;
+            RETURNING id, action, content;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("action", action.ToContractValue());
         command.Parameters.AddWithValue("content", content);
         command.Parameters.AddWithValue(
             "content_hash", NpgsqlDbType.Bytea,
             SHA256.HashData(Encoding.UTF8.GetBytes(content)));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
-            throw new InvalidOperationException("Memory writes are unavailable for this agent.");
-        if (!string.Equals(reader.GetString(1), content, StringComparison.Ordinal))
-            throw new InvalidOperationException("Memory write content identity conflicted.");
-        return new QueuedMemoryWrite(reader.GetGuid(0));
+            throw new InvalidOperationException("Memory edits are unavailable for this agent.");
+        if (!string.Equals(reader.GetString(1), action.ToContractValue(), StringComparison.Ordinal)
+            || !string.Equals(reader.GetString(2), content, StringComparison.Ordinal))
+            throw new InvalidOperationException("Memory edit identity conflicted.");
+        return new QueuedMemoryEdit(reader.GetGuid(0));
     }
 
-    internal async Task<IReadOnlyList<MemoryWriteCandidate>> ClaimBatchAsync(
+    internal async Task<IReadOnlyList<MemoryEditRequest>> ClaimBatchAsync(
         int limit,
         CancellationToken cancellationToken = default)
     {
@@ -240,19 +257,24 @@ internal sealed class MemoryWriteQueue
                 WHERE (status = 'pending' AND available_at <= clock_timestamp())
                    OR (status = 'processing'
                        AND locked_at < clock_timestamp() - interval '30 minutes')
-                ORDER BY created_at, id
+                ORDER BY (origin = 'explicit') DESC,
+                         CASE WHEN origin = 'explicit' THEN created_at ELSE effective_at END,
+                         created_at, id
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
-            ), candidates AS (
+            ), requests AS (
                 SELECT queued.id
                 FROM memory_write_candidates queued
                 JOIN eligible
                   ON eligible.owner_user_id = queued.owner_user_id
                  AND eligible.agent_id = queued.agent_id
-                WHERE (queued.status = 'pending' AND queued.available_at <= clock_timestamp())
-                   OR (queued.status = 'processing'
-                       AND queued.locked_at < clock_timestamp() - interval '30 minutes')
-                ORDER BY queued.created_at, queued.id
+                WHERE ((queued.status = 'pending' AND queued.available_at <= clock_timestamp())
+                    OR (queued.status = 'processing'
+                        AND queued.locked_at < clock_timestamp() - interval '30 minutes'))
+                ORDER BY (queued.origin = 'explicit') DESC,
+                         CASE WHEN queued.origin = 'explicit'
+                              THEN queued.created_at ELSE queued.effective_at END,
+                         queued.created_at, queued.id
                 FOR UPDATE OF queued SKIP LOCKED
                 LIMIT @limit
             ), lease AS (
@@ -263,13 +285,14 @@ internal sealed class MemoryWriteQueue
                 locked_at = clock_timestamp(),
                 lease_id = lease.id,
                 updated_at = clock_timestamp()
-            FROM candidates, lease
-            WHERE queued.id = candidates.id
+            FROM requests, lease
+            WHERE queued.id = requests.id
             RETURNING queued.id, queued.owner_user_id, queued.agent_id,
-                      queued.content, queued.attempts, queued.available_at,
-                      queued.created_at, queued.lease_id;
+                      queued.action, queued.content, queued.attempts, queued.available_at,
+                      queued.created_at, queued.lease_id, queued.origin,
+                      queued.effective_at, queued.evidence_message_ids;
             """;
-        var results = new List<MemoryWriteCandidate>();
+        var results = new List<MemoryEditRequest>();
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
@@ -277,32 +300,26 @@ internal sealed class MemoryWriteQueue
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            results.Add(new MemoryWriteCandidate(
-                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
-                reader.GetInt32(4), reader.GetDateTime(5), reader.GetDateTime(6), reader.GetGuid(7)));
+            results.Add(new MemoryEditRequest(
+                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
+                ParseStoredAction(reader.GetString(3)), reader.GetString(4),
+                reader.GetInt32(5), reader.GetDateTime(6), reader.GetDateTime(7), reader.GetGuid(8),
+                ParseStoredOrigin(reader.GetString(9)), reader.GetDateTime(10),
+                reader.GetFieldValue<Guid[]>(11)));
         }
-        return results.OrderBy(item => item.CreatedAt).ThenBy(item => item.Id).ToArray();
-    }
-
-    internal async Task CompleteAsync(Guid id, Guid leaseId, CancellationToken cancellationToken = default)
-    {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            UPDATE memory_write_candidates
-            SET status = 'curated', locked_at = NULL, lease_id = NULL,
-                last_error = NULL, updated_at = clock_timestamp()
-            WHERE id = @id AND status = 'processing' AND lease_id = @lease_id;
-            """, connection);
-        command.Parameters.AddWithValue("id", id);
-        command.Parameters.AddWithValue("lease_id", leaseId);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        // Explicit work is admitted first above, but dreamed observations are presented first
+        // so an admitted intentional edit is also the final authority in the model sequence.
+        return results.OrderBy(item => item.Origin == MemoryEditOrigin.Explicit)
+            .ThenBy(item => item.Origin == MemoryEditOrigin.Explicit
+                ? item.CreatedAt : item.EffectiveAt)
+            .ThenBy(item => item.CreatedAt)
+            .ThenBy(item => item.Id).ToArray();
     }
 
     internal async Task<StoredMemorySearchResult?> GetAsync(
         Guid ownerUserId,
         Guid agentId,
-        Guid candidateId,
+        Guid requestId,
         CancellationToken cancellationToken = default)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -310,9 +327,18 @@ internal sealed class MemoryWriteQueue
         await using var command = new NpgsqlCommand("""
             SELECT id, content
             FROM memory_write_candidates
-            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id;
+            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
+              AND action = 'remember'
+              AND origin = 'explicit'
+              AND status IN ('pending', 'processing')
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM agent_memory_recall_suppressions suppression
+                  WHERE suppression.owner_user_id = memory_write_candidates.owner_user_id
+                    AND suppression.agent_id = memory_write_candidates.agent_id
+                    AND suppression.memory_id = memory_write_candidates.id);
             """, connection);
-        command.Parameters.AddWithValue("id", candidateId);
+        command.Parameters.AddWithValue("id", requestId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -345,6 +371,15 @@ internal sealed class MemoryWriteQueue
                 FROM memory_write_candidates stored
                 WHERE stored.owner_user_id = @owner_user_id
                   AND stored.agent_id = @agent_id
+                  AND stored.action = 'remember'
+                  AND stored.origin = 'explicit'
+                  AND stored.status IN ('pending', 'processing')
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM agent_memory_recall_suppressions suppression
+                      WHERE suppression.owner_user_id = stored.owner_user_id
+                        AND suppression.agent_id = stored.agent_id
+                        AND suppression.memory_id = stored.id)
             )
             SELECT id, content
             FROM scored
@@ -367,14 +402,21 @@ internal sealed class MemoryWriteQueue
     }
 
     internal async Task<bool> ApplyAndCompleteAsync(
-        IReadOnlyList<MemoryWriteCandidate> candidates,
-        IReadOnlyList<CuratorUpsert> operations,
+        IReadOnlyList<MemoryEditRequest> requests,
+        IReadOnlyList<CuratorPageOperation> operations,
         IReadOnlyList<ContextPage> suppliedContext,
+        IReadOnlyList<Guid> suppressedMemoryIds,
+        IReadOnlyList<ContextMemory> suppliedMemories,
         CancellationToken cancellationToken = default)
     {
-        if (candidates.Count == 0) return true;
-        if (!TryGetBatchScope(candidates, out var first, out var ids)) return false;
+        if (requests.Count == 0) return true;
+        if (!TryGetBatchScope(requests, out var first, out var ids)) return false;
         var contextByPath = suppliedContext.ToDictionary(page => page.Path, StringComparer.Ordinal);
+        var suppliedMemoryIds = suppliedMemories.Select(memory => memory.Id).ToHashSet();
+        if (suppressedMemoryIds.Count != suppressedMemoryIds.Distinct().Count()
+            || suppressedMemoryIds.Any(id => !suppliedMemoryIds.Contains(id))
+            || (suppressedMemoryIds.Count > 0 && requests.All(request =>
+                request.Action == MemoryEditAction.Remember))) return false;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -393,7 +435,7 @@ internal sealed class MemoryWriteQueue
             var leasedCount = 0;
             await using (var reader = await lease.ExecuteReaderAsync(cancellationToken))
                 while (await reader.ReadAsync(cancellationToken)) leasedCount++;
-            if (leasedCount != candidates.Count)
+            if (leasedCount != requests.Count)
             {
                 await transaction.RollbackAsync(cancellationToken);
                 return false;
@@ -444,14 +486,19 @@ internal sealed class MemoryWriteQueue
                 && observed.UpdatedAt == operation.ExistingUpdatedAt.Value
                 && currentId.Value == operation.ExistingPageId.Value
                 && currentUpdatedAt!.Value == operation.ExistingUpdatedAt.Value;
-            var validNew = !currentId.HasValue && observed is null && !operationClaimsExisting;
+            var validNew = operation.Action == CuratorPageAction.Upsert
+                && !currentId.HasValue && observed is null && !operationClaimsExisting;
             if (!validExisting && !validNew)
             {
                 await transaction.RollbackAsync(cancellationToken);
                 return false;
             }
 
-            var writeSql = validExisting ? """
+            var writeSql = operation.Action == CuratorPageAction.Delete ? """
+                DELETE FROM agent_memory_wiki_pages
+                WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id AND path = @path
+                  AND id = @existing_page_id AND updated_at = @existing_updated_at;
+                """ : validExisting ? """
                 UPDATE agent_memory_wiki_pages
                 SET title = @title, markdown = @markdown,
                     updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
@@ -467,8 +514,11 @@ internal sealed class MemoryWriteQueue
             write.Parameters.AddWithValue("owner_user_id", first.OwnerUserId);
             write.Parameters.AddWithValue("agent_id", first.AgentId);
             write.Parameters.AddWithValue("path", operation.Path);
-            write.Parameters.AddWithValue("title", operation.Title);
-            write.Parameters.AddWithValue("markdown", operation.Markdown);
+            if (operation.Action == CuratorPageAction.Upsert)
+            {
+                write.Parameters.AddWithValue("title", operation.Title!);
+                write.Parameters.AddWithValue("markdown", operation.Markdown!);
+            }
             if (validExisting)
             {
                 write.Parameters.AddWithValue("existing_page_id", operation.ExistingPageId!.Value);
@@ -481,6 +531,24 @@ internal sealed class MemoryWriteQueue
             }
         }
 
+        if (suppressedMemoryIds.Count > 0)
+        {
+            var retractionRequestId = requests.Last(request =>
+                request.Action is MemoryEditAction.Revise or MemoryEditAction.Forget).Id;
+            await using var suppress = new NpgsqlCommand("""
+                INSERT INTO agent_memory_recall_suppressions (
+                    owner_user_id, agent_id, memory_id, request_id)
+                SELECT @owner_user_id, @agent_id, supplied.memory_id, @request_id
+                FROM unnest(@memory_ids) AS supplied(memory_id)
+                ON CONFLICT (owner_user_id, agent_id, memory_id) DO NOTHING;
+                """, connection, transaction);
+            suppress.Parameters.AddWithValue("owner_user_id", first.OwnerUserId);
+            suppress.Parameters.AddWithValue("agent_id", first.AgentId);
+            suppress.Parameters.AddWithValue("memory_ids", suppressedMemoryIds.ToArray());
+            suppress.Parameters.AddWithValue("request_id", retractionRequestId);
+            await suppress.ExecuteNonQueryAsync(cancellationToken);
+        }
+
         await using (var complete = new NpgsqlCommand("""
             UPDATE memory_write_candidates
             SET status = 'curated', locked_at = NULL, lease_id = NULL,
@@ -490,7 +558,7 @@ internal sealed class MemoryWriteQueue
         {
             complete.Parameters.AddWithValue("ids", ids);
             complete.Parameters.AddWithValue("lease_id", first.LeaseId);
-            if (await complete.ExecuteNonQueryAsync(cancellationToken) != candidates.Count)
+            if (await complete.ExecuteNonQueryAsync(cancellationToken) != requests.Count)
                 throw new InvalidOperationException("Memory curator lease changed before completion.");
         }
         await transaction.CommitAsync(cancellationToken);
@@ -498,10 +566,10 @@ internal sealed class MemoryWriteQueue
     }
 
     internal Task<bool> RetryBatchAsync(
-        IReadOnlyList<MemoryWriteCandidate> candidates,
+        IReadOnlyList<MemoryEditRequest> requests,
         string error,
         CancellationToken cancellationToken = default) =>
-        TransitionBatchAsync(candidates, error, """
+        TransitionBatchAsync(requests, error, """
             UPDATE memory_write_candidates
             SET status = 'pending', attempts = attempts + 1,
                 available_at = clock_timestamp()
@@ -513,9 +581,9 @@ internal sealed class MemoryWriteQueue
             """, cancellationToken);
 
     internal Task<bool> ReleaseBatchAsync(
-        IReadOnlyList<MemoryWriteCandidate> candidates,
+        IReadOnlyList<MemoryEditRequest> requests,
         CancellationToken cancellationToken = default) =>
-        TransitionBatchAsync(candidates, null, """
+        TransitionBatchAsync(requests, null, """
             UPDATE memory_write_candidates
             SET status = 'pending', locked_at = NULL, lease_id = NULL,
                 available_at = clock_timestamp(), updated_at = clock_timestamp()
@@ -524,10 +592,10 @@ internal sealed class MemoryWriteQueue
             """, cancellationToken);
 
     internal Task<bool> FailBatchAsync(
-        IReadOnlyList<MemoryWriteCandidate> candidates,
+        IReadOnlyList<MemoryEditRequest> requests,
         string error,
         CancellationToken cancellationToken = default) =>
-        TransitionBatchAsync(candidates, error, """
+        TransitionBatchAsync(requests, error, """
             UPDATE memory_write_candidates
             SET status = 'failed', attempts = attempts + 1,
                 locked_at = NULL, lease_id = NULL,
@@ -537,13 +605,13 @@ internal sealed class MemoryWriteQueue
             """, cancellationToken);
 
     private async Task<bool> TransitionBatchAsync(
-        IReadOnlyList<MemoryWriteCandidate> candidates,
+        IReadOnlyList<MemoryEditRequest> requests,
         string? error,
         string sql,
         CancellationToken cancellationToken)
     {
-        if (candidates.Count == 0) return true;
-        if (!TryGetBatchScope(candidates, out var first, out var ids)) return false;
+        if (requests.Count == 0) return true;
+        if (!TryGetBatchScope(requests, out var first, out var ids)) return false;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -554,7 +622,7 @@ internal sealed class MemoryWriteQueue
         command.Parameters.AddWithValue("lease_id", first.LeaseId);
         if (error is not null)
             command.Parameters.AddWithValue("error", error.Length <= 1_000 ? error : error[..1_000]);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != candidates.Count)
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != requests.Count)
         {
             await transaction.RollbackAsync(cancellationToken);
             return false;
@@ -564,25 +632,60 @@ internal sealed class MemoryWriteQueue
     }
 
     private static bool TryGetBatchScope(
-        IReadOnlyList<MemoryWriteCandidate> candidates,
-        out MemoryWriteCandidate first,
+        IReadOnlyList<MemoryEditRequest> requests,
+        out MemoryEditRequest first,
         out Guid[] ids)
     {
-        var scope = candidates[0];
+        var scope = requests[0];
         first = scope;
-        ids = candidates.Select(candidate => candidate.Id).ToArray();
-        return ids.Distinct().Count() == candidates.Count
-            && candidates.All(candidate => candidate.OwnerUserId == scope.OwnerUserId
-                && candidate.AgentId == scope.AgentId && candidate.LeaseId == scope.LeaseId);
+        ids = requests.Select(request => request.Id).ToArray();
+        return ids.Distinct().Count() == requests.Count
+            && requests.All(request => request.OwnerUserId == scope.OwnerUserId
+                && request.AgentId == scope.AgentId && request.LeaseId == scope.LeaseId);
     }
 
-    internal sealed record QueuedMemoryWrite(Guid Id);
-    internal sealed record MemoryWriteCandidate(
-        Guid Id, Guid OwnerUserId, Guid AgentId, string Content, int Attempts,
-        DateTime AvailableAt, DateTime CreatedAt, Guid LeaseId);
+    private static MemoryEditAction ParseStoredAction(string value) =>
+        MemoryEditActionExtensions.TryParse(value, out var action)
+            ? action
+            : throw new InvalidOperationException("Stored memory edit action was invalid.");
+
+    private static MemoryEditOrigin ParseStoredOrigin(string value) => value switch
+    {
+        "explicit" => MemoryEditOrigin.Explicit,
+        "dream" => MemoryEditOrigin.Dream,
+        _ => throw new InvalidOperationException("Stored memory edit origin was invalid.")
+    };
+
+    internal sealed record QueuedMemoryEdit(Guid Id);
+    internal sealed record MemoryEditRequest(
+        Guid Id, Guid OwnerUserId, Guid AgentId, MemoryEditAction Action, string Content, int Attempts,
+        DateTime AvailableAt, DateTime CreatedAt, Guid LeaseId,
+        MemoryEditOrigin Origin = MemoryEditOrigin.Explicit,
+        DateTime? EffectiveAtValue = null,
+        IReadOnlyList<Guid>? EvidenceMessageIdsValue = null)
+    {
+        internal DateTime EffectiveAt => Origin == MemoryEditOrigin.Explicit
+            ? CreatedAt
+            : EffectiveAtValue ?? CreatedAt;
+        internal IReadOnlyList<Guid> EvidenceMessageIds => EvidenceMessageIdsValue ?? [];
+    }
     internal sealed record ContextPage(string Path, Guid Id, DateTime UpdatedAt);
-    internal sealed record CuratorUpsert(
-        string Path, string Title, string Markdown, Guid? ExistingPageId, DateTime? ExistingUpdatedAt);
+    internal sealed record ContextMemory(Guid Id);
+    internal sealed record CuratorPageOperation(
+        CuratorPageAction Action, string Path, string? Title, string? Markdown,
+        Guid? ExistingPageId, DateTime? ExistingUpdatedAt);
+}
+
+internal enum CuratorPageAction
+{
+    Upsert,
+    Delete
+}
+
+internal enum MemoryEditOrigin
+{
+    Explicit,
+    Dream
 }
 
 internal sealed record StoredMemorySearchResult(Guid Id, string Content);

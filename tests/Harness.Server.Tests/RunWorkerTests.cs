@@ -623,8 +623,8 @@ public sealed class RunWorkerPostgreSqlTests
                 Assert.Equal(
                     new[]
                     {
-                        "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel", "read_file", "edit_file",
-                        "create_file", "memory_search", "memory_get", "memory_write"
+                        "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel", "file_read", "file_edit",
+                        "file_create", "memory_search", "memory_get", "memory_edit"
                     },
                     request.Tools!.Select(tool => tool.Name));
                 Assert.NotNull(request.ToolCallback);
@@ -1332,7 +1332,7 @@ public sealed class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel", "read_file", "edit_file", "create_file", "memory_search", "memory_get", "memory_write"
+                "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel", "file_read", "file_edit", "file_create", "memory_search", "memory_get", "memory_edit"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -1606,7 +1606,9 @@ public sealed class RunWorkerPostgreSqlTests
                 client,
                 claim,
                 providerContextService: CreateProviderContextService(),
-                execRuntime: execRuntime);
+                execRuntime: execRuntime,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(
+                    4096, interactiveSessionLimit: 5));
 
             Assert.Equal(2, requests.Count);
             var followup = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
@@ -1652,7 +1654,7 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task InteractiveExecUsesOneCursorBasedRunScopedToolAcrossProviderTurns()
+    public async Task InteractiveExecKeepsCursorInternalAcrossProviderTurns()
     {
         var fixture = await CreateFixture();
         try
@@ -1675,7 +1677,6 @@ public sealed class RunWorkerPostgreSqlTests
                             action = "interact",
                             session_id = execRuntime.InteractiveSessionId,
                             input = "print('done')\n",
-                            offset = 8,
                             wait_seconds = 2
                         }))),
                     _ => Sse(HttpStatusCode.OK, TextStream("Interactive session completed"))
@@ -1690,7 +1691,9 @@ public sealed class RunWorkerPostgreSqlTests
                 client,
                 claim,
                 providerContextService: CreateProviderContextService(),
-                execRuntime: execRuntime);
+                execRuntime: execRuntime,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(
+                    4096, interactiveSessionLimit: 5));
 
             Assert.Equal(3, requests.Count);
             Assert.Equal(2, execRuntime.InteractiveCalls.Count);
@@ -1698,6 +1701,9 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.All(execRuntime.InteractiveCalls, call => Assert.Equal(fixture.RunId, call.RunId));
             Assert.Equal(["start", "interact"],
                 execRuntime.InteractiveCalls.Select(call => call.Arguments.Action));
+            Assert.Equal(
+                [5, null],
+                execRuntime.InteractiveCalls.Select(call => call.ActiveSessionLimit));
 
             var firstFollowup = requests[1].RootElement.GetProperty("messages").EnumerateArray().Last();
             using (var payload = JsonDocument.Parse(firstFollowup.GetProperty("content").GetString()!))
@@ -1706,13 +1712,83 @@ public sealed class RunWorkerPostgreSqlTests
                     payload.RootElement.GetProperty("session_id").GetGuid());
                 Assert.Equal("running", payload.RootElement.GetProperty("status").GetString());
                 Assert.Equal("prompt> ", payload.RootElement.GetProperty("output").GetString());
-                Assert.Equal(8, payload.RootElement.GetProperty("next_offset").GetInt64());
+                Assert.False(payload.RootElement.TryGetProperty("next_offset", out _));
+                Assert.False(payload.RootElement.TryGetProperty("start_offset", out _));
             }
 
             var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
             Assert.Equal(["python3", "exec_interactive"], executions.Select(item => item.Command));
             Assert.Equal(["prompt> ", "done\r\n"], executions.Select(item => item.Stdout));
             Assert.All(executions, item => Assert.Equal("succeeded", item.Status));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task InteractiveExecRoutesMultipleSessionsByIdAndAppliesLimitOnlyToStarts()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            var workspaceSettings = Workspace(fixture);
+            var execRuntime = new ConcurrentRecordingExecRuntime();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count switch
+                {
+                    1 => Sse(HttpStatusCode.OK, ToolStream(
+                        "interactive_start_1", "exec_interactive",
+                        "{\"action\":\"start\",\"command\":\"python3 -i\"}")),
+                    2 => Sse(HttpStatusCode.OK, ToolStream(
+                        "interactive_start_2", "exec_interactive",
+                        "{\"action\":\"start\",\"command\":\"bash\"}")),
+                    3 => Sse(HttpStatusCode.OK, ToolStream(
+                        "interactive_input_1", "exec_interactive",
+                        JsonSerializer.Serialize(new
+                        {
+                            action = "interact",
+                            session_id = execRuntime.SessionIds[0],
+                            input = "first\n",
+                            wait_seconds = 0
+                        }))),
+                    4 => Sse(HttpStatusCode.OK, ToolStream(
+                        "interactive_input_2", "exec_interactive",
+                        JsonSerializer.Serialize(new
+                        {
+                            action = "interact",
+                            session_id = execRuntime.SessionIds[1],
+                            input = "second\n",
+                            wait_seconds = 0
+                        }))),
+                    _ => Sse(HttpStatusCode.OK, TextStream("Both terminals remain independently addressable"))
+                };
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings,
+                client,
+                claim,
+                providerContextService: CreateProviderContextService(),
+                execRuntime: execRuntime,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(
+                    4096, interactiveSessionLimit: 3));
+
+            Assert.Equal(5, requests.Count);
+            Assert.Equal(["start", "start", "interact", "interact"],
+                execRuntime.Calls.Select(call => call.Arguments.Action));
+            Assert.Equal([3, 3, null, null],
+                execRuntime.Calls.Select(call => call.ActiveSessionLimit));
+            Assert.Equal(
+                [null, null, execRuntime.SessionIds[0], execRuntime.SessionIds[1]],
+                execRuntime.Calls.Select(call => call.Arguments.SessionId));
         }
         finally
         {
@@ -2943,10 +3019,10 @@ public sealed class RunWorkerPostgreSqlTests
             var page = await wikiStore.UpsertAsync(
                 fixture.UserId, fixture.AgentId, "preferences/editor", "Editor",
                 "The alpha editor preference is modal editing.");
-            var queue = new MemoryWriteQueue(fixture.ConnectionString);
+            var queue = new MemoryEditQueue(fixture.ConnectionString);
             await queue.EnqueueAsync(
                 fixture.UserId, fixture.AgentId,
-                "The alpha shell preference is strict error handling.");
+                MemoryEditAction.Remember, "The alpha shell preference is strict error handling.");
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls switch
             {
@@ -2967,7 +3043,7 @@ public sealed class RunWorkerPostgreSqlTests
                 providerContextService: CreateProviderContextService(),
                 memoryStore: CreateMemoryStore(fixture, failEmbeddings: true),
                 memoryWikiStore: wikiStore,
-                memoryWriteQueue: queue);
+                memoryEditQueue: queue);
 
             var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
             using var search = JsonDocument.Parse(executions[0].ProviderResultContent!);
@@ -3144,7 +3220,7 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task MemoryWriteQueuesDurablyWithoutSynchronousWikiMutation()
+    public async Task MemoryEditQueuesDurablyWithoutSynchronousWikiMutation()
     {
         var fixture = await CreateFixture();
         try
@@ -3155,8 +3231,8 @@ public sealed class RunWorkerPostgreSqlTests
                 providerCalls++;
                 if (providerCalls == 1)
                     return Sse(HttpStatusCode.OK,
-                        ToolStream("memory_write_1", MemoryTools.WriteName,
-                            "{\"content\":\" stable preference \"}"));
+                        ToolStream("memory_edit_1", MemoryTools.EditName,
+                            "{\"action\":\"remember\",\"content\":\" stable preference \"}"));
                 if (providerCalls == 2)
                 {
                     await using var lookup = new NpgsqlConnection(fixture.ConnectionString);
@@ -3183,18 +3259,18 @@ public sealed class RunWorkerPostgreSqlTests
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                 Workspace(fixture), client, claim,
                 providerContextService: CreateProviderContextService(),
-                memoryWriteQueue: new MemoryWriteQueue(fixture.ConnectionString));
+                memoryEditQueue: new MemoryEditQueue(fixture.ConnectionString));
 
             var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
             Assert.Equal(2, executions.Length);
             var execution = executions[0];
-            Assert.Equal(MemoryTools.WriteName, execution.Command);
+            Assert.Equal(MemoryTools.EditName, execution.Command);
             Assert.Equal("succeeded", execution.Status);
             Assert.Equal("", execution.Stdout);
             Assert.Equal("", execution.Stderr);
             Assert.False(string.IsNullOrWhiteSpace(execution.ProviderResultContent));
             using var providerResult = JsonDocument.Parse(execution.ProviderResultContent);
-            Assert.True(providerResult.RootElement.GetProperty("stored").GetBoolean());
+            Assert.True(providerResult.RootElement.GetProperty("queued").GetBoolean());
             var candidateReference = providerResult.RootElement.GetProperty("id").GetString()!;
             var candidateId = Guid.Parse(candidateReference["memory:".Length..]);
             Assert.Equal(2, providerResult.RootElement.EnumerateObject().Count());
@@ -3208,7 +3284,7 @@ public sealed class RunWorkerPostgreSqlTests
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
             await using var command = new NpgsqlCommand("""
-                SELECT id, created_at, content, status, attempts
+                SELECT id, created_at, action, content, status, attempts
                 FROM memory_write_candidates
                 WHERE owner_user_id = @owner AND agent_id = @agent;
                 SELECT count(*)
@@ -3220,9 +3296,10 @@ public sealed class RunWorkerPostgreSqlTests
             await using var reader = await command.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
             Assert.Equal(candidateId, reader.GetGuid(0));
-            Assert.Equal("stable preference", reader.GetString(2));
-            Assert.Equal("pending", reader.GetString(3));
-            Assert.Equal(0, reader.GetInt32(4));
+            Assert.Equal("remember", reader.GetString(2));
+            Assert.Equal("stable preference", reader.GetString(3));
+            Assert.Equal("pending", reader.GetString(4));
+            Assert.Equal(0, reader.GetInt32(5));
             Assert.False(await reader.ReadAsync());
             Assert.True(await reader.NextResultAsync());
             Assert.True(await reader.ReadAsync());
@@ -4307,7 +4384,7 @@ public sealed class RunWorkerPostgreSqlTests
         CancellationToken cancellationToken = default,
         MemoryStore? memoryStore = null,
         MemoryWikiStore? memoryWikiStore = null,
-        MemoryWriteQueue? memoryWriteQueue = null,
+        MemoryEditQueue? memoryEditQueue = null,
         ToolPairCompactionMaintenance? toolPairCompactionMaintenance = null,
         DateTime? maintenanceAsOf = null,
         ExecJobStore? execJobStore = null,
@@ -4352,7 +4429,7 @@ public sealed class RunWorkerPostgreSqlTests
         await RunWorker.ExecuteClaimedRunAsync(
             connectionString, workspaceSettings, claim, providerTurnExecutor,
             providerPromptMetrics, providerCapabilities, deltaBroadcaster,
-            cancellationToken, memoryStore, memoryWikiStore, memoryWriteQueue,
+            cancellationToken, memoryStore, memoryWikiStore, memoryEditQueue,
             toolPairCompactionMaintenance, maintenanceAsOf, execJobStore, logger,
             runtimeSettingsAccessor, providerDisplayName, nativeContinuation,
             execRuntime, null, runtimeContextStatusService, providerRuntimeSystemMessage);
@@ -4363,7 +4440,7 @@ public sealed class RunWorkerPostgreSqlTests
         public int CallCount { get; private set; }
         public Guid AgentId { get; private set; }
         public Guid InteractiveSessionId { get; } = Guid.NewGuid();
-        public List<(Guid AgentId, Guid RunId, ExecInteractiveTool.Arguments Arguments)> InteractiveCalls { get; } = [];
+        public List<(Guid AgentId, Guid RunId, ExecInteractiveTool.Arguments Arguments, int? ActiveSessionLimit)> InteractiveCalls { get; } = [];
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
             Guid agentId,
@@ -4393,9 +4470,10 @@ public sealed class RunWorkerPostgreSqlTests
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            int? activeSessionLimit,
             CancellationToken cancellationToken)
         {
-            InteractiveCalls.Add((agentId, runId, arguments));
+            InteractiveCalls.Add((agentId, runId, arguments, activeSessionLimit));
             return Task.FromResult(arguments.Action == "start"
                 ? new InteractiveResult(
                     InteractiveSessionId, "running", null, "prompt> ", 0, 8, 8, false,
@@ -4403,6 +4481,50 @@ public sealed class RunWorkerPostgreSqlTests
                 : new InteractiveResult(
                     InteractiveSessionId, "succeeded", 0, "done\r\n", 8, 14, 14, false,
                     24, 80, DateTime.UtcNow, DateTime.UtcNow, null));
+        }
+
+        public Task<InteractiveResult> ReadInteractiveAsync(
+            Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
+            Guid agentId, Guid runId, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([]);
+
+        public Task CloseInteractiveSessionsAsync(
+            Guid agentId, Guid runId, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class ConcurrentRecordingExecRuntime : IExecRuntime
+    {
+        internal Guid[] SessionIds { get; } = [Guid.NewGuid(), Guid.NewGuid()];
+        internal List<(ExecInteractiveTool.Arguments Arguments, int? ActiveSessionLimit)> Calls { get; } = [];
+
+        public Task<ExecTool.ExecResult> ExecuteAsync(
+            Guid agentId, string command, TimeSpan timeout, Guid executionId,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<ExecFileResult> ExecuteToFilesAsync(
+            Guid agentId, string command, string stdoutRelativePath, string stderrRelativePath,
+            TimeSpan? timeout, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<InteractiveResult> ExecuteInteractiveAsync(
+            Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            int? activeSessionLimit,
+            CancellationToken cancellationToken)
+        {
+            Calls.Add((arguments, activeSessionLimit));
+            var startIndex = Calls.Count(call => call.Arguments.Action == "start") - 1;
+            var sessionId = arguments.Action == "start"
+                ? SessionIds[startIndex]
+                : arguments.SessionId!.Value;
+            return Task.FromResult(new InteractiveResult(
+                sessionId, "running", null,
+                arguments.Action == "start" ? $"terminal-{startIndex + 1}> " : "accepted\r\n",
+                0, 0, 0, false, 24, 80, DateTime.UtcNow, null, null));
         }
 
         public Task<InteractiveResult> ReadInteractiveAsync(

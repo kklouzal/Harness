@@ -24,9 +24,7 @@ public sealed class ExecInteractiveToolTests
         Assert.Equal(ExecInteractiveTool.DefaultWaitSeconds,
             schema.GetProperty("properties").GetProperty("wait_seconds")
                 .GetProperty("default").GetInt32());
-        Assert.Equal(ExecInteractiveTool.MaxSessionOutputBytes,
-            schema.GetProperty("properties").GetProperty("offset")
-                .GetProperty("maximum").GetInt32());
+        Assert.False(schema.GetProperty("properties").TryGetProperty("offset", out _));
         Assert.Equal(ExecInteractiveTool.MaxInputBytes,
             schema.GetProperty("properties").GetProperty("input")
                 .GetProperty("maxLength").GetInt32());
@@ -47,13 +45,12 @@ public sealed class ExecInteractiveToolTests
         Assert.Equal("python3", arguments.Command);
         Assert.Equal(ExecInteractiveTool.DefaultWaitSeconds, arguments.WaitSeconds);
         Assert.Null(arguments.SessionId);
-        Assert.Null(arguments.Offset);
         Assert.Null(arguments.Rows);
         Assert.Null(arguments.Columns);
     }
 
     [Fact]
-    public void InteractSupportsInputCursorWaitAndIndependentResizeDimensions()
+    public void InteractSupportsSessionInputWaitAndIndependentResizeDimensions()
     {
         var sessionId = Guid.NewGuid();
         Assert.True(ExecInteractiveTool.TryParseArguments(JsonSerializer.Serialize(new
@@ -61,7 +58,6 @@ public sealed class ExecInteractiveToolTests
             action = "interact",
             session_id = sessionId,
             input = "next\n",
-            offset = 42,
             wait_seconds = 30,
             rows = 40
         }), out var arguments, out var error));
@@ -69,7 +65,6 @@ public sealed class ExecInteractiveToolTests
         Assert.Null(error);
         Assert.Equal(sessionId, arguments!.SessionId);
         Assert.Equal("next\n", arguments.Input);
-        Assert.Equal(42, arguments.Offset);
         Assert.Equal(30, arguments.WaitSeconds);
         Assert.Equal(40, arguments.Rows);
         Assert.Null(arguments.Columns);
@@ -82,8 +77,7 @@ public sealed class ExecInteractiveToolTests
         Assert.True(ExecInteractiveTool.TryParseArguments(JsonSerializer.Serialize(new
         {
             action = "close",
-            session_id = sessionId,
-            offset = 0
+            session_id = sessionId
         }), out var arguments, out var error));
         Assert.Null(error);
         Assert.Equal("close", arguments!.Action);
@@ -92,10 +86,61 @@ public sealed class ExecInteractiveToolTests
         {
             action = "close",
             session_id = sessionId,
-            offset = 0,
             wait_seconds = 1
         }), out _, out error));
         Assert.Contains("does not accept", error, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("interact")]
+    [InlineData("close")]
+    public void FollowupActionsMayOmitSessionForUnambiguousRuntimeResolution(string action)
+    {
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            JsonSerializer.Serialize(new { action }), out var arguments, out var error));
+
+        Assert.Null(error);
+        Assert.Equal(action, arguments!.Action);
+        Assert.Null(arguments.SessionId);
+    }
+
+    [Fact]
+    public void EmptyInteractInputIsPassivePollingWhileOtherActionsStillRejectIt()
+    {
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            """{"action":"interact","input":"","wait_seconds":0}""",
+            out var arguments,
+            out var error));
+        Assert.Null(error);
+        Assert.Null(arguments!.Input);
+
+        Assert.False(ExecInteractiveTool.TryParseArguments(
+            """{"action":"start","command":"bash","input":""}""",
+            out _, out _));
+        Assert.False(ExecInteractiveTool.TryParseArguments(
+            """{"action":"close","input":""}""",
+            out _, out _));
+    }
+
+    [Fact]
+    public void RuntimeValidationReturnsNormalizedArgumentsInsteadOfRawInput()
+    {
+        var arguments = ExecRuntimeHost.ValidateInteractive(new InteractiveRuntimeRequest(
+            "interact",
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            null,
+            Guid.NewGuid(),
+            "",
+            null,
+            0,
+            null,
+            null,
+            null));
+
+        Assert.NotNull(arguments);
+        Assert.Null(arguments.Input);
+        Assert.Equal(0, arguments.WaitSeconds);
     }
 
     [Theory]
@@ -106,14 +151,12 @@ public sealed class ExecInteractiveToolTests
     [InlineData("{\"action\":\"start\"}")]
     [InlineData("{\"action\":\"start\",\"command\":\"  \"}")]
     [InlineData("{\"action\":\"start\",\"command\":\"python3\",\"offset\":0}")]
-    [InlineData("{\"action\":\"interact\",\"offset\":0}")]
-    [InlineData("{\"action\":\"interact\",\"session_id\":\"00000000-0000-0000-0000-000000000000\",\"offset\":0}")]
-    [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\"}")]
-    [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"offset\":-1}")]
-    [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"offset\":0,\"wait_seconds\":31}")]
-    [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"offset\":0,\"rows\":0}")]
-    [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"offset\":0,\"extra\":true}")]
-    [InlineData("{\"action\":\"interact\",\"action\":\"close\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"offset\":0}")]
+    [InlineData("{\"action\":\"interact\",\"session_id\":\"00000000-0000-0000-0000-000000000000\"}")]
+    [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"offset\":0}")]
+    [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"wait_seconds\":31}")]
+    [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"rows\":0}")]
+    [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"extra\":true}")]
+    [InlineData("{\"action\":\"interact\",\"action\":\"close\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\"}")]
     public void MalformedAndContradictoryArgumentsFailClosed(string json)
     {
         Assert.False(ExecInteractiveTool.TryParseArguments(json, out var arguments, out var error));
@@ -130,14 +173,12 @@ public sealed class ExecInteractiveToolTests
         {
             action = "interact",
             session_id = sessionId,
-            offset = 0,
             input = boundaryInput
         }), out _, out _));
         Assert.False(ExecInteractiveTool.TryParseArguments(JsonSerializer.Serialize(new
         {
             action = "interact",
             session_id = sessionId,
-            offset = 0,
             input = boundaryInput + "x"
         }), out _, out _));
 
@@ -147,7 +188,6 @@ public sealed class ExecInteractiveToolTests
         {
             action = "interact",
             session_id = sessionId,
-            offset = 0,
             input = multibyte
         }), out _, out _));
 
@@ -156,6 +196,21 @@ public sealed class ExecInteractiveToolTests
             action = "start",
             command = new string('x', ExecTool.MaxCommandLength + 1)
         }), out _, out _));
+    }
+
+    [Fact]
+    public void ProviderPayloadKeepsSessionIdentityButHidesTransportCursors()
+    {
+        var sessionId = Guid.NewGuid();
+        using var payload = JsonDocument.Parse(JsonSerializer.Serialize(
+            ExecInteractiveTool.ToProviderPayload(new InteractiveResult(
+                sessionId, "running", null, "next", 4, 8, 12, true,
+                24, 80, DateTime.UtcNow, null, null))));
+
+        Assert.Equal(sessionId, payload.RootElement.GetProperty("session_id").GetGuid());
+        Assert.True(payload.RootElement.GetProperty("has_more").GetBoolean());
+        Assert.False(payload.RootElement.TryGetProperty("start_offset", out _));
+        Assert.False(payload.RootElement.TryGetProperty("next_offset", out _));
     }
 
     [Theory]

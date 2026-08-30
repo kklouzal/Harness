@@ -21,6 +21,7 @@ export function InteractiveTerminalPanel({
   return createElement('section', { className: 'interactive-terminal-panel' },
     createElement('button', {
       'aria-expanded': open,
+      'aria-label': `${open ? 'Hide' : 'Show'} live terminal ${session.sessionId}`,
       className: 'interactive-terminal-toggle',
       onClick: () => setOpen((current) => !current),
       type: 'button',

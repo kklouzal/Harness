@@ -8,9 +8,9 @@ using Microsoft.Win32.SafeHandles;
 
 internal static class FileTools
 {
-    internal const string ReadName = "read_file";
-    internal const string EditName = "edit_file";
-    internal const string CreateName = "create_file";
+    internal const string ReadName = "file_read";
+    internal const string EditName = "file_edit";
+    internal const string CreateName = "file_create";
     internal const int MaxPathLength = 4_096;
     internal const int MaxEditTextLength = 30_000;
     internal const int MaxCreateContentLength = 30_000;
@@ -104,7 +104,7 @@ internal static class FileTools
                     minLength = 64,
                     maxLength = 64,
                     pattern = "^[0-9a-f]{64}$",
-                    description = "Lowercase SHA-256 from read_file; stale revisions use exact unique relocation only."
+                    description = "Lowercase SHA-256 from file_read; stale revisions use exact unique relocation only."
                 }
             },
             required = new[] { "path", "old_text", "new_text", "expected_sha256" },
@@ -167,13 +167,13 @@ internal static class FileTools
                     || !startByteValue.TryGetInt32(out var parsedStartByte)
                     || parsedStartByte < 0)
                 {
-                    error = "read_file argument 'start_byte' must be a nonnegative integer.";
+                    error = "file_read argument 'start_byte' must be a nonnegative integer.";
                     return false;
                 }
                 if (document.RootElement.TryGetProperty("start_line", out _)
                     || document.RootElement.TryGetProperty("end_line", out _))
                 {
-                    error = "read_file argument 'start_byte' cannot be combined with 'start_line' or 'end_line'.";
+                    error = "file_read argument 'start_byte' cannot be combined with 'start_line' or 'end_line'.";
                     return false;
                 }
                 startByte = parsedStartByte;
@@ -189,14 +189,14 @@ internal static class FileTools
                     || !endValue.TryGetInt32(out var parsedEnd)
                     || parsedEnd < 1)
                 {
-                    error = "read_file argument 'end_line' must be a positive integer.";
+                    error = "file_read argument 'end_line' must be a positive integer.";
                     return false;
                 }
                 endLine = parsedEnd;
             }
             if (endLine < startLine)
             {
-                error = "read_file argument 'end_line' must be greater than or equal to 'start_line'.";
+                error = "file_read argument 'end_line' must be greater than or equal to 'start_line'.";
                 return false;
             }
 
@@ -230,7 +230,7 @@ internal static class FileTools
             if (expectedHash!.Length != 64 || expectedHash.Any(character =>
                     character is not (>= '0' and <= '9') and not (>= 'a' and <= 'f')))
             {
-                error = "edit_file argument 'expected_sha256' must be exactly 64 lowercase hexadecimal characters.";
+                error = "file_edit argument 'expected_sha256' must be exactly 64 lowercase hexadecimal characters.";
                 return false;
             }
 
@@ -262,13 +262,13 @@ internal static class FileTools
             {
                 if (expectedValue.ValueKind != JsonValueKind.String)
                 {
-                    error = "create_file argument 'expected_sha256' must be a string.";
+                    error = "file_create argument 'expected_sha256' must be a string.";
                     return false;
                 }
                 expectedHash = expectedValue.GetString();
                 if (!IsLowerSha256(expectedHash))
                 {
-                    error = "create_file argument 'expected_sha256' must be exactly 64 lowercase hexadecimal characters.";
+                    error = "file_create argument 'expected_sha256' must be exactly 64 lowercase hexadecimal characters.";
                     return false;
                 }
             }
@@ -296,11 +296,11 @@ internal static class FileTools
             {
                 if (requestedStartByte > metadata.SizeBytes)
                     return ReadError(arguments, "invalid_byte_offset",
-                        $"read_file argument 'start_byte' exceeds the {metadata.SizeBytes}-byte file size.", metadata);
+                        $"file_read argument 'start_byte' exceeds the {metadata.SizeBytes}-byte file size.", metadata);
                 if (requestedStartByte < metadata.SizeBytes
                     && bytes.Length > 0 && IsUtf8Continuation(bytes[0]))
                     return ReadError(arguments, "invalid_byte_offset",
-                        "read_file argument 'start_byte' must be at a UTF-8 code-point boundary.", metadata);
+                        "file_read argument 'start_byte' must be at a UTF-8 code-point boundary.", metadata);
 
                 var byteModeContentBytes = Utf8PrefixLength(bytes, 0, MaxReadContentBytes);
                 var byteModeEnd = requestedStartByte + byteModeContentBytes;

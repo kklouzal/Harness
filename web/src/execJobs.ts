@@ -160,6 +160,7 @@ export function RuntimeInspector({
   const stdoutPath = safeExecJobRelativePath(selectedJob?.stdoutPath ?? null)
   const stderrPath = safeExecJobRelativePath(selectedJob?.stderrPath ?? null)
   const activityCount = jobs.length + interactiveSessions.length
+  const activeInteractiveSessions = interactiveSessions.filter((session) => session.status === 'running').length
   return createElement('aside', {
     'aria-label': 'Runtime activity',
     className: `jobs-inspector${open ? ' open' : ' collapsed'}`,
@@ -180,10 +181,12 @@ export function RuntimeInspector({
   open && createElement('div', { className: 'jobs-inspector-body' },
     error && createElement('p', { className: 'job-inspector-error', role: 'alert' }, error),
     createElement('section', { 'aria-labelledby': 'interactive-sessions-heading', className: 'runtime-section' },
-      createElement('h3', { id: 'interactive-sessions-heading' }, 'Interactive terminal'),
+      createElement('h3', { id: 'interactive-sessions-heading' },
+        `Interactive terminals · ${activeInteractiveSessions} active`),
       interactiveSessions.length === 0
-        ? createElement('p', { className: 'muted runtime-empty' }, 'No interactive session is active for this run.')
-        : interactiveSessions.map((session) => createElement('article', {
+        ? createElement('p', { className: 'muted runtime-empty' }, 'No interactive terminals are available for this run.')
+        : interactiveSessions.map((session, index) => createElement('article', {
+          'aria-label': `Interactive terminal ${index + 1}`,
           className: 'interactive-session-card',
           key: session.sessionId,
         },
@@ -193,6 +196,7 @@ export function RuntimeInspector({
         ),
         createElement('code', { title: session.command }, session.command),
         createElement('dl', { className: 'job-metadata' },
+          value('Terminal', `${index + 1} of ${interactiveSessions.length}`),
           value('Session ID', createElement('code', null, session.sessionId)),
           value('Run ID', createElement('code', null, session.runId)),
           value('Started', createElement('time', { dateTime: session.startedAt }, new Date(session.startedAt).toLocaleString())),

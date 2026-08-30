@@ -10,6 +10,21 @@ public sealed class HarnessTranscriptTests
     private const int MaxCompactionAwarenessBytes = 384;
 
     [Fact]
+    public void ProviderToolCatalogUsesUniqueCanonicalNames()
+    {
+        var names = HarnessToolCatalog.All.Select(tool => tool.Name).ToArray();
+
+        Assert.Equal(names.Length, names.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(
+            [
+                "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                "file_read", "file_edit", "file_create",
+                "memory_search", "memory_get", "memory_edit"
+            ],
+            names);
+    }
+
+    [Fact]
     public void RecurringProviderContractsStayWithinExplicitPromptBudgets()
     {
         var request = OpenAiCompatibleRequestBuilder.SerializeChatRequest(

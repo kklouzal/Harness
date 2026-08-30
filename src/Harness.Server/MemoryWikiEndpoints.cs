@@ -11,8 +11,59 @@ internal static class MemoryWikiEndpoints
     internal static void MapMemoryWiki(this WebApplication app)
     {
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki", ListAsync);
+        app.MapGet("/api/agents/{agentId:guid}/memory-wiki/maintenance", GetMaintenanceAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/pages/{pageId:guid}", GetByIdAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/page", GetByPathAsync);
+    }
+
+    private static async Task<IResult> GetMaintenanceAsync(
+        Guid agentId,
+        MemoryMaintenanceStore maintenanceStore,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var status = await maintenanceStore.GetStatusAsync(
+            currentIdentity.User.Id, agentId, cancellationToken);
+        if (!status.Exists)
+            return Results.NotFound(new { error = "Memory wiki not found." });
+
+        object? Routine(string kind)
+        {
+            var run = status.Runs.FirstOrDefault(item => item.Kind == kind);
+            if (run is null) return null;
+            var nextDueAt = run.Status switch
+            {
+                "pending" => run.AvailableAt,
+                "processing" => run.UpdatedAt + TimeSpan.FromMinutes(30),
+                _ => run.CutoffAt + MemoryMaintenanceStore.CycleInterval
+            };
+            return new
+            {
+                run.Status,
+                run.CutoffAt,
+                run.ProviderCalls,
+                callLimit = MemoryMaintenanceStore.MaxProviderCallsPerCycle,
+                run.ProcessedCount,
+                run.SkippedCount,
+                run.Attempts,
+                run.LastError,
+                run.CreatedAt,
+                run.UpdatedAt,
+                run.CompletedAt,
+                lastSucceededAt = kind == "dream"
+                    ? status.LastDreamSuccessAt
+                    : status.LastConsolidationSuccessAt,
+                nextDueAt
+            };
+        }
+
+        return Results.Ok(new
+        {
+            status.PageCount,
+            status.DreamBacklog,
+            dream = Routine("dream"),
+            consolidation = Routine("consolidate")
+        });
     }
 
     private static async Task<IResult> ListAsync(

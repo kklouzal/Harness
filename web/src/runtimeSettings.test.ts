@@ -4,6 +4,7 @@ import {
   reservePercentage,
   tokensFromPercentage,
   validateExecTimeoutSeconds,
+  validateInteractiveSessionLimit,
   validateReservedCompletionTokens,
   validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
@@ -20,6 +21,13 @@ test('exec timeout validation uses distinct safe bounds', () => {
   assert.match(validateExecTimeoutSeconds(86_401, 'foreground')!, /86,400/)
   assert.equal(validateExecTimeoutSeconds(604_800, 'background'), null)
   assert.match(validateExecTimeoutSeconds(604_801, 'background')!, /604,800/)
+})
+
+test('interactive terminal limit uses the server bounds', () => {
+  assert.match(validateInteractiveSessionLimit(0)!, /from 1 to 8/)
+  assert.equal(validateInteractiveSessionLimit(3), null)
+  assert.equal(validateInteractiveSessionLimit(8), null)
+  assert.match(validateInteractiveSessionLimit(9)!, /from 1 to 8/)
 })
 
 test('reserve validation rejects server bounds and impossible live values', () => {

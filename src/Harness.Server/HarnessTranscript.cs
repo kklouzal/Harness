@@ -73,7 +73,7 @@ internal static class HarnessToolCatalog
         FileTools.CreateToolDefinition,
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
-        MemoryTools.WriteToolDefinition
+        MemoryTools.EditToolDefinition
     });
 
     internal static string ContinuationFingerprint(

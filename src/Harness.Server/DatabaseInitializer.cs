@@ -25,6 +25,9 @@ internal sealed class DatabaseInitializer(
             background_exec_timeout_seconds integer NOT NULL DEFAULT 3600
                 CONSTRAINT runtime_settings_background_exec_timeout_check
                 CHECK (background_exec_timeout_seconds BETWEEN 1 AND 604800),
+            interactive_session_limit integer NOT NULL DEFAULT 3
+                CONSTRAINT runtime_settings_interactive_session_limit_check
+                CHECK (interactive_session_limit BETWEEN 1 AND 8),
             archive_summary_target_characters integer NOT NULL DEFAULT 4096
                 CONSTRAINT runtime_settings_archive_summary_target_characters_check
                 CHECK (archive_summary_target_characters BETWEEN 512 AND 32768),
@@ -37,23 +40,28 @@ internal sealed class DatabaseInitializer(
 
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer;
+        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS interactive_session_limit integer;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS archive_summary_target_characters integer;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS recent_summary_target_characters integer;
         UPDATE runtime_settings
         SET foreground_exec_timeout_seconds = COALESCE(foreground_exec_timeout_seconds, 900),
             background_exec_timeout_seconds = COALESCE(background_exec_timeout_seconds, 3600),
+            interactive_session_limit = COALESCE(interactive_session_limit, 3),
             archive_summary_target_characters = COALESCE(
                 archive_summary_target_characters, @default_archive_summary_target_characters),
             recent_summary_target_characters = COALESCE(
                 recent_summary_target_characters, @default_recent_summary_target_characters)
         WHERE foreground_exec_timeout_seconds IS NULL
            OR background_exec_timeout_seconds IS NULL
+           OR interactive_session_limit IS NULL
            OR archive_summary_target_characters IS NULL
            OR recent_summary_target_characters IS NULL;
         ALTER TABLE runtime_settings ALTER COLUMN foreground_exec_timeout_seconds SET DEFAULT 900;
         ALTER TABLE runtime_settings ALTER COLUMN foreground_exec_timeout_seconds SET NOT NULL;
         ALTER TABLE runtime_settings ALTER COLUMN background_exec_timeout_seconds SET DEFAULT 3600;
         ALTER TABLE runtime_settings ALTER COLUMN background_exec_timeout_seconds SET NOT NULL;
+        ALTER TABLE runtime_settings ALTER COLUMN interactive_session_limit SET DEFAULT 3;
+        ALTER TABLE runtime_settings ALTER COLUMN interactive_session_limit SET NOT NULL;
         ALTER TABLE runtime_settings ALTER COLUMN archive_summary_target_characters SET DEFAULT 4096;
         ALTER TABLE runtime_settings ALTER COLUMN archive_summary_target_characters SET NOT NULL;
         ALTER TABLE runtime_settings ALTER COLUMN recent_summary_target_characters SET DEFAULT 8192;
@@ -65,6 +73,10 @@ internal sealed class DatabaseInitializer(
         DO $$ BEGIN
             ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_background_exec_timeout_check
                 CHECK (background_exec_timeout_seconds BETWEEN 1 AND 604800);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_interactive_session_limit_check
+                CHECK (interactive_session_limit BETWEEN 1 AND 8);
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         DO $$ BEGIN
             ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_archive_summary_target_characters_check
@@ -82,10 +94,12 @@ internal sealed class DatabaseInitializer(
         INSERT INTO runtime_settings (
             singleton, reserved_completion_tokens,
             foreground_exec_timeout_seconds, background_exec_timeout_seconds,
+            interactive_session_limit,
             archive_summary_target_characters, recent_summary_target_characters)
         VALUES (
             TRUE, @default_reserved_completion_tokens,
             @default_foreground_exec_timeout_seconds, @default_background_exec_timeout_seconds,
+            @default_interactive_session_limit,
             @default_archive_summary_target_characters, @default_recent_summary_target_characters)
         ON CONFLICT (singleton) DO NOTHING;
 
@@ -342,9 +356,15 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             agent_id uuid NOT NULL,
+            action text NOT NULL DEFAULT 'remember'
+                CHECK (action IN ('remember', 'revise', 'forget')),
             content text NOT NULL CHECK (
                 content = btrim(content) AND char_length(content) BETWEEN 1 AND 32768),
             content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
+            origin text NOT NULL DEFAULT 'explicit'
+                CHECK (origin IN ('explicit', 'dream')),
+            effective_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            evidence_message_ids uuid[] NOT NULL DEFAULT ARRAY[]::uuid[],
             status text NOT NULL DEFAULT 'pending'
                 CHECK (status IN ('pending', 'processing', 'curated', 'failed')),
             attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -364,8 +384,12 @@ internal sealed class DatabaseInitializer(
 
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS owner_user_id uuid;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS agent_id uuid;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS action text;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS content text;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS content_hash bytea;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS origin text;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS effective_at timestamp with time zone;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS evidence_message_ids uuid[];
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS status text;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS attempts integer;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS available_at timestamp with time zone;
@@ -375,15 +399,21 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS created_at timestamp with time zone;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS updated_at timestamp with time zone;
 
-        -- The legacy expression index cast text to bytea and rejected ordinary backslashes.
-        -- Drop it before backfilling an explicit UTF-8 SHA-256 column owned by Core.
+        -- Replace legacy active-content indexes that used a bytea expression or predated
+        -- action-aware deduplication. A current index remains untouched on later startups.
         DO $migration$
         BEGIN
             IF EXISTS (
                 SELECT 1
-                FROM pg_index
-                WHERE indexrelid = to_regclass('memory_write_candidates_active_content_idx')
-                  AND indexprs IS NOT NULL
+                FROM pg_index candidate_index
+                WHERE candidate_index.indexrelid = to_regclass('memory_write_candidates_active_content_idx')
+                  AND (candidate_index.indexprs IS NOT NULL OR NOT EXISTS (
+                      SELECT 1
+                      FROM unnest(candidate_index.indkey) AS indexed_column(attnum)
+                      JOIN pg_attribute attribute
+                        ON attribute.attrelid = candidate_index.indrelid
+                       AND attribute.attnum = indexed_column.attnum
+                      WHERE attribute.attname = 'origin'))
             ) THEN
                 DROP INDEX memory_write_candidates_active_content_idx;
             END IF;
@@ -393,6 +423,12 @@ internal sealed class DatabaseInitializer(
         UPDATE memory_write_candidates
         SET content_hash = sha256(convert_to(content, 'UTF8'))
         WHERE content_hash IS NULL;
+        UPDATE memory_write_candidates SET action = 'remember' WHERE action IS NULL;
+        UPDATE memory_write_candidates SET origin = 'explicit' WHERE origin IS NULL;
+        UPDATE memory_write_candidates SET effective_at = COALESCE(created_at, clock_timestamp())
+        WHERE effective_at IS NULL;
+        UPDATE memory_write_candidates SET evidence_message_ids = ARRAY[]::uuid[]
+        WHERE evidence_message_ids IS NULL;
         UPDATE memory_write_candidates SET status = 'pending' WHERE status IS NULL;
         UPDATE memory_write_candidates SET attempts = 0 WHERE attempts IS NULL;
         UPDATE memory_write_candidates SET available_at = clock_timestamp() WHERE available_at IS NULL;
@@ -410,8 +446,16 @@ internal sealed class DatabaseInitializer(
 
         ALTER TABLE memory_write_candidates ALTER COLUMN owner_user_id SET NOT NULL;
         ALTER TABLE memory_write_candidates ALTER COLUMN agent_id SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN action SET DEFAULT 'remember';
+        ALTER TABLE memory_write_candidates ALTER COLUMN action SET NOT NULL;
         ALTER TABLE memory_write_candidates ALTER COLUMN content SET NOT NULL;
         ALTER TABLE memory_write_candidates ALTER COLUMN content_hash SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN origin SET DEFAULT 'explicit';
+        ALTER TABLE memory_write_candidates ALTER COLUMN origin SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN effective_at SET DEFAULT clock_timestamp();
+        ALTER TABLE memory_write_candidates ALTER COLUMN effective_at SET NOT NULL;
+        ALTER TABLE memory_write_candidates ALTER COLUMN evidence_message_ids SET DEFAULT ARRAY[]::uuid[];
+        ALTER TABLE memory_write_candidates ALTER COLUMN evidence_message_ids SET NOT NULL;
         ALTER TABLE memory_write_candidates ALTER COLUMN status SET DEFAULT 'pending';
         ALTER TABLE memory_write_candidates ALTER COLUMN status SET NOT NULL;
         ALTER TABLE memory_write_candidates ALTER COLUMN attempts SET DEFAULT 0;
@@ -450,6 +494,19 @@ internal sealed class DatabaseInitializer(
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_content_check') THEN
                 ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_content_check
                     CHECK (content = btrim(content) AND char_length(content) BETWEEN 1 AND 32768);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_action_check') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_action_check
+                    CHECK (action IN ('remember', 'revise', 'forget'));
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_origin_check') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_origin_check
+                    CHECK (origin IN ('explicit', 'dream'));
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_evidence_check') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_evidence_check
+                    CHECK ((origin = 'explicit' AND cardinality(evidence_message_ids) = 0)
+                        OR (origin = 'dream' AND cardinality(evidence_message_ids) > 0));
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_content_hash_check') THEN
                 ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_content_hash_check
@@ -564,7 +621,7 @@ internal sealed class DatabaseInitializer(
         -- Keep the oldest active exact duplicate; terminal/deleted work does not block a new candidate.
         WITH ranked_duplicates AS (
             SELECT id, row_number() OVER (
-                PARTITION BY owner_user_id, agent_id, content
+                PARTITION BY owner_user_id, agent_id, origin, action, content
                 ORDER BY created_at, id) AS duplicate_rank
             FROM memory_write_candidates
             WHERE status IN ('pending', 'processing')
@@ -577,6 +634,8 @@ internal sealed class DatabaseInitializer(
             ON memory_write_candidates (
                 owner_user_id,
                 agent_id,
+                origin,
+                action,
                 content_hash)
             WHERE status IN ('pending', 'processing');
 
@@ -1273,6 +1332,17 @@ internal sealed class DatabaseInitializer(
             ON agent_memories (
                 owner_user_id, agent_id, embedding_provider, embedding_model, embedding_dimensions,
                 created_at DESC, memory_id);
+
+        CREATE TABLE IF NOT EXISTS agent_memory_recall_suppressions (
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            memory_id uuid NOT NULL,
+            request_id uuid NOT NULL,
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (agent_id, owner_user_id)
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
+            PRIMARY KEY (owner_user_id, agent_id, memory_id)
+        );
 
         CREATE TABLE IF NOT EXISTS memory_index_jobs (
             source_message_id uuid PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
@@ -2095,6 +2165,13 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_pair_compacted_at timestamp with time zone;
         ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS raw_payload_retired_at timestamp with time zone;
         UPDATE tool_executions
+        SET provider_tool_name = CASE provider_tool_name
+            WHEN 'read_file' THEN 'file_read'
+            WHEN 'edit_file' THEN 'file_edit'
+            WHEN 'create_file' THEN 'file_create'
+        END
+        WHERE provider_tool_name IN ('read_file', 'edit_file', 'create_file');
+        UPDATE tool_executions
         SET provider_pair_compacted_at = provider_pair_summarized_at
         WHERE provider_pair_summary IS NOT NULL
           AND provider_pair_summarized_at IS NOT NULL
@@ -2876,6 +2953,62 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS exec_jobs_conversation_idx
             ON exec_jobs (conversation_id, created_at DESC, id DESC);
 
+        CREATE TABLE IF NOT EXISTS memory_maintenance_runs (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            kind text NOT NULL CHECK (kind IN ('dream', 'consolidate')),
+            status text NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'processing', 'succeeded', 'failed')),
+            cutoff_at timestamp with time zone NOT NULL,
+            cursor_path text,
+            provider_calls integer NOT NULL DEFAULT 0 CHECK (provider_calls BETWEEN 0 AND 6),
+            processed_count integer NOT NULL DEFAULT 0 CHECK (processed_count >= 0),
+            skipped_count integer NOT NULL DEFAULT 0 CHECK (skipped_count >= 0),
+            attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            locked_at timestamp with time zone,
+            lease_id uuid,
+            last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 1000),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            completed_at timestamp with time zone,
+            FOREIGN KEY (agent_id, owner_user_id)
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (id, owner_user_id, agent_id),
+            CHECK (cursor_path IS NULL OR (cursor_path = btrim(cursor_path)
+                AND char_length(cursor_path) BETWEEN 1 AND 500)),
+            CHECK ((status = 'processing') = (locked_at IS NOT NULL)),
+            CHECK ((status = 'processing') = (lease_id IS NOT NULL)),
+            CHECK ((status IN ('succeeded', 'failed')) = (completed_at IS NOT NULL)),
+            CHECK (updated_at >= created_at)
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS memory_maintenance_runs_active_idx
+            ON memory_maintenance_runs (owner_user_id, agent_id, kind)
+            WHERE status IN ('pending', 'processing');
+        CREATE INDEX IF NOT EXISTS memory_maintenance_runs_claim_idx
+            ON memory_maintenance_runs (available_at, created_at, id)
+            WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS memory_maintenance_runs_status_idx
+            ON memory_maintenance_runs (owner_user_id, agent_id, kind, created_at DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS memory_dream_receipts (
+            source_message_id uuid PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            maintenance_run_id uuid NOT NULL,
+            outcome text NOT NULL CHECK (outcome IN ('processed', 'skipped_oversized')),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (agent_id, owner_user_id)
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (maintenance_run_id, owner_user_id, agent_id)
+                REFERENCES memory_maintenance_runs (id, owner_user_id, agent_id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS memory_dream_receipts_scope_idx
+            ON memory_dream_receipts (owner_user_id, agent_id, created_at, source_message_id);
+
         INSERT INTO users (id, trusted_lan_identity_key, display_name)
         VALUES (@id, @identity_key, @display_name)
         ON CONFLICT (trusted_lan_identity_key) DO UPDATE
@@ -2929,6 +3062,9 @@ internal sealed class DatabaseInitializer(
         command.Parameters.AddWithValue(
             "default_background_exec_timeout_seconds",
             runtimeDefaults.BackgroundExecTimeoutSeconds);
+        command.Parameters.AddWithValue(
+            "default_interactive_session_limit",
+            runtimeDefaults.InteractiveSessionLimit);
         command.Parameters.AddWithValue(
             "default_archive_summary_target_characters",
             runtimeDefaults.ArchiveSummaryTargetCharacters);

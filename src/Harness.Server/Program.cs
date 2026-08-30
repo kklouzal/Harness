@@ -30,7 +30,9 @@ builder.Services.AddSingleton<IRuntimeSettingsAccessor>(sp => sp.GetRequiredServ
 builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<MemoryStore>();
 builder.Services.AddSingleton(sp => new MemoryWikiStore(sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddSingleton(sp => new MemoryWriteQueue(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton(sp => new MemoryEditQueue(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton(sp => new MemoryMaintenanceStore(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<MemoryMaintenanceCoordinator>();
 builder.Services.AddHostedService<MemoryIndexWorker>();
 builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
@@ -194,6 +196,10 @@ app.MapPut("/api/settings", async (
     {
         return Results.BadRequest(new { error = "Background exec timeout seconds must be from 1 to 604800." });
     }
+    if (!RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(request.InteractiveSessionLimit))
+    {
+        return Results.BadRequest(new { error = "Interactive session limit must be from 1 to 8." });
+    }
     if (!RuntimeSettingsDefaults.IsValidSummaryTargetCharacters(request.ArchiveSummaryTargetCharacters))
     {
         return Results.BadRequest(new { error = "Archive summary target characters must be from 512 to 32768." });
@@ -249,6 +255,7 @@ app.MapPut("/api/settings", async (
         request.ReservedCompletionTokens,
         request.ForegroundExecTimeoutSeconds,
         request.BackgroundExecTimeoutSeconds,
+        request.InteractiveSessionLimit,
         request.ArchiveSummaryTargetCharacters,
         request.RecentSummaryTargetCharacters,
         request.ExpectedRevision,
@@ -268,6 +275,7 @@ internal sealed record UpdateRuntimeSettingsRequest(
     int ReservedCompletionTokens,
     int ForegroundExecTimeoutSeconds,
     int BackgroundExecTimeoutSeconds,
+    int InteractiveSessionLimit,
     int ArchiveSummaryTargetCharacters,
     int RecentSummaryTargetCharacters,
     long ExpectedRevision);

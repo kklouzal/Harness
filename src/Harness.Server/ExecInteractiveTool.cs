@@ -13,13 +13,14 @@ internal static class ExecInteractiveTool
     internal const int MaxInputBytes = 16 * 1024;
     internal const int MaxResultOutputBytes = 32 * 1024;
     internal const int MaxSessionOutputBytes = 1024 * 1024;
-    internal const int MaxSessions = 8;
+    internal const int MaxTotalSessions = 32;
     internal static readonly TimeSpan MaxSessionLifetime = TimeSpan.FromHours(1);
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Run a command that requires a terminal or ongoing stdin. Use exec for ordinary commands " +
-        "and large output. The merged terminal stream and session are private to this run.",
+        "PTY for commands needing a terminal or ongoing stdin. Use exec for ordinary commands. Actions: " +
+        "start(command), interact(input/wait/size), and close. Omit session_id only when one " +
+        "session is available.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -29,7 +30,7 @@ internal static class ExecInteractiveTool
                 {
                     type = "string",
                     @enum = new[] { "start", "interact", "close" },
-                    description = "Start, interact with, or close a terminal session."
+                    description = "Start, interact with, or close a terminal."
                 },
                 command = new
                 {
@@ -42,21 +43,13 @@ internal static class ExecInteractiveTool
                 {
                     type = "string",
                     format = "uuid",
-                    description = "ID returned by start; required for interact and close."
+                    description = "ID returned by start; omit only when one session is available."
                 },
                 input = new
                 {
                     type = "string",
-                    minLength = 1,
                     maxLength = MaxInputBytes,
-                    description = "Interact input, up to 16384 UTF-8 bytes. \\u0003 is Ctrl-C; \\u0004 is Ctrl-D."
-                },
-                offset = new
-                {
-                    type = "integer",
-                    minimum = 0,
-                    maximum = MaxSessionOutputBytes,
-                    description = "For interact/close, pass the prior next_offset byte cursor."
+                    description = "Text to send once; omit or use empty input to poll. Echo may precede command output. \\u0003 is Ctrl-C; \\u0004 is Ctrl-D."
                 },
                 wait_seconds = new
                 {
@@ -64,7 +57,7 @@ internal static class ExecInteractiveTool
                     minimum = 0,
                     maximum = MaximumWaitSeconds,
                     @default = DefaultWaitSeconds,
-                    description = "For start/interact, wait for output or state; 0 returns immediately."
+                    description = "Wait for new output/state; echo may arrive first. 0 polls immediately."
                 },
                 rows = new
                 {
@@ -115,7 +108,6 @@ internal static class ExecInteractiveTool
             string? command = null;
             Guid? sessionId = null;
             string? input = null;
-            long? offset = null;
             var waitSeconds = DefaultWaitSeconds;
             int? rows = null;
             int? columns = null;
@@ -149,13 +141,6 @@ internal static class ExecInteractiveTool
                             return Invalid("Interactive exec argument 'input' must be a string.");
                         input = property.Value.GetString();
                         break;
-                    case "offset":
-                        if (property.Value.ValueKind != JsonValueKind.Number
-                            || !property.Value.TryGetInt64(out var parsedOffset)
-                            || parsedOffset is < 0 or > MaxSessionOutputBytes)
-                            return Invalid($"Interactive exec argument 'offset' must be a whole number from 0 to {MaxSessionOutputBytes}.");
-                        offset = parsedOffset;
-                        break;
                     case "wait_seconds":
                         if (property.Value.ValueKind != JsonValueKind.Number
                             || !property.Value.TryGetInt32(out waitSeconds)
@@ -182,35 +167,33 @@ internal static class ExecInteractiveTool
             if (command is not null
                 && (string.IsNullOrWhiteSpace(command) || command.Length > ExecTool.MaxCommandLength))
                 return Invalid($"Interactive exec argument 'command' must be nonblank and no longer than {ExecTool.MaxCommandLength} characters.");
-            if (input is not null
-                && (input.Length == 0 || Encoding.UTF8.GetByteCount(input) > MaxInputBytes))
-                return Invalid($"Interactive exec argument 'input' must contain 1 to {MaxInputBytes} UTF-8 bytes.");
+            if (input is not null && Encoding.UTF8.GetByteCount(input) > MaxInputBytes)
+                return Invalid($"Interactive exec argument 'input' must contain at most {MaxInputBytes} UTF-8 bytes.");
 
             if (action == "start")
             {
                 if (command is null)
                     return Invalid("Interactive exec action 'start' requires 'command'.");
-                if (sessionId is not null || input is not null || offset is not null)
-                    return Invalid("Interactive exec action 'start' does not accept 'session_id', 'input', or 'offset'.");
+                if (sessionId is not null || seen.Contains("input"))
+                    return Invalid("Interactive exec action 'start' does not accept 'session_id' or 'input'.");
             }
             else
             {
-                if (sessionId is null || offset is null)
-                    return Invalid($"Interactive exec action '{action}' requires 'session_id' and 'offset'.");
                 if (command is not null)
                     return Invalid($"Interactive exec action '{action}' does not accept 'command'.");
             }
 
-            if (action == "close" && (input is not null || rows is not null || columns is not null
+            if (action == "close" && (seen.Contains("input") || rows is not null || columns is not null
                                       || seen.Contains("wait_seconds")))
                 return Invalid("Interactive exec action 'close' does not accept 'input', 'rows', 'columns', or 'wait_seconds'.");
+
+            if (input?.Length == 0) input = null;
 
             arguments = new Arguments(
                 action,
                 command,
                 sessionId,
                 input,
-                offset,
                 waitSeconds,
                 rows,
                 columns);
@@ -232,8 +215,6 @@ internal static class ExecInteractiveTool
         status = result.Status,
         exit_code = result.ExitCode,
         output = result.Output,
-        start_offset = result.StartOffset,
-        next_offset = result.NextOffset,
         output_bytes = result.OutputBytes,
         has_more = result.HasMore,
         rows = result.Rows,
@@ -259,7 +240,6 @@ internal static class ExecInteractiveTool
         string? Command,
         Guid? SessionId,
         string? Input,
-        long? Offset,
         int WaitSeconds,
         int? Rows,
         int? Columns);

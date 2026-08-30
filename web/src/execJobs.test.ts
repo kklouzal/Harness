@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import {
   canCancelExecJob,
   execJobDetailRequestMatches,
   execJobDetailRevision,
   execJobsPath,
   reconcileExecJobs,
+  RuntimeInspector,
   requestExecJobCancellation,
   safeExecJobRelativePath,
   type ExecJob,
@@ -77,4 +80,41 @@ test('job output paths render only as safe relative metadata', () => {
   for (const unsafe of ['/tmp/stdout.log', '../stdout.log', 'jobs/../stdout.log', 'C:/stdout.log', 'jobs\\stdout.log']) {
     assert.equal(safeExecJobRelativePath(unsafe), null)
   }
+})
+
+test('runtime inspector exposes every concurrent terminal and active count', () => {
+  const session = (sessionId: string, command: string) => ({
+    sessionId,
+    agentId: 'agent-a',
+    runId: 'run-a',
+    command,
+    status: 'running' as const,
+    exitCode: null,
+    outputBytes: 0,
+    rows: 24,
+    columns: 80,
+    startedAt: '2026-01-01T00:00:00Z',
+    completedAt: null,
+    error: null,
+  })
+  const markup = renderToStaticMarkup(createElement(RuntimeInspector, {
+    open: true,
+    conversationId: 'conversation-a',
+    jobs: [],
+    interactiveSessions: [session('session-a', 'python3'), session('session-b', 'bash')],
+    selectedJobId: null,
+    detail: null,
+    detailLoading: false,
+    error: null,
+    cancellingJobId: null,
+    onToggle: () => {},
+    onSelect: () => {},
+    onCancel: () => {},
+  }))
+
+  assert.match(markup, /Interactive terminals · 2 active/)
+  assert.match(markup, /Terminal<\/dt><dd>1 of 2/)
+  assert.match(markup, /Terminal<\/dt><dd>2 of 2/)
+  assert.match(markup, /session-a/)
+  assert.match(markup, /session-b/)
 })

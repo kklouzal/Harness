@@ -5,6 +5,7 @@ internal sealed record RuntimeSettings(
     int ReservedCompletionTokens,
     int ForegroundExecTimeoutSeconds,
     int BackgroundExecTimeoutSeconds,
+    int InteractiveSessionLimit,
     int ArchiveSummaryTargetCharacters,
     int RecentSummaryTargetCharacters,
     long Revision);
@@ -13,6 +14,7 @@ internal sealed record RuntimeSettingsDefaults(
     int ReservedCompletionTokens,
     int ForegroundExecTimeoutSeconds = 900,
     int BackgroundExecTimeoutSeconds = 3_600,
+    int InteractiveSessionLimit = 3,
     int ArchiveSummaryTargetCharacters = 4_096,
     int RecentSummaryTargetCharacters = 8_192)
 {
@@ -24,6 +26,9 @@ internal sealed record RuntimeSettingsDefaults(
     internal const int MaximumBackgroundExecTimeoutSeconds = 604_800;
     internal const int DefaultForegroundExecTimeoutSeconds = 900;
     internal const int DefaultBackgroundExecTimeoutSeconds = 3_600;
+    internal const int MinimumInteractiveSessionLimit = 1;
+    internal const int MaximumInteractiveSessionLimit = 8;
+    internal const int DefaultInteractiveSessionLimit = 3;
     internal const int MinimumSummaryTargetCharacters = 512;
     internal const int MaximumSummaryTargetCharacters = 32_768;
     internal const int DefaultArchiveSummaryTargetCharacters = 4_096;
@@ -71,6 +76,9 @@ internal sealed record RuntimeSettingsDefaults(
     internal static bool IsValidBackgroundExecTimeoutSeconds(int value) =>
         value is >= MinimumExecTimeoutSeconds and <= MaximumBackgroundExecTimeoutSeconds;
 
+    internal static bool IsValidInteractiveSessionLimit(int value) =>
+        value is >= MinimumInteractiveSessionLimit and <= MaximumInteractiveSessionLimit;
+
     internal static bool IsValidSummaryTargetCharacters(int value) =>
         value is >= MinimumSummaryTargetCharacters and <= MaximumSummaryTargetCharacters;
 
@@ -102,6 +110,7 @@ internal interface IRuntimeSettingsStore : IRuntimeSettingsAccessor
         int reservedCompletionTokens,
         int foregroundExecTimeoutSeconds,
         int backgroundExecTimeoutSeconds,
+        int interactiveSessionLimit,
         int archiveSummaryTargetCharacters,
         int recentSummaryTargetCharacters,
         long expectedRevision,
@@ -119,15 +128,18 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
             INSERT INTO runtime_settings (
                 singleton, reserved_completion_tokens,
                 foreground_exec_timeout_seconds, background_exec_timeout_seconds,
+                interactive_session_limit,
                 archive_summary_target_characters, recent_summary_target_characters)
             VALUES (
                 TRUE, @default_reserved_completion_tokens,
                 @default_foreground_exec_timeout_seconds, @default_background_exec_timeout_seconds,
+                @default_interactive_session_limit,
                 @default_archive_summary_target_characters, @default_recent_summary_target_characters)
             ON CONFLICT (singleton) DO NOTHING;
 
             SELECT reserved_completion_tokens, foreground_exec_timeout_seconds,
-                   background_exec_timeout_seconds, archive_summary_target_characters,
+                   background_exec_timeout_seconds, interactive_session_limit,
+                   archive_summary_target_characters,
                    recent_summary_target_characters, revision
             FROM runtime_settings
             WHERE singleton = TRUE;
@@ -139,6 +151,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         command.Parameters.AddWithValue("default_reserved_completion_tokens", defaults.ReservedCompletionTokens);
         command.Parameters.AddWithValue("default_foreground_exec_timeout_seconds", defaults.ForegroundExecTimeoutSeconds);
         command.Parameters.AddWithValue("default_background_exec_timeout_seconds", defaults.BackgroundExecTimeoutSeconds);
+        command.Parameters.AddWithValue("default_interactive_session_limit", defaults.InteractiveSessionLimit);
         command.Parameters.AddWithValue("default_archive_summary_target_characters", defaults.ArchiveSummaryTargetCharacters);
         command.Parameters.AddWithValue("default_recent_summary_target_characters", defaults.RecentSummaryTargetCharacters);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -153,6 +166,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         int reservedCompletionTokens,
         int foregroundExecTimeoutSeconds,
         int backgroundExecTimeoutSeconds,
+        int interactiveSessionLimit,
         int archiveSummaryTargetCharacters,
         int recentSummaryTargetCharacters,
         long expectedRevision,
@@ -161,6 +175,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         ValidateReservedCompletionTokens(reservedCompletionTokens);
         ValidateForegroundExecTimeoutSeconds(foregroundExecTimeoutSeconds);
         ValidateBackgroundExecTimeoutSeconds(backgroundExecTimeoutSeconds);
+        ValidateInteractiveSessionLimit(interactiveSessionLimit);
         ValidateSummaryTargetCharacters(archiveSummaryTargetCharacters);
         ValidateSummaryTargetCharacters(recentSummaryTargetCharacters);
         if (recentSummaryTargetCharacters < archiveSummaryTargetCharacters)
@@ -170,13 +185,15 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
             SET reserved_completion_tokens = @reserved_completion_tokens,
                 foreground_exec_timeout_seconds = @foreground_exec_timeout_seconds,
                 background_exec_timeout_seconds = @background_exec_timeout_seconds,
+                interactive_session_limit = @interactive_session_limit,
                 archive_summary_target_characters = @archive_summary_target_characters,
                 recent_summary_target_characters = @recent_summary_target_characters,
                 revision = revision + 1,
                 updated_at = clock_timestamp()
             WHERE singleton = TRUE AND revision = @expected_revision
             RETURNING reserved_completion_tokens, foreground_exec_timeout_seconds,
-                      background_exec_timeout_seconds, archive_summary_target_characters,
+                      background_exec_timeout_seconds, interactive_session_limit,
+                      archive_summary_target_characters,
                       recent_summary_target_characters, revision;
             """;
 
@@ -186,6 +203,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         command.Parameters.AddWithValue("reserved_completion_tokens", reservedCompletionTokens);
         command.Parameters.AddWithValue("foreground_exec_timeout_seconds", foregroundExecTimeoutSeconds);
         command.Parameters.AddWithValue("background_exec_timeout_seconds", backgroundExecTimeoutSeconds);
+        command.Parameters.AddWithValue("interactive_session_limit", interactiveSessionLimit);
         command.Parameters.AddWithValue("archive_summary_target_characters", archiveSummaryTargetCharacters);
         command.Parameters.AddWithValue("recent_summary_target_characters", recentSummaryTargetCharacters);
         command.Parameters.AddWithValue("expected_revision", expectedRevision);
@@ -215,6 +233,12 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
             throw new ArgumentOutOfRangeException(nameof(value));
     }
 
+    internal static void ValidateInteractiveSessionLimit(int value)
+    {
+        if (!RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(value))
+            throw new ArgumentOutOfRangeException(nameof(value));
+    }
+
     internal static void ValidateSummaryTargetCharacters(int value)
     {
         if (!RuntimeSettingsDefaults.IsValidSummaryTargetCharacters(value))
@@ -223,5 +247,5 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
 
     private static RuntimeSettings Read(NpgsqlDataReader reader) => new(
         reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2),
-        reader.GetInt32(3), reader.GetInt32(4), reader.GetInt64(5));
+        reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt64(6));
 }

@@ -14,7 +14,7 @@ internal sealed class RunWorker(
     DatabaseInitializationReadiness readiness,
     MemoryStore memoryStore,
     MemoryWikiStore memoryWikiStore,
-    MemoryWriteQueue memoryWriteQueue,
+    MemoryEditQueue memoryEditQueue,
     ToolPairCompactionMaintenance toolPairCompactionMaintenance,
     ConversationCompactionMaintenance conversationCompactionMaintenance,
     ExecJobStore execJobStore,
@@ -133,7 +133,7 @@ internal sealed class RunWorker(
                     _connectionString, workspaceSettings, claim, providerTurnExecutor,
                     providerPromptMetrics, providerDescriptor.Capabilities,
                     deltaBroadcaster, cancellation.Token,
-                    memoryStore, memoryWikiStore, memoryWriteQueue,
+                    memoryStore, memoryWikiStore, memoryEditQueue,
                     toolPairCompactionMaintenance, timeProvider.GetUtcNow().UtcDateTime,
                     execJobStore, logger, runtimeSettingsAccessor, providerDisplayName,
                     providerNativeContinuation, execRuntime,
@@ -312,7 +312,7 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken = default,
         MemoryStore? memoryStore = null,
         MemoryWikiStore? memoryWikiStore = null,
-        MemoryWriteQueue? memoryWriteQueue = null,
+        MemoryEditQueue? memoryEditQueue = null,
         ToolPairCompactionMaintenance? toolPairCompactionMaintenance = null,
         DateTime? maintenanceAsOf = null,
         ExecJobStore? execJobStore = null,
@@ -373,7 +373,7 @@ internal sealed class RunWorker(
                 connectionString, claim, provider, providerTurnExecutor, context,
                 workspace, deltaBroadcaster, cancellationToken, logger,
                 execJobStore, runtimeSettingsAccessor, memoryStore, memoryWikiStore,
-                memoryWriteQueue,
+                memoryEditQueue,
                 (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0,
                 continuationScope,
                 providerPromptMetrics,
@@ -625,7 +625,7 @@ internal sealed class RunWorker(
                 runtimeSettingsAccessor,
                 memoryStore,
                 memoryWikiStore,
-                memoryWriteQueue,
+                memoryEditQueue,
                 deltaBroadcaster,
                 execRuntime,
                 logger);
@@ -687,7 +687,7 @@ internal sealed class RunWorker(
         IRuntimeSettingsAccessor? runtimeSettingsAccessor,
         MemoryStore? memoryStore,
         MemoryWikiStore? memoryWikiStore,
-        MemoryWriteQueue? memoryWriteQueue,
+        MemoryEditQueue? memoryEditQueue,
         bool supportsNativeContinuation,
         string? continuationScope,
         IProviderPromptMetricsCapability? providerPromptMetrics,
@@ -754,7 +754,7 @@ internal sealed class RunWorker(
             runtimeSettingsAccessor,
             memoryStore,
             memoryWikiStore,
-            memoryWriteQueue,
+            memoryEditQueue,
             deltaBroadcaster,
             execRuntime,
             logger);
@@ -1066,9 +1066,9 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, arguments, null)
                 : Malformed(error);
         }
-        if (call.Name == MemoryTools.WriteName)
+        if (call.Name == MemoryTools.EditName)
         {
-            return MemoryTools.TryParseWriteArguments(
+            return MemoryTools.TryParseEditArguments(
                 call.ArgumentsJson, out var arguments, out var error)
                 ? new ParsedToolCall(call, null, null, null, null, null, arguments)
                 : Malformed(error);
@@ -1162,10 +1162,19 @@ internal sealed class RunWorker(
             {
                 if (context.ExecRuntime is null)
                     throw new InvalidOperationException("Interactive execution runtime is unavailable.");
+                int? activeSessionLimit = null;
+                if (call.Interactive.Action == "start")
+                {
+                    activeSessionLimit = context.RuntimeSettingsAccessor is null
+                        ? RuntimeSettingsDefaults.DefaultInteractiveSessionLimit
+                        : (await context.RuntimeSettingsAccessor.GetAsync(cancellationToken))
+                            .InteractiveSessionLimit;
+                }
                 var result = await context.ExecRuntime.ExecuteInteractiveAsync(
                     context.AgentId,
                     context.Claim.Id,
                     call.Interactive,
+                    activeSessionLimit,
                     cancellationToken);
                 content = JsonSerializer.Serialize(
                     ExecInteractiveTool.ToProviderPayload(result));
@@ -1286,9 +1295,9 @@ internal sealed class RunWorker(
                 foreach (var result in wikiResults)
                     AddResult(result.Id, result.Content);
 
-                if (results.Count < call.Search.Limit && context.MemoryWriteQueue is not null)
+                if (results.Count < call.Search.Limit && context.MemoryEditQueue is not null)
                 {
-                    var storedResults = await context.MemoryWriteQueue.SearchAsync(
+                    var storedResults = await context.MemoryEditQueue.SearchAsync(
                         context.Claim.OwnerUserId,
                         context.AgentId,
                         call.Search.Query,
@@ -1339,11 +1348,11 @@ internal sealed class RunWorker(
             }
             else if (call.Get is not null)
             {
-                if (call.Get.Source == "candidate" && context.MemoryWriteQueue is null)
+                if (call.Get.Source == "candidate" && context.MemoryEditQueue is null)
                     throw new InvalidOperationException("Memory tools are unavailable for this run.");
                 var stored = call.Get.Source is "memory" or "candidate"
-                             && context.MemoryWriteQueue is not null
-                    ? await context.MemoryWriteQueue.GetAsync(
+                             && context.MemoryEditQueue is not null
+                    ? await context.MemoryEditQueue.GetAsync(
                         context.Claim.OwnerUserId,
                         context.AgentId,
                         call.Get.Id,
@@ -1386,18 +1395,19 @@ internal sealed class RunWorker(
                 status = "succeeded";
                 error = null;
             }
-            else if (call.Write is not null)
+            else if (call.Edit is not null)
             {
-                if (context.MemoryWriteQueue is null)
-                    throw new InvalidOperationException("Memory writes are unavailable for this run.");
-                var queued = await context.MemoryWriteQueue.EnqueueAsync(
+                if (context.MemoryEditQueue is null)
+                    throw new InvalidOperationException("Memory edits are unavailable for this run.");
+                var queued = await context.MemoryEditQueue.EnqueueAsync(
                     context.Claim.OwnerUserId,
                     context.AgentId,
-                    call.Write.Content,
+                    call.Edit.Action,
+                    call.Edit.Content,
                     cancellationToken);
                 content = JsonSerializer.Serialize(new
                 {
-                    stored = true,
+                    queued = true,
                     id = MemoryTools.StableId(queued.Id)
                 });
                 status = "succeeded";
@@ -2778,7 +2788,7 @@ internal sealed class RunWorker(
         FileTools.EditFileArguments? EditFile,
         MemoryTools.MemorySearchArguments? Search,
         MemoryTools.MemoryGetArguments? Get,
-        MemoryTools.MemoryWriteArguments? Write,
+        MemoryTools.MemoryEditArguments? Edit,
         string? ArgumentError = null,
         Guid ExecutionId = default,
         bool Background = false,
@@ -2801,7 +2811,7 @@ internal sealed class RunWorker(
         IRuntimeSettingsAccessor? RuntimeSettingsAccessor,
         MemoryStore? MemoryStore,
         MemoryWikiStore? MemoryWikiStore,
-        MemoryWriteQueue? MemoryWriteQueue,
+        MemoryEditQueue? MemoryEditQueue,
         AssistantDeltaBroadcaster? DeltaBroadcaster,
         IExecRuntime? ExecRuntime,
         ILogger<RunWorker>? Logger);

@@ -103,20 +103,38 @@ public sealed class MemoryToolsTests
     }
 
     [Fact]
-    public void WriteArguments_AreStrictTrimmedAndBounded()
+    public void EditArguments_AreStrictTrimmedTypedAndBounded()
     {
-        Assert.True(MemoryTools.TryParseWriteArguments(
-            "{\"content\":\" stable preference \"}", out var arguments, out _));
+        Assert.True(MemoryTools.TryParseEditArguments(
+            "{\"action\":\"remember\",\"content\":\" stable preference \"}",
+            out var arguments, out _));
+        Assert.Equal(MemoryEditAction.Remember, arguments!.Action);
         Assert.Equal("stable preference", arguments!.Content);
 
-        Assert.False(MemoryTools.TryParseWriteArguments("{\"content\":\" \"}", out _, out _));
-        Assert.False(MemoryTools.TryParseWriteArguments(
-            JsonSerializer.Serialize(new { content = new string('x', MemoryTools.MaxContentLength + 1) }),
+        Assert.True(MemoryTools.TryParseEditArguments(
+            "{\"action\":\"revise\",\"content\":\"new truth\"}", out arguments, out _));
+        Assert.Equal(MemoryEditAction.Revise, arguments!.Action);
+        Assert.True(MemoryTools.TryParseEditArguments(
+            "{\"action\":\"forget\",\"content\":\"obsolete truth\"}", out arguments, out _));
+        Assert.Equal(MemoryEditAction.Forget, arguments!.Action);
+
+        Assert.False(MemoryTools.TryParseEditArguments(
+            "{\"action\":\"remember\",\"content\":\" \"}", out _, out _));
+        Assert.False(MemoryTools.TryParseEditArguments(
+            JsonSerializer.Serialize(new
+            {
+                action = "remember",
+                content = new string('x', MemoryTools.MaxContentLength + 1)
+            }),
             out _, out _));
-        Assert.False(MemoryTools.TryParseWriteArguments(
-            "{\"content\":\"ok\",\"agentId\":\"x\"}", out _, out _));
-        Assert.False(MemoryTools.TryParseWriteArguments(
-            "{\"content\":\"first\",\"content\":\"second\"}", out _, out _));
+        Assert.False(MemoryTools.TryParseEditArguments(
+            "{\"action\":\"create\",\"content\":\"ok\"}", out _, out _));
+        Assert.False(MemoryTools.TryParseEditArguments(
+            "{\"action\":\"remember\",\"content\":\"ok\",\"agentId\":\"x\"}", out _, out _));
+        Assert.False(MemoryTools.TryParseEditArguments(
+            "{\"action\":\"remember\",\"action\":\"forget\",\"content\":\"ok\"}", out _, out _));
+        Assert.False(MemoryTools.TryParseEditArguments(
+            "{\"action\":\"remember\",\"content\":\"first\",\"content\":\"second\"}", out _, out _));
     }
 
     [Fact]
@@ -126,10 +144,10 @@ public sealed class MemoryToolsTests
         {
             MemoryTools.SearchToolDefinition,
             MemoryTools.GetToolDefinition,
-            MemoryTools.WriteToolDefinition
+            MemoryTools.EditToolDefinition
         };
 
-        Assert.Equal(new[] { "memory_search", "memory_get", "memory_write" },
+        Assert.Equal(new[] { "memory_search", "memory_get", "memory_edit" },
             definitions.Select(definition => definition.Name));
         Assert.All(definitions, definition =>
         {

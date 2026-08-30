@@ -6,6 +6,12 @@ namespace Harness.Server.Tests;
 public sealed class RuntimeSettingsTests
 {
     [Fact]
+    public void DefaultsAllowThreeConcurrentInteractiveSessions()
+    {
+        Assert.Equal(3, new RuntimeSettingsDefaults(4096).InteractiveSessionLimit);
+    }
+
+    [Fact]
     public void ValidationUsesBoundedWholeTokenDomain()
     {
         RuntimeSettingsStore.ValidateReservedCompletionTokens(1);
@@ -28,6 +34,17 @@ public sealed class RuntimeSettingsTests
     }
 
     [Fact]
+    public void InteractiveSessionValidationUsesTheConfiguredPerRunBounds()
+    {
+        RuntimeSettingsStore.ValidateInteractiveSessionLimit(1);
+        RuntimeSettingsStore.ValidateInteractiveSessionLimit(8);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            RuntimeSettingsStore.ValidateInteractiveSessionLimit(0));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            RuntimeSettingsStore.ValidateInteractiveSessionLimit(9));
+    }
+
+    [Fact]
     public void SummaryTargetValidationUsesTheDurableCharacterBounds()
     {
         RuntimeSettingsStore.ValidateSummaryTargetCharacters(512);
@@ -47,19 +64,21 @@ public sealed class RuntimeSettingsTests
         var store = new RuntimeSettingsStore(configuration, new RuntimeSettingsDefaults(4096));
         var original = await store.GetAsync();
         var value = original.ReservedCompletionTokens == 2048 ? 2049 : 2048;
-        var updated = await store.UpdateAsync(value, 1200, 7200, 2048, 4096, original.Revision);
+        var updated = await store.UpdateAsync(value, 1200, 7200, 5, 2048, 4096, original.Revision);
         Assert.NotNull(updated);
         var persisted = await store.GetAsync();
         Assert.Equal(value, persisted.ReservedCompletionTokens);
         Assert.Equal(1200, persisted.ForegroundExecTimeoutSeconds);
         Assert.Equal(7200, persisted.BackgroundExecTimeoutSeconds);
+        Assert.Equal(5, persisted.InteractiveSessionLimit);
         Assert.Equal(2048, persisted.ArchiveSummaryTargetCharacters);
         Assert.Equal(4096, persisted.RecentSummaryTargetCharacters);
-        Assert.Null(await store.UpdateAsync(value + 1, 1201, 7201, 4096, 8192, original.Revision));
+        Assert.Null(await store.UpdateAsync(value + 1, 1201, 7201, 4, 4096, 8192, original.Revision));
         Assert.NotNull(await store.UpdateAsync(
             original.ReservedCompletionTokens,
             original.ForegroundExecTimeoutSeconds,
             original.BackgroundExecTimeoutSeconds,
+            original.InteractiveSessionLimit,
             original.ArchiveSummaryTargetCharacters,
             original.RecentSummaryTargetCharacters,
             updated!.Revision));
@@ -77,6 +96,8 @@ public sealed class RuntimeSettingsTests
                     CHECK (foreground_exec_timeout_seconds BETWEEN 1 AND 86400),
                 background_exec_timeout_seconds integer NOT NULL DEFAULT 3600
                     CHECK (background_exec_timeout_seconds BETWEEN 1 AND 604800),
+                interactive_session_limit integer NOT NULL DEFAULT 3
+                    CHECK (interactive_session_limit BETWEEN 1 AND 8),
                 archive_summary_target_characters integer NOT NULL DEFAULT 4096
                     CHECK (archive_summary_target_characters BETWEEN 512 AND 32768),
                 recent_summary_target_characters integer NOT NULL DEFAULT 8192
@@ -86,6 +107,7 @@ public sealed class RuntimeSettingsTests
             );
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer NOT NULL DEFAULT 900;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer NOT NULL DEFAULT 3600;
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS interactive_session_limit integer NOT NULL DEFAULT 3;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS archive_summary_target_characters integer NOT NULL DEFAULT 4096;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS recent_summary_target_characters integer NOT NULL DEFAULT 8192;
             """, connection);

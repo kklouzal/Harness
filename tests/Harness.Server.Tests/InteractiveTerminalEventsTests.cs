@@ -230,6 +230,7 @@ public sealed class InteractiveTerminalEventsTests
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            int? activeSessionLimit,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ReadInteractiveAsync(

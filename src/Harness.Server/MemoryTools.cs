@@ -9,7 +9,7 @@ internal static class MemoryTools
 {
     internal const string SearchName = "memory_search";
     internal const string GetName = "memory_get";
-    internal const string WriteName = "memory_write";
+    internal const string EditName = "memory_edit";
     internal const int DefaultLimit = 4;
     internal const int MaxLimit = 12;
     internal const int MaxQueryLength = 2_000;
@@ -62,27 +62,32 @@ internal static class MemoryTools
             additionalProperties = false
         }));
 
-    internal static readonly HarnessToolDefinition WriteToolDefinition = new(
-        WriteName,
-        "Store information in this agent's durable memory.",
+    internal static readonly HarnessToolDefinition EditToolDefinition = new(
+        EditName,
+        "Remember information, revise old to new, or forget it.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
             properties = new
             {
+                action = new
+                {
+                    type = "string",
+                    @enum = new[] { "remember", "revise", "forget" }
+                },
                 content = new
                 {
                     type = "string",
                     minLength = 1,
                     maxLength = MaxContentLength,
-                    description = "Nonblank information to remember."
+                    description = "Relevant details."
                 }
             },
-            required = new[] { "content" },
+            required = new[] { "action", "content" },
             additionalProperties = false
         }));
 
-    internal static bool IsKnown(string name) => name is SearchName or GetName or WriteName;
+    internal static bool IsKnown(string name) => name is SearchName or GetName or EditName;
 
     internal static bool TryParseSearchArguments(
         string json,
@@ -195,9 +200,9 @@ internal static class MemoryTools
         }
     }
 
-    internal static bool TryParseWriteArguments(
+    internal static bool TryParseEditArguments(
         string json,
-        out MemoryWriteArguments? arguments,
+        out MemoryEditArguments? arguments,
         out string? error)
     {
         arguments = null;
@@ -205,36 +210,57 @@ internal static class MemoryTools
         if (!TryParseObject(json, out var document, out error)) return false;
         using (document)
         {
+            var seenAction = false;
             var seenContent = false;
             foreach (var property in document.RootElement.EnumerateObject())
             {
-                if (property.Name != "content")
+                if (property.Name == "action")
                 {
-                    error = $"memory_write arguments contain unsupported property '{Bound(property.Name, 100)}'.";
+                    if (seenAction)
+                    {
+                        error = "memory_edit arguments contain duplicate property 'action'.";
+                        return false;
+                    }
+                    seenAction = true;
+                }
+                else if (property.Name == "content")
+                {
+                    if (seenContent)
+                    {
+                        error = "memory_edit arguments contain duplicate property 'content'.";
+                        return false;
+                    }
+                    seenContent = true;
+                }
+                else
+                {
+                    error = $"memory_edit arguments contain unsupported property '{Bound(property.Name, 100)}'.";
                     return false;
                 }
-                if (seenContent)
-                {
-                    error = "memory_write arguments contain duplicate property 'content'.";
-                    return false;
-                }
-                seenContent = true;
             }
 
+            if (!seenAction
+                || !document.RootElement.TryGetProperty("action", out var actionValue)
+                || actionValue.ValueKind != JsonValueKind.String
+                || !MemoryEditActionExtensions.TryParse(actionValue.GetString(), out var action))
+            {
+                error = "memory_edit requires 'action' to be exactly 'remember', 'revise', or 'forget'.";
+                return false;
+            }
             if (!seenContent
                 || !document.RootElement.TryGetProperty("content", out var contentValue)
                 || contentValue.ValueKind != JsonValueKind.String)
             {
-                error = "memory_write requires a string 'content'.";
+                error = "memory_edit requires a string 'content'.";
                 return false;
             }
             var content = contentValue.GetString()?.Trim();
             if (string.IsNullOrEmpty(content) || content.EnumerateRunes().Count() > MaxContentLength)
             {
-                error = $"memory_write content must contain 1 to {MaxContentLength} characters after trimming.";
+                error = $"memory_edit content must contain 1 to {MaxContentLength} characters after trimming.";
                 return false;
             }
-            arguments = new MemoryWriteArguments(content);
+            arguments = new MemoryEditArguments(action, content);
             return true;
         }
     }
@@ -311,7 +337,37 @@ internal static class MemoryTools
 
     internal sealed record MemorySearchArguments(string Query, int Limit);
     internal sealed record MemoryGetArguments(string Source, Guid Id);
-    internal sealed record MemoryWriteArguments(string Content);
+    internal sealed record MemoryEditArguments(MemoryEditAction Action, string Content);
+}
+
+internal enum MemoryEditAction
+{
+    Remember,
+    Revise,
+    Forget
+}
+
+internal static class MemoryEditActionExtensions
+{
+    internal static string ToContractValue(this MemoryEditAction action) => action switch
+    {
+        MemoryEditAction.Remember => "remember",
+        MemoryEditAction.Revise => "revise",
+        MemoryEditAction.Forget => "forget",
+        _ => throw new ArgumentOutOfRangeException(nameof(action))
+    };
+
+    internal static bool TryParse(string? value, out MemoryEditAction action)
+    {
+        action = value switch
+        {
+            "remember" => MemoryEditAction.Remember,
+            "revise" => MemoryEditAction.Revise,
+            "forget" => MemoryEditAction.Forget,
+            _ => default
+        };
+        return value is "remember" or "revise" or "forget";
+    }
 }
 
 internal sealed class MemoryStore
@@ -327,9 +383,18 @@ internal sealed class MemoryStore
         IConfiguration configuration,
         IProviderRegistryReader providerRegistry,
         ProviderAdapterCatalog providerAdapters)
+        : this(configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty."),
+            providerRegistry, providerAdapters)
     {
-        _connectionString = configuration.GetConnectionString("Postgres")
-            ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    }
+
+    internal MemoryStore(
+        string connectionString,
+        IProviderRegistryReader providerRegistry,
+        ProviderAdapterCatalog providerAdapters)
+    {
+        _connectionString = connectionString;
         _providerRegistry = providerRegistry;
         _providerAdapters = providerAdapters;
     }
@@ -377,6 +442,12 @@ internal sealed class MemoryStore
                  AND c.agent_id = @agent_id
                 WHERE am.owner_user_id = @owner_user_id
                   AND am.agent_id = @agent_id
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM agent_memory_recall_suppressions suppression
+                      WHERE suppression.owner_user_id = am.owner_user_id
+                        AND suppression.agent_id = am.agent_id
+                        AND suppression.memory_id IN (am.memory_id, am.source_message_id))
                   AND am.embedding_provider = @embedding_provider
                   AND am.embedding_model = @embedding_model
                   AND am.embedding_dimensions = @embedding_dimensions
@@ -480,7 +551,13 @@ internal sealed class MemoryStore
              AND c.agent_id = @agent_id
             WHERE am.memory_id = @memory_id
               AND am.owner_user_id = @owner_user_id
-              AND am.agent_id = @agent_id;
+              AND am.agent_id = @agent_id
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM agent_memory_recall_suppressions suppression
+                  WHERE suppression.owner_user_id = am.owner_user_id
+                    AND suppression.agent_id = am.agent_id
+                    AND suppression.memory_id IN (am.memory_id, am.source_message_id));
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -494,6 +571,70 @@ internal sealed class MemoryStore
                 reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
                 reader.GetString(3), reader.GetString(4), reader.GetDateTime(5))
             : null;
+    }
+
+    internal async Task<IReadOnlyList<MemoryRecallSource>> SearchLexicalAsync(
+        Guid ownerUserId,
+        Guid agentId,
+        string query,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            WITH query_terms AS (
+                SELECT DISTINCT term
+                FROM regexp_split_to_table(lower(@query), '[^[:alnum:]]+') AS term
+                WHERE char_length(term) >= 2
+                ORDER BY term
+                LIMIT 32
+            ), scored AS (
+                SELECT m.id AS suppression_id, m.conversation_id,
+                       m.role, m.content, m.created_at,
+                       COALESCE((
+                           SELECT count(*)::double precision
+                                  / NULLIF((SELECT count(*) FROM query_terms), 0)
+                           FROM query_terms term
+                           WHERE lower(m.content) LIKE ('%' || term.term || '%')
+                       ), 0) AS lexical_score
+                FROM messages m
+                JOIN conversations c
+                  ON c.id = m.conversation_id
+                 AND c.owner_user_id = @owner_user_id
+                 AND c.agent_id = @agent_id
+                LEFT JOIN agent_memories am
+                  ON am.source_message_id = m.id
+                 AND am.owner_user_id = m.owner_user_id
+                 AND am.agent_id = c.agent_id
+                 AND am.conversation_id = m.conversation_id
+                WHERE m.owner_user_id = @owner_user_id
+                  AND m.role IN ('user', 'assistant')
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM agent_memory_recall_suppressions suppression
+                      WHERE suppression.owner_user_id = m.owner_user_id
+                        AND suppression.agent_id = c.agent_id
+                        AND suppression.memory_id IN (m.id, am.memory_id))
+            )
+            SELECT suppression_id, conversation_id, role, content, created_at
+            FROM scored
+            WHERE lexical_score > 0
+            ORDER BY lexical_score DESC, created_at DESC, suppression_id
+            LIMIT @limit;
+            """;
+        var results = new List<MemoryRecallSource>();
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("query", query);
+        command.Parameters.AddWithValue("limit", limit);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            results.Add(new MemoryRecallSource(
+                reader.GetGuid(0), reader.GetGuid(1),
+                reader.GetString(2), reader.GetString(3), reader.GetDateTime(4)));
+        return results;
     }
 
     internal async Task EnqueueBackfillAsync(CancellationToken cancellationToken)
@@ -804,6 +945,13 @@ internal sealed class MemoryStore
         Guid Id,
         Guid ConversationId,
         Guid SourceMessageId,
+        string Role,
+        string Content,
+        DateTime CreatedAt);
+
+    internal sealed record MemoryRecallSource(
+        Guid SuppressionId,
+        Guid ConversationId,
         string Role,
         string Content,
         DateTime CreatedAt);

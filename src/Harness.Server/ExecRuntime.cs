@@ -29,6 +29,7 @@ internal interface IExecRuntime
         Guid agentId,
         Guid runId,
         ExecInteractiveTool.Arguments arguments,
+        int? activeSessionLimit,
         CancellationToken cancellationToken);
 
     Task<InteractiveResult> ReadInteractiveAsync(
@@ -129,6 +130,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         Guid agentId,
         Guid runId,
         ExecInteractiveTool.Arguments arguments,
+        int? activeSessionLimit,
         CancellationToken cancellationToken) =>
         PostJsonAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
             arguments.Action,
@@ -137,10 +139,11 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             arguments.Command,
             arguments.SessionId,
             arguments.Input,
-            arguments.Offset,
+            null,
             arguments.Action == "close" ? null : arguments.WaitSeconds,
             arguments.Rows,
-            arguments.Columns), cancellationToken);
+            arguments.Columns,
+            activeSessionLimit), cancellationToken);
 
     public Task<InteractiveResult> ReadInteractiveAsync(
         Guid agentId,
@@ -150,7 +153,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         int waitSeconds,
         CancellationToken cancellationToken) =>
         PostJsonAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
-            "read", agentId, runId, null, sessionId, null, offset, waitSeconds, null, null),
+            "read", agentId, runId, null, sessionId, null, offset, waitSeconds, null, null, null),
             cancellationToken,
             waitForAvailability: false);
 
@@ -161,7 +164,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         await PostJsonAsync<InteractiveSessionSummary[]>(
             "v1/interactive",
             new InteractiveRuntimeRequest(
-                "list", agentId, runId, null, null, null, null, null, null, null),
+                "list", agentId, runId, null, null, null, null, null, null, null, null),
             cancellationToken);
 
     public async Task CloseInteractiveSessionsAsync(
@@ -171,14 +174,14 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         _ = await PostJsonAsync<InteractiveCloseResponse>(
             "v1/interactive",
             new InteractiveRuntimeRequest(
-                "close_run", agentId, runId, null, null, null, null, null, null, null),
+                "close_run", agentId, runId, null, null, null, null, null, null, null, null),
             cancellationToken);
 
     public async Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
         _ = await PostJsonAsync<InteractiveCloseResponse>(
             "v1/interactive",
             new InteractiveRuntimeRequest(
-                "close_all", Guid.Empty, Guid.Empty, null, null, null, null, null, null, null),
+                "close_all", Guid.Empty, Guid.Empty, null, null, null, null, null, null, null, null),
             cancellationToken);
 
     private async Task<T> PostAsync<T>(ExecRuntimeRequest request, CancellationToken cancellationToken)
@@ -357,7 +360,7 @@ internal static class ExecRuntimeHost
         {
             try
             {
-                ValidateInteractive(request);
+                var arguments = ValidateInteractive(request);
                 if (request.Action == "close_all")
                     return Results.Ok(new InteractiveCloseResponse(
                         await interactiveSessions.CloseAllAsync()));
@@ -377,20 +380,12 @@ internal static class ExecRuntimeHost
                         context.RequestAborted));
 
                 var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
-                var arguments = new ExecInteractiveTool.Arguments(
-                    request.Action,
-                    request.Command,
-                    request.SessionId,
-                    request.Input,
-                    request.Offset,
-                    request.WaitSeconds ?? ExecInteractiveTool.DefaultWaitSeconds,
-                    request.Rows,
-                    request.Columns);
                 return Results.Ok(await interactiveSessions.ExecuteAsync(
                     request.AgentId,
                     request.RunId,
                     workspace,
-                    arguments,
+                    arguments!,
+                    request.ActiveSessionLimit,
                     context.RequestAborted));
             }
             catch (ArgumentException exception)
@@ -434,14 +429,15 @@ internal static class ExecRuntimeHost
             throw new ArgumentException("File execution metadata is incomplete.");
     }
 
-    private static void ValidateInteractive(InteractiveRuntimeRequest request)
+    internal static ExecInteractiveTool.Arguments? ValidateInteractive(
+        InteractiveRuntimeRequest request)
     {
         if (request.Action == "close_all")
-            return;
+            return null;
         if (request.AgentId == Guid.Empty || request.RunId == Guid.Empty)
             throw new ArgumentException("Interactive agent and run IDs are required.");
         if (request.Action is "list" or "close_run")
-            return;
+            return null;
         if (request.Action == "read")
         {
             if (request.SessionId is null || request.SessionId == Guid.Empty
@@ -449,9 +445,22 @@ internal static class ExecRuntimeHost
                 || request.WaitSeconds is < 0 or > ExecInteractiveTool.MaximumWaitSeconds
                 || request.Offset is null || request.WaitSeconds is null
                 || request.Command is not null || request.Input is not null
-                || request.Rows is not null || request.Columns is not null)
+                || request.Rows is not null || request.Columns is not null
+                || request.ActiveSessionLimit is not null)
                 throw new ArgumentException("Interactive read metadata is invalid.");
-            return;
+            return null;
+        }
+
+        if (request.Action == "start")
+        {
+            if (request.ActiveSessionLimit is not int limit
+                || !RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(limit))
+                throw new ArgumentException("Interactive session limit is invalid.");
+        }
+        else if (request.ActiveSessionLimit is not null)
+        {
+            throw new ArgumentException(
+                "Interactive session limit is accepted only when starting a session.");
         }
 
         var serialized = JsonSerializer.Serialize(new
@@ -460,7 +469,6 @@ internal static class ExecRuntimeHost
             command = request.Command,
             session_id = request.SessionId,
             input = request.Input,
-            offset = request.Offset,
             wait_seconds = request.WaitSeconds,
             rows = request.Rows,
             columns = request.Columns
@@ -468,8 +476,10 @@ internal static class ExecRuntimeHost
         {
             DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
         });
-        if (!ExecInteractiveTool.TryParseArguments(serialized, out _, out var error))
+        if (!ExecInteractiveTool.TryParseArguments(
+                serialized, out var arguments, out var error))
             throw new ArgumentException(error);
+        return arguments;
     }
 }
 

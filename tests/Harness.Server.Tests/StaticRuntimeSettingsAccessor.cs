@@ -4,6 +4,7 @@ internal sealed class StaticRuntimeSettingsAccessor(
     int reservedCompletionTokens,
     int foregroundExecTimeoutSeconds = RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
     int backgroundExecTimeoutSeconds = RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
+    int interactiveSessionLimit = RuntimeSettingsDefaults.DefaultInteractiveSessionLimit,
     int archiveSummaryTargetCharacters = RuntimeSettingsDefaults.DefaultArchiveSummaryTargetCharacters,
     int recentSummaryTargetCharacters = RuntimeSettingsDefaults.DefaultRecentSummaryTargetCharacters)
     : IRuntimeSettingsAccessor
@@ -13,6 +14,7 @@ internal sealed class StaticRuntimeSettingsAccessor(
             reservedCompletionTokens,
             foregroundExecTimeoutSeconds,
             backgroundExecTimeoutSeconds,
+            interactiveSessionLimit,
             archiveSummaryTargetCharacters,
             recentSummaryTargetCharacters,
             0));

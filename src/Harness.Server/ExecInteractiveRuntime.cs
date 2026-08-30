@@ -14,24 +14,31 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
         Guid runId,
         string workspace,
         ExecInteractiveTool.Arguments arguments,
+        int? activeSessionLimit,
         CancellationToken cancellationToken)
     {
         if (arguments.Action == "start")
-            return await StartAsync(agentId, runId, workspace, arguments, cancellationToken);
+        {
+            if (activeSessionLimit is not int limit
+                || !RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(limit))
+                return Error(null, "Interactive session limit is unavailable.");
+            return await StartAsync(
+                agentId, runId, workspace, arguments, limit, cancellationToken);
+        }
 
         InteractiveSession? session;
+        InteractiveResult? resolutionError;
         lock (_gate)
         {
-            _sessions.TryGetValue(arguments.SessionId!.Value, out session);
-            if (session is null || session.AgentId != agentId || session.RunId != runId)
-                session = null;
+            (session, resolutionError) = ResolveSessionLocked(
+                agentId, runId, arguments.SessionId);
         }
-        if (session is null)
-            return Error(arguments.SessionId, "Interactive session was not found for this run.");
+        if (resolutionError is not null)
+            return resolutionError;
 
         return arguments.Action == "close"
-            ? await session.CloseAndReadAsync(arguments.Offset!.Value, cancellationToken)
-            : await session.InteractAsync(arguments, cancellationToken);
+            ? await session!.CloseAndReadForModelAsync(cancellationToken)
+            : await session!.InteractAsync(arguments, cancellationToken);
     }
 
     internal IReadOnlyList<InteractiveSessionSummary> List(Guid agentId, Guid runId)
@@ -100,6 +107,7 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
         Guid runId,
         string workspace,
         ExecInteractiveTool.Arguments arguments,
+        int activeSessionLimit,
         CancellationToken cancellationToken)
     {
         InteractiveSession[] retired;
@@ -107,15 +115,19 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
         var runKey = (agentId, runId);
         lock (_gate)
         {
-            var current = _sessions.Values.FirstOrDefault(session =>
-                session.AgentId == agentId && session.RunId == runId);
-            if ((current is not null && !current.IsTerminal) || _startingRuns.Contains(runKey))
-                return Error(current?.SessionId, "This run already has an active interactive session.");
-
-            retired = current is null ? [] : [current];
+            retired = _sessions.Values.Where(session =>
+                    session.AgentId == agentId && session.RunId == runId && session.IsTerminal)
+                .ToArray();
             foreach (var retiredSession in retired)
                 _sessions.Remove(retiredSession.SessionId);
-            if (_sessions.Count + _startingRuns.Count >= ExecInteractiveTool.MaxSessions)
+            var active = _sessions.Values.Count(session =>
+                session.AgentId == agentId && session.RunId == runId && !session.IsTerminal);
+            if (_startingRuns.Contains(runKey))
+                admissionError = "Another interactive session is currently starting for this run.";
+            else if (active >= activeSessionLimit)
+                admissionError = $"This run already has {active} active interactive sessions; " +
+                                 $"close one before starting another (limit {activeSessionLimit}).";
+            else if (_sessions.Count + _startingRuns.Count >= ExecInteractiveTool.MaxTotalSessions)
                 admissionError = "The interactive session capacity is currently in use; close a session and retry.";
             else
                 _startingRuns.Add(runKey);
@@ -167,18 +179,18 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
         }
 
         session.Start();
-        Guid? conflictingSessionId = null;
         lock (_gate)
         {
             _startingRuns.Remove(runKey);
-            var current = _sessions.Values.FirstOrDefault(candidate =>
+            var active = _sessions.Values.Count(candidate =>
                 candidate.AgentId == agentId && candidate.RunId == runId && !candidate.IsTerminal);
-            if (current is not null || _sessions.Count >= ExecInteractiveTool.MaxSessions)
+            if (active >= activeSessionLimit
+                || _sessions.Count >= ExecInteractiveTool.MaxTotalSessions)
             {
-                conflictingSessionId = current?.SessionId;
-                admissionError = current is null
-                    ? "The interactive session capacity is currently in use; close a session and retry."
-                    : "This run already has an active interactive session.";
+                admissionError = active >= activeSessionLimit
+                    ? $"This run already has {active} active interactive sessions; " +
+                      $"close one before starting another (limit {activeSessionLimit})."
+                    : "The interactive session capacity is currently in use; close a session and retry.";
             }
             else
             {
@@ -188,10 +200,43 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
         if (admissionError is not null)
         {
             await session.DisposeAsync();
-            return Error(conflictingSessionId, admissionError);
+            return Error(null, admissionError);
         }
 
-        return await session.ReadAsync(0, arguments.WaitSeconds, cancellationToken);
+        return await session.ReadForModelAsync(arguments.WaitSeconds, cancellationToken);
+    }
+
+    private (InteractiveSession? Session, InteractiveResult? Error) ResolveSessionLocked(
+        Guid agentId,
+        Guid runId,
+        Guid? requestedSessionId)
+    {
+        if (requestedSessionId is Guid sessionId)
+        {
+            if (_sessions.TryGetValue(sessionId, out var requested)
+                && requested.AgentId == agentId && requested.RunId == runId)
+                return (requested, null);
+            return (null, Error(sessionId,
+                "Interactive session was not found for this run."));
+        }
+
+        var sessions = _sessions.Values
+            .Where(session => session.AgentId == agentId && session.RunId == runId)
+            .OrderBy(session => session.StartedAt)
+            .ToArray();
+        var active = sessions.Where(session => !session.IsTerminal).ToArray();
+        if (active.Length == 1) return (active[0], null);
+        if (active.Length == 0 && sessions.Length == 1) return (sessions[0], null);
+
+        var availableIds = (active.Length > 0 ? active : sessions)
+            .Select(session => session.SessionId)
+            .ToArray();
+        return (null, availableIds.Length == 0
+            ? Error(null,
+                "No interactive session is available for this run; use action 'start' first.")
+            : Error(null,
+                $"Multiple interactive sessions are available; provide session_id. Available: " +
+                string.Join(", ", availableIds)));
     }
 
     private void ReleaseStart((Guid AgentId, Guid RunId) runKey)
@@ -243,6 +288,7 @@ internal sealed class InteractiveSession : IAsyncDisposable
     private DateTime? _completedAt;
     private int _rows;
     private int _columns;
+    private long _modelOffset;
 
     internal InteractiveSession(
         Guid sessionId,
@@ -286,14 +332,11 @@ internal sealed class InteractiveSession : IAsyncDisposable
         await _operationGate.WaitAsync(cancellationToken);
         try
         {
-            var offset = arguments.Offset!.Value;
-            if (!IsValidOffset(offset))
-                return ErrorResult(offset,
-                    $"Output offset {offset} is beyond the current {OutputLength()}-byte terminal stream.");
             if (IsTerminal && (arguments.Input is not null
                                || arguments.Rows is not null
                                || arguments.Columns is not null))
-                return ErrorResult(offset, "Interactive session is already terminal and cannot accept input or resize operations.");
+                return ErrorResult(_modelOffset,
+                    "Interactive session is already terminal and cannot accept input or resize operations.");
             if (arguments.Rows is not null || arguments.Columns is not null)
             {
                 var nextRows = arguments.Rows ?? CurrentRows();
@@ -308,10 +351,13 @@ internal sealed class InteractiveSession : IAsyncDisposable
             if (arguments.Input is not null)
             {
                 if (IsTerminal)
-                    return ErrorResult(offset, "Interactive session is already terminal and cannot accept input.");
+                    return ErrorResult(_modelOffset,
+                        "Interactive session is already terminal and cannot accept input.");
                 await SendFrameAsync(InputOperation, Encoding.UTF8.GetBytes(arguments.Input), cancellationToken);
             }
-            return await ReadAsync(offset, arguments.WaitSeconds, cancellationToken);
+            var result = await ReadAsync(_modelOffset, arguments.WaitSeconds, cancellationToken);
+            _modelOffset = result.NextOffset;
+            return result;
         }
         finally
         {
@@ -319,19 +365,34 @@ internal sealed class InteractiveSession : IAsyncDisposable
         }
     }
 
-    internal async Task<InteractiveResult> CloseAndReadAsync(
-        long offset,
+    internal async Task<InteractiveResult> CloseAndReadForModelAsync(
         CancellationToken cancellationToken)
     {
         await _operationGate.WaitAsync(cancellationToken);
         try
         {
-            if (!IsValidOffset(offset))
-                return ErrorResult(offset,
-                    $"Output offset {offset} is beyond the current {OutputLength()}-byte terminal stream.");
             await RequestTerminationAsync("terminated", null);
             await EnsureTerminationStarted().WaitAsync(cancellationToken);
-            return Snapshot(offset);
+            var result = Snapshot(_modelOffset);
+            _modelOffset = result.NextOffset;
+            return result;
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+    }
+
+    internal async Task<InteractiveResult> ReadForModelAsync(
+        int waitSeconds,
+        CancellationToken cancellationToken)
+    {
+        await _operationGate.WaitAsync(cancellationToken);
+        try
+        {
+            var result = await ReadAsync(_modelOffset, waitSeconds, cancellationToken);
+            _modelOffset = result.NextOffset;
+            return result;
         }
         finally
         {
@@ -748,6 +809,7 @@ internal sealed record InteractiveRuntimeRequest(
     long? Offset,
     int? WaitSeconds,
     int? Rows,
-    int? Columns);
+    int? Columns,
+    int? ActiveSessionLimit);
 
 internal sealed record InteractiveCloseResponse(int Closed);

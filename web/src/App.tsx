@@ -85,6 +85,7 @@ import {
   reservePercentage,
   tokensFromPercentage,
   validateExecTimeoutSeconds,
+  validateInteractiveSessionLimit,
   validateReservedCompletionTokens,
   validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
@@ -195,6 +196,7 @@ type RuntimeSettings = {
   reservedCompletionTokens: number
   foregroundExecTimeoutSeconds: number
   backgroundExecTimeoutSeconds: number
+  interactiveSessionLimit: number
   archiveSummaryTargetCharacters: number
   recentSummaryTargetCharacters: number
   revision: number
@@ -202,6 +204,25 @@ type RuntimeSettings = {
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
 type MemoryWikiPageSummary = { id: string; path: string; title: string; createdAt: string; updatedAt: string }
 type MemoryWikiPage = MemoryWikiPageSummary & { markdown: string }
+type MemoryMaintenanceRoutine = {
+  status: 'pending' | 'processing' | 'succeeded' | 'failed'
+  cutoffAt: string
+  providerCalls: number
+  callLimit: number
+  processedCount: number
+  skippedCount: number
+  attempts: number
+  lastError: string | null
+  completedAt: string | null
+  lastSucceededAt: string | null
+  nextDueAt: string
+}
+type MemoryMaintenanceStatus = {
+  pageCount: number
+  dreamBacklog: number
+  dream: MemoryMaintenanceRoutine | null
+  consolidation: MemoryMaintenanceRoutine | null
+}
 type Conversation = {
   id: string
   ownerUserId: string
@@ -602,6 +623,9 @@ export function App() {
   const [wikiLoading, setWikiLoading] = useState(false)
   const [wikiPageLoading, setWikiPageLoading] = useState(false)
   const [wikiError, setWikiError] = useState<string | null>(null)
+  const [wikiMaintenance, setWikiMaintenance] = useState<MemoryMaintenanceStatus | null>(null)
+  const [wikiMaintenanceUnavailable, setWikiMaintenanceUnavailable] = useState(false)
+  const [wikiMaintenanceRefresh, setWikiMaintenanceRefresh] = useState(0)
   const wikiListGenerationRef = useRef(0)
   const wikiPageGenerationRef = useRef(0)
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
@@ -609,6 +633,7 @@ export function App() {
   const [settingsPercentage, setSettingsPercentage] = useState('')
   const [settingsForegroundExecSeconds, setSettingsForegroundExecSeconds] = useState('')
   const [settingsBackgroundExecSeconds, setSettingsBackgroundExecSeconds] = useState('')
+  const [settingsInteractiveSessionLimit, setSettingsInteractiveSessionLimit] = useState('')
   const [settingsArchiveSummaryCharacters, setSettingsArchiveSummaryCharacters] = useState('')
   const [settingsRecentSummaryCharacters, setSettingsRecentSummaryCharacters] = useState('')
   const [settingsLoading, setSettingsLoading] = useState(false)
@@ -1036,7 +1061,31 @@ export function App() {
     setWikiLoading(false)
     setWikiPageLoading(false)
     setWikiError(null)
+    setWikiMaintenance(null)
+    setWikiMaintenanceUnavailable(false)
   }, [selectedAgentId])
+
+  useEffect(() => {
+    if (activeView !== 'memory-wiki' || !selectedAgentId) {
+      setWikiMaintenance(null)
+      setWikiMaintenanceUnavailable(false)
+      return
+    }
+    const controller = new AbortController()
+    setWikiMaintenanceUnavailable(false)
+    void api<MemoryMaintenanceStatus>(
+      `/api/agents/${selectedAgentId}/memory-wiki/maintenance`,
+      { signal: controller.signal },
+    ).then((status) => {
+      if (!controller.signal.aborted) setWikiMaintenance(status)
+    }).catch((error) => {
+      if ((error as Error).name !== 'AbortError') {
+        setWikiMaintenance(null)
+        setWikiMaintenanceUnavailable(true)
+      }
+    })
+    return () => controller.abort()
+  }, [activeView, selectedAgentId, wikiMaintenanceRefresh])
 
   useEffect(() => {
     if (activeView !== 'memory-wiki' || !selectedAgentId) {
@@ -2328,6 +2377,7 @@ export function App() {
       setSettingsTokens(String(loaded.reservedCompletionTokens))
       setSettingsForegroundExecSeconds(String(loaded.foregroundExecTimeoutSeconds))
       setSettingsBackgroundExecSeconds(String(loaded.backgroundExecTimeoutSeconds))
+      setSettingsInteractiveSessionLimit(String(loaded.interactiveSessionLimit))
       setSettingsArchiveSummaryCharacters(String(loaded.archiveSummaryTargetCharacters))
       setSettingsRecentSummaryCharacters(String(loaded.recentSummaryTargetCharacters))
       const percentage = reservePercentage(loaded.reservedCompletionTokens, providerStatus?.contextMaximum ?? null)
@@ -2389,6 +2439,7 @@ export function App() {
     const validation = validateReservedCompletionTokens(tokens, providerStatus?.contextMaximum ?? null)
       ?? validateExecTimeoutSeconds(Number(settingsForegroundExecSeconds), 'foreground')
       ?? validateExecTimeoutSeconds(Number(settingsBackgroundExecSeconds), 'background')
+      ?? validateInteractiveSessionLimit(Number(settingsInteractiveSessionLimit))
       ?? validateSummaryTargetCharacters(Number(settingsArchiveSummaryCharacters), 'archive')
       ?? validateSummaryTargetCharacters(Number(settingsRecentSummaryCharacters), 'recent')
       ?? (Number(settingsRecentSummaryCharacters) < Number(settingsArchiveSummaryCharacters)
@@ -2403,6 +2454,7 @@ export function App() {
         reservedCompletionTokens: tokens,
         foregroundExecTimeoutSeconds: Number(settingsForegroundExecSeconds),
         backgroundExecTimeoutSeconds: Number(settingsBackgroundExecSeconds),
+        interactiveSessionLimit: Number(settingsInteractiveSessionLimit),
         archiveSummaryTargetCharacters: Number(settingsArchiveSummaryCharacters),
         recentSummaryTargetCharacters: Number(settingsRecentSummaryCharacters),
         expectedRevision: runtimeSettings.revision,
@@ -2411,9 +2463,10 @@ export function App() {
       setSettingsTokens(String(saved.reservedCompletionTokens))
       setSettingsForegroundExecSeconds(String(saved.foregroundExecTimeoutSeconds))
       setSettingsBackgroundExecSeconds(String(saved.backgroundExecTimeoutSeconds))
+      setSettingsInteractiveSessionLimit(String(saved.interactiveSessionLimit))
       setSettingsArchiveSummaryCharacters(String(saved.archiveSummaryTargetCharacters))
       setSettingsRecentSummaryCharacters(String(saved.recentSummaryTargetCharacters))
-      setSettingsStatus('Saved. New provider calls, context summaries, and exec commands will use these runtime settings.')
+      setSettingsStatus('Saved. New provider calls, context summaries, exec commands, and interactive terminal starts will use these runtime settings.')
       const status = await api<ProviderStatus>('/api/provider/status')
       setProviderStatus(status)
     } catch (error) {
@@ -2885,6 +2938,17 @@ export function App() {
                   title="Memory Wiki"
                   titleId="memory-wiki-title"
                 />
+                {selectedAgent && <section className="wiki-maintenance" aria-label="Memory maintenance status">
+                  <div><strong>Maintenance</strong><span>{wikiMaintenance ? `${wikiMaintenance.pageCount} pages · ${wikiMaintenance.dreamBacklog} messages pending` : wikiMaintenanceUnavailable ? 'Unavailable' : 'Loading…'} <button aria-label="Refresh memory maintenance status" className="wiki-maintenance-refresh" onClick={() => setWikiMaintenanceRefresh((value) => value + 1)} type="button">Refresh</button></span></div>
+                  {wikiMaintenance && <>
+                    <small>Dreaming · {wikiMaintenance.dream?.status ?? 'not started'}{wikiMaintenance.dream ? ` · ${wikiMaintenance.dream.providerCalls}/${wikiMaintenance.dream.callLimit} calls · last ${wikiMaintenance.dream.lastSucceededAt ? new Date(wikiMaintenance.dream.lastSucceededAt).toLocaleString() : 'never'} · next ${new Date(wikiMaintenance.dream.nextDueAt).toLocaleString()}` : ''}</small>
+                    <small>Consolidation · {wikiMaintenance.consolidation?.status ?? 'not started'}{wikiMaintenance.consolidation ? ` · ${wikiMaintenance.consolidation.providerCalls}/${wikiMaintenance.consolidation.callLimit} calls · last ${wikiMaintenance.consolidation.lastSucceededAt ? new Date(wikiMaintenance.consolidation.lastSucceededAt).toLocaleString() : 'never'} · next ${new Date(wikiMaintenance.consolidation.nextDueAt).toLocaleString()}` : ''}</small>
+                    {wikiMaintenance.dream && <small>{wikiMaintenance.dream.processedCount} messages processed · {wikiMaintenance.dream.skippedCount} oversized skipped · {wikiMaintenance.dream.attempts} failed attempts</small>}
+                    {wikiMaintenance.consolidation && <small>{wikiMaintenance.consolidation.processedCount} pages processed · {wikiMaintenance.consolidation.skippedCount} oversized skipped · {wikiMaintenance.consolidation.attempts} failed attempts</small>}
+                    {wikiMaintenance.dream?.lastError && <small className="error">Dreaming · {wikiMaintenance.dream.lastError}</small>}
+                    {wikiMaintenance.consolidation?.lastError && <small className="error">Consolidation · {wikiMaintenance.consolidation.lastError}</small>}
+                  </>}
+                </section>}
                 <form className="wiki-search" onSubmit={(event) => {
                   event.preventDefault()
                   setWikiQuery(normalizeMemoryWikiQuery(wikiQueryInput))
@@ -3116,12 +3180,16 @@ export function App() {
                   <label htmlFor="settings-background-exec-seconds">Background job limit</label>
                   <div className="settings-input-suffix"><input id="settings-background-exec-seconds" min="1" max="604800" step="1" type="number" value={settingsBackgroundExecSeconds} onChange={(event) => { setSettingsBackgroundExecSeconds(event.target.value); setSettingsStatus(null) }} /><span>sec</span></div>
                   <small>Applies when exec queues a durable background job. Default: 3,600 seconds (1 hour).</small>
+                  <label htmlFor="settings-interactive-session-limit">Concurrent interactive terminals</label>
+                  <input id="settings-interactive-session-limit" min="1" max="8" step="1" type="number" value={settingsInteractiveSessionLimit} onChange={(event) => { setSettingsInteractiveSessionLimit(event.target.value); setSettingsStatus(null) }} />
+                  <small>Maximum active interactive terminals in one run. Default: 3. Lower values affect new starts without stopping existing terminals.</small>
                 </fieldset>
                 {settingsStatus && <p className="settings-success" role="status">{settingsStatus}</p>}
                 <button disabled={settingsSaving
                   || validateReservedCompletionTokens(Number(settingsTokens), providerStatus?.contextMaximum ?? null) !== null
                   || validateExecTimeoutSeconds(Number(settingsForegroundExecSeconds), 'foreground') !== null
                   || validateExecTimeoutSeconds(Number(settingsBackgroundExecSeconds), 'background') !== null
+                  || validateInteractiveSessionLimit(Number(settingsInteractiveSessionLimit)) !== null
                   || validateSummaryTargetCharacters(Number(settingsArchiveSummaryCharacters), 'archive') !== null
                   || validateSummaryTargetCharacters(Number(settingsRecentSummaryCharacters), 'recent') !== null
                   || Number(settingsRecentSummaryCharacters) < Number(settingsArchiveSummaryCharacters)} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>

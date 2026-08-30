@@ -263,7 +263,7 @@ public sealed class AssistantDeltaBroadcasterTests
         var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
         broadcaster.Start(owner, conversation, run);
         broadcaster.PublishToolCallStarted(
-            owner, conversation, run, new HarnessToolCallStart("call-1", "read_file"));
+            owner, conversation, run, new HarnessToolCallStart("call-1", "file_read"));
         broadcaster.PublishToolCallStarted(
             owner, conversation, run, new HarnessToolCallStart("call-2", "exec"));
 

@@ -234,6 +234,80 @@ public sealed class MemoryStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ForgetSuppressionRemovesFallbackRecallWithoutDeletingConversationOrIndex()
+    {
+        var fixture = await Fixture.CreateAsync();
+        try
+        {
+            var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+            var sourceId = await fixture.InsertMessageAsync(
+                fixture.AgentA, fixture.ConversationA, "user", "obsolete Seattle residence");
+            await fixture.PrioritizeJobsAsync(sourceId);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
+            var queue = new MemoryEditQueue(PostgreSqlFactAttribute.ConnectionString!);
+            await queue.EnqueueAsync(
+                fixture.OwnerA, fixture.AgentA, MemoryEditAction.Forget,
+                "Forget that Seattle is the current residence.");
+            var claim = await queue.ClaimBatchAsync(10);
+
+            Assert.True(await queue.ApplyAndCompleteAsync(
+                claim, [], [], [memoryId], [new(memoryId)]));
+
+            Assert.Null(await store.GetAsync(
+                fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None));
+            Assert.Empty(await store.SearchAsync(
+                fixture.OwnerA, fixture.AgentA, "Seattle residence", 10, CancellationToken.None));
+            Assert.Empty(await store.SearchLexicalAsync(
+                fixture.OwnerA, fixture.AgentA, "Seattle residence", 10, CancellationToken.None));
+            Assert.True(await fixture.MemoryExistsAsync(sourceId));
+        }
+        finally
+        {
+            await fixture.DisposeAsync();
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ForgetSuppressionCoversConversationMessagesBeforeAndAfterIndexing()
+    {
+        var fixture = await Fixture.CreateAsync();
+        try
+        {
+            var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+            var sourceId = await fixture.InsertMessageAsync(
+                fixture.AgentA, fixture.ConversationA, "user", "obsolete Tucson residence");
+            var source = Assert.Single(await store.SearchLexicalAsync(
+                fixture.OwnerA, fixture.AgentA, "Tucson residence", 10, CancellationToken.None));
+            Assert.Equal(sourceId, source.SuppressionId);
+            Assert.False(await fixture.MemoryExistsAsync(sourceId));
+
+            var queue = new MemoryEditQueue(PostgreSqlFactAttribute.ConnectionString!);
+            await queue.EnqueueAsync(
+                fixture.OwnerA, fixture.AgentA, MemoryEditAction.Forget,
+                "Forget that Tucson is the current residence.");
+            var claim = await queue.ClaimBatchAsync(10);
+            Assert.True(await queue.ApplyAndCompleteAsync(
+                claim, [], [], [sourceId], [new(sourceId)]));
+            Assert.Empty(await store.SearchLexicalAsync(
+                fixture.OwnerA, fixture.AgentA, "Tucson residence", 10, CancellationToken.None));
+
+            await fixture.PrioritizeJobsAsync(sourceId);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
+            Assert.Null(await store.GetAsync(
+                fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None));
+            Assert.Empty(await store.SearchAsync(
+                fixture.OwnerA, fixture.AgentA, "Tucson residence", 10, CancellationToken.None));
+            Assert.True(await fixture.MemoryExistsAsync(sourceId));
+        }
+        finally
+        {
+            await fixture.DisposeAsync();
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task OnlyDurableUserAndAssistantMessagesEnterTheIndexRecordSet()
     {
         var fixture = await Fixture.CreateAsync();

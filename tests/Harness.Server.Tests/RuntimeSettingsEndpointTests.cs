@@ -35,6 +35,7 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 8192,
             foregroundExecTimeoutSeconds = 1200,
             backgroundExecTimeoutSeconds = 7200,
+            interactiveSessionLimit = 3,
             archiveSummaryTargetCharacters = 2048,
             recentSummaryTargetCharacters = 4096,
             expectedRevision = 0
@@ -56,7 +57,7 @@ public sealed class RuntimeSettingsEndpointTests
         await using var factory = new SettingsFactory(store, handler);
         using var client = factory.CreateClient();
 
-        Assert.Equal(new RuntimeSettings(4096, 900, 3600, 4096, 8192, 0),
+        Assert.Equal(new RuntimeSettings(4096, 900, 3600, 3, 4096, 8192, 0),
             await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
 
         using var update = await client.PutAsJsonAsync("/api/settings", new
@@ -64,6 +65,7 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 1024,
             foregroundExecTimeoutSeconds = 1200,
             backgroundExecTimeoutSeconds = 7200,
+            interactiveSessionLimit = 5,
             archiveSummaryTargetCharacters = 2048,
             recentSummaryTargetCharacters = 4096,
             expectedRevision = 0
@@ -71,6 +73,7 @@ public sealed class RuntimeSettingsEndpointTests
         Assert.Equal(HttpStatusCode.OK, update.StatusCode);
         var updated = await update.Content.ReadFromJsonAsync<RuntimeSettings>();
         Assert.Equal(1024, updated?.ReservedCompletionTokens);
+        Assert.Equal(5, updated?.InteractiveSessionLimit);
         Assert.Equal(2048, updated?.ArchiveSummaryTargetCharacters);
         Assert.Equal(4096, updated?.RecentSummaryTargetCharacters);
         Assert.Equal(updated, await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
@@ -80,6 +83,7 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 2048,
             foregroundExecTimeoutSeconds = 1200,
             backgroundExecTimeoutSeconds = 7200,
+            interactiveSessionLimit = 3,
             archiveSummaryTargetCharacters = 4096,
             recentSummaryTargetCharacters = 8192,
             expectedRevision = 0
@@ -94,6 +98,7 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 5000,
             foregroundExecTimeoutSeconds = 1200,
             backgroundExecTimeoutSeconds = 7200,
+            interactiveSessionLimit = 3,
             archiveSummaryTargetCharacters = 4096,
             recentSummaryTargetCharacters = 8192,
             expectedRevision = 1
@@ -117,6 +122,7 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 0,
             foregroundExecTimeoutSeconds = 900,
             backgroundExecTimeoutSeconds = 3600,
+            interactiveSessionLimit = 3,
             archiveSummaryTargetCharacters = 4096,
             recentSummaryTargetCharacters = 8192,
             expectedRevision = 0
@@ -145,6 +151,7 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 4096,
             foregroundExecTimeoutSeconds = foregroundSeconds,
             backgroundExecTimeoutSeconds = backgroundSeconds,
+            interactiveSessionLimit = 3,
             archiveSummaryTargetCharacters = 4096,
             recentSummaryTargetCharacters = 8192,
             expectedRevision = 0
@@ -173,6 +180,7 @@ public sealed class RuntimeSettingsEndpointTests
             reservedCompletionTokens = 4096,
             foregroundExecTimeoutSeconds = 900,
             backgroundExecTimeoutSeconds = 3600,
+            interactiveSessionLimit = 3,
             archiveSummaryTargetCharacters = archiveCharacters,
             recentSummaryTargetCharacters = recentCharacters,
             expectedRevision = 0
@@ -180,6 +188,32 @@ public sealed class RuntimeSettingsEndpointTests
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Equal(expectedError,
+            (await response.Content.ReadFromJsonAsync<SettingsErrorResponse>())?.Error);
+        Assert.Equal(0, handler.RequestCount);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(9)]
+    public async Task PutRejectsInteractiveSessionLimitBeforeProviderLookup(int limit)
+    {
+        var handler = new MetadataHandler();
+        await using var factory = new SettingsFactory(new MemoryRuntimeSettingsStore(), handler);
+        using var client = factory.CreateClient();
+
+        using var response = await client.PutAsJsonAsync("/api/settings", new
+        {
+            reservedCompletionTokens = 4096,
+            foregroundExecTimeoutSeconds = 900,
+            backgroundExecTimeoutSeconds = 3600,
+            interactiveSessionLimit = limit,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192,
+            expectedRevision = 0
+        });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("Interactive session limit must be from 1 to 8.",
             (await response.Content.ReadFromJsonAsync<SettingsErrorResponse>())?.Error);
         Assert.Equal(0, handler.RequestCount);
     }
@@ -247,7 +281,7 @@ public sealed class RuntimeSettingsEndpointTests
 
     private sealed class MemoryRuntimeSettingsStore : IRuntimeSettingsStore
     {
-        private RuntimeSettings _value = new(4096, 900, 3600, 4096, 8192, 0);
+        private RuntimeSettings _value = new(4096, 900, 3600, 3, 4096, 8192, 0);
 
         public Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default) => Task.FromResult(_value);
 
@@ -255,6 +289,7 @@ public sealed class RuntimeSettingsEndpointTests
             int reservedCompletionTokens,
             int foregroundExecTimeoutSeconds,
             int backgroundExecTimeoutSeconds,
+            int interactiveSessionLimit,
             int archiveSummaryTargetCharacters,
             int recentSummaryTargetCharacters,
             long expectedRevision,
@@ -265,6 +300,7 @@ public sealed class RuntimeSettingsEndpointTests
                 reservedCompletionTokens,
                 foregroundExecTimeoutSeconds,
                 backgroundExecTimeoutSeconds,
+                interactiveSessionLimit,
                 archiveSummaryTargetCharacters,
                 recentSummaryTargetCharacters,
                 expectedRevision + 1);

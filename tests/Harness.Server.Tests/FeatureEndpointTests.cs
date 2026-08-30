@@ -915,7 +915,7 @@ public sealed class FeatureEndpointTests
                 {
                     Assert.Equal(executions[0].ProviderTurnId, second.ProviderTurnId);
                     Assert.Equal(2, second.Sequence);
-                    Assert.Equal("read_file", second.ProviderToolName);
+                    Assert.Equal("file_read", second.ProviderToolName);
                     Assert.Equal("failed", second.Status);
                     Assert.Equal(7, second.ExitCode);
                 });
@@ -1175,7 +1175,7 @@ public sealed class FeatureEndpointTests
                  'printf hello', 'succeeded', 'hello', '', 0,
                  clock_timestamp() + interval '1 millisecond'),
                 (@second, @owner, @agent, @conversation, @run, 2, 2,
-                 'call_b', @provider_turn, 'read_file', '{}',
+                 'call_b', @provider_turn, 'file_read', '{}',
                  'exit 7', 'failed', '', '', 7,
                  clock_timestamp() + interval '1 millisecond');
             """, connection);

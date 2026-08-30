@@ -111,7 +111,7 @@ public sealed class ConversationEventsTests
                 initial.GetProperty("toolExecutions").EnumerateArray()
                     .Select(tool => tool.GetProperty("runId").GetGuid()).ToArray());
             Assert.Equal(
-                ["exec", "read_file", "write_memory"],
+                ["exec", "file_read", "write_memory"],
                 initial.GetProperty("toolExecutions").EnumerateArray()
                     .Select(tool => tool.GetProperty("providerToolName").GetString()!).ToArray());
 
@@ -158,13 +158,13 @@ public sealed class ConversationEventsTests
     }
 
     [PostgreSqlFact]
-    public async Task Stream_ReportsAuthoritativeInteractiveSessionForTheActiveRunOnly()
+    public async Task Stream_ReportsAllAuthoritativeInteractiveSessionsForTheActiveRunOnly()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var user = await DatabaseInitializer.InitializeAsync(
             PostgresTestSupport.Configuration(
                 connectionString, $"sse-interactive-{Guid.NewGuid():N}", "SSE Interactive User"));
-        var runtime = new ObservabilityExecRuntime();
+        var runtime = new ObservabilityExecRuntime { SessionCount = 2 };
         try
         {
             await using var factory = new DatabaseApplicationFactory(
@@ -190,12 +190,16 @@ public sealed class ConversationEventsTests
             await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
             using var reader = new StreamReader(stream);
             var frame = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
-            var session = Assert.Single(frame.Data.GetProperty("interactiveSessions").EnumerateArray());
+            var sessions = frame.Data.GetProperty("interactiveSessions").EnumerateArray().ToArray();
 
             Assert.Equal(conversation.AgentId, frame.Data.GetProperty("agentId").GetGuid());
-            Assert.Equal(runtime.SessionId, session.GetProperty("sessionId").GetGuid());
-            Assert.Equal(fixture.ActiveRunId, session.GetProperty("runId").GetGuid());
-            Assert.Equal("running", session.GetProperty("status").GetString());
+            Assert.Equal(runtime.SessionIds, sessions
+                .Select(session => session.GetProperty("sessionId").GetGuid()).ToArray());
+            Assert.All(sessions, session =>
+            {
+                Assert.Equal(fixture.ActiveRunId, session.GetProperty("runId").GetGuid());
+                Assert.Equal("running", session.GetProperty("status").GetString());
+            });
             Assert.Equal(conversation.AgentId, runtime.AgentId);
             Assert.Equal(fixture.ActiveRunId, runtime.RunId);
         }
@@ -901,7 +905,7 @@ public sealed class ConversationEventsTests
                  'exit 7', 'running', '', '', NULL,
                  '2026-01-01 00:00:07+00', NULL),
                 (@first_tool, @owner, @agent, @conversation, @latest_run, 1, 1,
-                 'call_1', @active_provider_turn, 'read_file', '{}',
+                 'call_1', @active_provider_turn, 'file_read', '{}',
                  'printf hello', 'succeeded', 'hello', '', 0,
                  '2026-01-01 00:00:06+00', '2026-01-01 00:00:06+00');
             """, connection);
@@ -1025,7 +1029,9 @@ public sealed class ConversationEventsTests
 
     private sealed class ObservabilityExecRuntime : IExecRuntime
     {
-        internal Guid SessionId { get; } = Guid.NewGuid();
+        internal Guid[] SessionIds { get; } = [Guid.NewGuid(), Guid.NewGuid()];
+        internal Guid SessionId => SessionIds[0];
+        internal int SessionCount { get; init; } = 1;
         internal Guid AgentId { get; private set; }
         internal Guid RunId { get; private set; }
         internal bool FailListing { get; set; }
@@ -1043,6 +1049,7 @@ public sealed class ConversationEventsTests
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            int? activeSessionLimit,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ReadInteractiveAsync(
@@ -1060,12 +1067,13 @@ public sealed class ConversationEventsTests
                 throw new InvalidOperationException("Transient interactive runtime failure.");
             }
             var completedAt = SessionStatus == "running" ? (DateTime?)null : DateTime.UtcNow;
-            return Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([
+            return Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>(
+                SessionIds.Take(SessionCount).Select((sessionId, index) =>
                 new InteractiveSessionSummary(
-                    SessionId,
+                    sessionId,
                     agentId,
                     runId,
-                    "python3",
+                    index == 0 ? "python3" : "bash",
                     SessionStatus,
                     SessionStatus == "succeeded" ? 0 : null,
                     128,
@@ -1073,8 +1081,7 @@ public sealed class ConversationEventsTests
                     80,
                     DateTime.UtcNow,
                     completedAt,
-                    null)
-            ]);
+                    null)).ToArray());
         }
 
         public Task CloseInteractiveSessionsAsync(

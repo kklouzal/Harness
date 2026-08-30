@@ -3,6 +3,8 @@ export const MAX_RESERVED_COMPLETION_TOKENS = 131_072
 export const MIN_EXEC_TIMEOUT_SECONDS = 1
 export const MAX_FOREGROUND_EXEC_TIMEOUT_SECONDS = 86_400
 export const MAX_BACKGROUND_EXEC_TIMEOUT_SECONDS = 604_800
+export const MIN_INTERACTIVE_SESSION_LIMIT = 1
+export const MAX_INTERACTIVE_SESSION_LIMIT = 8
 export const MIN_SUMMARY_TARGET_CHARACTERS = 512
 export const MAX_SUMMARY_TARGET_CHARACTERS = 32_768
 
@@ -35,6 +37,13 @@ export function validateExecTimeoutSeconds(
     : MAX_BACKGROUND_EXEC_TIMEOUT_SECONDS
   if (!Number.isInteger(seconds) || seconds < MIN_EXEC_TIMEOUT_SECONDS || seconds > maximum) {
     return `Enter whole seconds for the ${kind} exec limit from ${MIN_EXEC_TIMEOUT_SECONDS.toLocaleString()} to ${maximum.toLocaleString()}.`
+  }
+  return null
+}
+
+export function validateInteractiveSessionLimit(limit: number): string | null {
+  if (!Number.isInteger(limit) || limit < MIN_INTERACTIVE_SESSION_LIMIT || limit > MAX_INTERACTIVE_SESSION_LIMIT) {
+    return `Enter an interactive terminal limit from ${MIN_INTERACTIVE_SESSION_LIMIT} to ${MAX_INTERACTIVE_SESSION_LIMIT}.`
   }
   return null
 }
