@@ -14,7 +14,7 @@ export type ProviderAuthenticationChallenge = {
   pollIntervalSeconds: number
 }
 
-export type ProviderAuthenticationPoll = {
+type ProviderAuthenticationPoll = {
   status: 'pending' | 'succeeded' | 'failed'
   expiresAt: string
   error: string | null

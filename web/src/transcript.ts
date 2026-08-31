@@ -27,7 +27,7 @@ export type SequencedCompaction = {
   active?: boolean
 }
 
-export type TranscriptItem<Message, Tool> =
+type TranscriptItem<Message, Tool> =
   | { kind: 'message'; message: Message }
   | { kind: 'tool'; tool: Tool }
 

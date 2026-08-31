@@ -1,4 +1,4 @@
-export type ShellHealth = 'checking' | 'ready' | 'unavailable'
+type ShellHealth = 'checking' | 'ready' | 'unavailable'
 
 export function compactModelName(model: string | null | undefined): string {
   if (!model) return 'checking'

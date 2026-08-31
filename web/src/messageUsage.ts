@@ -1,9 +1,9 @@
-export type UsageMessage = {
+type UsageMessage = {
   runId: string | null
   role: 'user' | 'assistant'
 }
 
-export type UsageRun = {
+type UsageRun = {
   id: string
   promptTokens: number | null
   completionTokens: number | null

@@ -1,20 +1,6 @@
 using Npgsql;
 
-internal sealed class ChannelActivityWakeSignal : IDisposable
-{
-    private readonly SemaphoreSlim _signal = new(0, 1);
-
-    internal void Signal()
-    {
-        try { _signal.Release(); }
-        catch (SemaphoreFullException) { }
-    }
-
-    internal Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
-        _signal.WaitAsync(timeout, cancellationToken);
-
-    public void Dispose() => _signal.Dispose();
-}
+internal sealed class ChannelActivityWakeSignal : CoalescingWakeSignal;
 
 internal sealed record LiveRunActivity(
     bool ProviderAwaiting,

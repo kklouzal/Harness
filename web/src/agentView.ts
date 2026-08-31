@@ -1,6 +1,6 @@
 const DEFAULT_AGENT_PROMPT_PREVIEW = 96
 
-export type AgentEditableFields = { name: string; systemPrompt: string }
+type AgentEditableFields = { name: string; systemPrompt: string }
 
 export function agentPromptPreview(prompt: string, maximum = DEFAULT_AGENT_PROMPT_PREVIEW): string {
   const normalized = prompt.trim().replace(/\s+/g, ' ')

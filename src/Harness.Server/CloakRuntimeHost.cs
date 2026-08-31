@@ -2,20 +2,7 @@ using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 
-internal sealed class ChannelRuntimeWakeSignal : IDisposable
-{
-    private readonly SemaphoreSlim _signal = new(0, 1);
-    internal void Signal()
-    {
-        try { _signal.Release(); }
-        catch (SemaphoreFullException) { }
-    }
-    internal async Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken)
-    {
-        await _signal.WaitAsync(timeout, cancellationToken);
-    }
-    public void Dispose() => _signal.Dispose();
-}
+internal sealed class ChannelRuntimeWakeSignal : CoalescingWakeSignal;
 
 internal sealed record CloakRuntimeAccount(
     ChannelAccountContext Context,

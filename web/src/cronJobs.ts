@@ -1,10 +1,10 @@
-export const CRON_MINIMUM_SECONDS = 60
+const CRON_MINIMUM_SECONDS = 60
 export const CRON_MAXIMUM_INTERVAL_SECONDS = 365 * 24 * 60 * 60
 export const CRON_MAXIMUM_DURATION_SECONDS = 30 * 24 * 60 * 60
 
 export type DurationParts = { days: number; hours: number; minutes: number }
 
-export type CronRun = {
+type CronRun = {
   id: string
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
   createdAt: string

@@ -402,9 +402,6 @@ internal static class AttachmentWorkspace
                 || !string.Equals(Path.GetFileName(directory), attachmentId.ToString("D"),
                     StringComparison.Ordinal)
                 || !string.Equals(Path.GetFileName(inbox), "inbox", StringComparison.Ordinal)
-                || (Directory.Exists(workspaces.RootPath)
-                    && (File.GetAttributes(workspaces.RootPath)
-                        & FileAttributes.ReparsePoint) != 0)
                 || (Directory.Exists(workspace)
                     && (File.GetAttributes(workspace) & FileAttributes.ReparsePoint) != 0)
                 || (Directory.Exists(inbox)

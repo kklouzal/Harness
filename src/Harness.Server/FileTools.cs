@@ -1337,7 +1337,7 @@ internal static class FileTools
             var entry = pending.First!.Value;
             pending.RemoveFirst();
             state.VisitedEntries++;
-            if (!includeHidden && entry.Name.StartsWith(".", StringComparison.Ordinal))
+            if (!includeHidden && entry.Name.StartsWith('.'))
                 continue;
 
             yield return entry;

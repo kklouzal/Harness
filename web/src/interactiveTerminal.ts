@@ -1,6 +1,6 @@
 export const maxInteractiveTerminalOutputBytes = 1_048_576
 
-export const interactiveTerminalStatuses = [
+const interactiveTerminalStatuses = [
   'running',
   'succeeded',
   'failed',
@@ -10,9 +10,9 @@ export const interactiveTerminalStatuses = [
   'execution_failed',
 ] as const
 
-export type InteractiveTerminalStatus = typeof interactiveTerminalStatuses[number]
+type InteractiveTerminalStatus = typeof interactiveTerminalStatuses[number]
 
-export type InteractiveTerminalEvent = {
+type InteractiveTerminalEvent = {
   sessionId: string
   status: InteractiveTerminalStatus
   exitCode: number | null

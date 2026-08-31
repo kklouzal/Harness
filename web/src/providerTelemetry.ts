@@ -24,14 +24,14 @@ export type ProviderProgress = {
   elapsedMilliseconds: number
 }
 
-export type ProviderProgressReset = {
+type ProviderProgressReset = {
   conversationId: string
   runId: string
   sequence: number
   reset: true
 }
 
-export type ProviderProgressEvent = ProviderProgress | ProviderProgressReset
+type ProviderProgressEvent = ProviderProgress | ProviderProgressReset
 
 const metricKeys: readonly (keyof ProviderMetrics)[] = [
   'inputTokens',

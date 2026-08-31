@@ -2,31 +2,9 @@ using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 
-internal sealed class ChannelTransportWakeSignal : IDisposable
-{
-    private readonly SemaphoreSlim _signal = new(0, 1);
-    internal void Signal()
-    {
-        try { _signal.Release(); }
-        catch (SemaphoreFullException) { }
-    }
-    internal Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
-        _signal.WaitAsync(timeout, cancellationToken);
-    public void Dispose() => _signal.Dispose();
-}
+internal sealed class ChannelTransportWakeSignal : CoalescingWakeSignal;
 
-internal sealed class ChannelTypingWakeSignal : IDisposable
-{
-    private readonly SemaphoreSlim _signal = new(0, 1);
-    internal void Signal()
-    {
-        try { _signal.Release(); }
-        catch (SemaphoreFullException) { }
-    }
-    internal Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
-        _signal.WaitAsync(timeout, cancellationToken);
-    public void Dispose() => _signal.Dispose();
-}
+internal sealed class ChannelTypingWakeSignal : CoalescingWakeSignal;
 
 internal sealed record ChannelInboundReceipt(
     Guid Id,

@@ -28,9 +28,9 @@ export type ProviderDraftErrors = Partial<Record<'name' | 'type' | 'model' | 're
   configuration?: Record<string, string>
 }
 
-export type ProviderConfigurationValue = string | number | boolean
+type ProviderConfigurationValue = string | number | boolean
 
-export type ProviderConfigurationFieldDescriptor = {
+type ProviderConfigurationFieldDescriptor = {
   key: string
   label: string
   kind: 'string' | 'httpUrl' | 'integer' | 'boolean'
@@ -51,8 +51,8 @@ export type ProviderPluginDescriptor = {
   configurationFields: ProviderConfigurationFieldDescriptor[]
 }
 
-export type ProviderPurpose = 'chat' | 'compaction' | 'memoryCurator' | 'embedding'
-export type ProviderCapabilityName =
+type ProviderPurpose = 'chat' | 'compaction' | 'memoryCurator' | 'embedding'
+type ProviderCapabilityName =
   | 'health'
   | 'authentication'
   | 'interactiveAuthentication'

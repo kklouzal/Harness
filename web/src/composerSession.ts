@@ -15,9 +15,9 @@ export type ComposerSessionState = {
   conversations: Record<string, ComposerConversationMetadata>
 }
 
-export type KnownComposerConversation = { id: string; agentId: string; title: string }
+type KnownComposerConversation = { id: string; agentId: string; title: string }
 
-export const emptyComposerSession = (): ComposerSessionState => ({ drafts: {}, queues: {}, conversations: {} })
+const emptyComposerSession = (): ComposerSessionState => ({ drafts: {}, queues: {}, conversations: {} })
 
 let fallbackQueueIdSequence = 0
 type QueueIdDependencies = { crypto?: { randomUUID?: () => string } | null; now?: () => number; random?: () => number }
@@ -40,7 +40,7 @@ export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content' | 'att
 
 const validKey = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= MAX_ID_LENGTH
 
-export function hasComposerUnsentWork(
+function hasComposerUnsentWork(
   state: Pick<ComposerSessionState, 'drafts' | 'queues'>,
   conversationId: string,
 ): boolean {
@@ -103,7 +103,7 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
   return normalizeComposerSession({ drafts, queues, conversations })
 }
 
-export type ComposerSessionStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
+type ComposerSessionStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
 export function recoverComposerSession(storage: ComposerSessionStorage): ComposerSessionState {
   return decodeComposerSession(storage.getItem(COMPOSER_SESSION_KEY))

@@ -258,7 +258,7 @@ The tracked `global.json` selects Microsoft Testing Platform for the xUnit v3 te
 ```bash
 dotnet restore Harness.slnx
 dotnet build Harness.slnx --no-restore
-dotnet test Harness.slnx --no-build
+dotnet test --solution Harness.slnx --no-build
 
 cd web
 npm ci
@@ -274,7 +274,7 @@ Without `HARNESS_TEST_POSTGRES`, the deterministic .NET suite runs and PostgreSQ
 With current `kubectl` access to the `data-services/harness-postgres-test-client` Secret, use the tracked helper so the connection string is decoded without being printed and `HARNESS_TEST_POSTGRES` exists only in the test process:
 
 ```bash
-scripts/with-kubernetes-test-postgres dotnet test Harness.slnx --no-build
+scripts/with-kubernetes-test-postgres dotnet test --solution Harness.slnx --no-build
 ```
 
 The helper builds its small Npgsql validator as needed, then fail-closes unless the Secret has all expected keys and both its `database` value and connection string select `harness_test`; it explicitly refuses `harness-postgres-client`. To use a differently named test Secret or namespace, set the non-secret `HARNESS_TEST_POSTGRES_SECRET` or `HARNESS_TEST_POSTGRES_NAMESPACE` override only for the helper invocation. Do not store the connection string in `.env`, shell startup files, shell history, or Git.

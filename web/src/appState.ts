@@ -2,7 +2,7 @@ import { isProviderMetrics, type ProviderMetrics } from './providerTelemetry.ts'
 
 export type ErrorChannel = 'bootstrap' | 'conversation' | 'mutation'
 export type ErrorScope = { agentId?: string; conversationId?: string }
-export type ScopedError = { message: string; scope?: ErrorScope }
+type ScopedError = { message: string; scope?: ErrorScope }
 export type ErrorChannels = Record<ErrorChannel, ScopedError | null>
 
 export const emptyErrors = (): ErrorChannels => ({
@@ -123,18 +123,18 @@ export function releaseRequest(current: RequestGuard, resourceId: string): Reque
   return next
 }
 
-export type ConversationLoadState<T> = {
+type ConversationLoadState<T> = {
   initialRestPending: boolean
   pendingSnapshot: T | null
   restFailed: boolean
 }
 
-export type ConversationLoadEvent<T> =
+type ConversationLoadEvent<T> =
   | { type: 'snapshot'; snapshot: T }
   | { type: 'rest-succeeded' }
   | { type: 'rest-failed' }
 
-export type ConversationLoadTransition<T> = {
+type ConversationLoadTransition<T> = {
   state: ConversationLoadState<T>
   snapshotToApply: T | null
 }
@@ -167,7 +167,7 @@ export function transitionConversationLoad<T>(
   }
 }
 
-export type ConversationResource = {
+type ConversationResource = {
   id: string
   ownerUserId: string
   agentId: string
@@ -188,7 +188,7 @@ export function reconcileConversationResource<T extends ConversationResource>(
   )
 }
 
-export type ConversationSelection = {
+type ConversationSelection = {
   agentId: string | null
   conversationId: string | null
   version: number
@@ -207,7 +207,7 @@ export type ConversationDeletionConfirmation = {
   conversationId: string
 }
 
-export type ConversationDeletionTransition = {
+type ConversationDeletionTransition = {
   confirmation: ConversationDeletionConfirmation | null
   shouldDelete: boolean
 }
@@ -241,7 +241,7 @@ export function adjacentConversationIdAfterDelete(
   return conversations[deletedIndex + 1]?.id ?? conversations[deletedIndex - 1]?.id ?? null
 }
 
-export type SnapshotMessage = {
+type SnapshotMessage = {
   id: string
   conversationId: string
   runId: string | null
@@ -251,7 +251,7 @@ export type SnapshotMessage = {
   createdAt: string
   attachments?: SnapshotAttachment[]
 }
-export type SnapshotAttachment = {
+type SnapshotAttachment = {
   id: string
   fileName: string
   kind: 'file' | 'image' | 'video' | 'audio'
@@ -262,7 +262,7 @@ export type SnapshotAttachment = {
   workspacePath: string
   createdAt: string
 }
-export type SnapshotRun = {
+type SnapshotRun = {
   id: string
   ownerUserId: string
   conversationId: string
@@ -282,7 +282,7 @@ export type SnapshotRun = {
   providerModel: string
   providerReasoningEffort: string | null
 }
-export type SnapshotReasoningMessage = {
+type SnapshotReasoningMessage = {
   id: string
   conversationId: string
   runId: string
@@ -290,7 +290,7 @@ export type SnapshotReasoningMessage = {
   content: string
   createdAt: string
 }
-export type SnapshotToolExecution = {
+type SnapshotToolExecution = {
   id: string
   ownerUserId: string
   agentId: string
@@ -318,7 +318,7 @@ export type LiveToolCallStart = {
   providerCallId: string
   name: string
 }
-export type SnapshotExecJob = {
+type SnapshotExecJob = {
   id: string
   command: string
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'execution_failed' | 'interrupted'
@@ -370,7 +370,7 @@ export type SnapshotConversationCompaction = {
   providerModel: string
   active: boolean
 }
-export type ValidConversationState = {
+type ValidConversationState = {
   conversationId: string
   agentId: string
   messages: SnapshotMessage[]

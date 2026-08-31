@@ -40,10 +40,10 @@ function InteractiveTerminalSurface({
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
   const dimensionsRef = useRef({ columns: session.columns, rows: session.rows })
-  dimensionsRef.current = { columns: session.columns, rows: session.rows }
   const [connectionState, setConnectionState] = useState<ConnectionState>('connecting')
 
   useEffect(() => {
+    dimensionsRef.current = { columns: session.columns, rows: session.rows }
     terminalRef.current?.resize(session.columns, session.rows)
   }, [session.columns, session.rows])
 
@@ -119,6 +119,10 @@ function InteractiveTerminalSurface({
           () => setConnectionState('reconnecting'),
         )
       } catch {
+        stopEvents()
+        if (terminalRef.current === terminal) terminalRef.current = null
+        terminal?.dispose()
+        terminal = null
         if (!disposed) setConnectionState('unavailable')
       }
     }

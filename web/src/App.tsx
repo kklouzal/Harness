@@ -181,6 +181,9 @@ import {
   type SnapshotConversationCompaction,
 } from './appState.ts'
 
+const EMPTY_EXEC_JOBS: ExecJob[] = []
+const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
+
 type Health = 'checking' | 'ready' | 'unavailable'
 type ProviderStatus = {
   provider: string
@@ -682,16 +685,13 @@ function attachmentKindLabel(kind: Attachment['kind']): string {
 }
 
 export function App() {
-  const recoveredComposerSession = useRef<ReturnType<typeof decodeComposerSession> | null>(null)
-  const composerRecoveryFailedRef = useRef(false)
-  if (recoveredComposerSession.current === null) {
+  const [composerRecovery] = useState(() => {
     try {
-      recoveredComposerSession.current = recoverComposerSession(sessionStorage)
+      return { failed: false, session: recoverComposerSession(sessionStorage) }
     } catch {
-      composerRecoveryFailedRef.current = true
-      recoveredComposerSession.current = decodeComposerSession(null)
+      return { failed: true, session: decodeComposerSession(null) }
     }
-  }
+  })
   const [apiStatus, setApiStatus] = useState<Health>('checking')
   const [databaseStatus, setDatabaseStatus] = useState<Health>('checking')
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
@@ -741,7 +741,6 @@ export function App() {
   const providerPollAbortRef = useRef<AbortController | null>(null)
   const providerPollTimerRef = useRef<number | null>(null)
   const activeViewRef = useRef(activeView)
-  activeViewRef.current = activeView
   const [providers, setProviders] = useState<ProviderRecord[]>([])
   const [providerPlugins, setProviderPlugins] = useState<ProviderPluginDescriptor[]>([])
   const [providersLoading, setProvidersLoading] = useState(false)
@@ -760,7 +759,6 @@ export function App() {
   const registryStatusRequestRef = useRef<ProviderStatusRequestIdentity | null>(null)
   const registryStatusAbortRef = useRef<AbortController | null>(null)
   const selectedStatusProviderIdRef = useRef(selectedStatusProviderId)
-  selectedStatusProviderIdRef.current = selectedStatusProviderId
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
   const [conversationModelCatalog, setConversationModelCatalog] = useState<ProviderModelCatalog | null>(null)
@@ -788,13 +786,13 @@ export function App() {
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
-    () => recoveredComposerSession.current!.queues,
+    () => composerRecovery.session.queues,
   )
   const [composerConversations, setComposerConversations] = useState(
-    () => recoveredComposerSession.current!.conversations,
+    () => composerRecovery.session.conversations,
   )
   const [composerStorageWarning, setComposerStorageWarning] = useState<string | null>(
-    () => composerRecoveryFailedRef.current
+    () => composerRecovery.failed
       ? 'Same-tab reload recovery is unavailable because browser session storage could not be read. Keep this tab open; composing and sending still work.'
       : null,
   )
@@ -840,7 +838,7 @@ export function App() {
     useState<ConversationDeletionConfirmation | null>(null)
   const [conversationEditStatus, setConversationEditStatus] = useState<string | null>(null)
   const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>(
-    () => recoveredComposerSession.current!.drafts,
+    () => composerRecovery.session.drafts,
   )
   const [contextEstimate, setContextEstimate] = useState<ContextEstimate | null>(null)
   const [contextEstimateIdentity, setContextEstimateIdentity] = useState<ContextEstimateIdentity | null>(null)
@@ -856,9 +854,7 @@ export function App() {
   const conversationReloadingRef = useRef(false)
   const conversationLifecycleRef = useRef(0)
   const selectedConversationIdRef = useRef(selectedConversationId)
-  selectedConversationIdRef.current = selectedConversationId
   const selectedAgentIdRef = useRef(selectedAgentId)
-  selectedAgentIdRef.current = selectedAgentId
   const explicitNavigationGenerationRef = useRef(0)
   const conversationSelectionVersionRef = useRef(0)
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -866,7 +862,6 @@ export function App() {
   const chatScrollStateRef = useRef(createChatScrollState())
   const chatScrollKeyRef = useRef('')
   const userScrollPendingRef = useRef(false)
-  chatScrollKeyRef.current = `${selectedConversationId ?? 'none'}:${conversationReload}`
   const composerSession = normalizeComposerSession({
     drafts: composerDrafts,
     queues: queuedTurnsByConversation,
@@ -874,7 +869,6 @@ export function App() {
   }, conversations)
   const composerSessionFingerprint = encodeComposerSession(composerSession)
   const composerSessionRef = useRef<ComposerSessionState>(composerSession)
-  composerSessionRef.current = composerSession
 
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
   const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
@@ -884,7 +878,9 @@ export function App() {
     ? conversationModelCatalog.models.find((model) => model.id === selectedConversation.selectedModel) ?? null
     : null
   const selectedReasoningEfforts = selectedConversationModel?.supportedReasoningEfforts ?? null
-  const visibleExecJobs = execJobsConversationId === selectedConversationId ? execJobs : []
+  const visibleExecJobs = execJobsConversationId === selectedConversationId
+    ? execJobs
+    : EMPTY_EXEC_JOBS
   const selectedExecJob = visibleExecJobs.find((job) => job.id === selectedExecJobId) ?? null
   const selectedExecJobRevision = execJobDetailRevision(selectedExecJob)
   const enabledProviders = providers.filter((provider) => provider.enabled)
@@ -944,8 +940,8 @@ export function App() {
     }
   }, [authenticationPlugin?.type, authenticationPluginType])
   const queuedTurns = selectedConversationId
-    ? queuedTurnsByConversation[selectedConversationId] ?? []
-    : []
+    ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
+    : EMPTY_QUEUED_TURNS
   const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const durableContextRevision = `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}`
@@ -1036,6 +1032,15 @@ export function App() {
     channel,
     error === null ? null : { message: error, ...(scope ? { scope } : {}) },
   ))
+
+  useLayoutEffect(() => {
+    activeViewRef.current = activeView
+    selectedStatusProviderIdRef.current = selectedStatusProviderId
+    selectedConversationIdRef.current = selectedConversationId
+    selectedAgentIdRef.current = selectedAgentId
+    chatScrollKeyRef.current = `${selectedConversationId ?? 'none'}:${conversationReload}`
+    composerSessionRef.current = composerSession
+  })
 
   useEffect(() => {
     try {

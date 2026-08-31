@@ -148,15 +148,6 @@ internal sealed class StorageGovernanceStore
             reader.GetInt64(18), false);
     }
 
-    internal async Task<(int RetiredVectors, int RemovedStagedFiles, int PrunedChannelPayloads)> MaintainAsync(
-        CancellationToken cancellationToken = default)
-    {
-        var retired = await RetireSemanticIndexesAsync(cancellationToken);
-        var staged = await RemoveAbandonedStagedFilesAsync(cancellationToken);
-        var channel = await PruneDuplicateChannelPayloadsAsync(cancellationToken);
-        return (retired, staged, channel);
-    }
-
     internal async Task<int> RetireSemanticIndexesAsync(
         CancellationToken cancellationToken = default)
     {

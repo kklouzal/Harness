@@ -332,5 +332,3 @@ internal sealed record UpdateRuntimeSettingsRequest(
     int ArchiveSummaryTargetCharacters,
     int RecentSummaryTargetCharacters,
     long ExpectedRevision);
-
-public partial class Program;

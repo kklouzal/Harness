@@ -2,7 +2,7 @@ import { createElement, type ReactNode } from 'react'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
-export type MessageBodyKind = 'assistant' | 'wiki' | 'plain'
+type MessageBodyKind = 'assistant' | 'wiki' | 'plain'
 
 function safeUrl(url: string): string {
   return defaultUrlTransform(url)

@@ -590,9 +590,10 @@ internal sealed class CloakBridgeLauncher(
                 throw new ChannelAuthenticationUnavailableException(
                     "The Cloak adapter bridge could not be started.");
         }
-        catch (Exception exception) when (exception is not ChannelAuthenticationUnavailableException)
+        catch (Exception exception)
         {
             process.Dispose();
+            if (exception is ChannelAuthenticationUnavailableException) throw;
             throw new ChannelAuthenticationUnavailableException(
                 "The Cloak adapter bridge could not be started.", exception);
         }

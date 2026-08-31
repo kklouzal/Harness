@@ -263,6 +263,11 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
 
 internal static class ExecRuntimeHost
 {
+    private static readonly JsonSerializerOptions InteractiveJsonOptions = new()
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
+
     internal const string InvocationArgument = "--harness-exec-runtime";
     internal const string DefaultWorkspaceRoot = "/workspaces";
 
@@ -481,10 +486,7 @@ internal static class ExecRuntimeHost
             wait_seconds = request.WaitSeconds,
             rows = request.Rows,
             columns = request.Columns
-        }, new JsonSerializerOptions
-        {
-            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
-        });
+        }, InteractiveJsonOptions);
         if (!ExecInteractiveTool.TryParseArguments(
                 serialized, out var arguments, out var error))
             throw new ArgumentException(error);

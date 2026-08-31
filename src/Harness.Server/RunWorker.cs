@@ -2729,33 +2729,6 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("provider_call_id", providerCallId);
     }
 
-    private static async Task PersistAssistantPartAsync(
-        string connectionString,
-        RunClaim claim,
-        int runSequence,
-        string content,
-        CancellationToken cancellationToken)
-    {
-        const string sql = """
-            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-            SELECT @message_id, owner_user_id, conversation_id, id, @run_sequence, 'assistant', @content
-            FROM runs
-            WHERE id = @run_id AND owner_user_id = @owner_user_id
-              AND conversation_id = @conversation_id AND status = 'running';
-            """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("message_id", Guid.NewGuid());
-        command.Parameters.AddWithValue("run_sequence", runSequence);
-        command.Parameters.AddWithValue("content", content);
-        command.Parameters.AddWithValue("run_id", claim.Id);
-        command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
-        command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException("Run was no longer active while saving assistant content.");
-    }
-
     private static async Task PersistReasoningAsync(
         string connectionString,
         RunClaim claim,
@@ -2948,7 +2921,7 @@ internal sealed class RunWorker(
     {
         ValidateProviderUsage(usage, providerDisplayName);
         ProviderTelemetryContract.ValidateMetrics(providerMetrics);
-        RunUsageSnapshot snapshot = default;
+        RunUsageSnapshot snapshot;
         bool updateUsage;
         try
         {
@@ -3029,7 +3002,6 @@ internal sealed class RunWorker(
 
     internal static string FailureText(Exception exception, string providerDisplayName = "Provider")
     {
-        var providerLabel = providerDisplayName;
         return exception switch
         {
             ProviderUnavailableException => Bound(exception.Message, MaxErrorLength),

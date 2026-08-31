@@ -290,8 +290,7 @@ internal static class ProviderResultContract
         int maximumBytes,
         string outputKind)
     {
-        if (maximumBytes <= 0)
-            throw new ArgumentOutOfRangeException(nameof(maximumBytes));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBytes);
         if (delta is null || !ValidText(outputKind, 100))
             throw new ProviderProtocolException(
                 "Provider returned an invalid streaming delta.");

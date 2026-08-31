@@ -1,4 +1,4 @@
-export type ObservedRun = {
+type ObservedRun = {
   id: string
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
 }
@@ -12,7 +12,7 @@ export type QueuedTurn = {
   error?: string
 }
 
-export type DispatchObservation = {
+type DispatchObservation = {
   activeRun: boolean
   latestRun: ObservedRun | null
 }

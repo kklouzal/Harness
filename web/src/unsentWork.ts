@@ -5,9 +5,9 @@ import {
   type ComposerSessionState,
 } from './composerSession.ts'
 
-export type UnsentRouteStatus = 'routable' | 'unresolved' | 'missing'
+type UnsentRouteStatus = 'routable' | 'unresolved' | 'missing'
 
-export type UnsentWorkItem = {
+type UnsentWorkItem = {
   conversationId: string
   agentId: string | null
   title: string
@@ -18,9 +18,9 @@ export type UnsentWorkItem = {
   orphan: boolean
 }
 
-export type KnownConversation = { id: string; agentId: string; title: string }
+type KnownConversation = { id: string; agentId: string; title: string }
 
-export type LocalUnsentWorkSummary = {
+type LocalUnsentWorkSummary = {
   conversationCount: number
   draftCount: number
   queuedTurnCount: number
@@ -33,13 +33,13 @@ export type UnsentNavigationRequest = {
   conversationId: string
 }
 
-export type UnsentConversationLoadIdentity = {
+type UnsentConversationLoadIdentity = {
   generation: number
   agentId: string
   navigationGeneration: number | null
 }
 
-export type ConversationDeletionPolicy = {
+type ConversationDeletionPolicy = {
   selectedAgentId: string | null
   selectedConversationId: string | null
   activeRun: boolean

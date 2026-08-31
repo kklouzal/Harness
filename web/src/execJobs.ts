@@ -2,7 +2,7 @@ import { createElement, type ReactNode } from 'react'
 import type { SnapshotInteractiveSession } from './appState.ts'
 import { InteractiveTerminalPanel } from './InteractiveTerminalPanel.ts'
 
-export const execJobStatuses = [
+const execJobStatuses = [
   'queued',
   'running',
   'succeeded',
@@ -13,7 +13,7 @@ export const execJobStatuses = [
   'interrupted',
 ] as const
 
-export type ExecJobStatus = typeof execJobStatuses[number]
+type ExecJobStatus = typeof execJobStatuses[number]
 
 export type ExecJob = {
   id: string
@@ -79,7 +79,7 @@ export function execJobsPath(conversationId: string): string {
   return `/api/conversations/${conversationId}/exec-jobs`
 }
 
-export function execJobCancelPath(conversationId: string, jobId: string): string {
+function execJobCancelPath(conversationId: string, jobId: string): string {
   return `${execJobDetailPath(conversationId, jobId)}/cancel`
 }
 
@@ -91,7 +91,7 @@ export function requestExecJobCancellation<T>(
   return request(execJobCancelPath(conversationId, jobId), { method: 'POST' })
 }
 
-export function formatExecJobBytes(bytes: number): string {
+function formatExecJobBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes.toLocaleString()} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
@@ -126,7 +126,7 @@ function output(label: string, text: string, bytes: number, truncated: boolean) 
   )
 }
 
-export type RuntimeInspectorProps = {
+type RuntimeInspectorProps = {
   open: boolean
   conversationId: string | null
   jobs: ExecJob[]

@@ -1,15 +1,15 @@
-export type CreatedConversation = {
+type CreatedConversation = {
   id: string
   agentId: string
 }
 
-export type CreatedConversationNavigation = {
+type CreatedConversationNavigation = {
   agentId: string
   conversationId: string
   reloadCurrentAgent: boolean
 }
 
-export type ConversationCreationRequest = {
+type ConversationCreationRequest = {
   agentId: string
   explicitNavigationGeneration: number
 }

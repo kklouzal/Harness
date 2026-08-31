@@ -90,7 +90,6 @@ export function CronJobsView({
   const catalogGeneration = useRef(0)
   const defaultSelectionOnCatalog = useRef(false)
   const selectedJobIdRef = useRef<string | null>(null)
-  selectedJobIdRef.current = selectedJobId
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
   const eligibleProviders = useMemo(() => providers.filter((provider) => {
     const plugin = providerPlugins.find((item) => item.type === provider.type)
@@ -122,6 +121,10 @@ export function CronJobsView({
       ? 'Prompt must not exceed 20,000 characters.'
       : cadenceError ?? maximumDurationError
         ?? selectionError
+
+  useEffect(() => {
+    selectedJobIdRef.current = selectedJobId
+  }, [selectedJobId])
 
   useEffect(() => {
     setJobs([])

@@ -98,6 +98,25 @@ public sealed class WorkspaceSettingsTests : IDisposable
         Assert.Equal("portable", File.ReadAllText(copied));
     }
 
+    [Theory]
+    [InlineData(".home")]
+    [InlineData(".tmp")]
+    [InlineData(".tools")]
+    [InlineData(".tools/bin")]
+    public void AgentWorkspaceRejectsSymlinkedReservedDirectories(string relativePath)
+    {
+        var settings = Settings(_root);
+        var workspace = settings.EnsureAgentWorkspace(Guid.NewGuid());
+        var reservedPath = Path.Combine(workspace, relativePath);
+        var target = Path.Combine(_root, $"reserved-target-{Guid.NewGuid():N}");
+        Directory.Delete(reservedPath, recursive: true);
+        Directory.CreateDirectory(target);
+        Directory.CreateSymbolicLink(reservedPath, target);
+
+        Assert.Contains("must not be a symbolic link", Assert.Throws<InvalidOperationException>(() =>
+            settings.EnsureAgentWorkspace(Guid.Parse(Path.GetFileName(workspace)))).Message);
+    }
+
     private static WorkspaceSettings Settings(string root) => WorkspaceSettings.FromConfiguration(
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {

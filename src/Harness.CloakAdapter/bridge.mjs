@@ -258,6 +258,8 @@ export function splitForSend(content, maximumBytes = MAX_SEND_CHUNK_BYTES) {
   let currentBytes = 0
   for (const character of content) {
     const bytes = Buffer.byteLength(character, 'utf8')
+    if (bytes > maximumBytes)
+      throw new Error('Cloak outbound byte ceiling cannot contain one Unicode character.')
     if (currentBytes > 0 && currentBytes + bytes > maximumBytes) {
       chunks.push(current); current = ''; currentBytes = 0
     }

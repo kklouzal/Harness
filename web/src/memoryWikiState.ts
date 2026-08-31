@@ -8,7 +8,7 @@ export type MemoryWikiSummary = {
   updatedAt: string
 }
 
-export type MemoryWikiListState = {
+type MemoryWikiListState = {
   agentId: string | null
   pages: MemoryWikiSummary[]
   selectedPageId: string | null

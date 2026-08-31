@@ -1,20 +1,10 @@
 using System.Collections.Concurrent;
 
-internal sealed class ExecJobWakeSignal : IDisposable
+internal sealed class ExecJobWakeSignal : CoalescingWakeSignal
 {
-    private readonly SemaphoreSlim _pending = new(0, 1);
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<long, TaskCompletionSource>>
         _completionWaiters = new();
     private long _nextWaiterId;
-
-    internal void Signal()
-    {
-        try { _pending.Release(); }
-        catch (SemaphoreFullException) { }
-    }
-
-    internal Task<bool> WaitAsync(TimeSpan interval, CancellationToken token) =>
-        _pending.WaitAsync(interval, token);
 
     internal CompletionRegistration RegisterCompletion(Guid jobId)
     {
@@ -41,8 +31,6 @@ internal sealed class ExecJobWakeSignal : IDisposable
             _completionWaiters.TryRemove(new KeyValuePair<
                 Guid, ConcurrentDictionary<long, TaskCompletionSource>>(jobId, waiters));
     }
-
-    public void Dispose() => _pending.Dispose();
 
     internal sealed class CompletionRegistration(
         ExecJobWakeSignal owner,

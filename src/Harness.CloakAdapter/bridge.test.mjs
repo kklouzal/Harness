@@ -237,6 +237,8 @@ test('large outbound text is split on unicode boundaries within the byte ceiling
   const chunks = splitForSend(`ab😀cd😀ef`, 6)
   assert.deepEqual(chunks, ['ab😀', 'cd😀', 'ef'])
   assert.ok(chunks.every((chunk) => Buffer.byteLength(chunk, 'utf8') <= 6))
+  assert.deepEqual(splitForSend('abc', 1), ['a', 'b', 'c'])
+  assert.throws(() => splitForSend('😀', 3), /cannot contain one Unicode character/)
 })
 
 test('a fatal startup closes even while the supervisor keeps its stdin pipe open', async () => {

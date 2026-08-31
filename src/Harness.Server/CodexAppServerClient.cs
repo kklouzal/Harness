@@ -138,9 +138,6 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         CancellationToken cancellationToken = default) =>
         (await ReadSequencedServerRequestAsync(cancellationToken)).Value;
 
-    internal bool HasParsedInboundAfter(long sequence) =>
-        Volatile.Read(ref _inboundSequence) > sequence;
-
     internal ValueTask<SequencedServerRequest> ReadSequencedServerRequestAsync(
         CancellationToken cancellationToken = default) =>
         _serverRequests.Reader.ReadAsync(cancellationToken);
@@ -798,8 +795,9 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private static void InvokeSafely<T>(Action<T>? handlers, T value)
     {
         if (handlers is null) return;
-        foreach (Action<T> handler in handlers.GetInvocationList())
+        foreach (var registeredHandler in handlers.GetInvocationList())
         {
+            var handler = (Action<T>)registeredHandler;
             try { handler(value); }
             catch { /* Protocol I/O must not be torn down by observer code. */ }
         }

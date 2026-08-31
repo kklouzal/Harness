@@ -29,11 +29,6 @@ internal sealed record WorkspaceSettings(string RootPath)
         }
 
         Directory.CreateDirectory(root);
-        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
-        {
-            throw new InvalidOperationException(
-                "Required configuration 'Workspaces:RootPath' must not be a symbolic link or reparse point.");
-        }
         return new WorkspaceSettings(root);
     }
 
@@ -46,34 +41,25 @@ internal sealed record WorkspaceSettings(string RootPath)
             throw new InvalidOperationException("Derived agent workspace escaped the configured workspace root.");
         }
 
+        EnsureDirectory(path, "workspace");
+        EnsureDirectory(Path.Combine(path, ".home"), "home");
+        EnsureDirectory(Path.Combine(path, ".tmp"), "temporary");
+        EnsureDirectory(Path.Combine(path, ".tools"), "tools");
+        var toolsBin = Path.Combine(path, ".tools", "bin");
+        EnsureDirectory(toolsBin, "tools bin");
+        MakeWorkspaceToolLinksPortable(path, toolsBin);
+        return path;
+    }
+
+    private static void EnsureDirectory(string path, string label)
+    {
         if (File.Exists(path))
-        {
-            throw new InvalidOperationException("Derived agent workspace path points to a file.");
-        }
+            throw new InvalidOperationException($"Derived agent {label} path points to a file.");
 
         Directory.CreateDirectory(path);
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-            throw new InvalidOperationException("Derived agent workspace path must not be a symbolic link or reparse point.");
-        var home = Path.Combine(path, ".home");
-        if (File.Exists(home))
-        {
-            throw new InvalidOperationException("Derived agent workspace home path points to a file.");
-        }
-
-        Directory.CreateDirectory(home);
-        var temporary = Path.Combine(path, ".tmp");
-        if (File.Exists(temporary))
-            throw new InvalidOperationException("Derived agent workspace temporary path points to a file.");
-        Directory.CreateDirectory(temporary);
-        var toolsBin = Path.Combine(path, ".tools", "bin");
-        if (File.Exists(toolsBin))
-        {
-            throw new InvalidOperationException("Derived agent workspace tools path points to a file.");
-        }
-
-        Directory.CreateDirectory(toolsBin);
-        MakeWorkspaceToolLinksPortable(path, toolsBin);
-        return path;
+            throw new InvalidOperationException(
+                $"Derived agent {label} path must not be a symbolic link or reparse point.");
     }
 
     private static void MakeWorkspaceToolLinksPortable(string workspace, string toolsBin)

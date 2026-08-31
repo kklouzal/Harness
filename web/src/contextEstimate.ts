@@ -61,7 +61,7 @@ export function formatCurrentContextEstimate(estimate: ContextEstimate): string 
   return `Context ${estimate.currentPromptTokens.toLocaleString()} / ${estimate.contextMaximum.toLocaleString()} tokens (${formatContextPercentage(estimate.currentPromptTokens, estimate.contextMaximum)})`
 }
 
-export type ContextEstimateStatus = 'pending' | 'loading' | 'unavailable'
+type ContextEstimateStatus = 'pending' | 'loading' | 'unavailable'
 
 export function composerContextStatus(
   estimate: ContextEstimate | null,

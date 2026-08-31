@@ -10,7 +10,7 @@ export type ChatScrollState = {
   lastScrollTop: number
 }
 
-export type ChatScrollLayout = {
+type ChatScrollLayout = {
   state: ChatScrollState
   scrollTop: number | null
 }
@@ -25,10 +25,10 @@ export const createChatScrollState = (): ChatScrollState => ({
   lastScrollTop: 0,
 })
 
-export const bottomScrollTop = ({ scrollHeight, clientHeight }: ChatScrollMetrics): number =>
+const bottomScrollTop = ({ scrollHeight, clientHeight }: ChatScrollMetrics): number =>
   Math.max(0, scrollHeight - clientHeight)
 
-export const isFullyScrolledDown = (metrics: ChatScrollMetrics): boolean =>
+const isFullyScrolledDown = (metrics: ChatScrollMetrics): boolean =>
   metrics.scrollTop >= bottomScrollTop(metrics)
 
 export const shouldForceChatScrollAfterSubmit = (content: string): boolean =>

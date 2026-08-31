@@ -318,22 +318,27 @@ export function ChannelsView({
   useEffect(() => {
     if (!selectedAccountId) return
     let active = true
-    const refresh = () => void request<unknown>(
-      `/api/channel-accounts/${encodeURIComponent(selectedAccountId)}/runtime`,
-    )
-      .then(decodeChannelRuntime)
-      .then((value) => {
+    let timer: number | null = null
+    const refresh = async () => {
+      try {
+        const value = decodeChannelRuntime(await request<unknown>(
+          `/api/channel-accounts/${encodeURIComponent(selectedAccountId)}/runtime`,
+        ))
         if (active && value.accountId === selectedAccountId) setRuntime(value)
-      })
-      .catch((reason) => {
+      } catch (reason) {
         if (active) setError(reason instanceof Error
           ? reason.message
           : 'Channel runtime status could not be refreshed.')
-      })
-    refresh()
-    const timer = window.setInterval(refresh, 5_000)
-    return () => { active = false; window.clearInterval(timer) }
-  }, [selectedAccountId, selectedAccount?.revision])
+      } finally {
+        if (active) timer = window.setTimeout(() => void refresh(), 5_000)
+      }
+    }
+    void refresh()
+    return () => {
+      active = false
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [request, selectedAccountId, selectedAccount?.revision])
 
   useEffect(() => {
     if (!selectedAccountId || !selectedPlugin?.capabilityNames.includes('authentication')) return
@@ -358,7 +363,7 @@ export function ChannelsView({
           : 'Channel authentication status could not be refreshed.')
       })
     return () => { active = false }
-  }, [selectedAccountId, selectedPlugin?.type])
+  }, [request, selectedAccountId, selectedPlugin?.capabilityNames, selectedPlugin?.type])
 
   async function mutate(action: () => Promise<void>, success: string) {
     if (mutation) return

@@ -85,4 +85,57 @@ public sealed class AttachmentMediaTests
         Assert.Contains("name: claimed-text.txt", projection, StringComparison.Ordinal);
         Assert.DoesNotContain("text:\n", projection, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void ManagedCopyDeletionAcceptsConfiguredRootSymlink()
+    {
+        var testRoot = Path.Combine(Path.GetTempPath(), "harness-attachment-links", Guid.NewGuid().ToString("N"));
+        var realRoot = Path.Combine(testRoot, "real-root");
+        var linkedRoot = Path.Combine(testRoot, "linked-root");
+        var agentId = Guid.NewGuid();
+        var attachmentId = Guid.NewGuid();
+        var relativePath = Path.Combine("inbox", attachmentId.ToString("D"), "notes.txt");
+        var destination = Path.Combine(realRoot, agentId.ToString("D"), relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.WriteAllText(destination, "temporary attachment");
+        Directory.CreateSymbolicLink(linkedRoot, realRoot);
+
+        try
+        {
+            Assert.True(AttachmentWorkspace.TryDeleteManagedCopy(
+                new WorkspaceSettings(linkedRoot), attachmentId, agentId, relativePath));
+            Assert.False(File.Exists(destination));
+        }
+        finally
+        {
+            Directory.Delete(testRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ManagedCopyDeletionRejectsSymlinkedAgentDirectory()
+    {
+        var testRoot = Path.Combine(Path.GetTempPath(), "harness-attachment-agent-links", Guid.NewGuid().ToString("N"));
+        var agentTarget = Path.Combine(testRoot, "agent-target");
+        var workspaceRoot = Path.Combine(testRoot, "workspaces");
+        var agentId = Guid.NewGuid();
+        var attachmentId = Guid.NewGuid();
+        var relativePath = Path.Combine("inbox", attachmentId.ToString("D"), "notes.txt");
+        var destination = Path.Combine(agentTarget, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        Directory.CreateDirectory(workspaceRoot);
+        File.WriteAllText(destination, "must remain");
+        Directory.CreateSymbolicLink(Path.Combine(workspaceRoot, agentId.ToString("D")), agentTarget);
+
+        try
+        {
+            Assert.False(AttachmentWorkspace.TryDeleteManagedCopy(
+                new WorkspaceSettings(workspaceRoot), attachmentId, agentId, relativePath));
+            Assert.True(File.Exists(destination));
+        }
+        finally
+        {
+            Directory.Delete(testRoot, recursive: true);
+        }
+    }
 }

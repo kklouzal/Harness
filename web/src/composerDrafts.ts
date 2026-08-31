@@ -1,4 +1,4 @@
-export type ComposerDrafts = Record<string, string>
+type ComposerDrafts = Record<string, string>
 
 export function composerDraft(drafts: ComposerDrafts, conversationId: string | null): string {
   return conversationId ? drafts[conversationId] ?? '' : ''

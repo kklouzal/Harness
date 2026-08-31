@@ -341,31 +341,42 @@ internal sealed class CodexAccountService(
                 ? Task.CompletedTask
                 : (_loginAdmissionsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
             return new(_disposeTask = DisposeCoreAsync(
-                sessions, admissionsDrained, connectionHost));
+                sessions, admissionsDrained, connectionHost,
+                _activeLoginSlots, _retainedLoginSlots));
         }
     }
 
     private static async Task DisposeCoreAsync(
         LoginSession[] sessions,
         Task admissionsDrained,
-        CodexAppServerConnectionHost connectionHost)
+        CodexAppServerConnectionHost connectionHost,
+        SemaphoreSlim activeLoginSlots,
+        SemaphoreSlim retainedLoginSlots)
     {
-        foreach (var session in sessions) session.Lifetime.Cancel();
         try
         {
-            await Task.WhenAll(sessions
-                .Select(session => session.ObserverTask ?? Task.CompletedTask));
+            foreach (var session in sessions) session.Lifetime.Cancel();
+            try
+            {
+                await Task.WhenAll(sessions
+                    .Select(session => session.ObserverTask ?? Task.CompletedTask));
+            }
+            finally
+            {
+                try { await admissionsDrained; }
+                finally { await connectionHost.DisposeAsync(); }
+            }
         }
         finally
         {
-            try { await admissionsDrained; }
-            finally { await connectionHost.DisposeAsync(); }
+            activeLoginSlots.Dispose();
+            retainedLoginSlots.Dispose();
         }
     }
 
     private async Task ObserveLoginSessionAsync(string publicLoginId, LoginSession session)
     {
-        var completionState = CodexLoginCompletionState.Unavailable;
+        CodexLoginCompletionState completionState;
         try
         {
             while (true)

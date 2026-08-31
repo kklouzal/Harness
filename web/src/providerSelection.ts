@@ -1,4 +1,4 @@
-export type ProviderModel = {
+type ProviderModel = {
   id: string
   name: string | null
   displayName: string | null

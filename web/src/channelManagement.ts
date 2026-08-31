@@ -16,7 +16,7 @@ export type ChannelBindingFieldPresentation = {
   required: boolean
 }
 
-export type ChannelBindingKindPresentation = {
+type ChannelBindingKindPresentation = {
   label: string
   helpText: string
   conversationId: ChannelBindingFieldPresentation
@@ -28,7 +28,7 @@ export type ChannelBindingKindPresentation = {
   } | null
 }
 
-export type ChannelBindingPresentation = {
+type ChannelBindingPresentation = {
   helpText: string
   displayName: ChannelBindingFieldPresentation
   allowedUsers: ChannelBindingFieldPresentation
@@ -58,7 +58,7 @@ export type ChannelAccount = {
   bindingCount: number
 }
 
-export type ChannelAllowedUser = {
+type ChannelAllowedUser = {
   id: string
   nativeUserId: string
   displayName: string | null
@@ -67,7 +67,7 @@ export type ChannelAllowedUser = {
   updatedAt: string
 }
 
-export type ChannelAuthentication = {
+type ChannelAuthentication = {
   accountId: string
   authenticated: boolean
   state: ChannelAccount['authenticationState']
@@ -116,7 +116,7 @@ export type ChannelBinding = {
   allowedUsers: ChannelAllowedUser[]
 }
 
-export type ChannelConversationRotation = {
+type ChannelConversationRotation = {
   bindingId: string
   agentId: string
   previousConversationId: string
@@ -126,7 +126,7 @@ export type ChannelConversationRotation = {
   createdAt: string
 }
 
-export type AllowedUserDraft = {
+type AllowedUserDraft = {
   nativeUserId: string
   displayName: string | null
   enabled: boolean

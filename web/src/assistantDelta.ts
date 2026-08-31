@@ -15,8 +15,8 @@ export type PartialAssistant = {
   suppressed: boolean
 }
 
-export type DurableAssistantMessage = { role: 'user' | 'assistant'; runId: string | null }
-export type AssistantRunState = {
+type DurableAssistantMessage = { role: 'user' | 'assistant'; runId: string | null }
+type AssistantRunState = {
   id: string
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
 }

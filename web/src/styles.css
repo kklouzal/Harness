@@ -22,7 +22,6 @@
   --color-danger-border: #9f3654;
   --radius-frame: 0.75rem;
   --radius-control: 0.45rem;
-  --space-1: 0.25rem;
   --space-2: 0.45rem;
   --space-3: 0.65rem;
   --space-4: 0.75rem;
@@ -409,7 +408,6 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .agent-danger-zone p { max-width: 46rem; margin: 0.15rem 0 0; color: #a88d94; font-size: 0.68rem; line-height: 1.4; }
 
 /* Settings-only provider data and reserve conversion content. */
-.provider-summary { padding: var(--space-4); overflow-y: auto; }
 .provider-rail-list { min-height: 0; padding: 0 0.5rem 0.5rem; overflow-y: auto; flex: 1 1 0; }
 .provider-rail-card { margin-bottom: 0.45rem; overflow: hidden; border: 1px solid var(--color-border); border-radius: 0.5rem; background: var(--color-frame); }
 .provider-rail-card.selected { border-color: var(--color-accent-border); box-shadow: inset 3px 0 var(--color-accent); }

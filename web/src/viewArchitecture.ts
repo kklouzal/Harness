@@ -2,7 +2,7 @@ export const workspaceViewIds = ['chat', 'channels', 'cron', 'agents', 'memory-w
 
 export type WorkspaceViewId = typeof workspaceViewIds[number]
 
-export type WorkspaceViewDefinition = {
+type WorkspaceViewDefinition = {
   label: string
   frame: 'rail-content'
 }
