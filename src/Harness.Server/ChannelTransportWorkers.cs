@@ -15,6 +15,19 @@ internal sealed class ChannelTransportWakeSignal : IDisposable
     public void Dispose() => _signal.Dispose();
 }
 
+internal sealed class ChannelTypingWakeSignal : IDisposable
+{
+    private readonly SemaphoreSlim _signal = new(0, 1);
+    internal void Signal()
+    {
+        try { _signal.Release(); }
+        catch (SemaphoreFullException) { }
+    }
+    internal Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+        _signal.WaitAsync(timeout, cancellationToken);
+    public void Dispose() => _signal.Dispose();
+}
+
 internal sealed record ChannelInboundReceipt(
     Guid Id,
     Guid OwnerUserId,
@@ -226,6 +239,7 @@ internal sealed class ChannelInboxWorker(
     RunWorkerWakeSignal runWakeSignal,
     AssistantDeltaBroadcaster broadcaster,
     ChannelTransportWakeSignal wakeSignal,
+    ChannelTypingWakeSignal typingWakeSignal,
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelInboxWorker> logger) : BackgroundService
 {
@@ -328,6 +342,7 @@ internal sealed class ChannelInboxWorker(
             case ConversationTurnAdmissionStatus.Admitted:
             case ConversationTurnAdmissionStatus.Replayed:
                 runWakeSignal.Signal();
+                typingWakeSignal.Signal();
                 broadcaster.NotifyDurableStateChanged(
                     receipt.OwnerUserId, admission.ConversationId!.Value);
                 break;
@@ -423,6 +438,122 @@ internal sealed class ChannelInboxWorker(
     }
 }
 
+internal sealed record ChannelTypingTarget(
+    ChannelAccountContext Account,
+    ChannelTypingIndicator Indicator);
+
+internal sealed class ChannelTypingWorker(
+    IConfiguration configuration,
+    ChannelAdapterCatalog adapters,
+    ChannelTypingWakeSignal wakeSignal,
+    DatabaseInitializationReadiness readiness,
+    ILogger<ChannelTypingWorker> logger) : BackgroundService
+{
+    private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(4);
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException(
+            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private Dictionary<Guid, ChannelTypingTarget> _active = [];
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await readiness.WaitAsync(stoppingToken);
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try { await ReconcileOnceAsync(stoppingToken); }
+                catch (Exception exception) when (
+                    exception is NpgsqlException or TimeoutException)
+                {
+                    logger.LogWarning(exception,
+                        "Channel typing reconciliation storage failed; retrying");
+                }
+                await wakeSignal.WaitAsync(RefreshInterval, stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    internal async Task ReconcileOnceAsync(CancellationToken cancellationToken)
+    {
+        var current = await ReadActiveAsync(cancellationToken);
+
+        // Clear completed work first. If one external conversation finished while
+        // another began, the final provider-visible state must remain "typing".
+        await Task.WhenAll(_active
+            .Where(item => !current.ContainsKey(item.Key))
+            .Select(item => TrySetTypingAsync(item.Value, false, cancellationToken)));
+        await Task.WhenAll(current.Values.Select(
+            target => TrySetTypingAsync(target, true, cancellationToken)));
+
+        _active = current;
+    }
+
+    private async Task<Dictionary<Guid, ChannelTypingTarget>> ReadActiveAsync(
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT e.id, a.id, a.owner_user_id, a.type, a.configuration::text,
+                   e.conversation_kind, e.native_scope_id,
+                   e.native_conversation_id, e.native_thread_id, e.native_group_id
+            FROM channel_inbound_events e
+            INNER JOIN runs r
+              ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
+            INNER JOIN channel_accounts a
+              ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
+            WHERE e.status='admitted' AND e.kind='message'
+              AND r.status IN ('queued','running')
+              AND a.enabled
+              AND a.authentication_state IN ('not_required','authenticated')
+            ORDER BY e.created_at, e.id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var result = new Dictionary<Guid, ChannelTypingTarget>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var id = reader.GetGuid(0);
+            var account = new ChannelAccountContext(
+                reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
+                ChannelConfiguration.Parse(reader.GetString(4)));
+            var indicator = new ChannelTypingIndicator(
+                id, reader.GetString(5),
+                new(reader.IsDBNull(6) ? null : reader.GetString(6),
+                    reader.GetString(7),
+                    reader.IsDBNull(8) ? null : reader.GetString(8)),
+                reader.IsDBNull(9) ? null : reader.GetString(9));
+            result.Add(id, new(account, indicator));
+        }
+        return result;
+    }
+
+    private async Task TrySetTypingAsync(
+        ChannelTypingTarget target,
+        bool isTyping,
+        CancellationToken cancellationToken)
+    {
+        if (!adapters.TryResolveCapability<IChannelOutboundTypingIndicatorsCapability>(
+                target.Account.Type, out var capability)
+            || capability is null) return;
+        try
+        {
+            await capability.SetTypingAsync(
+                target.Account, target.Indicator, isTyping, cancellationToken);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Typing is deliberately best-effort and never changes durable turn or
+            // delivery outcomes. The next reconciliation retries active indicators.
+            logger.LogWarning(exception,
+                "Channel typing indicator {IndicatorId} could not be updated",
+                target.Indicator.Id);
+        }
+    }
+}
+
 internal sealed record ChannelOutboxItem(
     Guid Id,
     Guid AccountId,
@@ -432,7 +563,8 @@ internal sealed record ChannelOutboxItem(
 
 internal sealed class ChannelOutboxStore(
     IConfiguration configuration,
-    ChannelTransportWakeSignal wakeSignal)
+    ChannelTransportWakeSignal wakeSignal,
+    ChannelTypingWakeSignal typingWakeSignal)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -492,7 +624,11 @@ internal sealed class ChannelOutboxStore(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) > 0) wakeSignal.Signal();
+        if (await command.ExecuteNonQueryAsync(cancellationToken) > 0)
+        {
+            wakeSignal.Signal();
+            typingWakeSignal.Signal();
+        }
     }
 
     internal async Task<ChannelOutboxItem?> ClaimAsync(CancellationToken cancellationToken)

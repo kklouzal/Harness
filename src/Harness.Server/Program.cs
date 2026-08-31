@@ -71,6 +71,7 @@ builder.Services.AddSingleton<CloakCredentialStore>();
 builder.Services.AddSingleton<ICloakBridgeLauncher, CloakBridgeLauncher>();
 builder.Services.AddSingleton<ChannelRuntimeWakeSignal>();
 builder.Services.AddSingleton<ChannelTransportWakeSignal>();
+builder.Services.AddSingleton<ChannelTypingWakeSignal>();
 builder.Services.AddSingleton<ChannelInboxStore>();
 builder.Services.AddSingleton<ChannelOutboxStore>();
 builder.Services.AddSingleton<CloakRuntimeControl>();
@@ -80,6 +81,7 @@ builder.Services.AddSingleton<IChannelRuntimeTransport>(sp =>
 builder.Services.AddSingleton<ChannelRuntimeTransportCatalog>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<CloakRuntimeHost>());
 builder.Services.AddHostedService<ChannelInboxWorker>();
+builder.Services.AddHostedService<ChannelTypingWorker>();
 builder.Services.AddHostedService<ChannelOutboxWorker>();
 builder.Services.AddSingleton<IChannelPlugin, CloakChannelAdapter>();
 builder.Services.AddSingleton<ProviderCompactionService>();

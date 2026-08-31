@@ -160,7 +160,20 @@ internal interface IChannelInboundMessageDeletesCapability;
 internal interface IChannelOutboundMessageDeletesCapability;
 internal interface IChannelInboundReadReceiptsCapability;
 internal interface IChannelOutboundReadReceiptsCapability;
-internal interface IChannelOutboundTypingIndicatorsCapability;
+internal sealed record ChannelTypingIndicator(
+    Guid Id,
+    string ConversationKind,
+    ChannelNativeAddress Address,
+    string? NativeGroupId);
+
+internal interface IChannelOutboundTypingIndicatorsCapability
+{
+    Task SetTypingAsync(
+        ChannelAccountContext account,
+        ChannelTypingIndicator indicator,
+        bool isTyping,
+        CancellationToken cancellationToken);
+}
 internal interface IChannelOutboundStreamingCapability;
 internal interface IChannelHealthCapability;
 internal interface IChannelAuthenticationCapability

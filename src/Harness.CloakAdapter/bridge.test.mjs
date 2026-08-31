@@ -10,6 +10,7 @@ import {
   readyEnvelope,
   splitForSend,
   validateSendCommand,
+  validateTypingCommand,
 } from './bridge.mjs'
 
 test('startup rejects insecure gateways unless explicitly enabled', () => {
@@ -56,6 +57,18 @@ test('outbound commands enforce Cloak DM and server-channel topology', () => {
     scopeId: null, targetUserId: null }), /Invalid group/)
   assert.throws(() => validateSendCommand({ ...base, conversationKind: 'group',
     scopeId: 'server', targetUserId: null, threadId: 'thread' }), /Invalid Cloak send/)
+})
+
+test('typing commands require an exact server-channel target and boolean state', () => {
+  const command = { indicatorId: 'indicator', scopeId: 'server',
+    conversationId: 'channel', groupId: 'group', isTyping: true }
+  assert.equal(validateTypingCommand(command), command)
+  assert.throws(() => validateTypingCommand({ ...command, scopeId: null }),
+    /Invalid Cloak typing/)
+  assert.throws(() => validateTypingCommand({ ...command, isTyping: 'true' }),
+    /Invalid Cloak typing/)
+  assert.throws(() => validateTypingCommand({ ...command, groupId: '' }),
+    /Invalid Cloak typing/)
 })
 
 test('inbound envelope preserves opaque ids and direct-message topology', () => {

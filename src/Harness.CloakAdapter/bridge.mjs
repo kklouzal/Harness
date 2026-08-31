@@ -88,6 +88,18 @@ export function validateSendCommand(command) {
   return command
 }
 
+export function validateTypingCommand(command) {
+  if (!command || typeof command !== 'object'
+      || !validString(command.indicatorId, 100)
+      || !validString(command.scopeId)
+      || !validString(command.conversationId)
+      || command.groupId != null && !validString(command.groupId)
+      || typeof command.isTyping !== 'boolean') {
+    throw new Error('Invalid Cloak typing command.')
+  }
+  return command
+}
+
 export function inboundEnvelope(msg, groupId) {
   return {
     type: 'inbound', eventKey: `message:${msg.messageId}`, kind: 'message',
@@ -166,6 +178,19 @@ async function handleSend(command) {
       ...(dispatched
         ? { outcome: 'indeterminate', error: `A multi-part Cloak send may be partial: ${safeError(reason)}` }
         : classifySendError(reason)) })
+  }
+}
+
+async function handleTyping(command) {
+  try {
+    if (!client?.user) throw new Error('Cloak client is not ready.')
+    validateTypingCommand(command)
+    await client.sendTyping(command.scopeId, command.conversationId,
+      command.isTyping, validString(command.groupId) ? command.groupId : undefined)
+    emit({ type: 'typing_result', indicatorId: command.indicatorId, succeeded: true })
+  } catch (reason) {
+    emit({ type: 'typing_result', indicatorId: command?.indicatorId ?? null,
+      succeeded: false, error: safeError(reason) })
   }
 }
 
@@ -249,6 +274,13 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       sendChain = sendChain.then(() => handleSend(value)).catch((reason) => emit({
         type: 'send_result', deliveryId: value?.deliveryId ?? null,
         outcome: 'failed', error: safeError(reason),
+      }))
+    } else if (value?.type === 'typing') {
+      // Both operations move Cloak's selection cursor, so keep their
+      // select-then-action sequences ordered through one local chain.
+      sendChain = sendChain.then(() => handleTyping(value)).catch((reason) => emit({
+        type: 'typing_result', indicatorId: value?.indicatorId ?? null,
+        succeeded: false, error: safeError(reason),
       }))
     }
   })

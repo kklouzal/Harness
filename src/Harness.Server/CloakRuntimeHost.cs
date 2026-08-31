@@ -31,6 +31,14 @@ internal sealed class CloakRuntimeControl(
     internal Task StopAccountAsync(Guid accountId, CancellationToken cancellationToken) =>
         services.GetRequiredService<CloakRuntimeHost>()
             .StopAccountAsync(accountId, cancellationToken);
+
+    internal Task SetTypingAsync(
+        Guid accountId,
+        ChannelTypingIndicator indicator,
+        bool isTyping,
+        CancellationToken cancellationToken) =>
+        services.GetRequiredService<CloakRuntimeHost>()
+            .SetTypingAsync(accountId, indicator, isTyping, cancellationToken);
 }
 
 internal static class CloakInboundMapper
@@ -149,6 +157,25 @@ internal sealed class CloakRuntimeHost(
         return process is null
             ? new(ChannelSendOutcome.Retryable, "Cloak account is not connected.")
             : await process.SendAsync(delivery, cancellationToken);
+    }
+
+    internal async Task SetTypingAsync(
+        Guid accountId,
+        ChannelTypingIndicator indicator,
+        bool isTyping,
+        CancellationToken cancellationToken)
+    {
+        CloakBridgeProcess? process;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            process = _running.TryGetValue(accountId, out var running)
+                      && running.Ready && !running.Process.HasExited
+                ? running.Process : null;
+        }
+        finally { _gate.Release(); }
+        if (process is not null)
+            await process.SetTypingAsync(indicator, isTyping, cancellationToken);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

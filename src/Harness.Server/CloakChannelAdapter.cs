@@ -287,6 +287,7 @@ internal sealed class CloakChannelAdapter(
       IChannelOutboundDirectMessagesCapability,
       IChannelInboundGroupMessagesCapability,
       IChannelOutboundGroupMessagesCapability,
+      IChannelOutboundTypingIndicatorsCapability,
       IChannelHealthCapability,
       IChannelAuthenticationCapability,
       IChannelAccountDeletionCapability,
@@ -304,6 +305,7 @@ internal sealed class CloakChannelAdapter(
         ChannelCapabilities.OutboundDirectMessages |
         ChannelCapabilities.InboundGroupMessages |
         ChannelCapabilities.OutboundGroupMessages |
+        ChannelCapabilities.OutboundTypingIndicators |
         ChannelCapabilities.Health |
         ChannelCapabilities.Authentication,
         [
@@ -408,6 +410,17 @@ internal sealed class CloakChannelAdapter(
     public ChannelNativeAddress ValidateBindingAddress(
         string conversationKind,
         ChannelNativeAddress address) => ValidateAddress(conversationKind, address);
+
+    public Task SetTypingAsync(
+        ChannelAccountContext account,
+        ChannelTypingIndicator indicator,
+        bool isTyping,
+        CancellationToken cancellationToken) =>
+        // Cloak SDK 0.2.1 exposes channel typing through a required server cursor;
+        // it has no direct-message typing operation.
+        indicator.ConversationKind == "group"
+            ? runtime.SetTypingAsync(account.Id, indicator, isTyping, cancellationToken)
+            : Task.CompletedTask;
 
     internal static ChannelNativeAddress ValidateAddress(
         string conversationKind,
@@ -624,6 +637,8 @@ internal sealed class CloakBridgeProcess(
     private const int MaxLineCharacters = 8_388_608;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly Dictionary<Guid, TaskCompletionSource<ChannelSendResult>> _pending = [];
+    private readonly Dictionary<Guid, TaskCompletionSource<(bool Succeeded, string? Error)>>
+        _pendingTyping = [];
     private readonly object _gate = new();
     private Task? _reader;
     private bool _disposed;
@@ -671,6 +686,47 @@ internal sealed class CloakBridgeProcess(
         }
     }
 
+    internal async Task SetTypingAsync(
+        ChannelTypingIndicator indicator,
+        bool isTyping,
+        CancellationToken cancellationToken)
+    {
+        if (indicator.ConversationKind != "group"
+            || indicator.Address.ScopeId is null
+            || indicator.Address.ThreadId is not null)
+            throw new ChannelProtocolException(
+                "Cloak typing requires a server text-channel address.");
+        var completion = new TaskCompletionSource<(bool Succeeded, string? Error)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate) _pendingTyping.Add(indicator.Id, completion);
+        try
+        {
+            await WriteAsync(new
+            {
+                type = "typing",
+                indicatorId = indicator.Id,
+                scopeId = indicator.Address.ScopeId,
+                conversationId = indicator.Address.ConversationId,
+                groupId = indicator.NativeGroupId,
+                isTyping
+            }, cancellationToken);
+            var result = await completion.Task.WaitAsync(
+                TimeSpan.FromSeconds(30), cancellationToken);
+            if (!result.Succeeded)
+                throw new ChannelProtocolException(
+                    result.Error ?? "Cloak could not update its typing indicator.");
+        }
+        catch (TimeoutException exception)
+        {
+            throw new ChannelAuthenticationUnavailableException(
+                "Cloak did not report a typing outcome before the timeout.", exception);
+        }
+        finally
+        {
+            lock (_gate) _pendingTyping.Remove(indicator.Id);
+        }
+    }
+
     internal async Task WriteAsync(object value, CancellationToken cancellationToken)
     {
         var json = JsonSerializer.Serialize(value);
@@ -707,13 +763,23 @@ internal sealed class CloakBridgeProcess(
                     CommentHandling = JsonCommentHandling.Disallow
                 });
                 var value = document.RootElement.Clone();
-                if (value.TryGetProperty("type", out var typeValue)
-                    && typeValue.GetString() == "send_result"
+                var type = value.TryGetProperty("type", out var typeValue)
+                           && typeValue.ValueKind == JsonValueKind.String
+                    ? typeValue.GetString() : null;
+                if (type == "send_result"
                     && TryReadSendResult(value, out var deliveryId, out var result))
                 {
                     TaskCompletionSource<ChannelSendResult>? completion;
                     lock (_gate) _pending.TryGetValue(deliveryId, out completion);
                     completion?.TrySetResult(result!);
+                }
+                else if (type == "typing_result"
+                         && TryReadTypingResult(value, out var indicatorId,
+                             out var typingResult))
+                {
+                    TaskCompletionSource<(bool Succeeded, string? Error)>? completion;
+                    lock (_gate) _pendingTyping.TryGetValue(indicatorId, out completion);
+                    completion?.TrySetResult(typingResult);
                 }
                 await onEvent(value);
             }
@@ -738,8 +804,30 @@ internal sealed class CloakBridgeProcess(
                 foreach (var completion in _pending.Values)
                     completion.TrySetResult(new(ChannelSendOutcome.Indeterminate,
                         "The Cloak bridge stopped after delivery dispatch."));
+                foreach (var completion in _pendingTyping.Values)
+                    completion.TrySetResult((false,
+                        "The Cloak bridge stopped before updating its typing indicator."));
             }
         }
+    }
+
+    internal static bool TryReadTypingResult(
+        JsonElement value,
+        out Guid indicatorId,
+        out (bool Succeeded, string? Error) result)
+    {
+        indicatorId = Guid.Empty;
+        result = default;
+        if (!value.TryGetProperty("indicatorId", out var id)
+            || !Guid.TryParse(id.GetString(), out indicatorId)
+            || !value.TryGetProperty("succeeded", out var succeeded)
+            || succeeded.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return false;
+        var error = value.TryGetProperty("error", out var errorValue)
+                    && errorValue.ValueKind == JsonValueKind.String
+            ? CloakBridgeLauncher.Bound(errorValue.GetString()!, 1_000) : null;
+        result = (succeeded.GetBoolean(), error);
+        return true;
     }
 
     private static bool TryReadSendResult(

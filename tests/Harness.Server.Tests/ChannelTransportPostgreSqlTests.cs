@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
@@ -7,6 +8,80 @@ namespace Harness.Server.Tests;
 
 public sealed class ChannelTransportPostgreSqlTests
 {
+    [PostgreSqlFact]
+    public async Task TypingTracksOnlyAuthorizedActiveChannelTurns()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-typing-{Guid.NewGuid():N}", "Channel Typing"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id, RecordingTypingPlugin.Type);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var inboxWorker = new ChannelInboxWorker(
+                inbox,
+                factory.Services.GetRequiredService<IChannelConversationControl>(),
+                factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
+                factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
+                factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
+                factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
+                factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
+                NullLogger<ChannelInboxWorker>.Instance);
+            var recorder = new RecordingTypingPlugin();
+            var typingWorker = new ChannelTypingWorker(
+                factory.Services.GetRequiredService<IConfiguration>(),
+                new ChannelAdapterCatalog([recorder]),
+                factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
+                factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
+                NullLogger<ChannelTypingWorker>.Instance);
+            var account = new ChannelAccountContext(
+                accountId, owner.Id, RecordingTypingPlugin.Type,
+                System.Text.Json.JsonSerializer.SerializeToElement(new { }));
+
+            await inbox.ReceiveAsync(account, Envelope("denied", "stranger", "private"),
+                CancellationToken.None);
+            await inboxWorker.ProcessAsync(
+                Require(await inbox.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            await typingWorker.ReconcileOnceAsync(CancellationToken.None);
+            Assert.Empty(recorder.Updates);
+
+            await inbox.ReceiveAsync(account, Envelope("allowed", "allowed", "work"),
+                CancellationToken.None);
+            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await inboxWorker.ProcessAsync(receipt, CancellationToken.None);
+            var runId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+
+            await typingWorker.ReconcileOnceAsync(CancellationToken.None);
+            await typingWorker.ReconcileOnceAsync(CancellationToken.None);
+            Assert.Equal([true, true], recorder.Updates.Select(update => update.IsTyping));
+            Assert.All(recorder.Updates, update =>
+            {
+                Assert.Equal(receipt.Id, update.Indicator.Id);
+                Assert.Equal("server", update.Indicator.Address.ScopeId);
+                Assert.Equal("channel", update.Indicator.Address.ConversationId);
+                Assert.Equal("group", update.Indicator.NativeGroupId);
+            });
+
+            await CompleteRunAsync(connectionString, runId, owner.Id, conversation.Id,
+                "done");
+            await typingWorker.ReconcileOnceAsync(CancellationToken.None);
+            Assert.Equal([true, true, false],
+                recorder.Updates.Select(update => update.IsTyping));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task IngressAdmissionSerializationProjectionAndDeliveryAreDurable()
     {
@@ -33,6 +108,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
                 wake,
+                factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
                 factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
                 NullLogger<ChannelInboxWorker>.Instance);
             var account = new ChannelAccountContext(
@@ -184,6 +260,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
                 factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
                 factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
                 NullLogger<ChannelInboxWorker>.Instance);
             var account = new ChannelAccountContext(
@@ -228,13 +305,14 @@ public sealed class ChannelTransportPostgreSqlTests
         Guid accountId,
         Guid bindingId,
         Guid agentId,
-        Guid conversationId)
+        Guid conversationId,
+        string accountType = CloakChannelAdapter.Type)
     {
         const string sql = """
             INSERT INTO channel_accounts (
                 id, owner_user_id, name, type, configuration,
                 authentication_state, authentication_display_name, enabled)
-            VALUES (@account, @owner, 'Cloak test', 'cloak', '{}'::jsonb,
+            VALUES (@account, @owner, 'Channel test', @type, '{}'::jsonb,
                     'authenticated', 'test-bot', TRUE);
             INSERT INTO channel_bindings (
                 id, owner_user_id, account_id, agent_id, conversation_id,
@@ -254,6 +332,7 @@ public sealed class ChannelTransportPostgreSqlTests
         command.Parameters.AddWithValue("binding", bindingId);
         command.Parameters.AddWithValue("agent", agentId);
         command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("type", accountType);
         await command.ExecuteNonQueryAsync();
     }
 
@@ -335,5 +414,32 @@ public sealed class ChannelTransportPostgreSqlTests
     {
         Assert.NotNull(value);
         return value!;
+    }
+
+    private sealed class RecordingTypingPlugin :
+        IChannelPlugin,
+        IChannelOutboundTextCapability,
+        IChannelOutboundGroupMessagesCapability,
+        IChannelOutboundTypingIndicatorsCapability
+    {
+        internal const string Type = "typing-test";
+        internal List<(ChannelTypingIndicator Indicator, bool IsTyping)> Updates { get; } = [];
+
+        public ChannelPluginDescriptor Descriptor { get; } = new(
+            Type, "Typing test",
+            ChannelCapabilities.OutboundText |
+            ChannelCapabilities.OutboundGroupMessages |
+            ChannelCapabilities.OutboundTypingIndicators,
+            []);
+
+        public Task SetTypingAsync(
+            ChannelAccountContext account,
+            ChannelTypingIndicator indicator,
+            bool isTyping,
+            CancellationToken cancellationToken)
+        {
+            Updates.Add((indicator, isTyping));
+            return Task.CompletedTask;
+        }
     }
 }

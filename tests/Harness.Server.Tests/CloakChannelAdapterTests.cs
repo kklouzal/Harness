@@ -185,6 +185,35 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void BridgeTypingResultsRequireExactOperationIdentityAndBooleanOutcome()
+    {
+        var id = Guid.NewGuid();
+        Assert.True(CloakBridgeProcess.TryReadTypingResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "typing_result",
+                indicatorId = id,
+                succeeded = true
+            }), out var parsedId, out var result));
+        Assert.Equal(id, parsedId);
+        Assert.True(result.Succeeded);
+        Assert.Null(result.Error);
+
+        Assert.False(CloakBridgeProcess.TryReadTypingResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                indicatorId = "not-a-guid",
+                succeeded = true
+            }), out _, out _));
+        Assert.False(CloakBridgeProcess.TryReadTypingResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                indicatorId = id,
+                succeeded = "true"
+            }), out _, out _));
+    }
+
+    [Fact]
     public void CloakBindingTopologyRequiresServerChannelsAndUnscopedDms()
     {
         Assert.Equal(new ChannelNativeAddress("server", "channel", null),

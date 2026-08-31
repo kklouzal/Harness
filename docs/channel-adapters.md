@@ -8,7 +8,7 @@ Harness ships Cloak as its first external channel adapter. The same boundary is 
 
 Web Chat is not an adapter. It reads the canonical PostgreSQL records and remains the lossless source of truth. A channel is a deliberately lossy external ingress/projection: reasoning, tools, live deltas, and Web-only turns are not mirrored merely because they exist in the canonical transcript.
 
-The installed `cloak` descriptor advertises only inbound/outbound text for direct and server-channel conversations, authentication, and runtime health. It does not claim threads, replies, history import, edits, deletes, reactions, files, read receipts, typing, streaming, voice, webhooks, or administrative actions.
+The installed `cloak` descriptor advertises inbound/outbound text for direct and server-channel conversations, outbound server-channel typing indicators, authentication, and runtime health. It does not claim threads, replies, history import, edits, deletes, reactions, files, read receipts, streaming, voice, webhooks, or administrative actions. Cloak SDK 0.2.1 requires a server cursor for typing and exposes no DM typing operation, so Harness correctly limits this capability to server channels.
 
 ## Core vocabulary and authority
 
@@ -34,6 +34,7 @@ Transport execution is separate from discovery:
 
 - `ChannelInboundEnvelope` carries a bounded event key/kind, direct-or-group kind, opaque address, sender/message/group IDs, text, and optional native time.
 - `IChannelRuntimeTransport.SendAsync` receives a stable Core delivery ID and normalized target.
+- `IChannelOutboundTypingIndicatorsCapability.SetTypingAsync` receives a stable processing indicator and desired boolean state; Core owns when an authorized turn is active while each adapter translates provider TTL, throttling, and routing semantics.
 - `ChannelSendResult` distinguishes `Retryable` (known not to have reached the wire), `Indeterminate` (possibly on wire), `Rejected`, and `Failed`.
 - `ChannelRuntimeTransportCatalog` requires exact agreement between outbound descriptors and installed runtime transports without exposing Cloak types to inbox/outbox Core code.
 
@@ -41,7 +42,7 @@ Webhook, long-poll, gateway, and SDK-sidecar lifecycle APIs intentionally do not
 
 ## Cloak protocol boundary
 
-Harness pins the official ESM `@cloak-software/bot-sdk` package at `0.2.1` under Node 24.13.1. A narrow JSON-lines bridge runs as a child process per enabled account. The token is written once over redirected stdin; it is not an argument, environment variable, database value, or log field. The bridge accepts only startup, send, and stop messages and emits only bounded normalized lifecycle, inbound, send-result, and rejection messages.
+Harness pins the official ESM `@cloak-software/bot-sdk` package at `0.2.1` under Node 24.13.1. A narrow JSON-lines bridge runs as a child process per enabled account. The token is written once over redirected stdin; it is not an argument, environment variable, database value, or log field. The bridge accepts only startup, send, typing, and stop messages and emits only bounded normalized lifecycle, inbound, send-result, typing-result, and rejection messages.
 
 The SDK—not Harness—implements Cloak authentication, AES-256-GCM/HPKE encryption, server key epochs, DM keys, reconnect, and wire framing. Harness never handles ciphertext or reimplements crypto. An undecryptable SDK message has empty content and is dropped; ciphertext is never substituted as user text.
 
@@ -103,6 +104,12 @@ Core rechecks the same account/address/user authorization under lock. It rejects
 
 The management-side “Start fresh” action calls the same service with owner, binding revision, and a stable request ID.
 
+## Typing indicators
+
+An authorized message begins one Core processing indicator only after the inbox event and queued run commit atomically. Denied, malformed, busy, and `/new` events never trigger typing. A provider-neutral reconciler derives desired typing state from admitted channel events whose runs are still `queued` or `running`; it refreshes active state every four seconds and is also woken immediately by admission and terminal outbox projection. That database-derived reconciliation restores indicators after a process reconnect or Harness restart without persisting misleading ephemeral state.
+
+The Cloak adapter translates `true`/`false` into SDK `sendTyping()` calls for server channels. Cloak routes typing through the sender's selected channel cursor, so the bridge serializes typing and message sends through the same local action chain. Repeated `true` refreshes the client-side indicator before Cloak clients expire it at roughly ten seconds; `false` clears it promptly when the run finishes. The SDK has no positive display acknowledgement, so typing remains best-effort: an indicator failure is logged but never changes the durable run or response outcome. Direct-message turns continue normally without a typing indicator because the pinned SDK exposes no DM-safe typing target.
+
 ## Outbound behavior and delivery truth
 
 Only terminal results of turns that originated from a channel inbox event are projected back to that address. A turn started in Web Chat is canonical and visible there but does not unexpectedly broadcast to Cloak. Successful runs project their final durable assistant message; failed or cancelled runs project a bounded generic failure. Reasoning, tool arguments/results, provider errors, and transient deltas are never sent.
@@ -149,7 +156,7 @@ Compose mounts `channel-data` at `/var/lib/harness/channels`. Kubernetes uses th
 ## Deliberately unsupported today
 
 - Cloak history import/search, attachments, embeds, webhooks, REST, voice, member enumeration, and moderation
-- channel edits/deletes/reactions/replies/threads/typing/read receipts/live streaming
+- channel edits/deletes/reactions/replies/threads/read receipts/live streaming
 - mention-only invocation and finer per-user tool permissions
 - fan-out of Web-originated turns or one canonical turn to multiple bindings
 - automatic channel/user discovery and cross-channel identity linking
@@ -158,4 +165,4 @@ Compose mounts `channel-data` at `/var/lib/harness/channels`. Kubernetes uses th
 
 ## Authoritative Cloak references
 
-Implementation decisions are based on Cloak's official [quickstart](https://docs.cloak.chat/quickstart), [installation](https://docs.cloak.chat/install), [bot model](https://docs.cloak.chat/concepts/how-bots-work), [encryption lanes](https://docs.cloak.chat/concepts/encryption-lanes), [message delivery](https://docs.cloak.chat/concepts/message-delivery), [keys and keystore](https://docs.cloak.chat/concepts/keys-and-keystore), [connection lifecycle](https://docs.cloak.chat/concepts/connection-lifecycle), [permissions](https://docs.cloak.chat/concepts/permissions), [sending](https://docs.cloak.chat/guides/sending-messages), [direct messages](https://docs.cloak.chat/guides/direct-messages), [slash commands](https://docs.cloak.chat/guides/slash-commands), [known limitations](https://docs.cloak.chat/production/known-limitations), [types](https://docs.cloak.chat/api-reference/types), [events](https://docs.cloak.chat/api-reference/events), [client API](https://docs.cloak.chat/api-reference/client), and [developer terms](https://docs.cloak.chat/legal/developer-terms).
+Implementation decisions are based on Cloak's official [quickstart](https://docs.cloak.chat/quickstart), [installation](https://docs.cloak.chat/install), [bot model](https://docs.cloak.chat/concepts/how-bots-work), [encryption lanes](https://docs.cloak.chat/concepts/encryption-lanes), [message delivery](https://docs.cloak.chat/concepts/message-delivery), [keys and keystore](https://docs.cloak.chat/concepts/keys-and-keystore), [connection lifecycle](https://docs.cloak.chat/concepts/connection-lifecycle), [permissions](https://docs.cloak.chat/concepts/permissions), [sending](https://docs.cloak.chat/guides/sending-messages), [direct messages](https://docs.cloak.chat/guides/direct-messages), [typing and presence](https://docs.cloak.chat/guides/typing-presence-and-profile), [slash commands](https://docs.cloak.chat/guides/slash-commands), [known limitations](https://docs.cloak.chat/production/known-limitations), [types](https://docs.cloak.chat/api-reference/types), [events](https://docs.cloak.chat/api-reference/events), [client API](https://docs.cloak.chat/api-reference/client), and [developer terms](https://docs.cloak.chat/legal/developer-terms).
