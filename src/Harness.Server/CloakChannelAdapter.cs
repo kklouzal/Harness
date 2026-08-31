@@ -316,7 +316,28 @@ internal sealed class CloakChannelAdapter(
                 Required: true,
                 HelpText: "Shown once by Cloak. Stored write-only in the dedicated channel state volume.",
                 MaximumLength: MaxTokenLength)
-        ]);
+        ],
+        new(
+            "Cloak routes by opaque IDs, not names. For a server channel, use the serverId and channelId carried by a message in that channel. For a direct message, use its dmId (the same value as channelId). Authorize senders with their authorId values.",
+            new("Harness display name",
+                "A Harness-only label for this route, such as “Team / #support”. It appears in Channels and Web Chat, is never sent to Cloak, and does not affect matching.",
+                "Team / #support"),
+            new("Allowed Cloak user IDs",
+                "Enter one exact Cloak message authorId per line. You may append “ | Display label” for a Harness-only label. Names alone do not authorize a user; an empty list admits nobody.",
+                "cloak-user-id | Alice\nanother-user-id | Bob", Required: false),
+            new("Direct message",
+                "Routes one 1:1 Cloak direct message. A DM has no server ID, and Cloak does not support group DMs.",
+                new("Cloak DM ID",
+                    "Enter the dmId carried by a message in this 1:1 DM. Cloak exposes the same value as that message's channelId.",
+                    "dmId")),
+            new("Server channel",
+                "Routes one text channel in one Cloak server. The bot must belong to that server and have permission to view and send in the channel.",
+                new("Cloak channel ID",
+                    "Enter the channelId carried by a message in this channel. Do not enter the channel name or its groupId.",
+                    "channelId"),
+                new("Cloak server ID",
+                    "Enter the non-null serverId carried by a message in this channel. Do not enter the server name.",
+                    "serverId"))));
 
     public async Task<ChannelAuthenticationStatus> GetAuthenticationStatusAsync(
         ChannelAccountContext account,

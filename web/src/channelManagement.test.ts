@@ -24,10 +24,24 @@ test('channel descriptors retain provider-neutral fields and capability discover
     configurationFields: [
       { key: 'token', label: 'Bot token', kind: 'secret', required: true, helpText: null, minimum: null, maximum: null, maximumLength: 4096 },
     ],
+    bindingPresentation: {
+      helpText: 'Use Discord IDs, not names.',
+      displayName: { label: 'Harness display name', helpText: 'Local label.', placeholder: 'Support', required: true },
+      allowedUsers: { label: 'Discord user IDs', helpText: 'One user ID per line.', placeholder: null, required: false },
+      direct: null,
+      group: {
+        label: 'Server channel', helpText: 'One Discord server channel.',
+        conversationId: { label: 'Channel ID', helpText: 'Discord channel ID.', placeholder: null, required: true },
+        scopeId: { label: 'Server ID', helpText: 'Discord server ID.', placeholder: null, required: true },
+        threadId: null,
+      },
+    },
   }])
   assert.ok(plugin)
   assert.equal(pluginSupportsInboundKind(plugin, 'group'), true)
   assert.equal(pluginSupportsInboundKind(plugin, 'direct'), false)
+  assert.equal(plugin.bindingPresentation?.group?.scopeId?.label, 'Server ID')
+  assert.equal(plugin.bindingPresentation?.allowedUsers.required, false)
 })
 
 test('accounts expose no credential material and enforce authentication readiness', () => {

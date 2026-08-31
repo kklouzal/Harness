@@ -13,6 +13,7 @@ import {
   pluginSupportsInboundKind,
   type ChannelAccount,
   type ChannelBinding,
+  type ChannelBindingFieldPresentation,
   type ChannelConfigurationField,
   type ChannelPluginDescriptor,
   type ChannelRuntime,
@@ -55,6 +56,9 @@ const emptyBinding = (agents: AgentOption[]): BindingDraft => ({
   allowedUsers: '',
   enabled: true,
 })
+
+const bindingFieldLabel = (field: ChannelBindingFieldPresentation): string =>
+  `${field.label}${field.required ? '' : ' (optional)'}`
 
 const accountValues = (
   plugin: ChannelPluginDescriptor | undefined,
@@ -185,11 +189,16 @@ export function ChannelsView({
   const draftPlugin = plugins.find((plugin) => plugin.type === accountDraft.type)
   const credentialFields = selectedPlugin?.configurationFields.filter((field) => field.kind === 'secret') ?? []
   const supportedKinds = useMemo(() => selectedPlugin
-    ? (['direct', 'group'] as const).filter((kind) => pluginSupportsInboundKind(selectedPlugin, kind))
+    ? (['direct', 'group'] as const).filter((kind) =>
+      pluginSupportsInboundKind(selectedPlugin, kind)
+      && selectedPlugin.bindingPresentation?.[kind] != null)
     : [], [selectedPlugin])
+  const bindingPresentation = selectedPlugin?.bindingPresentation ?? null
+  const activeBindingKind = bindingPresentation?.[bindingDraft.conversationKind] ?? null
   const canBind = Boolean(selectedAccount?.enabled
     && accountAuthenticationReady(selectedAccount)
     && selectedPlugin
+    && bindingPresentation
     && supportedKinds.length > 0)
 
   useEffect(() => {
@@ -350,6 +359,17 @@ export function ChannelsView({
     setShowBindingForm(true)
   }
 
+  function setBindingConversationKind(conversationKind: 'direct' | 'group') {
+    const kind = bindingPresentation?.[conversationKind]
+    setBindingDraft({
+      ...bindingDraft,
+      conversationKind,
+      nativeScopeId: kind?.scopeId ? bindingDraft.nativeScopeId : '',
+      nativeConversationId: '',
+      nativeThreadId: kind?.threadId ? bindingDraft.nativeThreadId : '',
+    })
+  }
+
   function saveBinding(event: FormEvent) {
     event.preventDefault()
     if (!selectedAccount) return
@@ -462,30 +482,38 @@ export function ChannelsView({
           </section>
 
           <section className={`${workspaceClasses.surface} channel-routing-card`}>
-            <div className="channel-section-heading"><div><strong>Allowed conversations</strong><p>Only an exact native address and an enabled native user ID are admitted. Names are labels only.</p></div><button disabled={!canBind || agents.length === 0 || mutation} onClick={openNewBinding} type="button">Add conversation</button></div>
+            <div className="channel-section-heading"><div><strong>Allowed conversations</strong><p>{bindingPresentation?.helpText ?? 'Only an exact native address and an enabled native user ID are admitted. Names are labels only.'}</p></div><button disabled={!canBind || agents.length === 0 || mutation} onClick={openNewBinding} type="button">Add conversation</button></div>
             {!canBind && <p className="muted">Authenticate and enable this account before adding routing.</p>}
-            {showBindingForm && <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
-              <label><span>Display name</span><input maxLength={200} required value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value })} /></label>
+            {showBindingForm && bindingPresentation && activeBindingKind && <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
+              <label><span>{bindingFieldLabel(bindingPresentation.displayName)}</span><input maxLength={200} placeholder={bindingPresentation.displayName.placeholder ?? undefined} required={bindingPresentation.displayName.required} value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value })} /><small>{bindingPresentation.displayName.helpText}</small></label>
               <label><span>Agent</span><select required value={bindingDraft.agentId} onChange={(event) => setBindingDraft({ ...bindingDraft, agentId: event.target.value })}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select><small>Changing this later starts a fresh canonical conversation for the new agent.</small></label>
-              <label><span>Conversation kind</span><select value={bindingDraft.conversationKind} onChange={(event) => setBindingDraft({ ...bindingDraft, conversationKind: event.target.value as 'direct' | 'group' })}>{supportedKinds.map((kind) => <option key={kind} value={kind}>{kind}</option>)}</select></label>
-              <label><span>Native scope ID (optional)</span><input maxLength={500} value={bindingDraft.nativeScopeId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeScopeId: event.target.value })} /><small>For example a Discord guild or Slack workspace ID.</small></label>
-              <label><span>Native conversation ID</span><input maxLength={500} required value={bindingDraft.nativeConversationId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeConversationId: event.target.value })} /></label>
-              {selectedPlugin?.capabilityNames.includes('inboundThreads') && <label><span>Native thread ID (optional)</span><input maxLength={500} value={bindingDraft.nativeThreadId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeThreadId: event.target.value })} /><small>Thread bindings are exact; a parent binding does not implicitly include every child thread.</small></label>}
-              <label className="channel-users-field"><span>Allowed native users</span><textarea rows={6} value={bindingDraft.allowedUsers} onChange={(event) => setBindingDraft({ ...bindingDraft, allowedUsers: event.target.value })} placeholder={'native-user-id | Optional display label\none-user-per-line'} /><small>One opaque user ID per line. An empty list admits nobody.</small></label>
+              <label><span>Conversation type</span><select value={bindingDraft.conversationKind} onChange={(event) => setBindingConversationKind(event.target.value as 'direct' | 'group')}>{supportedKinds.map((kind) => <option key={kind} value={kind}>{bindingPresentation[kind]?.label ?? kind}</option>)}</select><small>{activeBindingKind.helpText}</small></label>
+              {activeBindingKind.scopeId && <label><span>{bindingFieldLabel(activeBindingKind.scopeId)}</span><input maxLength={500} placeholder={activeBindingKind.scopeId.placeholder ?? undefined} required={activeBindingKind.scopeId.required} value={bindingDraft.nativeScopeId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeScopeId: event.target.value })} /><small>{activeBindingKind.scopeId.helpText}</small></label>}
+              <label><span>{bindingFieldLabel(activeBindingKind.conversationId)}</span><input maxLength={500} placeholder={activeBindingKind.conversationId.placeholder ?? undefined} required={activeBindingKind.conversationId.required} value={bindingDraft.nativeConversationId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeConversationId: event.target.value })} /><small>{activeBindingKind.conversationId.helpText}</small></label>
+              {activeBindingKind.threadId && <label><span>{bindingFieldLabel(activeBindingKind.threadId)}</span><input maxLength={500} placeholder={activeBindingKind.threadId.placeholder ?? undefined} required={activeBindingKind.threadId.required} value={bindingDraft.nativeThreadId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeThreadId: event.target.value })} /><small>{activeBindingKind.threadId.helpText}</small></label>}
+              <label className="channel-users-field"><span>{bindingFieldLabel(bindingPresentation.allowedUsers)}</span><textarea required={bindingPresentation.allowedUsers.required} rows={6} value={bindingDraft.allowedUsers} onChange={(event) => setBindingDraft({ ...bindingDraft, allowedUsers: event.target.value })} placeholder={bindingPresentation.allowedUsers.placeholder ?? undefined} /><small>{bindingPresentation.allowedUsers.helpText}</small></label>
               <label className="checkbox-label"><input checked={bindingDraft.enabled} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, enabled: event.target.checked })} /><span>Routing enabled</span></label>
               <div className={workspaceClasses.toolbar}><button disabled={mutation || supportedKinds.length === 0} type="submit">{editingBindingId ? 'Save routing' : 'Create routing'}</button><button onClick={() => setShowBindingForm(false)} type="button">Cancel</button></div>
             </form>}
             <div className="channel-binding-list">
-              {selectedBindings.map((binding) => <article className="channel-binding" key={binding.id}>
-                <div><strong>{binding.displayName}</strong><small>{binding.conversationKind} · {binding.agentName} · {binding.enabled ? 'enabled' : 'disabled'}</small></div>
-                <dl><div><dt>Native address</dt><dd>{[binding.nativeScopeId, binding.nativeConversationId, binding.nativeThreadId].filter(Boolean).join(' / ')}</dd></div><div><dt>Allowed users</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div><div><dt>Harness conversation</dt><dd>{binding.conversationId}</dd></div></dl>
-                <div className={workspaceClasses.toolbar}>
-                  <button disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">Open chat</button>
-                  <button disabled={mutation} onClick={() => startFreshConversation(binding)} type="button">Start fresh</button>
-                  <button disabled={mutation} onClick={() => openEditBinding(binding)} type="button">Edit</button>
-                  <button className="danger" disabled={mutation} onClick={() => deleteBinding(binding)} type="button">Remove</button>
-                </div>
-              </article>)}
+              {selectedBindings.map((binding) => {
+                const kind = bindingPresentation?.[binding.conversationKind]
+                const address = [
+                  binding.nativeScopeId && kind?.scopeId ? `${kind.scopeId.label}: ${binding.nativeScopeId}` : null,
+                  `${kind?.conversationId.label ?? 'Native conversation ID'}: ${binding.nativeConversationId}`,
+                  binding.nativeThreadId && kind?.threadId ? `${kind.threadId.label}: ${binding.nativeThreadId}` : null,
+                ].filter(Boolean).join(' · ')
+                return <article className="channel-binding" key={binding.id}>
+                  <div><strong>{binding.displayName}</strong><small>{kind?.label ?? binding.conversationKind} · {binding.agentName} · {binding.enabled ? 'enabled' : 'disabled'}</small></div>
+                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>Allowed users</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div><div><dt>Harness conversation</dt><dd>{binding.conversationId}</dd></div></dl>
+                  <div className={workspaceClasses.toolbar}>
+                    <button disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">Open chat</button>
+                    <button disabled={mutation} onClick={() => startFreshConversation(binding)} type="button">Start fresh</button>
+                    <button disabled={mutation} onClick={() => openEditBinding(binding)} type="button">Edit</button>
+                    <button className="danger" disabled={mutation} onClick={() => deleteBinding(binding)} type="button">Remove</button>
+                  </div>
+                </article>
+              })}
               {selectedBindings.length === 0 && <p className="muted">No external conversations are allowed for this account.</p>}
             </div>
           </section>

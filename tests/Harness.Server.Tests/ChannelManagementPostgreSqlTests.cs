@@ -534,7 +534,15 @@ public sealed class ChannelManagementPostgreSqlTests
                     Required: true, MaximumLength: 2_048),
                 new("token", "Bot token", ChannelConfigurationFieldType.Secret,
                     Required: true, MaximumLength: 4_096)
-            ]);
+            ],
+            ChannelBindingPresentationDescriptor.Generic with
+            {
+                Group = ChannelBindingPresentationDescriptor.Generic.Group! with
+                {
+                    ThreadId = new("Native thread ID", "The exact provider thread ID.",
+                        Required: false)
+                }
+            });
 
         public Task<ChannelAuthenticationStatus> GetAuthenticationStatusAsync(
             ChannelAccountContext account,

@@ -24,7 +24,9 @@ PostgreSQL is authoritative for owners, accounts, bindings, allowlists, agents, 
 
 ## Provider-neutral plugin boundary
 
-`IChannelPlugin` supplies a validated descriptor. `ChannelAdapterCatalog` snapshots all installed plugins at startup and rejects duplicate types, unknown flags, invalid field schemas, and descriptor/interface drift. Secret descriptor fields can only cross the no-store, write-only authentication endpoint; they never enter generic JSON configuration or API reads.
+`IChannelPlugin` supplies a validated descriptor. `ChannelAdapterCatalog` snapshots all installed plugins at startup and rejects duplicate types, unknown flags, invalid field schemas, missing binding guidance, and descriptor/interface drift. Secret descriptor fields can only cross the no-store, write-only authentication endpoint; they never enter generic JSON configuration or API reads.
+
+The descriptor also translates Core's stable binding fields into provider terminology for each supported conversation kind. It supplies provider-specific labels, requiredness, placeholders, and help for display labels, scope/conversation/thread IDs, and allowed user IDs. The web UI renders that metadata without branching on adapter type, so a Discord adapter can say server/channel, Slack can say workspace/channel, and Cloak can say server/channel/DM while Core continues to store only opaque normalized addresses.
 
 Transport execution is separate from discovery:
 
@@ -44,6 +46,8 @@ The SDK—not Harness—implements Cloak authentication, AES-256-GCM/HPKE encryp
 The default hosted endpoint is the SDK default (`wss://cloak.expatiate.net:2001`). A self-hosted `wss://` gateway can be configured. Plain `ws://` is rejected unless `allowInsecure` is explicitly enabled for local development, because the bot token crosses that connection.
 
 Only `view_text` and `message_send` are declared. A declaration is not a grant: a Cloak administrator still approves permissions per server, and the server remains authoritative if permissions change. SDK permission updates are tracked per observed server and the first missing grant is surfaced as a runtime warning without pretending that other servers are unusable. Harness does not request history or member enumeration; in particular it avoids the SDK's documented `fetchMembers` limitation.
+
+For Cloak bindings, a server channel uses the exact `serverId` and `channelId` carried by `messageCreate`; a direct message has no server and uses `dmId`, which Cloak also exposes as `channelId`. Allowed senders use exact `authorId` values. Channel, server, and user names remain display-only and never authorize or route traffic; a channel `groupId` is not the channel ID and is not part of a Harness text binding.
 
 ## Authentication, identity, and keys
 

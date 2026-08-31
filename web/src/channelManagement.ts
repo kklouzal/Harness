@@ -9,11 +9,35 @@ export type ChannelConfigurationField = {
   maximumLength: number | null
 }
 
+export type ChannelBindingFieldPresentation = {
+  label: string
+  helpText: string
+  placeholder: string | null
+  required: boolean
+}
+
+export type ChannelBindingKindPresentation = {
+  label: string
+  helpText: string
+  conversationId: ChannelBindingFieldPresentation
+  scopeId: ChannelBindingFieldPresentation | null
+  threadId: ChannelBindingFieldPresentation | null
+}
+
+export type ChannelBindingPresentation = {
+  helpText: string
+  displayName: ChannelBindingFieldPresentation
+  allowedUsers: ChannelBindingFieldPresentation
+  direct: ChannelBindingKindPresentation | null
+  group: ChannelBindingKindPresentation | null
+}
+
 export type ChannelPluginDescriptor = {
   type: string
   displayName: string
   capabilityNames: string[]
   configurationFields: ChannelConfigurationField[]
+  bindingPresentation: ChannelBindingPresentation | null
 }
 
 export type ChannelAccount = {
@@ -139,6 +163,60 @@ const timestamp = (value: unknown): value is string =>
 const integer = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 
+const decodeBindingFieldPresentation = (
+  value: unknown,
+): ChannelBindingFieldPresentation => {
+  const field = object(value)
+  if (!field || !string(field.label, 100) || !string(field.helpText, 1_000)
+      || !nullableString(field.placeholder, 1_000)
+      || typeof field.required !== 'boolean') {
+    throw new Error('Channel adapter catalog is invalid.')
+  }
+  return {
+    label: field.label,
+    helpText: field.helpText,
+    placeholder: field.placeholder,
+    required: field.required,
+  }
+}
+
+const decodeBindingKindPresentation = (
+  value: unknown,
+): ChannelBindingKindPresentation | null => {
+  if (value === null) return null
+  const kind = object(value)
+  if (!kind || !string(kind.label, 100) || !string(kind.helpText, 1_000)
+      || !('conversationId' in kind) || !('scopeId' in kind) || !('threadId' in kind)) {
+    throw new Error('Channel adapter catalog is invalid.')
+  }
+  return {
+    label: kind.label,
+    helpText: kind.helpText,
+    conversationId: decodeBindingFieldPresentation(kind.conversationId),
+    scopeId: kind.scopeId === null ? null : decodeBindingFieldPresentation(kind.scopeId),
+    threadId: kind.threadId === null ? null : decodeBindingFieldPresentation(kind.threadId),
+  }
+}
+
+const decodeBindingPresentation = (
+  value: unknown,
+): ChannelBindingPresentation | null => {
+  if (value === null) return null
+  const presentation = object(value)
+  if (!presentation || !string(presentation.helpText, 1_000)
+      || !('displayName' in presentation) || !('allowedUsers' in presentation)
+      || !('direct' in presentation) || !('group' in presentation)) {
+    throw new Error('Channel adapter catalog is invalid.')
+  }
+  return {
+    helpText: presentation.helpText,
+    displayName: decodeBindingFieldPresentation(presentation.displayName),
+    allowedUsers: decodeBindingFieldPresentation(presentation.allowedUsers),
+    direct: decodeBindingKindPresentation(presentation.direct),
+    group: decodeBindingKindPresentation(presentation.group),
+  }
+}
+
 export function decodeChannelPlugins(value: unknown): ChannelPluginDescriptor[] {
   if (!Array.isArray(value)) throw new Error('Channel adapter catalog is invalid.')
   const seen = new Set<string>()
@@ -181,6 +259,7 @@ export function decodeChannelPlugins(value: unknown): ChannelPluginDescriptor[] 
       displayName: item.displayName,
       capabilityNames: [...item.capabilityNames] as string[],
       configurationFields: fields,
+      bindingPresentation: decodeBindingPresentation(item.bindingPresentation),
     }
   })
 }

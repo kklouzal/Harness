@@ -61,7 +61,7 @@ public sealed class ChannelCapabilityTests
             "false-claim", "False claim",
             ChannelCapabilities.InboundText |
             ChannelCapabilities.InboundDirectMessages,
-            []));
+            [], ChannelBindingPresentationDescriptor.Generic));
         var falseClaimError = Assert.Throws<InvalidOperationException>(() =>
             new ChannelAdapterCatalog([falseClaim]));
         Assert.Contains("advertised=True but implemented=False", falseClaimError.Message,
@@ -83,7 +83,7 @@ public sealed class ChannelCapabilityTests
             ChannelCapabilities.InboundGroupMessages |
             ChannelCapabilities.OutboundText |
             ChannelCapabilities.OutboundDirectMessages,
-            []));
+            [], ChannelBindingPresentationDescriptor.Generic));
 
         AssertInvalid(
             ChannelCapabilities.InboundText,
@@ -121,7 +121,7 @@ public sealed class ChannelCapabilityTests
             ChannelCapabilities.OutboundDirectMessages |
             ChannelCapabilities.InboundGroupMessages |
             ChannelCapabilities.OutboundGroupMessages,
-            []);
+            [], ChannelBindingPresentationDescriptor.Generic);
 
         var directOnly = ChannelCapabilities.InboundText |
                          ChannelCapabilities.OutboundText |
@@ -191,6 +191,32 @@ public sealed class ChannelCapabilityTests
         Assert.Contains("invalid text configuration bounds",
             Assert.Throws<InvalidOperationException>(() =>
                 ChannelPluginDescriptorCatalog.ValidateDescriptor(invalidSecretBounds)).Message,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void InboundPluginsMustDescribeProviderSpecificBindingFields()
+    {
+        var missing = new ChannelPluginDescriptor(
+            "missing-help", "Missing help",
+            ChannelCapabilities.InboundText |
+            ChannelCapabilities.InboundGroupMessages,
+            []);
+        Assert.Contains("must describe its binding fields",
+            Assert.Throws<InvalidOperationException>(() =>
+                ChannelPluginDescriptorCatalog.ValidateDescriptor(missing)).Message,
+            StringComparison.Ordinal);
+
+        var missingThread = missing with
+        {
+            Type = "missing-thread-help",
+            DisplayName = "Missing thread help",
+            Capabilities = missing.Capabilities | ChannelCapabilities.InboundThreads,
+            BindingPresentation = ChannelBindingPresentationDescriptor.Generic
+        };
+        Assert.Contains("must describe its inbound thread ID field",
+            Assert.Throws<InvalidOperationException>(() =>
+                ChannelPluginDescriptorCatalog.ValidateDescriptor(missingThread)).Message,
             StringComparison.Ordinal);
     }
 
@@ -309,7 +335,8 @@ public sealed class ChannelCapabilityTests
                 ChannelCapabilities.OutboundText |
                 ChannelCapabilities.InboundDirectMessages |
                 ChannelCapabilities.OutboundDirectMessages,
-                fields);
+                fields,
+                ChannelBindingPresentationDescriptor.Generic);
         }
 
         public ChannelPluginDescriptor Descriptor { get; }
@@ -344,6 +371,11 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
         Assert.NotNull(descriptors);
         var cloak = Assert.Single(descriptors!);
         Assert.Equal("cloak", cloak.Type);
+        Assert.NotNull(cloak.BindingPresentation);
+        Assert.Equal("Cloak server ID", cloak.BindingPresentation.Group!.ScopeId!.Label);
+        Assert.Equal("Cloak channel ID", cloak.BindingPresentation.Group.ConversationId.Label);
+        Assert.Equal("Cloak DM ID", cloak.BindingPresentation.Direct!.ConversationId.Label);
+        Assert.Equal("Allowed Cloak user IDs", cloak.BindingPresentation.AllowedUsers.Label);
         Assert.DoesNotContain(descriptors!, descriptor => descriptor.Type == "web");
     }
 
@@ -379,6 +411,8 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
         Assert.Equal("token", field.Key);
         Assert.Equal("secret", field.Kind);
         Assert.True(field.Required);
+        Assert.Equal("Native conversation ID",
+            descriptor.BindingPresentation!.Direct!.ConversationId.Label);
     }
 
     [Fact]
@@ -415,12 +449,33 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
         string DisplayName,
         long Capabilities,
         string[] CapabilityNames,
-        ChannelConfigurationFieldResponse[] ConfigurationFields);
+        ChannelConfigurationFieldResponse[] ConfigurationFields,
+        ChannelBindingPresentationResponse? BindingPresentation);
 
     private sealed record ChannelConfigurationFieldResponse(
         string Key,
         string Label,
         string Kind,
+        bool Required);
+
+    private sealed record ChannelBindingPresentationResponse(
+        string HelpText,
+        ChannelBindingFieldResponse DisplayName,
+        ChannelBindingFieldResponse AllowedUsers,
+        ChannelBindingKindResponse? Direct,
+        ChannelBindingKindResponse? Group);
+
+    private sealed record ChannelBindingKindResponse(
+        string Label,
+        string HelpText,
+        ChannelBindingFieldResponse ConversationId,
+        ChannelBindingFieldResponse? ScopeId,
+        ChannelBindingFieldResponse? ThreadId);
+
+    private sealed record ChannelBindingFieldResponse(
+        string Label,
+        string HelpText,
+        string? Placeholder,
         bool Required);
 
     private sealed class EndpointPlugin :
@@ -440,7 +495,8 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
             [
                 new("token", "Token", ChannelConfigurationFieldType.Secret,
                     Required: true, MaximumLength: 4_096)
-            ]);
+            ],
+            ChannelBindingPresentationDescriptor.Generic);
     }
 
     private sealed class InvalidEndpointPlugin : IChannelPlugin
@@ -450,7 +506,8 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
             "Invalid endpoint",
             ChannelCapabilities.InboundText |
             ChannelCapabilities.InboundDirectMessages,
-            []);
+            [],
+            ChannelBindingPresentationDescriptor.Generic);
     }
 
     private sealed class EndpointTransport : IChannelRuntimeTransport

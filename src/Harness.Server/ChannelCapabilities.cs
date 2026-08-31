@@ -20,6 +20,42 @@ internal sealed record ChannelConfigurationFieldDescriptor(
     public string Kind => char.ToLowerInvariant(Type.ToString()[0]) + Type.ToString()[1..];
 }
 
+internal sealed record ChannelBindingFieldPresentationDescriptor(
+    string Label,
+    string HelpText,
+    string? Placeholder = null,
+    bool Required = true);
+
+internal sealed record ChannelBindingKindPresentationDescriptor(
+    string Label,
+    string HelpText,
+    ChannelBindingFieldPresentationDescriptor ConversationId,
+    ChannelBindingFieldPresentationDescriptor? ScopeId = null,
+    ChannelBindingFieldPresentationDescriptor? ThreadId = null);
+
+internal sealed record ChannelBindingPresentationDescriptor(
+    string HelpText,
+    ChannelBindingFieldPresentationDescriptor DisplayName,
+    ChannelBindingFieldPresentationDescriptor AllowedUsers,
+    ChannelBindingKindPresentationDescriptor? Direct = null,
+    ChannelBindingKindPresentationDescriptor? Group = null)
+{
+    internal static ChannelBindingPresentationDescriptor Generic { get; } = new(
+        "Use the exact identifiers reported by the channel provider; names and labels do not affect routing.",
+        new("Harness display name",
+            "A Harness-only label for this route. It is not sent to the channel provider."),
+        new("Allowed native user IDs",
+            "Enter one exact provider user ID per line. An empty list admits nobody.",
+            "native-user-id | Optional display label", Required: false),
+        new("Direct message", "Route one provider direct-message conversation.",
+            new("Native conversation ID",
+                "The provider's exact direct-message conversation ID.")),
+        new("Group or channel", "Route one provider group or channel conversation.",
+            new("Native conversation ID", "The provider's exact conversation or channel ID."),
+            new("Native scope ID",
+                "The provider's enclosing server, workspace, or equivalent scope ID.")));
+}
+
 [Flags]
 internal enum ChannelCapabilities : long
 {
@@ -55,7 +91,8 @@ internal sealed record ChannelPluginDescriptor(
     string Type,
     string DisplayName,
     ChannelCapabilities Capabilities,
-    IReadOnlyList<ChannelConfigurationFieldDescriptor> ConfigurationFields)
+    IReadOnlyList<ChannelConfigurationFieldDescriptor> ConfigurationFields,
+    ChannelBindingPresentationDescriptor? BindingPresentation = null)
 {
     internal const ChannelCapabilities KnownCapabilities =
         ChannelCapabilities.InboundText |
@@ -367,6 +404,69 @@ internal sealed class ChannelPluginDescriptorCatalog
             ChannelCapabilities.Authentication, "authentication");
 
         ChannelConfiguration.ValidateDescriptor(descriptor);
+        ValidateBindingPresentation(descriptor);
+    }
+
+    private static void ValidateBindingPresentation(ChannelPluginDescriptor descriptor)
+    {
+        var supportsDirect = descriptor.Supports(ChannelCapabilities.InboundDirectMessages);
+        var supportsGroup = descriptor.Supports(ChannelCapabilities.InboundGroupMessages);
+        if (!supportsDirect && !supportsGroup) return;
+        var presentation = descriptor.BindingPresentation
+            ?? throw new InvalidOperationException(
+                $"Channel plugin '{descriptor.Type}' must describe its binding fields.");
+        ValidateText(descriptor, presentation.HelpText, "binding help", 1_000);
+        ValidateField(descriptor, presentation.DisplayName, "display-name");
+        ValidateField(descriptor, presentation.AllowedUsers, "allowed-users");
+        if ((supportsDirect && presentation.Direct is null)
+            || (supportsGroup && presentation.Group is null))
+            throw new InvalidOperationException(
+                $"Channel plugin '{descriptor.Type}' must describe every supported inbound binding kind.");
+        if (presentation.Direct is not null)
+            ValidateKind(descriptor, presentation.Direct, "direct");
+        if (presentation.Group is not null)
+            ValidateKind(descriptor, presentation.Group, "group");
+        var describesThread = presentation.Direct?.ThreadId is not null
+                              || presentation.Group?.ThreadId is not null;
+        if (descriptor.Supports(ChannelCapabilities.InboundThreads) && !describesThread)
+            throw new InvalidOperationException(
+                $"Channel plugin '{descriptor.Type}' must describe its inbound thread ID field.");
+    }
+
+    private static void ValidateKind(
+        ChannelPluginDescriptor descriptor,
+        ChannelBindingKindPresentationDescriptor kind,
+        string name)
+    {
+        ValidateText(descriptor, kind.Label, $"{name} binding label", 100);
+        ValidateText(descriptor, kind.HelpText, $"{name} binding help", 1_000);
+        ValidateField(descriptor, kind.ConversationId, $"{name} conversation-id");
+        if (kind.ScopeId is not null)
+            ValidateField(descriptor, kind.ScopeId, $"{name} scope-id");
+        if (kind.ThreadId is not null)
+            ValidateField(descriptor, kind.ThreadId, $"{name} thread-id");
+    }
+
+    private static void ValidateField(
+        ChannelPluginDescriptor descriptor,
+        ChannelBindingFieldPresentationDescriptor field,
+        string name)
+    {
+        ValidateText(descriptor, field.Label, $"{name} field label", 100);
+        ValidateText(descriptor, field.HelpText, $"{name} field help", 1_000);
+        if (field.Placeholder is not null)
+            ValidateText(descriptor, field.Placeholder, $"{name} field placeholder", 1_000);
+    }
+
+    private static void ValidateText(
+        ChannelPluginDescriptor descriptor,
+        string value,
+        string name,
+        int maximum)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Length > maximum)
+            throw new InvalidOperationException(
+                $"Channel plugin '{descriptor.Type}' {name} must contain 1 to {maximum} trim-stable characters.");
     }
 
     private static void RequireAny(
