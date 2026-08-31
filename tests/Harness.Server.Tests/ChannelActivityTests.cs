@@ -1,0 +1,153 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class ChannelActivityTests
+{
+    [Fact]
+    public void TrackerUsesStableMembershipAndProviderSilenceWithoutCounterDrift()
+    {
+        using var wake = new ChannelActivityWakeSignal();
+        var time = new ManualTimeProvider(
+            new DateTimeOffset(2026, 8, 31, 12, 0, 0, TimeSpan.Zero));
+        var tracker = new RunActivityTracker(wake, time);
+        var run = Guid.NewGuid();
+
+        tracker.BeginProviderTurn(run);
+        time.Advance(TimeSpan.FromSeconds(21));
+        var delayed = tracker.Read(run);
+        Assert.True(delayed.ProviderAwaiting);
+        Assert.Equal(0, delayed.ActiveSubagentCount);
+
+        tracker.ApplySubagent(run, new("agent-1", HarnessSubagentActivityKind.Started));
+        tracker.ApplySubagent(run, new("agent-1", HarnessSubagentActivityKind.Started));
+        tracker.ApplySubagent(run, new("agent-2", HarnessSubagentActivityKind.Started));
+        Assert.Equal(2, tracker.Read(run).ActiveSubagentCount);
+        tracker.ApplySubagent(run, new("unknown", HarnessSubagentActivityKind.Stopped));
+        tracker.ApplySubagent(run, new("agent-1", HarnessSubagentActivityKind.Stopped));
+        Assert.Equal(1, tracker.Read(run).ActiveSubagentCount);
+
+        tracker.ProviderProgress(run, responding: true);
+        Assert.True(tracker.Read(run).Responding);
+        tracker.Complete(run);
+        Assert.Equal(new(false, null, false, 0), tracker.Read(run));
+    }
+
+    [Fact]
+    public void DesiredActivityHasStablePrecedenceAndLatencyTracksProviderSilence()
+    {
+        using var wake = new ChannelActivityWakeSignal();
+        var time = new ManualTimeProvider(
+            new DateTimeOffset(2026, 8, 31, 12, 0, 0, TimeSpan.Zero));
+        var tracker = new RunActivityTracker(wake, time);
+        var worker = new ChannelActivityWorker(
+            new ConfigurationBuilder().AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = "Host=unused",
+                    ["Channels:Activity:ProviderDelaySeconds"] = "20"
+                }).Build(),
+            new ChannelAdapterCatalog([]), tracker, wake,
+            new DatabaseInitializationReadiness(), time,
+            NullLogger<ChannelActivityWorker>.Instance);
+        var projection = Projection("queued");
+
+        Assert.Equal(new(ChannelTurnPhase.Seen), worker.DesiredActivity(projection));
+        tracker.BeginProviderTurn(projection.RunId);
+        Assert.Equal(new(ChannelTurnPhase.Thinking),
+            worker.DesiredActivity(projection with { RunStatus = "running" }));
+        time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Equal(new(ChannelTurnPhase.Thinking, IsProviderDelayed: true),
+            worker.DesiredActivity(projection with { RunStatus = "running" }));
+
+        tracker.ProviderProgress(projection.RunId, responding: true);
+        Assert.Equal(new(ChannelTurnPhase.Responding),
+            worker.DesiredActivity(projection with { RunStatus = "running" }));
+        time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Equal(new(ChannelTurnPhase.Responding, IsProviderDelayed: true),
+            worker.DesiredActivity(projection with { RunStatus = "running" }));
+
+        tracker.ApplySubagent(projection.RunId,
+            new("agent", HarnessSubagentActivityKind.Started));
+        Assert.Equal(new(ChannelTurnPhase.UsingTools, false, 1),
+            worker.DesiredActivity(projection with
+            {
+                RunStatus = "running",
+                HasActiveTools = true
+            }));
+        Assert.Equal(new(ChannelTurnPhase.Compacting, false, 1),
+            worker.DesiredActivity(projection with
+            {
+                RunStatus = "running",
+                HasActiveTools = true,
+                IsCompacting = true
+            }));
+
+        tracker.Complete(projection.RunId);
+        Assert.Equal(new(ChannelTurnPhase.Responding),
+            worker.DesiredActivity(projection with
+            {
+                RunStatus = "succeeded",
+                DeliveryStatus = "queued"
+            }));
+        Assert.Equal(ChannelTurnActivity.None,
+            worker.DesiredActivity(projection with
+            {
+                RunStatus = "succeeded",
+                DeliveryStatus = "indeterminate"
+            }));
+        Assert.Equal(ChannelTurnActivity.None,
+            worker.DesiredActivity(projection with
+            {
+                RunStatus = "cancelled",
+                DeliveryStatus = null
+            }));
+    }
+
+    [Fact]
+    public void ActivityConfigurationAndSubagentIdentifiersFailClosed()
+    {
+        using var wake = new ChannelActivityWakeSignal();
+        var time = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var tracker = new RunActivityTracker(wake, time);
+        Assert.Throws<ProviderProtocolException>(() => tracker.ApplySubagent(
+            Guid.NewGuid(), new(" ", HarnessSubagentActivityKind.Started)));
+        var run = Guid.NewGuid();
+        for (var index = 0; index < 1_000; index++)
+            tracker.ApplySubagent(run,
+                new($"agent-{index}", HarnessSubagentActivityKind.Started));
+        Assert.Throws<ProviderProtocolException>(() => tracker.ApplySubagent(
+            run, new("one-too-many", HarnessSubagentActivityKind.Started)));
+        Assert.Throws<InvalidOperationException>(() => new ChannelActivityWorker(
+            new ConfigurationBuilder().AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = "Host=unused",
+                    ["Channels:Activity:ProviderDelaySeconds"] = "1"
+                }).Build(),
+            new ChannelAdapterCatalog([]), tracker, wake,
+            new DatabaseInitializationReadiness(), time,
+            NullLogger<ChannelActivityWorker>.Instance));
+    }
+
+    private static ChannelActivityProjection Projection(string status)
+    {
+        var eventId = Guid.NewGuid();
+        var owner = Guid.NewGuid();
+        return new(eventId, Guid.NewGuid(),
+            new(Guid.NewGuid(), owner, "test",
+                System.Text.Json.JsonSerializer.SerializeToElement(new { })),
+            new("group", new("scope", "channel", null),
+                "user", "message", null, DateTime.UtcNow),
+            status, false, false, null);
+    }
+
+    private sealed class ManualTimeProvider(DateTimeOffset now) : TimeProvider
+    {
+        private DateTimeOffset _now = now;
+        public override DateTimeOffset GetUtcNow() => _now;
+        internal void Advance(TimeSpan value) => _now += value;
+    }
+}

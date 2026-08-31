@@ -249,6 +249,18 @@ export type SnapshotMessage = {
   role: 'user' | 'assistant'
   content: string
   createdAt: string
+  attachments?: SnapshotAttachment[]
+}
+export type SnapshotAttachment = {
+  id: string
+  fileName: string
+  kind: 'file' | 'image' | 'video' | 'audio'
+  mediaType: string | null
+  previewable: boolean
+  byteLength: number
+  sha256: string
+  workspacePath: string
+  createdAt: string
 }
 export type SnapshotRun = {
   id: string
@@ -454,7 +466,18 @@ export function isConversationState(
     ((message.runId === null && message.runSequence === null) ||
       (message.runId !== null && typeof message.runSequence === 'number' && message.runSequence >= 0)) &&
     (message.role === 'user' || message.role === 'assistant') &&
-    typeof message.content === 'string' && typeof message.createdAt === 'string')
+    typeof message.content === 'string' && typeof message.createdAt === 'string' &&
+    (message.attachments === undefined || Array.isArray(message.attachments) &&
+      message.attachments.every((attachment) => isRecord(attachment) &&
+        isId(attachment.id) && typeof attachment.fileName === 'string' &&
+        attachment.fileName.length > 0 && isNullableString(attachment.mediaType) &&
+        ['file', 'image', 'video', 'audio'].includes(attachment.kind as string) &&
+        typeof attachment.previewable === 'boolean' &&
+        typeof attachment.byteLength === 'number' && Number.isSafeInteger(attachment.byteLength) &&
+        attachment.byteLength >= 0 && typeof attachment.sha256 === 'string' &&
+        /^[0-9a-f]{64}$/.test(attachment.sha256) &&
+        typeof attachment.workspacePath === 'string' && attachment.workspacePath.length > 0 &&
+        typeof attachment.createdAt === 'string')))
   const runsValid = value.runs.every((run) => isRecord(run) && isId(run.id) &&
     isId(run.ownerUserId) && run.conversationId === conversationId &&
     typeof run.status === 'string' && runStatuses.has(run.status) &&

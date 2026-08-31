@@ -102,3 +102,82 @@ internal sealed class RunCancellationCoordinator : IDisposable
         }
     }
 }
+
+internal sealed record RunCancellationMutation(
+    Guid RunId,
+    Guid OwnerUserId,
+    Guid ConversationId,
+    DateTime? StartedAt);
+
+// The Web and channel control surfaces share this exact durable transition.
+// Caller-specific authorization, response shaping, and notifications stay outside.
+internal static class RunCancellationPersistence
+{
+    internal static async Task<RunCancellationMutation?> CancelInTransactionAsync(
+        Npgsql.NpgsqlConnection connection,
+        Npgsql.NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid runId,
+        CancellationToken cancellationToken)
+    {
+        const string cancelRunSql = """
+            WITH cancelled AS (
+                UPDATE runs
+                SET status = 'cancelled',
+                    completed_at = GREATEST(
+                        clock_timestamp(), COALESCE(started_at, created_at)),
+                    error = NULL
+                WHERE id = @id AND owner_user_id = @owner_user_id
+                  AND status IN ('queued', 'running')
+                RETURNING id, owner_user_id, conversation_id, started_at
+            ), reset_continuation AS (
+                UPDATE conversations c
+                SET provider_continuation_id = NULL,
+                    provider_continuation_fingerprint = NULL
+                FROM cancelled
+                WHERE c.id = cancelled.conversation_id
+                  AND c.owner_user_id = cancelled.owner_user_id
+            )
+            SELECT id, owner_user_id, conversation_id, started_at FROM cancelled;
+            """;
+        const string cancelToolsSql = """
+            UPDATE tool_executions
+            SET status = 'execution_failed',
+                completed_at = GREATEST(
+                    clock_timestamp(), COALESCE(started_at, requested_at)),
+                error = CASE status
+                    WHEN 'pending' THEN 'Run was cancelled before this tool began.'
+                    ELSE 'Run was cancelled while this tool was executing.'
+                END,
+                provider_result_content = CASE
+                    WHEN provider_turn_id IS NULL THEN provider_result_content
+                    ELSE jsonb_build_object('error', CASE status
+                        WHEN 'pending' THEN 'Run was cancelled before this tool began.'
+                        ELSE 'Run was cancelled while this tool was executing.'
+                    END)::text
+                END
+            WHERE run_id = @id AND owner_user_id = @owner_user_id
+              AND status IN ('pending', 'running');
+            """;
+
+        RunCancellationMutation? mutation = null;
+        await using (var cancelRun = new Npgsql.NpgsqlCommand(
+            cancelRunSql, connection, transaction))
+        {
+            cancelRun.Parameters.AddWithValue("id", runId);
+            cancelRun.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            await using var reader = await cancelRun.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+                mutation = new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
+                    reader.IsDBNull(3) ? null : reader.GetDateTime(3));
+        }
+        if (mutation is null) return null;
+
+        await using var cancelTools = new Npgsql.NpgsqlCommand(
+            cancelToolsSql, connection, transaction);
+        cancelTools.Parameters.AddWithValue("id", runId);
+        cancelTools.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await cancelTools.ExecuteNonQueryAsync(cancellationToken);
+        return mutation;
+    }
+}

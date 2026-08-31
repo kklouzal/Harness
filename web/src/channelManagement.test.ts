@@ -34,6 +34,7 @@ test('channel descriptors retain provider-neutral fields and capability discover
         conversationId: { label: 'Channel ID', helpText: 'Discord channel ID.', placeholder: null, required: true },
         scopeId: { label: 'Server ID', helpText: 'Discord server ID.', placeholder: null, required: true },
         threadId: null,
+        subconversations: { label: 'Forum', helpText: 'One conversation per post.' },
       },
     },
   }])
@@ -41,6 +42,7 @@ test('channel descriptors retain provider-neutral fields and capability discover
   assert.equal(pluginSupportsInboundKind(plugin, 'group'), true)
   assert.equal(pluginSupportsInboundKind(plugin, 'direct'), false)
   assert.equal(plugin.bindingPresentation?.group?.scopeId?.label, 'Server ID')
+  assert.equal(plugin.bindingPresentation?.group?.subconversations?.label, 'Forum')
   assert.equal(plugin.bindingPresentation?.allowedUsers.required, false)
 })
 
@@ -108,7 +110,8 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model',
     reasoningEffort: 'high',
     displayName: 'support / triage', conversationKind: 'group', nativeScopeId: 'guild',
-    nativeConversationId: 'channel', nativeThreadId: 'thread', enabled: true,
+    nativeConversationId: 'channel', nativeThreadId: 'thread', routingMode: 'single',
+    enabled: true,
     revision: 1, createdAt: timestamp, updatedAt: timestamp,
     allowedUsers: [{ id: 'allowed', nativeUserId: 'user', displayName: 'User', enabled: true, createdAt: timestamp, updatedAt: timestamp }],
   }])

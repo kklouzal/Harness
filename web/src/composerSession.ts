@@ -30,8 +30,12 @@ export function createQueueItemId(dependencies: QueueIdDependencies = {}): strin
   return [now().toString(36), fallbackQueueIdSequence.toString(36), random().toString(36).slice(2), random().toString(36).slice(2)].join('-')
 }
 
-export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content'>): { content: string; requestId: string } {
-  return { content: turn.content, requestId: turn.id }
+export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content' | 'attachmentIds'>): { content: string; requestId: string; attachmentIds?: string[] } {
+  return {
+    content: turn.content,
+    requestId: turn.id,
+    ...(turn.attachmentIds?.length ? { attachmentIds: turn.attachmentIds } : {}),
+  }
 }
 
 const validKey = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= MAX_ID_LENGTH
@@ -77,12 +81,15 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
     for (const item of candidate) {
       if (!item || typeof item !== 'object') continue
       const turn = item as Record<string, unknown>
-      if (!validKey(turn.id) || typeof turn.content !== 'string' || !turn.content.trim() || turn.content.length > MAX_CONTENT_LENGTH || !phases.has(turn.phase as QueuedTurn['phase'])) continue
+      const attachmentIds = Array.isArray(turn.attachmentIds)
+        ? turn.attachmentIds.filter(validKey).slice(0, 8)
+        : []
+      if (!validKey(turn.id) || typeof turn.content !== 'string' || (!turn.content.trim() && attachmentIds.length === 0) || turn.content.length > MAX_CONTENT_LENGTH || !phases.has(turn.phase as QueuedTurn['phase'])) continue
       if (turn.retryAfterRunId !== undefined && turn.retryAfterRunId !== null && !validKey(turn.retryAfterRunId)) continue
       if (turn.error !== undefined && (typeof turn.error !== 'string' || turn.error.length > 1000)) continue
       let phase = turn.phase as QueuedTurn['phase']; let error = turn.error as string | undefined; let retryAfterRunId = turn.retryAfterRunId as string | null | undefined
       if (phase === 'dispatching') { phase = 'failed'; error = AMBIGUOUS_DISPATCH_ERROR; retryAfterRunId = undefined }
-      queue.push({ id: turn.id, content: turn.content, phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(error !== undefined ? { error } : {}) })
+      queue.push({ id: turn.id, content: turn.content, ...(attachmentIds.length ? { attachmentIds } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(error !== undefined ? { error } : {}) })
     }
     if (queue.length) queues[id] = queue
   }

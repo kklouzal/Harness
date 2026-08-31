@@ -31,6 +31,18 @@ test('turn requests reuse the stable queued-turn identity', () => {
   )
 })
 
+test('attachment-only turns retain their ordered IDs across reload and dispatch', () => {
+  const encoded = encodeComposerSession({
+    drafts: {}, conversations: { c: { agentId: 'a', title: 'Files' } },
+    queues: { c: [{ id: 'turn', content: '', attachmentIds: ['file-one', 'file-two'], phase: 'pending' }] },
+  })
+  const turn = decodeComposerSession(encoded).queues.c[0]
+  assert.deepEqual(turn.attachmentIds, ['file-one', 'file-two'])
+  assert.deepEqual(createTurnRequest(turn), {
+    content: '', requestId: 'turn', attachmentIds: ['file-one', 'file-two'],
+  })
+})
+
 const state = {
   drafts: { c1: 'draft' },
   conversations: { c1: { agentId: 'a1', title: 'One' } },

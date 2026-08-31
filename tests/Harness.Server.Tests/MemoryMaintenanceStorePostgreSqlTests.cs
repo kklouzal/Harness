@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
@@ -267,6 +268,31 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
             var sourceMessage = (await messageResponse.Content
                 .ReadFromJsonAsync<MessageResponse>())!;
 
+            await using (var attachmentConnection = new NpgsqlConnection(connectionString))
+            {
+                await attachmentConnection.OpenAsync();
+                await using var attachment = new NpgsqlCommand("""
+                    INSERT INTO message_attachments (
+                        id, owner_user_id, agent_id, conversation_id, message_id, ordinal,
+                        original_file_name, kind, media_type, byte_length, sha256, content,
+                        workspace_relative_path, attached_at)
+                    VALUES (@id, @owner, @agent, @conversation, @message, 0,
+                        'profile.txt', 'file', 'text/plain', @length, sha256(@content), @content,
+                        @path, clock_timestamp());
+                    """, attachmentConnection);
+                var attachmentId = Guid.NewGuid();
+                var content = Encoding.UTF8.GetBytes("The user's birthday is February 8th.");
+                attachment.Parameters.AddWithValue("id", attachmentId);
+                attachment.Parameters.AddWithValue("owner", user.Id);
+                attachment.Parameters.AddWithValue("agent", conversation.AgentId);
+                attachment.Parameters.AddWithValue("conversation", conversation.Id);
+                attachment.Parameters.AddWithValue("message", sourceMessage.Id);
+                attachment.Parameters.AddWithValue("length", content.LongLength);
+                attachment.Parameters.AddWithValue("content", content);
+                attachment.Parameters.AddWithValue("path", $"inbox/{attachmentId:D}/profile.txt");
+                Assert.Equal(1, await attachment.ExecuteNonQueryAsync());
+            }
+
             var store = new MemoryMaintenanceStore(connectionString);
             await store.EnsureDueRunsAsync();
             var run = await store.ClaimAsync();
@@ -278,6 +304,8 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
             var messages = await store.LoadDreamMessagesAsync(run, 10);
             Assert.Contains(messages, item => item.Id == sourceMessage.Id);
             var admitted = messages.Where(item => item.Id == sourceMessage.Id).ToArray();
+            Assert.Contains("birthday is February 8th", Assert.Single(admitted).Content,
+                StringComparison.OrdinalIgnoreCase);
             Assert.True(await store.RecordDreamChunkAsync(run, admitted,
             [
                 new MemoryMaintenanceStore.DreamEdit(

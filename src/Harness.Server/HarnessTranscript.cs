@@ -113,6 +113,16 @@ internal sealed record HarnessToolInvocation(
     HarnessToolCall Call,
     IReadOnlyList<HarnessOutputItem> PrecedingOutput);
 
+internal enum HarnessSubagentActivityKind
+{
+    Started,
+    Stopped
+}
+
+internal sealed record HarnessSubagentActivity(
+    string SubagentId,
+    HarnessSubagentActivityKind Kind);
+
 internal sealed record HarnessTurnRequest(
     IReadOnlyList<HarnessMessage> Messages,
     string SelectedModel,
@@ -129,6 +139,7 @@ internal sealed record HarnessTurnRequest(
     Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? OrderedToolCallback = null,
     Func<HarnessToolCallStart, ValueTask>? ToolCallStartedCallback = null,
     Func<HarnessProviderProgress, ValueTask>? ProviderProgressCallback = null,
+    Func<HarnessSubagentActivity, ValueTask>? SubagentActivityCallback = null,
     HarnessPromptCaching PromptCaching = HarnessPromptCaching.PreferReuse);
 
 internal sealed record HarnessTurnUsage(

@@ -8,6 +8,7 @@ internal enum ChannelConversationRotationStatus
     DeniedOrNotFound,
     RevisionConflict,
     RequestConflict,
+    SubconversationRequired,
     Busy,
     ProviderUnavailable
 }
@@ -77,7 +78,6 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
             cancellationToken);
         if (binding is null)
             return new(ChannelConversationRotationStatus.DeniedOrNotFound);
-
         return await RotateAsync(
             connection, transaction, binding, "inbound", requestKey,
             nativeUserId, null, cancellationToken);
@@ -105,6 +105,8 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
             connection, transaction, ownerUserId, bindingId, cancellationToken);
         if (binding is null)
             return new(ChannelConversationRotationStatus.DeniedOrNotFound);
+        if (binding.RoutingMode == "subconversation")
+            return new(ChannelConversationRotationStatus.SubconversationRequired);
 
         // A successful request must remain replayable with its original revision. This
         // lookup therefore precedes optimistic-concurrency evaluation.
@@ -162,17 +164,45 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
                 ConversationTitle(binding.DisplayName, conversationId), cancellationToken))
             return new(ChannelConversationRotationStatus.ProviderUnavailable);
 
-        const string updateSql = """
-            UPDATE channel_bindings
-            SET conversation_id = @conversation_id,
-                revision = revision + 1,
-                updated_at = clock_timestamp()
-            WHERE id = @binding_id AND owner_user_id = @owner_user_id
-            RETURNING revision;
-            """;
         long revision;
-        await using (var update = new NpgsqlCommand(updateSql, connection, transaction))
+        if (binding.RoutingMode == "subconversation")
         {
+            await using (var updateChild = new NpgsqlCommand("""
+                UPDATE channel_binding_subconversations
+                SET conversation_id=@conversation_id, revision=revision+1,
+                    updated_at=clock_timestamp()
+                WHERE binding_id=@binding_id AND owner_user_id=@owner_user_id
+                  AND native_subconversation_id=@native_id;
+                """, connection, transaction))
+            {
+                updateChild.Parameters.AddWithValue("conversation_id", conversationId);
+                updateChild.Parameters.AddWithValue("binding_id", binding.Id);
+                updateChild.Parameters.AddWithValue("owner_user_id", binding.OwnerUserId);
+                updateChild.Parameters.AddWithValue(
+                    "native_id", binding.NativeSubconversationId!);
+                if (await updateChild.ExecuteNonQueryAsync(cancellationToken) != 1)
+                    return new(ChannelConversationRotationStatus.DeniedOrNotFound);
+            }
+            await using var updateBinding = new NpgsqlCommand("""
+                UPDATE channel_bindings
+                SET revision=revision+1, updated_at=clock_timestamp()
+                WHERE id=@binding_id AND owner_user_id=@owner_user_id
+                RETURNING revision;
+                """, connection, transaction);
+            updateBinding.Parameters.AddWithValue("binding_id", binding.Id);
+            updateBinding.Parameters.AddWithValue("owner_user_id", binding.OwnerUserId);
+            revision = (long)(await updateBinding.ExecuteScalarAsync(cancellationToken))!;
+        }
+        else
+        {
+            await using var update = new NpgsqlCommand("""
+                UPDATE channel_bindings
+                SET conversation_id = @conversation_id,
+                    revision = revision + 1,
+                    updated_at = clock_timestamp()
+                WHERE id = @binding_id AND owner_user_id = @owner_user_id
+                RETURNING revision;
+                """, connection, transaction);
             update.Parameters.AddWithValue("conversation_id", conversationId);
             update.Parameters.AddWithValue("binding_id", binding.Id);
             update.Parameters.AddWithValue("owner_user_id", binding.OwnerUserId);
@@ -230,17 +260,26 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
     {
         const string sql = """
             SELECT b.id, b.owner_user_id, b.account_id, b.agent_id,
-                   b.conversation_id, b.display_name, b.revision
+                   COALESCE(sc.conversation_id,b.conversation_id), b.display_name,
+                   b.revision, b.routing_mode, sc.native_subconversation_id
             FROM channel_accounts a
             INNER JOIN channel_bindings b
                 ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
+            LEFT JOIN channel_binding_subconversations sc
+              ON sc.binding_id=b.id AND sc.owner_user_id=b.owner_user_id
+             AND sc.native_subconversation_id=@native_thread_id
+             AND b.routing_mode='subconversation'
             WHERE a.id = @account_id
               AND a.enabled
               AND a.authentication_state IN ('not_required', 'authenticated')
               AND b.enabled
               AND b.native_scope_id IS NOT DISTINCT FROM @native_scope_id
               AND b.native_conversation_id = @native_conversation_id
-              AND b.native_thread_id IS NOT DISTINCT FROM @native_thread_id
+              AND ((b.routing_mode='single'
+                    AND b.native_thread_id IS NOT DISTINCT FROM @native_thread_id)
+                   OR (b.routing_mode='subconversation'
+                       AND b.native_thread_id IS NULL
+                       AND @native_thread_id IS NOT NULL AND sc.id IS NOT NULL))
               AND EXISTS (
                   SELECT 1 FROM channel_allowed_users u
                   WHERE u.binding_id = b.id
@@ -269,7 +308,7 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
     {
         await using var command = new NpgsqlCommand("""
             SELECT id, owner_user_id, account_id, agent_id,
-                   conversation_id, display_name, revision
+                   conversation_id, display_name, revision, routing_mode, NULL::text
             FROM channel_bindings
             WHERE id = @binding_id AND owner_user_id = @owner_user_id
             FOR UPDATE;
@@ -288,7 +327,8 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         return new(
             reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
             reader.GetGuid(3), reader.GetGuid(4), reader.GetString(5),
-            reader.GetInt64(6));
+            reader.GetInt64(6), reader.GetString(7),
+            reader.IsDBNull(8) ? null : reader.GetString(8));
     }
 
     private static async Task<RotationReceipt?> ReadReceiptAsync(
@@ -437,6 +477,20 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         return $"{prefix} · {conversationId:N}"[..(prefix.Length + suffixLength)];
     }
 
+    internal static string SubconversationTitle(
+        string displayName,
+        string nativeSubconversationId,
+        Guid conversationId)
+    {
+        var native = nativeSubconversationId.Length <= 8
+            ? nativeSubconversationId : nativeSubconversationId[..8];
+        var conversation = conversationId.ToString("N")[..8];
+        var suffix = $" · child {native} · {conversation}";
+        var prefixLength = Math.Min(displayName.Length,
+            ChannelManagementValidation.MaxBindingDisplayNameLength - suffix.Length);
+        return displayName[..prefixLength] + suffix;
+    }
+
     private static string ValidateRequestKey(string? requestKey) =>
         ChannelManagementValidation.ValidateRequiredText(
             requestKey, "Channel conversation request key", MaxRequestKeyLength);
@@ -448,7 +502,9 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         Guid AgentId,
         Guid ConversationId,
         string DisplayName,
-        long Revision);
+        long Revision,
+        string RoutingMode,
+        string? NativeSubconversationId);
 
     private sealed record RotationReceipt(
         string? NativeUserId,

@@ -218,6 +218,23 @@ public sealed class ChannelCapabilityTests
             Assert.Throws<InvalidOperationException>(() =>
                 ChannelPluginDescriptorCatalog.ValidateDescriptor(missingThread)).Message,
             StringComparison.Ordinal);
+
+        var unadvertisedThread = missing with
+        {
+            Type = "unadvertised-thread-help",
+            DisplayName = "Unadvertised thread help",
+            BindingPresentation = ChannelBindingPresentationDescriptor.Generic with
+            {
+                Group = ChannelBindingPresentationDescriptor.Generic.Group! with
+                {
+                    Subconversations = new("Topics", "One conversation per topic.")
+                }
+            }
+        };
+        Assert.Contains("without advertising that capability",
+            Assert.Throws<InvalidOperationException>(() =>
+                ChannelPluginDescriptorCatalog.ValidateDescriptor(unadvertisedThread)).Message,
+            StringComparison.Ordinal);
     }
 
     [Fact]
@@ -377,6 +394,7 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
         Assert.Equal("Cloak DM ID", cloak.BindingPresentation.Direct!.ConversationId.Label);
         Assert.Equal("Allowed Cloak user IDs", cloak.BindingPresentation.AllowedUsers.Label);
         Assert.Contains("outboundTypingIndicators", cloak.CapabilityNames);
+        Assert.Contains("outboundReactions", cloak.CapabilityNames);
         Assert.DoesNotContain(descriptors!, descriptor => descriptor.Type == "web");
     }
 

@@ -6,6 +6,7 @@ export type ObservedRun = {
 export type QueuedTurn = {
   id: string
   content: string
+  attachmentIds?: string[]
   phase: 'pending' | 'dispatching' | 'waiting-for-terminal' | 'failed'
   retryAfterRunId?: string | null
   error?: string
@@ -64,6 +65,7 @@ export function removeLocalQueuedTurn(queue: QueuedTurn[], turnId: string): Queu
 
 export function queuedTurnPreview(content: string, maxLength = 120): string {
   const normalized = content.replace(/\s+/g, ' ').trim()
+  if (!normalized) return 'Files attached'
   return normalized.length <= maxLength ? normalized : `${normalized.slice(0, maxLength - 1)}…`
 }
 

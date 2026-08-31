@@ -1167,6 +1167,93 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
+    public async Task RuntimeForwardsScopedSubagentLifecycleItemsToTheTurnObserver()
+    {
+        var observed = new List<HarnessSubagentActivity>();
+        var factory = RuntimeFactory(async process =>
+        {
+            using var thread = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, thread, new { thread = new { id = "thread-subagent" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new
+                {
+                    id = "turn-subagent",
+                    status = "inProgress",
+                    items = Array.Empty<object>()
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/started",
+                @params = new
+                {
+                    threadId = "thread-subagent",
+                    turnId = "turn-subagent",
+                    item = new
+                    {
+                        id = "activity-started",
+                        type = "subAgentActivity",
+                        agentThreadId = "agent-1",
+                        agentPath = "root/agent-1",
+                        kind = "started"
+                    }
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/completed",
+                @params = new
+                {
+                    threadId = "thread-subagent",
+                    turnId = "turn-subagent",
+                    item = new
+                    {
+                        id = "activity-stopped",
+                        type = "subAgentActivity",
+                        agentThreadId = "agent-1",
+                        agentPath = "root/agent-1",
+                        kind = "interrupted"
+                    }
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "turn/completed",
+                @params = new
+                {
+                    threadId = "thread-subagent",
+                    turn = new
+                    {
+                        id = "turn-subagent",
+                        status = "completed",
+                        items = Array.Empty<object>()
+                    }
+                }
+            });
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        await runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default,
+            ClientInfo,
+            new CodexAppServerExecution(
+                "hello",
+                SubagentActivityCallback: activity =>
+                {
+                    observed.Add(activity);
+                    return ValueTask.CompletedTask;
+                }),
+            timeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal([
+            new("agent-1", HarnessSubagentActivityKind.Started),
+            new("agent-1", HarnessSubagentActivityKind.Stopped)
+        ], observed);
+    }
+
+    [Fact]
     public async Task AccountAndRuntimeShareTheSameAuthenticatedHarnessProcess()
     {
         var factory = InitializedFactory(async process =>

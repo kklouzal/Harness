@@ -29,6 +29,11 @@ internal sealed record WorkspaceSettings(string RootPath)
         }
 
         Directory.CreateDirectory(root);
+        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidOperationException(
+                "Required configuration 'Workspaces:RootPath' must not be a symbolic link or reparse point.");
+        }
         return new WorkspaceSettings(root);
     }
 

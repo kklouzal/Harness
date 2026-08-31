@@ -7,6 +7,18 @@ const MAX_LINE_BYTES = 8_388_608
 const MAX_CONTENT_CHARS = 1_048_576
 const MAX_SEND_CHUNK_BYTES = 524_288
 const RECENT_SEND_MS = 30_000
+const MAX_RECENT_MESSAGES = 1_000
+const FORUM_POST_ENTER = 751
+const ACTIVITY_PHASE_REACTIONS = Object.freeze({
+  seen: '👀', thinking: '🧠', using_tools: '🛠️', compacting: '🗜️', responding: '✍️',
+})
+const ACTIVITY_DIGITS = Object.freeze(['0️⃣', '1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣'])
+const DELAY_REACTION = '⏳'
+const OVERFLOW_REACTION = '➕'
+const ALL_ACTIVITY_REACTIONS = Object.freeze([
+  ...Object.values(ACTIVITY_PHASE_REACTIONS), DELAY_REACTION,
+  ...ACTIVITY_DIGITS.slice(1), OVERFLOW_REACTION,
+])
 
 let client = null
 let stopping = false
@@ -14,6 +26,8 @@ let inputStarted = false
 let sendChain = Promise.resolve()
 let credentialToRedact = null
 const recentSends = []
+const recentMessages = new Map()
+const messageSubconversations = new Map()
 
 function emit(value) { process.stdout.write(`${JSON.stringify(value)}\n`) }
 
@@ -46,6 +60,9 @@ function validString(value, maximum = 500) {
   return typeof value === 'string' && value.length > 0 && value.length <= maximum
 }
 
+const sameCloakId = (left, right) => String(left).replaceAll('-', '').toLowerCase()
+  === String(right).replaceAll('-', '').toLowerCase()
+
 export function parseStartup(value) {
   const tokenParts = typeof value?.token === 'string' ? value.token.split('.') : []
   if (!value || typeof value !== 'object' || !['runtime', 'verify'].includes(value.mode)
@@ -75,12 +92,13 @@ export function validateSendCommand(command) {
       || !validString(command.content, MAX_CONTENT_CHARS)
       || !validString(command.conversationId)
       || !['direct', 'group'].includes(command.conversationKind)
-      || command.threadId != null) {
+      || command.threadId != null && !validString(command.threadId)) {
     throw new Error('Invalid Cloak send command.')
   }
   if (command.conversationKind === 'direct') {
     if (!validString(command.targetUserId) || command.scopeId != null
-        || command.groupId != null) throw new Error('Invalid direct Cloak delivery target.')
+        || command.groupId != null || command.threadId != null)
+      throw new Error('Invalid direct Cloak delivery target.')
   } else if (!validString(command.scopeId) || command.targetUserId != null
       || command.groupId != null && !validString(command.groupId)) {
     throw new Error('Invalid group Cloak delivery target.')
@@ -93,6 +111,7 @@ export function validateTypingCommand(command) {
       || !validString(command.indicatorId, 100)
       || !validString(command.scopeId)
       || !validString(command.conversationId)
+      || command.threadId != null && !validString(command.threadId)
       || command.groupId != null && !validString(command.groupId)
       || typeof command.isTyping !== 'boolean') {
     throw new Error('Invalid Cloak typing command.')
@@ -100,32 +119,133 @@ export function validateTypingCommand(command) {
   return command
 }
 
-export function inboundEnvelope(msg, groupId) {
+export function validateActivityCommand(command) {
+  if (!command || typeof command !== 'object'
+      || !validString(command.activityId, 100)
+      || !validString(command.scopeId)
+      || !validString(command.conversationId)
+      || command.threadId != null && !validString(command.threadId)
+      || command.groupId != null && !validString(command.groupId)
+      || !validString(command.messageId)
+      || !validString(command.userId)
+      || command.occurredAt != null && (!validString(command.occurredAt, 100)
+          || !Number.isFinite(Date.parse(command.occurredAt)))
+      || command.phase != null && !Object.hasOwn(ACTIVITY_PHASE_REACTIONS, command.phase)
+      || typeof command.isProviderDelayed !== 'boolean'
+      || !Number.isSafeInteger(command.activeSubagentCount)
+      || command.activeSubagentCount < 0) {
+    throw new Error('Invalid Cloak activity command.')
+  }
+  return command
+}
+
+export function activityReactions(command) {
+  validateActivityCommand(command)
+  const desired = []
+  if (command.phase != null) desired.push(ACTIVITY_PHASE_REACTIONS[command.phase])
+  if (command.isProviderDelayed) desired.push(DELAY_REACTION)
+  if (command.activeSubagentCount > 0 && command.activeSubagentCount < 10)
+    desired.push(ACTIVITY_DIGITS[command.activeSubagentCount])
+  else if (command.activeSubagentCount >= 10)
+    desired.push(ACTIVITY_DIGITS[9], OVERFLOW_REACTION)
+  return desired
+}
+
+export function inboundEnvelope(msg, groupId, threadId = null) {
   return {
     type: 'inbound', eventKey: `message:${msg.messageId}`, kind: 'message',
     messageId: msg.messageId, scopeId: msg.serverId, conversationId: msg.channelId,
-    threadId: null, conversationKind: msg.isDM ? 'direct' : 'group',
-    userId: msg.authorId, userDisplayName: msg.authorName || null, content: msg.content,
+    threadId, conversationKind: msg.isDM ? 'direct' : 'group',
+    userId: msg.authorId, userDisplayName: msg.authorName || null,
+    content: describeUnavailableAttachments(msg.content),
     occurredAt: msg.createdAt instanceof Date ? msg.createdAt.toISOString() : null,
     groupId: groupId ?? null,
   }
 }
 
-function freshEnvelope(msg, groupId) {
-  return { ...inboundEnvelope(msg, groupId), kind: 'start_fresh', content: null }
+// Cloak's first-party clients encode attachments in message text, but the public
+// bot SDK cannot fetch their encrypted bytes yet. Keep the provider-specific token
+// out of Core and tell the agent exactly what is unavailable. When Cloak exposes
+// bot file transfer this parser feeds the neutral attachment transport seam.
+export function describeUnavailableAttachments(content) {
+  if (typeof content !== 'string') return content
+  return content.replace(/\[file:([^:\]\s]+):([^\]\r\n]+)\]/g,
+    (_token, _nativeId, fileName) => {
+      const kind = cloakAttachmentKind(fileName)
+      return `[Cloak ${kind} attachment “${fileName}” is not available to bots with the current Cloak SDK.]`
+    })
+}
+
+export function cloakAttachmentKind(fileName) {
+  if (typeof fileName !== 'string') return 'file'
+  const extension = /(?:\.([^.]+))?$/.exec(fileName.trim())?.[1]?.toLowerCase()
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'ico'].includes(extension))
+    return 'image'
+  if (['mp4', 'm4v', 'webm', 'ogv', 'mov'].includes(extension)) return 'video'
+  if (['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'aac', 'm4a'].includes(extension))
+    return 'audio'
+  return 'file'
+}
+
+export function controlEnvelope(msg, groupId, kind, argument = null, threadId = null) {
+  return { ...inboundEnvelope(msg, groupId, threadId), kind, content: argument }
+}
+
+export function observeRawMessage(frame, locations = messageSubconversations) {
+  if (!Array.isArray(frame) || frame[0] !== 1
+      || !validString(frame[5]) || !validString(frame[24])) return null
+  const messageId = String(frame[5])
+  const parentId = validString(frame[11]) ? String(frame[11]) : null
+  const nativeId = String(frame[24])
+  if (parentId != null && sameCloakId(nativeId, parentId)) return null
+  if (locations.has(messageId)) locations.delete(messageId)
+  else if (locations.size >= MAX_RECENT_MESSAGES)
+    locations.delete(locations.keys().next().value)
+  locations.set(messageId, nativeId)
+  return { messageId, nativeSubconversationId: nativeId }
+}
+
+export async function enterSubconversation(activeClient, command) {
+  if (!validString(command.threadId)) return
+  const reply = await activeClient.raw.request(
+    [FORUM_POST_ENTER, command.scopeId, command.conversationId, command.threadId],
+    FORUM_POST_ENTER,
+    { serverId: command.scopeId, channelId: command.conversationId,
+      ...(validString(command.groupId) ? { groupId: command.groupId } : {}),
+      timeoutMs: 8_000 },
+  )
+  const values = Array.isArray(reply) ? reply : [reply]
+  const code = Number(values[0])
+  if (!Number.isFinite(code) || code < 0)
+    throw new Error(`Cloak rejected forum post selection (code ${values[0]}).`)
+  if (values[1] != null && !sameCloakId(values[1], command.threadId))
+    throw new Error('Cloak selected a different forum post than requested.')
+}
+
+export function parseDirectControl(content) {
+  if (typeof content !== 'string') return null
+  const match = /^\/(new|stop|cancel|model|think|status|help)(?:\s+(.*))?\s*$/i.exec(content)
+  if (!match) return null
+  const name = match[1].toLowerCase()
+  const argument = match[2]?.trim() || null
+  if (!['model', 'think'].includes(name) && argument !== null) return null
+  return { kind: name === 'new' ? 'start_fresh' : name === 'stop' ? 'cancel' : name,
+    argument }
 }
 
 function rememberSend(command) {
   const now = Date.now()
   while (recentSends.length && recentSends[0].at < now - RECENT_SEND_MS) recentSends.shift()
   recentSends.push({ deliveryId: command.deliveryId, at: now,
-    serverId: command.scopeId ?? null, channelId: command.conversationId ?? null })
+    serverId: command.scopeId ?? null, channelId: command.conversationId ?? null,
+    threadId: command.threadId ?? null })
 }
 
 export function attributeRejection(rejection, sends = recentSends, now = Date.now()) {
   const eligible = sends.filter((candidate) => candidate.at >= now - RECENT_SEND_MS
     && (rejection.serverId === null || rejection.serverId === candidate.serverId)
-    && (rejection.channelId === null || rejection.channelId === candidate.channelId))
+    && (rejection.channelId === null || rejection.channelId === candidate.channelId
+        || rejection.channelId === candidate.threadId))
   const ids = [...new Set(eligible.map((candidate) => candidate.deliveryId))]
   return ids.length === 1 ? ids[0] : null
 }
@@ -167,6 +287,7 @@ async function handleSend(command) {
       if (command.conversationKind === 'direct') {
         await client.sendDM(command.targetUserId, chunk)
       } else {
+        await enterSubconversation(client, command)
         await client.send(command.scopeId, command.conversationId, chunk,
           validString(command.groupId) ? { groupId: command.groupId } : undefined)
       }
@@ -185,11 +306,91 @@ async function handleTyping(command) {
   try {
     if (!client?.user) throw new Error('Cloak client is not ready.')
     validateTypingCommand(command)
+    await enterSubconversation(client, command)
     await client.sendTyping(command.scopeId, command.conversationId,
       command.isTyping, validString(command.groupId) ? command.groupId : undefined)
     emit({ type: 'typing_result', indicatorId: command.indicatorId, succeeded: true })
   } catch (reason) {
     emit({ type: 'typing_result', indicatorId: command?.indicatorId ?? null,
+      succeeded: false, error: safeError(reason) })
+  }
+}
+
+function rememberMessage(msg, threadId = null) {
+  const previous = recentMessages.get(msg.messageId)
+  if (previous) recentMessages.delete(msg.messageId)
+  else if (recentMessages.size >= MAX_RECENT_MESSAGES)
+    recentMessages.delete(recentMessages.keys().next().value)
+  // Reconnect/redelivery refreshes the actionable SDK Message but retains the
+  // bot-owned reaction set already applied by this bridge process.
+  recentMessages.set(msg.messageId, {
+    message: msg, threadId, applied: previous?.applied ?? new Set(),
+  })
+}
+
+async function resolveActivityMessage(command) {
+  const cached = recentMessages.get(command.messageId)
+  if (cached) {
+    if (!matchesActivityMessage(command, cached.message, cached.threadId))
+      throw new Error('Cloak activity target does not match the observed source message.')
+    return cached
+  }
+  const messages = await client.fetchMessages(
+    command.scopeId, command.conversationId,
+    { ...(command.occurredAt == null
+        ? {} : { around: new Date(command.occurredAt) }), limit: 100,
+      ...(validString(command.groupId) ? { groupId: command.groupId } : {}) })
+  const message = messages.find((candidate) =>
+    matchesActivityMessage(command, candidate, command.threadId ?? null))
+  if (!message) throw new Error('Cloak could not find the activity message in channel history.')
+  const recovered = { message, threadId: command.threadId ?? null, applied: null }
+  if (recentMessages.size >= MAX_RECENT_MESSAGES)
+    recentMessages.delete(recentMessages.keys().next().value)
+  recentMessages.set(command.messageId, recovered)
+  return recovered
+}
+
+export function matchesActivityMessage(command, message, threadId = null) {
+  return message != null && message.isDM === false
+    && message.messageId === command.messageId
+    && message.serverId === command.scopeId
+    && message.channelId === command.conversationId
+    && (command.threadId ?? null) === threadId
+    && message.authorId === command.userId
+}
+
+function convergedReactionError(reason, adding) {
+  return reason && typeof reason === 'object'
+    && (adding ? reason.code === -6 : reason.code === -3 || reason.code === -7)
+}
+
+export async function reconcileActivityReactions(message, current, desiredReactions) {
+  const desired = new Set(desiredReactions)
+  const removals = (current == null ? ALL_ACTIVITY_REACTIONS : [...current])
+    .filter((reaction) => !desired.has(reaction))
+  for (const reaction of removals) {
+    try { await message.unreact(reaction) }
+    catch (reason) { if (!convergedReactionError(reason, false)) throw reason }
+  }
+  for (const reaction of desired) {
+    if (current?.has(reaction)) continue
+    try { await message.react(reaction) }
+    catch (reason) { if (!convergedReactionError(reason, true)) throw reason }
+  }
+  return desired
+}
+
+async function handleActivity(command) {
+  try {
+    if (!client?.user) throw new Error('Cloak client is not ready.')
+    const desired = activityReactions(command)
+    await enterSubconversation(client, command)
+    const recovered = await resolveActivityMessage(command)
+    recovered.applied = await reconcileActivityReactions(
+      recovered.message, recovered.applied, desired)
+    emit({ type: 'activity_result', activityId: command.activityId, succeeded: true })
+  } catch (reason) {
+    emit({ type: 'activity_result', activityId: command?.activityId ?? null,
       succeeded: false, error: safeError(reason) })
   }
 }
@@ -213,23 +414,39 @@ async function start(raw) {
     token: config.token, keystorePath: config.keystorePath,
     ...(config.gatewayUrl ? { url: config.gatewayUrl } : {}),
     ...(config.allowInsecure ? { allowInsecure: true } : {}),
-    requiredPermissions: ['view_text', 'message_send'],
+    requiredPermissions: ['view_text', 'message_send', 'reaction_add', 'message_read_history'],
   })
-  const emitFresh = (msg) => {
+  const emitControl = (msg, kind, argument = null) => {
     if (msg.authorId === client.user?.id) return
-    emit(freshEnvelope(msg, client.messageLocation(msg.messageId)?.groupId))
+    emit(controlEnvelope(msg, client.messageLocation(msg.messageId)?.groupId,
+      kind, argument, messageSubconversations.get(msg.messageId) ?? null))
   }
-  client.commands.register(
-    { name: 'new', description: 'Start a fresh Harness conversation' },
-    (context) => emitFresh(context.message))
+  const register = (name, description, kind = name, option = null) =>
+    client.commands.register({ name, description, ...(option ? { options: [option] } : {}) },
+      (context) => emitControl(context.message, kind, option ? context.getString(option.name) : null))
+  register('new', 'Start a fresh Harness conversation', 'start_fresh')
+  register('stop', 'Stop the active Harness response', 'cancel')
+  register('cancel', 'Cancel the active Harness response')
+  register('model', 'Show or select the Harness model', 'model',
+    { name: 'model', description: 'Exact provider model ID; omit to show models',
+      type: 'string', required: false })
+  register('think', 'Show or select the thinking level', 'think',
+    { name: 'level', description: 'Exact thinking level; use default to reset',
+      type: 'string', required: false })
+  register('status', 'Show the current Harness conversation status')
+  register('help', 'Show available Harness commands')
   client.on('error', (reason) => emit({ type: 'error', error: safeError(reason) }))
+  client.on('raw', (frame) => { observeRawMessage(frame) })
   client.on('reconnecting', ({ attempt, delayMs }) =>
     emit({ type: 'lifecycle', status: 'reconnecting', attempt, delayMs }))
   client.on('reconnected', () => emit({ type: 'lifecycle', status: 'ready' }))
   client.on('disconnect', (reason) =>
     emit({ type: 'lifecycle', status: 'disconnected', error: safeError(reason) }))
-  client.on('permissionsUpdate', ({ serverId, view_text, message_send }) =>
-    emit({ type: 'permissions', serverId, viewText: view_text, messageSend: message_send }))
+  client.on('permissionsUpdate', ({ serverId, view_text, message_send,
+    reaction_add, message_read_history }) => emit({
+    type: 'permissions', serverId, viewText: view_text, messageSend: message_send,
+    reactionAdd: reaction_add, messageReadHistory: message_read_history,
+  }))
   client.on('sendRejected', (rejection) => emit({
     type: 'send_rejected', deliveryId: attributeRejection(rejection),
     attribution: 'best_effort', code: rejection.code,
@@ -238,14 +455,18 @@ async function start(raw) {
   }))
   client.on('messageCreate', (msg) => {
     if (msg.authorId === client.user?.id || msg.command || !msg.content) return
+    const threadId = msg.isDM ? null : messageSubconversations.get(msg.messageId) ?? null
+    if (!msg.isDM) rememberMessage(msg, threadId)
     const groupId = client.messageLocation(msg.messageId)?.groupId
-    if (msg.isDM && msg.content.trim().toLowerCase() === '/new') {
-      emit(freshEnvelope(msg, groupId)); return
+    const directControl = msg.isDM ? parseDirectControl(msg.content) : null
+    if (directControl) {
+      emit(controlEnvelope(msg, groupId, directControl.kind,
+        directControl.argument, threadId)); return
     }
     if (msg.content.length > MAX_CONTENT_CHARS) {
       emit({ type: 'dropped', reason: 'content_too_large', eventKey: `message:${msg.messageId}` }); return
     }
-    emit(inboundEnvelope(msg, groupId))
+    emit(inboundEnvelope(msg, groupId, threadId))
   })
   client.once('ready', async () => {
     emit(readyEnvelope(client.user))
@@ -280,6 +501,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       // select-then-action sequences ordered through one local chain.
       sendChain = sendChain.then(() => handleTyping(value)).catch((reason) => emit({
         type: 'typing_result', indicatorId: value?.indicatorId ?? null,
+        succeeded: false, error: safeError(reason),
+      }))
+    } else if (value?.type === 'activity') {
+      sendChain = sendChain.then(() => handleActivity(value)).catch((reason) => emit({
+        type: 'activity_result', activityId: value?.activityId ?? null,
         succeeded: false, error: safeError(reason),
       }))
     }

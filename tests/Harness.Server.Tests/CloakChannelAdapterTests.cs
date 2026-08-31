@@ -66,6 +66,23 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void CoreIngressContractAcceptsOnlySemanticCommandArguments()
+    {
+        var command = new ChannelInboundEnvelope(
+            "message:command", "status", "direct", new(null, "dm", null),
+            "user", null, "command", null, null, DateTime.UtcNow);
+        Assert.Equal("status", ChannelInboundContract.Validate(command).Kind);
+        Assert.Equal("model-id", ChannelInboundContract.Validate(
+            command with { Kind = "model", Content = "model-id" }).Content);
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(
+            command with { Kind = "cancel", Content = "unexpected" }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(
+            command with { Kind = "think", Content = " high " }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(
+            command with { Kind = "provider_specific" }));
+    }
+
+    [Fact]
     public async Task CredentialStoreIsWriteOnlyPreservesKeysOnClearAndPurgesOnDelete()
     {
         var root = Path.Combine(Path.GetTempPath(), $"harness-cloak-{Guid.NewGuid():N}");
@@ -140,25 +157,30 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
-    public void PermissionUpdatesRequireBoundedServerAndBothRequiredVerdicts()
+    public void PermissionUpdatesRequireBoundedServerAndAllRequiredVerdicts()
     {
         var value = JsonSerializer.SerializeToElement(new
         {
             serverId = "server-1",
             viewText = true,
-            messageSend = false
+            messageSend = false,
+            reactionAdd = true,
+            messageReadHistory = true
         });
         Assert.True(CloakRuntimeHost.TryReadPermissions(
-            value, out var serverId, out var viewText, out var messageSend));
+            value, out var serverId, out var viewText, out var messageSend,
+            out var reactionAdd, out var messageReadHistory));
         Assert.Equal("server-1", serverId);
         Assert.True(viewText);
         Assert.False(messageSend);
+        Assert.True(reactionAdd);
+        Assert.True(messageReadHistory);
         Assert.False(CloakRuntimeHost.TryReadPermissions(
             JsonSerializer.SerializeToElement(new
             {
                 serverId = "server-1",
                 viewText = true
-            }), out _, out _, out _));
+            }), out _, out _, out _, out _, out _));
     }
 
     [Fact]
@@ -210,6 +232,29 @@ public sealed class CloakChannelAdapterTests
             {
                 indicatorId = id,
                 succeeded = "true"
+            }), out _, out _));
+    }
+
+    [Fact]
+    public void BridgeActivityResultsRequireExactOperationIdentityAndBooleanOutcome()
+    {
+        var id = Guid.NewGuid();
+        Assert.True(CloakBridgeProcess.TryReadActivityResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "activity_result",
+                activityId = id,
+                succeeded = true
+            }), out var parsedId, out var result));
+        Assert.Equal(id, parsedId);
+        Assert.True(result.Succeeded);
+        Assert.Null(result.Error);
+
+        Assert.False(CloakBridgeProcess.TryReadActivityResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                activityId = "not-a-guid",
+                succeeded = true
             }), out _, out _));
     }
 

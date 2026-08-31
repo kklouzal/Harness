@@ -22,6 +22,10 @@ export type ChannelBindingKindPresentation = {
   conversationId: ChannelBindingFieldPresentation
   scopeId: ChannelBindingFieldPresentation | null
   threadId: ChannelBindingFieldPresentation | null
+  subconversations: {
+    label: string
+    helpText: string
+  } | null
 }
 
 export type ChannelBindingPresentation = {
@@ -104,6 +108,7 @@ export type ChannelBinding = {
   nativeScopeId: string | null
   nativeConversationId: string
   nativeThreadId: string | null
+  routingMode: 'single' | 'subconversation'
   enabled: boolean
   revision: number
   createdAt: string
@@ -190,7 +195,15 @@ const decodeBindingKindPresentation = (
   if (value === null) return null
   const kind = object(value)
   if (!kind || !string(kind.label, 100) || !string(kind.helpText, 1_000)
-      || !('conversationId' in kind) || !('scopeId' in kind) || !('threadId' in kind)) {
+      || !('conversationId' in kind) || !('scopeId' in kind) || !('threadId' in kind)
+      || !('subconversations' in kind)) {
+    throw new Error('Channel adapter catalog is invalid.')
+  }
+  const subconversations = kind.subconversations === null
+    ? null : object(kind.subconversations)
+  if (subconversations !== null
+      && (!string(subconversations.label, 100)
+          || !string(subconversations.helpText, 1_000))) {
     throw new Error('Channel adapter catalog is invalid.')
   }
   return {
@@ -199,6 +212,10 @@ const decodeBindingKindPresentation = (
     conversationId: decodeBindingFieldPresentation(kind.conversationId),
     scopeId: kind.scopeId === null ? null : decodeBindingFieldPresentation(kind.scopeId),
     threadId: kind.threadId === null ? null : decodeBindingFieldPresentation(kind.threadId),
+    subconversations: subconversations === null ? null : {
+      label: subconversations.label as string,
+      helpText: subconversations.helpText as string,
+    },
   }
 }
 
@@ -358,7 +375,9 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || !string(item.selectedModel, 500) || !nullableString(item.reasoningEffort, 100)
         || !['direct', 'group'].includes(String(item.conversationKind))
         || !nullableString(item.nativeScopeId) || !string(item.nativeConversationId)
-        || !nullableString(item.nativeThreadId) || typeof item.enabled !== 'boolean'
+        || !nullableString(item.nativeThreadId)
+        || !['single', 'subconversation'].includes(String(item.routingMode))
+        || typeof item.enabled !== 'boolean'
         || !integer(item.revision) || !timestamp(item.createdAt)
         || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)) {
       throw new Error('Channel bindings response is invalid.')
@@ -399,6 +418,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       nativeScopeId: item.nativeScopeId,
       nativeConversationId: item.nativeConversationId,
       nativeThreadId: item.nativeThreadId,
+      routingMode: item.routingMode as ChannelBinding['routingMode'],
       enabled: item.enabled,
       revision: item.revision,
       createdAt: item.createdAt,

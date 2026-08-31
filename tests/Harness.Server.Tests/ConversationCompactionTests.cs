@@ -621,13 +621,13 @@ public sealed class ConversationCompactionPostgreSqlTests
                 "SELECT provider_pair_compacted_at FROM tool_executions WHERE id = @id", tool));
 
             await ToolPairCompactionMaintenance.RetireExpiredRawPayloadsAsync(
-                connectionString, owner.Id, conversation, summarizedAt.AddDays(30).AddTicks(-1));
+                connectionString, owner.Id, conversation, summarizedAt.AddDays(120).AddTicks(-1));
             Assert.Equal(0, await Scalar<int>(connection, """
                 SELECT count(*)::integer FROM tool_executions
                 WHERE id = @id AND raw_payload_retired_at IS NOT NULL
                 """, tool));
 
-            var boundary = summarizedAt.AddDays(30);
+            var boundary = summarizedAt.AddDays(120);
             await ToolPairCompactionMaintenance.RetireExpiredRawPayloadsAsync(
                 connectionString, owner.Id, conversation, boundary);
             await ToolPairCompactionMaintenance.RetireExpiredRawPayloadsAsync(

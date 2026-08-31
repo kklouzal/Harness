@@ -372,7 +372,7 @@ internal static class MemoryEditActionExtensions
 
 internal sealed class MemoryStore
 {
-    private const int IndexVersion = 1;
+    private const int IndexVersion = AttachmentIndexProjection.Version;
     private const int MaxIndexErrorLength = 1_000;
     private readonly string _connectionString;
     private readonly IProviderRegistryReader _providerRegistry;
@@ -427,7 +427,7 @@ internal sealed class MemoryStore
                 LIMIT 32
             ),
             candidates AS (
-                SELECT am.memory_id, m.conversation_id, m.role, m.content, m.created_at,
+                SELECT am.memory_id, m.conversation_id, m.role, am.content, m.created_at,
                        1 - (am.embedding OPERATOR(public.<=>) @embedding::public.vector) AS semantic_score
                 FROM agent_memories am
                 JOIN messages m
@@ -435,13 +435,15 @@ internal sealed class MemoryStore
                  AND m.owner_user_id = @owner_user_id
                  AND m.conversation_id = am.conversation_id
                  AND m.role IN ('user', 'assistant')
-                 AND m.content = am.content
                 JOIN conversations c
                   ON c.id = m.conversation_id
                  AND c.owner_user_id = @owner_user_id
                  AND c.agent_id = @agent_id
                 WHERE am.owner_user_id = @owner_user_id
                   AND am.agent_id = @agent_id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM memory_index_jobs job
+                      WHERE job.source_message_id = am.source_message_id)
                   AND NOT EXISTS (
                       SELECT 1
                       FROM agent_memory_recall_suppressions suppression
@@ -538,26 +540,68 @@ internal sealed class MemoryStore
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT am.memory_id, m.conversation_id, m.id, m.role, m.content, m.created_at
-            FROM agent_memories am
-            JOIN messages m
-              ON m.id = am.source_message_id
-             AND m.owner_user_id = @owner_user_id
-             AND m.conversation_id = am.conversation_id
-             AND m.role IN ('user', 'assistant')
+            SELECT COALESCE(am.memory_id, retirement.memory_id), m.conversation_id,
+                   m.id, m.role, COALESCE(am.content, m.content), m.created_at,
+                   retirement.memory_id IS NOT NULL
+            FROM messages m
             JOIN conversations c
               ON c.id = m.conversation_id
              AND c.owner_user_id = @owner_user_id
              AND c.agent_id = @agent_id
-            WHERE am.memory_id = @memory_id
-              AND am.owner_user_id = @owner_user_id
-              AND am.agent_id = @agent_id
+            LEFT JOIN agent_memories am
+              ON am.source_message_id = m.id
+             AND am.owner_user_id = @owner_user_id
+             AND am.agent_id = @agent_id
+             AND am.memory_id = @memory_id
+            LEFT JOIN memory_index_retirements retirement
+              ON retirement.source_message_id = m.id
+             AND retirement.owner_user_id = @owner_user_id
+             AND retirement.agent_id = @agent_id
+             AND retirement.memory_id = @memory_id
+            WHERE m.owner_user_id = @owner_user_id
+              AND m.role IN ('user', 'assistant')
+              AND (am.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL)
+              AND (retirement.memory_id IS NOT NULL OR NOT EXISTS (
+                  SELECT 1 FROM memory_index_jobs job
+                  WHERE job.source_message_id = m.id))
               AND NOT EXISTS (
                   SELECT 1
                   FROM agent_memory_recall_suppressions suppression
-                  WHERE suppression.owner_user_id = am.owner_user_id
-                    AND suppression.agent_id = am.agent_id
-                    AND suppression.memory_id IN (am.memory_id, am.source_message_id));
+                  WHERE suppression.owner_user_id = @owner_user_id
+                    AND suppression.agent_id = @agent_id
+                    AND suppression.memory_id IN (@memory_id, m.id));
+
+            SELECT attachment.original_file_name, attachment.kind, attachment.media_type,
+                   attachment.byte_length, encode(attachment.sha256, 'hex'),
+                   CASE WHEN lower(split_part(COALESCE(attachment.media_type, ''), ';', 1)) LIKE 'text/%'
+                              OR lower(split_part(COALESCE(attachment.media_type, ''), ';', 1)) IN (
+                                  'application/json', 'application/ld+json',
+                                  'application/xml', 'application/yaml', 'application/x-yaml',
+                                  'application/javascript', 'application/x-javascript')
+                              OR lower(split_part(COALESCE(attachment.media_type, ''), ';', 1)) LIKE 'application/%+json'
+                              OR lower(split_part(COALESCE(attachment.media_type, ''), ';', 1)) LIKE 'application/%+xml'
+                        THEN substring(attachment.content from 1 for @text_prefix_bytes)
+                        ELSE NULL END,
+                   octet_length(attachment.content) > @text_prefix_bytes
+            FROM message_attachments attachment
+            JOIN messages message ON message.id=attachment.message_id
+            JOIN conversations conversation
+              ON conversation.id=message.conversation_id
+             AND conversation.owner_user_id=@owner_user_id
+             AND conversation.agent_id=@agent_id
+            LEFT JOIN agent_memories memory
+              ON memory.source_message_id=message.id
+             AND memory.owner_user_id=@owner_user_id
+             AND memory.agent_id=@agent_id
+             AND memory.memory_id=@memory_id
+            LEFT JOIN memory_index_retirements retirement
+              ON retirement.source_message_id=message.id
+             AND retirement.owner_user_id=@owner_user_id
+             AND retirement.agent_id=@agent_id
+             AND retirement.memory_id=@memory_id
+            WHERE message.owner_user_id=@owner_user_id
+              AND (memory.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL)
+            ORDER BY attachment.ordinal, attachment.id;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -565,12 +609,33 @@ internal sealed class MemoryStore
         command.Parameters.AddWithValue("memory_id", memoryId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("text_prefix_bytes",
+            AttachmentIndexProjection.MaxTextBytesPerAttachment);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken)
-            ? new MemoryRecord(
-                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
-                reader.GetString(3), reader.GetString(4), reader.GetDateTime(5))
-            : null;
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var id = reader.GetGuid(0);
+        var conversationId = reader.GetGuid(1);
+        var sourceMessageId = reader.GetGuid(2);
+        var role = reader.GetString(3);
+        var content = reader.GetString(4);
+        var createdAt = reader.GetDateTime(5);
+        var retired = reader.GetBoolean(6);
+        if (!retired)
+            return new MemoryRecord(id, conversationId, sourceMessageId, role, content, createdAt);
+
+        await reader.NextResultAsync(cancellationToken);
+        var attachments = new List<AttachmentIndexSource>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            attachments.Add(new AttachmentIndexSource(
+                reader.GetString(0), reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                reader.GetInt64(3), reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetFieldValue<byte[]>(5),
+                reader.GetBoolean(6)));
+        }
+        return new MemoryRecord(id, conversationId, sourceMessageId, role,
+            AttachmentIndexProjection.Build(content, attachments), createdAt);
     }
 
     internal async Task<IReadOnlyList<MemoryRecallSource>> SearchLexicalAsync(
@@ -654,13 +719,14 @@ internal sealed class MemoryStore
              AND p.enabled
              AND p.embedding_dimensions IS NOT NULL
             LEFT JOIN agent_memories am ON am.source_message_id = m.id
+            LEFT JOIN memory_index_retirements retirement ON retirement.source_message_id = m.id
             WHERE m.role IN ('user', 'assistant')
+              AND retirement.source_message_id IS NULL
               AND (am.source_message_id IS NULL
                    OR am.owner_user_id <> m.owner_user_id
                    OR am.agent_id <> c.agent_id
                    OR am.conversation_id <> m.conversation_id
                    OR am.role <> m.role
-                   OR am.content <> m.content
                    OR am.content_hash IS NULL
                    OR am.embedding_provider <> p.id::text
                    OR am.embedding_model <> p.model
@@ -677,15 +743,15 @@ internal sealed class MemoryStore
 
     internal async Task<bool> ProcessNextIndexJobAsync(CancellationToken cancellationToken)
     {
-        var sourceMessageId = await ClaimNextIndexJobAsync(cancellationToken);
-        if (sourceMessageId is null) return false;
+        var job = await ClaimNextIndexJobAsync(cancellationToken);
+        if (job is null) return false;
 
         try
         {
-            var source = await LoadSourceAsync(sourceMessageId.Value, cancellationToken);
+            var source = await LoadSourceAsync(job.SourceMessageId, cancellationToken);
             if (source is null)
             {
-                await CompleteIndexJobAsync(sourceMessageId.Value, cancellationToken);
+                await CompleteIndexJobAsync(job, cancellationToken);
                 return true;
             }
 
@@ -701,28 +767,28 @@ internal sealed class MemoryStore
                 && source.Memory.IndexVersion == IndexVersion
                 && source.Memory.Content == source.Content)
             {
-                await CompleteIndexJobAsync(sourceMessageId.Value, cancellationToken);
+                await CompleteIndexJobAsync(job, cancellationToken);
                 return true;
             }
 
             var embedding = await EmbedAsync(provider, source.Content, cancellationToken);
-            await UpsertMemoryAsync(source, provider, contentHash, embedding, cancellationToken);
-            await CompleteIndexJobAsync(sourceMessageId.Value, cancellationToken);
+            await UpsertMemoryAsync(source, job, provider, contentHash, embedding, cancellationToken);
+            await CompleteIndexJobAsync(job, cancellationToken);
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            await ReleaseIndexJobAsync(sourceMessageId.Value, CancellationToken.None);
+            await ReleaseIndexJobAsync(job, CancellationToken.None);
             throw;
         }
         catch (Exception exception)
         {
-            await RetryIndexJobAsync(sourceMessageId.Value, exception.Message, cancellationToken);
+            await RetryIndexJobAsync(job, exception.Message, cancellationToken);
             return true;
         }
     }
 
-    private async Task<Guid?> ClaimNextIndexJobAsync(CancellationToken cancellationToken)
+    private async Task<IndexJob?> ClaimNextIndexJobAsync(CancellationToken cancellationToken)
     {
         const string sql = """
             WITH candidate AS (
@@ -735,15 +801,18 @@ internal sealed class MemoryStore
                 LIMIT 1
             )
             UPDATE memory_index_jobs j
-            SET locked_at = clock_timestamp(), updated_at = clock_timestamp()
-            FROM candidate
+            SET locked_at = clock_timestamp(), lease_id=lease.id, updated_at = clock_timestamp()
+            FROM candidate, (SELECT gen_random_uuid() AS id) lease
             WHERE j.source_message_id = candidate.source_message_id
-            RETURNING j.source_message_id;
+            RETURNING j.source_message_id, j.lease_id;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        return await command.ExecuteScalarAsync(cancellationToken) is Guid id ? id : null;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new IndexJob(reader.GetGuid(0), reader.GetGuid(1))
+            : null;
     }
 
     private async Task<IndexSource?> LoadSourceAsync(Guid sourceMessageId, CancellationToken cancellationToken)
@@ -759,13 +828,38 @@ internal sealed class MemoryStore
             LEFT JOIN agent_memories am ON am.source_message_id = m.id
             WHERE m.id = @source_message_id
               AND m.role IN ('user', 'assistant');
+
+            SELECT original_file_name, kind, media_type, byte_length,
+                   encode(sha256, 'hex'),
+                   CASE WHEN lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'text/%'
+                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) IN (
+                                  'application/json', 'application/ld+json',
+                                  'application/xml', 'application/yaml', 'application/x-yaml',
+                                  'application/javascript', 'application/x-javascript')
+                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'application/%+json'
+                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'application/%+xml'
+                        THEN substring(content from 1 for @text_prefix_bytes)
+                        ELSE NULL END,
+                   octet_length(content) > @text_prefix_bytes
+            FROM message_attachments
+            WHERE message_id = @source_message_id
+            ORDER BY ordinal, id;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("source_message_id", sourceMessageId);
+        command.Parameters.AddWithValue("text_prefix_bytes",
+            AttachmentIndexProjection.MaxTextBytesPerAttachment);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
+        var id = reader.GetGuid(0);
+        var ownerUserId = reader.GetGuid(1);
+        var agentId = reader.GetGuid(2);
+        var conversationId = reader.GetGuid(3);
+        var role = reader.GetString(4);
+        var messageContent = reader.GetString(5);
+        var createdAt = reader.GetDateTime(6);
         ExistingMemory? memory = null;
         if (!reader.IsDBNull(8))
         {
@@ -774,13 +868,25 @@ internal sealed class MemoryStore
                 reader.GetString(8), reader.GetString(9), reader.GetInt32(10),
                 reader.GetInt32(11), reader.GetString(12));
         }
+        await reader.NextResultAsync(cancellationToken);
+        var attachments = new List<AttachmentIndexSource>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            attachments.Add(new AttachmentIndexSource(
+                reader.GetString(0), reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                reader.GetInt64(3), reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetFieldValue<byte[]>(5),
+                reader.GetBoolean(6)));
+        }
         return new IndexSource(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3),
-            reader.GetString(4), reader.GetString(5), reader.GetDateTime(6), memory);
+            id, ownerUserId, agentId, conversationId, role,
+            AttachmentIndexProjection.Build(messageContent, attachments), createdAt, memory);
     }
 
     private async Task UpsertMemoryAsync(
         IndexSource source,
+        IndexJob job,
         EmbeddingProviderSnapshot provider,
         byte[] contentHash,
         float[] embedding,
@@ -791,11 +897,17 @@ internal sealed class MemoryStore
                 memory_id, owner_user_id, agent_id, conversation_id, source_message_id,
                 role, content, content_hash, embedding, embedding_provider, embedding_model,
                 embedding_dimensions, index_version, created_at, embedded_at, updated_at)
-            VALUES (
-                @memory_id, @owner_user_id, @agent_id, @conversation_id, @source_message_id,
+            SELECT
+                COALESCE((SELECT memory_id FROM memory_index_jobs
+                          WHERE source_message_id=@source_message_id AND lease_id=@lease_id),
+                         @memory_id),
+                @owner_user_id, @agent_id, @conversation_id, @source_message_id,
                 @role, @content, @content_hash, @embedding::public.vector, @embedding_provider,
                 @embedding_model, @embedding_dimensions, @index_version, @created_at,
-                clock_timestamp(), clock_timestamp())
+                clock_timestamp(), clock_timestamp()
+            WHERE EXISTS (
+                SELECT 1 FROM memory_index_jobs
+                WHERE source_message_id=@source_message_id AND lease_id=@lease_id)
             ON CONFLICT (source_message_id) DO UPDATE
             SET owner_user_id = EXCLUDED.owner_user_id,
                 agent_id = EXCLUDED.agent_id,
@@ -820,6 +932,7 @@ internal sealed class MemoryStore
         command.Parameters.AddWithValue("agent_id", source.AgentId);
         command.Parameters.AddWithValue("conversation_id", source.ConversationId);
         command.Parameters.AddWithValue("source_message_id", source.Id);
+        command.Parameters.AddWithValue("lease_id", job.LeaseId);
         command.Parameters.AddWithValue("role", source.Role);
         command.Parameters.AddWithValue("content", source.Content);
         command.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea, contentHash);
@@ -832,24 +945,24 @@ internal sealed class MemoryStore
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private async Task CompleteIndexJobAsync(Guid sourceMessageId, CancellationToken cancellationToken)
+    private async Task CompleteIndexJobAsync(IndexJob job, CancellationToken cancellationToken)
     {
         await ExecuteJobCommandAsync(
-            "DELETE FROM memory_index_jobs WHERE source_message_id = @source_message_id",
-            sourceMessageId,
+            "DELETE FROM memory_index_jobs WHERE source_message_id = @source_message_id AND lease_id=@lease_id",
+            job,
             cancellationToken);
     }
 
-    private async Task ReleaseIndexJobAsync(Guid sourceMessageId, CancellationToken cancellationToken)
+    private async Task ReleaseIndexJobAsync(IndexJob job, CancellationToken cancellationToken)
     {
         await ExecuteJobCommandAsync(
-            "UPDATE memory_index_jobs SET locked_at = NULL, updated_at = clock_timestamp() WHERE source_message_id = @source_message_id",
-            sourceMessageId,
+            "UPDATE memory_index_jobs SET locked_at = NULL, lease_id=NULL, updated_at = clock_timestamp() WHERE source_message_id = @source_message_id AND lease_id=@lease_id",
+            job,
             cancellationToken);
     }
 
     private async Task RetryIndexJobAsync(
-        Guid sourceMessageId,
+        IndexJob job,
         string error,
         CancellationToken cancellationToken)
     {
@@ -859,27 +972,30 @@ internal sealed class MemoryStore
                 available_at = clock_timestamp()
                     + make_interval(secs => LEAST(300, power(2, LEAST(attempts, 8))::integer)),
                 locked_at = NULL,
+                lease_id = NULL,
                 last_error = @error,
                 updated_at = clock_timestamp()
-            WHERE source_message_id = @source_message_id;
+            WHERE source_message_id = @source_message_id AND lease_id=@lease_id;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("source_message_id", sourceMessageId);
+        command.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
+        command.Parameters.AddWithValue("lease_id", job.LeaseId);
         command.Parameters.AddWithValue("error", Bound(error, MaxIndexErrorLength));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private async Task ExecuteJobCommandAsync(
         string sql,
-        Guid sourceMessageId,
+        IndexJob job,
         CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("source_message_id", sourceMessageId);
+        command.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
+        command.Parameters.AddWithValue("lease_id", job.LeaseId);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -963,6 +1079,8 @@ internal sealed class MemoryStore
         int Dimensions,
         int IndexVersion,
         string Content);
+
+    private sealed record IndexJob(Guid SourceMessageId, Guid LeaseId);
 
     private sealed record IndexSource(
         Guid Id,

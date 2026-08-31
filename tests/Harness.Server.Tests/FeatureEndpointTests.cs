@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
@@ -8,6 +9,194 @@ namespace Harness.Server.Tests;
 
 public sealed class FeatureEndpointTests
 {
+    [PostgreSqlFact]
+    public async Task AttachmentMediaKindsDriveOnlySafeInlinePreviewResponses()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"media-attachments-{Guid.NewGuid():N}", "Media Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"media-attachments-other-{Guid.NewGuid():N}", "Other Media Owner"));
+        var workspace = Path.Combine(Path.GetTempPath(), $"harness-media-{Guid.NewGuid():N}");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user, workspace);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+
+            var imageBytes = new byte[] { 137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0 };
+            var image = await UploadAttachment(
+                client, conversation.Id, "pixel.png", "application/octet-stream", imageBytes);
+            Assert.Equal("image", image.Kind);
+            Assert.Equal("image/png", image.MediaType);
+            Assert.True(image.Previewable);
+
+            using var previewRequest = new HttpRequestMessage(
+                HttpMethod.Get, $"/api/attachments/{image.Id}/preview");
+            previewRequest.Headers.Range = new RangeHeaderValue(0, 3);
+            using var preview = await client.SendAsync(previewRequest);
+            Assert.Equal(HttpStatusCode.PartialContent, preview.StatusCode);
+            Assert.Equal("image/png", preview.Content.Headers.ContentType?.MediaType);
+            Assert.Equal(imageBytes[..4], await preview.Content.ReadAsByteArrayAsync());
+            Assert.Equal("nosniff", Assert.Single(
+                preview.Headers.GetValues("X-Content-Type-Options")));
+            Assert.Equal("sandbox; default-src 'none'", Assert.Single(
+                preview.Headers.GetValues("Content-Security-Policy")));
+            Assert.Equal($"\"{image.Sha256}\"", preview.Headers.ETag?.Tag);
+            Assert.True(preview.Headers.CacheControl?.Private);
+            Assert.Contains(preview.Headers.CacheControl!.Extensions,
+                directive => directive.Name == "immutable");
+            Assert.Equal(TimeSpan.FromDays(365), preview.Headers.CacheControl?.MaxAge);
+
+            await using var otherFactory = new DatabaseApplicationFactory(
+                connectionString, other, workspace);
+            using var otherClient = otherFactory.CreateClient();
+            using var hiddenPreview = await otherClient.GetAsync(
+                $"/api/attachments/{image.Id}/preview");
+            Assert.Equal(HttpStatusCode.NotFound, hiddenPreview.StatusCode);
+
+            var audio = await UploadAttachment(
+                client, conversation.Id, "clip.mp3", "audio/mpeg", "ID3audio"u8.ToArray());
+            Assert.Equal("audio", audio.Kind);
+            Assert.True(audio.Previewable);
+            using var audioPreview = await client.GetAsync($"/api/attachments/{audio.Id}/preview");
+            Assert.Equal("audio/mpeg", audioPreview.Content.Headers.ContentType?.MediaType);
+
+            var video = await UploadAttachment(
+                client, conversation.Id, "clip.mp4", "video/mp4", "video"u8.ToArray());
+            Assert.Equal("video", video.Kind);
+            Assert.True(video.Previewable);
+            using var videoPreview = await client.GetAsync($"/api/attachments/{video.Id}/preview");
+            Assert.Equal(HttpStatusCode.OK, videoPreview.StatusCode);
+            Assert.Equal("video/mp4", videoPreview.Content.Headers.ContentType?.MediaType);
+
+            var svg = await UploadAttachment(
+                client, conversation.Id, "active.svg", "image/svg+xml",
+                "<svg xmlns='http://www.w3.org/2000/svg'><script/></svg>"u8.ToArray());
+            Assert.Equal("file", svg.Kind);
+            Assert.False(svg.Previewable);
+            using var blockedPreview = await client.GetAsync($"/api/attachments/{svg.Id}/preview");
+            Assert.Equal(HttpStatusCode.NotFound, blockedPreview.StatusCode);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id, other.Id);
+            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task AttachmentsAreScopedClaimedWithTheTurnAndDownloadedFromCanonicalBytes()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"attachments-a-{Guid.NewGuid():N}", "Attachment Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"attachments-b-{Guid.NewGuid():N}", "Other Owner"));
+        var workspace = Path.Combine(Path.GetTempPath(), $"harness-attachments-{Guid.NewGuid():N}");
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner, workspace);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other, workspace);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var bytes = "canonical attachment bytes"u8.ToArray();
+
+            using var uploadBody = new MultipartFormDataContent();
+            using var file = new ByteArrayContent(bytes);
+            file.Headers.ContentType = new("text/plain");
+            uploadBody.Add(file, "file", "notes.txt");
+            using var upload = await client.PostAsync(
+                $"/api/conversations/{conversation.Id}/attachments", uploadBody);
+            Assert.Equal(HttpStatusCode.Created, upload.StatusCode);
+            var attachment = await upload.Content.ReadFromJsonAsync<AttachmentResponse>();
+            Assert.NotNull(attachment);
+            Assert.Equal("notes.txt", attachment.FileName);
+            Assert.Equal(bytes.Length, attachment.ByteLength);
+            Assert.Matches("^[0-9a-f]{64}$", attachment.Sha256);
+
+            using var hidden = await otherClient.GetAsync(
+                $"/api/conversations/{conversation.Id}/attachments");
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+            using var prematureDownload = await client.GetAsync(
+                $"/api/attachments/{attachment.Id}/content");
+            Assert.Equal(HttpStatusCode.NotFound, prematureDownload.StatusCode);
+
+            using var admitted = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/turns",
+                new { content = "", requestId = "attachment-turn", attachmentIds = new[] { attachment.Id } });
+            Assert.Equal(HttpStatusCode.Accepted, admitted.StatusCode);
+            var turn = await admitted.Content.ReadFromJsonAsync<TurnResponse>();
+            Assert.NotNull(turn);
+            Assert.Equal("Attached file(s) for review.", turn.Message.Content);
+            Assert.Equal(attachment.Id, Assert.Single(turn.Message.Attachments!).Id);
+
+            using var download = await client.GetAsync($"/api/attachments/{attachment.Id}/content");
+            Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+            Assert.Equal(bytes, await download.Content.ReadAsByteArrayAsync());
+            Assert.Equal("attachment", download.Content.Headers.ContentDisposition?.DispositionType);
+            Assert.Equal("notes.txt", download.Content.Headers.ContentDisposition?.FileNameStar);
+
+            var history = await client.GetFromJsonAsync<MessageResponse[]>(
+                $"/api/conversations/{conversation.Id}/messages");
+            Assert.Equal(attachment.Id, Assert.Single(Assert.Single(history!).Attachments!).Id);
+            using var deleteAttached = await client.DeleteAsync(
+                $"/api/conversations/{conversation.Id}/attachments/{attachment.Id}");
+            Assert.Equal(HttpStatusCode.NotFound, deleteAttached.StatusCode);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task StagingEnforcesTurnQuotaAndExplicitDeleteRemovesManagedCopy()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"attachment-quota-{Guid.NewGuid():N}", "Attachment Quota"));
+        var workspace = Path.Combine(Path.GetTempPath(), $"harness-quota-{Guid.NewGuid():N}");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(
+                connectionString, owner, workspace);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var staged = new List<AttachmentResponse>();
+            for (var index = 0; index < AttachmentLimits.MaxFilesPerTurn; index++)
+                staged.Add(await UploadAttachment(client, conversation.Id,
+                    $"item-{index}.txt", "text/plain", [(byte)index]));
+
+            using (var body = new MultipartFormDataContent())
+            {
+                body.Add(new ByteArrayContent("overflow"u8.ToArray()), "file", "overflow.txt");
+                using var overflow = await client.PostAsync(
+                    $"/api/conversations/{conversation.Id}/attachments", body);
+                Assert.Equal(HttpStatusCode.RequestEntityTooLarge, overflow.StatusCode);
+            }
+
+            var removed = staged[0];
+            var managedPath = Path.Combine(
+                workspace, conversation.AgentId.ToString("D"),
+                removed.WorkspacePath.Replace('/', Path.DirectorySeparatorChar));
+            Assert.True(File.Exists(managedPath));
+            using var delete = await client.DeleteAsync(
+                $"/api/conversations/{conversation.Id}/attachments/{removed.Id}");
+            Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
+            Assert.False(File.Exists(managedPath));
+            await UploadAttachment(client, conversation.Id,
+                "replacement.txt", "text/plain", "replacement"u8.ToArray());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task CreateTurn_IsAtomicOwnershipSafeAndSerializesConcurrentSubmissions()
     {
@@ -72,12 +261,14 @@ public sealed class FeatureEndpointTests
 
             var created = await CreateTurn(client, conversation.Id, "Replay this exactly", requestId);
             var activeReplay = await CreateTurn(client, conversation.Id, "Replay this exactly", requestId);
-            Assert.Equal(created.Message, activeReplay.Message);
+            Assert.Equal(created.Message with { Attachments = null },
+                activeReplay.Message with { Attachments = null });
             Assert.Equal(created.Run, activeReplay.Run);
 
             await SetRunStatus(connectionString, created.Run.Id, "succeeded");
             var terminalReplay = await CreateTurn(client, conversation.Id, "Replay this exactly", requestId);
-            Assert.Equal(created.Message, terminalReplay.Message);
+            Assert.Equal(created.Message with { Attachments = null },
+                terminalReplay.Message with { Attachments = null });
             Assert.Equal(created.Run.Id, terminalReplay.Run.Id);
             Assert.Equal("succeeded", terminalReplay.Run.Status);
 
@@ -467,7 +658,9 @@ public sealed class FeatureEndpointTests
             Assert.Collection(conversations!, item => Assert.Equal(renamed, item));
             var persistedMessages = await client.GetFromJsonAsync<MessageResponse[]>(
                 $"/api/conversations/{conversation.Id}/messages");
-            Assert.Equal(messages, persistedMessages);
+            Assert.Equal(
+                messages!.Select(message => message with { Attachments = null }),
+                persistedMessages!.Select(message => message with { Attachments = null }));
         }
         finally
         {
@@ -1313,6 +1506,19 @@ public sealed class FeatureEndpointTests
     {
         using var response = await responseTask;
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    private static async Task<AttachmentResponse> UploadAttachment(
+        HttpClient client, Guid conversationId, string fileName, string mediaType, byte[] bytes)
+    {
+        using var body = new MultipartFormDataContent();
+        using var file = new ByteArrayContent(bytes);
+        file.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+        body.Add(file, "file", fileName);
+        using var response = await client.PostAsync(
+            $"/api/conversations/{conversationId}/attachments", body);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<AttachmentResponse>())!;
     }
 
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);

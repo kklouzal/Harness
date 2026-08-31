@@ -9,7 +9,9 @@ internal sealed class MemoryMaintenanceCoordinator(
     ProviderAdapterCatalog providerAdapters,
     ILogger<MemoryMaintenanceCoordinator> logger)
 {
-    internal const int MaxDreamMessages = 160;
+    // A smaller chunk gives the bounded twelve-candidate response enough room
+    // to represent distinct durable facts instead of silently crowding them out.
+    internal const int MaxDreamMessages = 32;
     internal const int MaxDreamCandidates = 12;
     internal const int MaxDreamCandidateRunes = 1_000;
     internal const int MaxConsolidationPages = 20;

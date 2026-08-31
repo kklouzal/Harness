@@ -1131,6 +1131,16 @@ internal static class FeatureEndpoints
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id AND c.owner_user_id = @owner_user_id
             ORDER BY m.created_at, m.id;
+
+            SELECT attachment.message_id, attachment.id, attachment.original_file_name,
+                   attachment.kind, attachment.media_type, attachment.byte_length,
+                   encode(attachment.sha256, 'hex'), attachment.workspace_relative_path,
+                   attachment.created_at
+            FROM message_attachments attachment
+            WHERE attachment.owner_user_id=@owner_user_id
+              AND attachment.conversation_id=@conversation_id
+              AND attachment.message_id IS NOT NULL
+            ORDER BY attachment.message_id, attachment.ordinal;
             """;
 
         var messages = new List<MessageResponse>();
@@ -1156,10 +1166,23 @@ internal static class FeatureEndpoints
                 reader.IsDBNull(3) ? null : reader.GetInt32(3),
                 reader.GetString(4),
                 reader.GetString(5),
-                reader.GetDateTime(6)));
+                reader.GetDateTime(6), []));
         }
 
-        return Results.Ok(messages);
+        await reader.NextResultAsync(cancellationToken);
+        var attachments = new Dictionary<Guid, List<AttachmentMetadata>>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var messageId = reader.GetGuid(0);
+            if (!attachments.TryGetValue(messageId, out var list))
+                attachments[messageId] = list = [];
+            list.Add(AttachmentEndpoints.Read(reader, 1));
+        }
+
+        return Results.Ok(messages.Select(message => message with
+        {
+            Attachments = attachments.GetValueOrDefault(message.Id) ?? []
+        }));
     }
 
     private static async Task<IResult> ListReasoningMessagesAsync(
@@ -1337,10 +1360,14 @@ internal static class FeatureEndpoints
     {
         const string boundSql = """
             SELECT 1
-            FROM channel_bindings
-            WHERE conversation_id = @conversation_id
-              AND owner_user_id = @owner_user_id
-            FOR UPDATE;
+            FROM channel_bindings b
+            WHERE b.owner_user_id = @owner_user_id
+              AND (b.conversation_id = @conversation_id OR EXISTS (
+                    SELECT 1 FROM channel_binding_subconversations sc
+                    WHERE sc.binding_id=b.id
+                      AND sc.owner_user_id=b.owner_user_id
+                      AND sc.conversation_id=@conversation_id))
+            FOR UPDATE OF b;
             """;
         const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string activeSql = """
@@ -1465,7 +1492,7 @@ internal static class FeatureEndpoints
                 null,
                 reader.GetString(3),
                 reader.GetString(4),
-                reader.GetDateTime(5));
+                reader.GetDateTime(5), []);
         }
 
         await transaction.CommitAsync(cancellationToken);
@@ -1523,7 +1550,11 @@ internal static class FeatureEndpoints
         ConversationTurnAdmissionService turnAdmission,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > MaxMessageLength)
+        var attachmentIds = request.AttachmentIds?.ToArray() ?? [];
+        var content = string.IsNullOrWhiteSpace(request.Content) && attachmentIds.Length > 0
+            ? "Attached file(s) for review."
+            : request.Content;
+        if (string.IsNullOrWhiteSpace(content) || content.Length > MaxMessageLength)
         {
             return Invalid($"Content must contain 1 to {MaxMessageLength} characters.");
         }
@@ -1536,7 +1567,8 @@ internal static class FeatureEndpoints
         }
 
         var outcome = await turnAdmission.AdmitAsync(
-            currentIdentity.User.Id, conversationId, request.Content!, request.RequestId,
+            currentIdentity.User.Id, conversationId, content!, request.RequestId,
+            attachmentIds,
             cancellationToken);
         switch (outcome.Status)
         {
@@ -1546,6 +1578,11 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new
                 {
                     error = "This request ID was already used with different turn content."
+                });
+            case ConversationTurnAdmissionStatus.AttachmentConflict:
+                return Results.Conflict(new
+                {
+                    error = "One or more attachments are unavailable, belong to another conversation, exceed the turn limits, or differ from the original request."
                 });
             case ConversationTurnAdmissionStatus.ProviderDisabled:
                 return Results.Conflict(new { error = "The selected provider is disabled." });
@@ -1593,7 +1630,10 @@ internal static class FeatureEndpoints
                 "Admitted turn could not be read after its durable commit.");
         var message = new MessageResponse(
             reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
-            reader.GetString(4), reader.GetString(5), reader.GetDateTime(6));
+            reader.GetString(4), reader.GetString(5), reader.GetDateTime(6),
+            await ReadMessageAttachmentsAsync(
+                configuration, currentIdentity.User.Id, outcome.MessageId.Value,
+                cancellationToken));
         return Results.Json(
             new TurnResponse(message, ReadRun(reader, 7)),
             statusCode: StatusCodes.Status202Accepted);
@@ -1765,47 +1805,6 @@ internal static class FeatureEndpoints
         AssistantDeltaBroadcaster deltaBroadcaster,
         CancellationToken cancellationToken)
     {
-        const string cancelToolsSql = """
-            UPDATE tool_executions
-            SET status = 'execution_failed',
-                completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, requested_at)),
-                error = CASE status
-                    WHEN 'pending' THEN 'Run was cancelled before this tool began.'
-                    ELSE 'Run was cancelled while this tool was executing.'
-                END,
-                provider_result_content = CASE
-                    WHEN provider_turn_id IS NULL THEN provider_result_content
-                    ELSE jsonb_build_object('error', CASE status
-                        WHEN 'pending' THEN 'Run was cancelled before this tool began.'
-                        ELSE 'Run was cancelled while this tool was executing.'
-                    END)::text
-                END
-            WHERE run_id = @id AND owner_user_id = @owner_user_id
-              AND status IN ('pending', 'running');
-            """;
-        const string cancelRunSql = """
-            WITH cancelled AS (
-                UPDATE runs
-                SET status = 'cancelled',
-                    completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
-                    error = NULL
-                WHERE id = @id AND owner_user_id = @owner_user_id
-                  AND status IN ('queued', 'running')
-                RETURNING *
-            ), reset_continuation AS (
-                UPDATE conversations c
-                SET provider_continuation_id = NULL,
-                    provider_continuation_fingerprint = NULL
-                FROM cancelled
-                WHERE c.id = cancelled.conversation_id
-                  AND c.owner_user_id = cancelled.owner_user_id
-            )
-            SELECT id, owner_user_id, conversation_id, status,
-                   created_at, started_at, completed_at, error,
-                   prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort
-            FROM cancelled;
-            """;
         const string existingSql = """
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
@@ -1817,16 +1816,10 @@ internal static class FeatureEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        RunResponse? response = null;
-        await using (var cancelRun = new NpgsqlCommand(cancelRunSql, connection, transaction))
-        {
-            cancelRun.Parameters.AddWithValue("id", runId);
-            cancelRun.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-            await using var reader = await cancelRun.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken)) response = ReadRun(reader);
-        }
+        var mutation = await RunCancellationPersistence.CancelInTransactionAsync(
+            connection, transaction, currentIdentity.User.Id, runId, cancellationToken);
 
-        if (response is null)
+        if (mutation is null)
         {
             await using var existing = new NpgsqlCommand(existingSql, connection, transaction);
             existing.Parameters.AddWithValue("id", runId);
@@ -1836,17 +1829,21 @@ internal static class FeatureEndpoints
             return Results.Conflict(new { error = "This run is already terminal and cannot be cancelled." });
         }
 
-        await using (var cancelTools = new NpgsqlCommand(cancelToolsSql, connection, transaction))
+        RunResponse response;
+        await using (var existing = new NpgsqlCommand(existingSql, connection, transaction))
         {
-            cancelTools.Parameters.AddWithValue("id", runId);
-            cancelTools.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-            await cancelTools.ExecuteNonQueryAsync(cancellationToken);
+            existing.Parameters.AddWithValue("id", runId);
+            existing.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            await using var reader = await existing.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                throw new InvalidOperationException("Cancelled run disappeared before commit.");
+            response = ReadRun(reader);
         }
         await transaction.CommitAsync(cancellationToken);
 
         // A non-null start time means claim won before cancellation. Cancel also records a
         // short-lived tombstone so registration immediately observes a claim/register race.
-        if (response.StartedAt is not null) cancellationCoordinator.Cancel(runId);
+        if (mutation.StartedAt is not null) cancellationCoordinator.Cancel(runId);
         deltaBroadcaster.NotifyDurableStateChanged(
             response.OwnerUserId, response.ConversationId);
         deltaBroadcaster.Complete(response.OwnerUserId, response.ConversationId, response.Id);
@@ -1972,6 +1969,30 @@ internal static class FeatureEndpoints
         reader.GetString(offset + 16),
         reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17));
 
+    private static async Task<IReadOnlyList<AttachmentMetadata>> ReadMessageAttachmentsAsync(
+        IConfiguration configuration, Guid ownerUserId, Guid messageId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT id, original_file_name, kind, media_type, byte_length,
+                   encode(sha256, 'hex'), workspace_relative_path, created_at
+            FROM message_attachments
+            WHERE owner_user_id=@owner AND message_id=@message
+            ORDER BY ordinal;
+            """;
+        await using var connection = new NpgsqlConnection(
+            configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("message", messageId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var result = new List<AttachmentMetadata>();
+        while (await reader.ReadAsync(cancellationToken))
+            result.Add(AttachmentEndpoints.Read(reader));
+        return result;
+    }
+
     private static ConversationCompactionResponse ReadCompaction(
         NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1),
@@ -1996,7 +2017,8 @@ internal static class FeatureEndpoints
     private sealed record CreateAgentRequest(string? Name, string? SystemPrompt);
     private sealed record CreateConversationRequest(string? Title);
     private sealed record CreateMessageRequest(string? Content);
-    private sealed record CreateTurnRequest(string? Content, string? RequestId);
+    private sealed record CreateTurnRequest(
+        string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds);
     private sealed record ConversationProviderSelectionRequest(Guid ProviderId, string? Model, string? ReasoningEffort);
     private sealed record ContextEstimateRequest(string? CandidateMessage);
     private sealed record ProviderMutationRequest(
@@ -2093,7 +2115,9 @@ internal static class FeatureEndpoints
     private sealed record ConversationResponse(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Title,
         Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort);
-    private sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
+    private sealed record MessageResponse(
+        Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role,
+        string Content, DateTime CreatedAt, IReadOnlyList<AttachmentMetadata> Attachments);
     private sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Guid RunId, int RunSequence, string Content, DateTime CreatedAt);
     private sealed record ConversationCompactionResponse(
         Guid Id, Guid ConversationId, Guid? ParentCompactionId, Guid? TriggerRunId,

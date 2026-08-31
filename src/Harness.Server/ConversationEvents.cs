@@ -369,6 +369,19 @@ internal static class ConversationEvents
             ) recent_messages
             ORDER BY created_at, id;
 
+            SELECT attachment.message_id, attachment.id, attachment.original_file_name,
+                   attachment.kind, attachment.media_type, attachment.byte_length,
+                   encode(attachment.sha256, 'hex'), attachment.workspace_relative_path,
+                   attachment.created_at
+            FROM message_attachments attachment
+            WHERE attachment.owner_user_id=@owner_user_id
+              AND attachment.conversation_id=@conversation_id
+              AND attachment.message_id IN (
+                  SELECT id FROM messages
+                  WHERE conversation_id=@conversation_id
+                  ORDER BY created_at DESC, id DESC LIMIT 50)
+            ORDER BY attachment.message_id, attachment.ordinal;
+
             SELECT id, conversation_id, run_id, run_sequence, content, created_at
             FROM (
                 SELECT id, conversation_id, run_id, run_sequence, content, created_at
@@ -484,8 +497,22 @@ internal static class ConversationEvents
                 reader.IsDBNull(3) ? null : reader.GetInt32(3),
                 reader.GetString(4),
                 reader.GetString(5),
-                reader.GetDateTime(6)));
+                reader.GetDateTime(6), []));
         }
+
+        await reader.NextResultAsync(cancellationToken);
+        var attachments = new Dictionary<Guid, List<AttachmentMetadata>>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var messageId = reader.GetGuid(0);
+            if (!attachments.TryGetValue(messageId, out var list))
+                attachments[messageId] = list = [];
+            list.Add(AttachmentEndpoints.Read(reader, 1));
+        }
+        messages = messages.Select(message => message with
+        {
+            Attachments = attachments.GetValueOrDefault(message.Id) ?? []
+        }).ToList();
 
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -642,7 +669,8 @@ internal static class ConversationEvents
         int? RunSequence,
         string Role,
         string Content,
-        DateTime CreatedAt);
+        DateTime CreatedAt,
+        IReadOnlyList<AttachmentMetadata> Attachments);
 
     private sealed record ReasoningMessageState(
         Guid Id,

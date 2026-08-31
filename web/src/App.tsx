@@ -11,7 +11,6 @@ import {
   createChatScrollState,
   forceChatScrollToBottom,
   layoutChatScroll,
-  shouldForceChatScrollAfterSubmit,
   updateChatScrollFromUser,
 } from './chatScroll.ts'
 import {
@@ -203,6 +202,30 @@ type RuntimeSettings = {
   recentSummaryTargetCharacters: number
   revision: number
 }
+type StorageGovernanceStatus = {
+  minimumAgeDays: number
+  eligibleBefore: string
+  databaseBytes: number
+  messageCount: number
+  messageBytes: number
+  attachedFileCount: number
+  attachedFileBytes: number
+  stagedFileCount: number
+  stagedFileBytes: number
+  eligibleStagedFileCount: number
+  eligibleStagedFileBytes: number
+  semanticIndexCount: number
+  semanticIndexBytes: number
+  eligibleSemanticIndexCount: number
+  retiredSemanticIndexCount: number
+  wikiPageCount: number
+  wikiBytes: number
+  dreamBacklog: number
+  channelPayloadCount: number
+  channelPayloadBytes: number
+  eligibleChannelPayloadCount: number
+  canonicalHistoryAutomaticDeletion: boolean
+}
 type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
 type MemoryWikiPageSummary = { id: string; path: string; title: string; createdAt: string; updatedAt: string }
 type MemoryWikiPage = MemoryWikiPageSummary & { markdown: string }
@@ -235,7 +258,18 @@ type Conversation = {
   selectedModel: string
   reasoningEffort: string | null
 }
-type Message = { id: string; conversationId: string; runId: string | null; runSequence: number | null; role: 'user' | 'assistant'; content: string; createdAt: string }
+type Attachment = {
+  id: string
+  fileName: string
+  kind: 'file' | 'image' | 'video' | 'audio'
+  mediaType: string | null
+  previewable: boolean
+  byteLength: number
+  sha256: string
+  workspacePath: string
+  createdAt: string
+}
+type Message = { id: string; conversationId: string; runId: string | null; runSequence: number | null; role: 'user' | 'assistant'; content: string; createdAt: string; attachments?: Attachment[] }
 type ReasoningMessage = { id: string; conversationId: string; runId: string; runSequence: number; content: string; createdAt: string }
 type Run = {
   id: string
@@ -294,7 +328,8 @@ function compactTokenCount(value: number): string {
 function compactByteCount(bytes: number): string {
   if (bytes < 1_024) return `${bytes.toLocaleString()} B`
   if (bytes < 1_048_576) return `${(bytes / 1_024).toFixed(bytes < 10_240 ? 1 : 0)} KiB`
-  return `${(bytes / 1_048_576).toFixed(1)} MiB`
+  if (bytes < 1_073_741_824) return `${(bytes / 1_048_576).toFixed(1)} MiB`
+  return `${(bytes / 1_073_741_824).toFixed(2)} GiB`
 }
 
 function compactionUsage(
@@ -600,6 +635,52 @@ function mergeOrdered<T extends { id: string; createdAt: string }>(current: T[],
   )
 }
 
+function AttachmentInlineMedia({ attachment }: { attachment: Attachment }) {
+  const [failed, setFailed] = useState(false)
+  if (!attachment.previewable || failed) return null
+  const source = `/api/attachments/${attachment.id}/preview`
+  if (attachment.kind === 'image') {
+    return <img
+      alt={attachment.fileName}
+      className="attachment-image"
+      loading="lazy"
+      onError={() => setFailed(true)}
+      src={source}
+    />
+  }
+  if (attachment.kind === 'video') {
+    return <video
+      aria-label={attachment.fileName}
+      className="attachment-video"
+      controls
+      onError={() => setFailed(true)}
+      playsInline
+      preload="metadata"
+      src={source}
+    />
+  }
+  if (attachment.kind === 'audio') {
+    return <audio
+      aria-label={attachment.fileName}
+      className="attachment-audio"
+      controls
+      onError={() => setFailed(true)}
+      preload="metadata"
+      src={source}
+    />
+  }
+  return null
+}
+
+function attachmentKindLabel(kind: Attachment['kind']): string {
+  return {
+    file: 'File',
+    image: 'Image',
+    video: 'Video',
+    audio: 'Audio',
+  }[kind]
+}
+
 export function App() {
   const recoveredComposerSession = useRef<ReturnType<typeof decodeComposerSession> | null>(null)
   const composerRecoveryFailedRef = useRef(false)
@@ -642,6 +723,9 @@ export function App() {
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
+  const [storageStatus, setStorageStatus] = useState<StorageGovernanceStatus | null>(null)
+  const [storageLoading, setStorageLoading] = useState(false)
+  const [storageError, setStorageError] = useState<string | null>(null)
   const [providerAccount, setProviderAccount] = useState<ProviderAccount | null>(null)
   const [providerAccountLoading, setProviderAccountLoading] = useState(false)
   const [providerAccountError, setProviderAccountError] = useState<string | null>(null)
@@ -691,6 +775,10 @@ export function App() {
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
+  const [stagedAttachments, setStagedAttachments] = useState<Attachment[]>([])
+  const [uploadingAttachments, setUploadingAttachments] = useState(false)
+  const [attachmentError, setAttachmentError] = useState<string | null>(null)
+  const attachmentInputRef = useRef<HTMLInputElement>(null)
   const [reasoningMessages, setReasoningMessages] = useState<ReasoningMessage[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
@@ -1505,6 +1593,9 @@ export function App() {
     setConversations([])
     setSelectedConversationId(null)
     setMessages([])
+    setStagedAttachments([])
+    setAttachmentError(null)
+    setUploadingAttachments(false)
     setReasoningMessages([])
     setRuns([])
     setToolExecutions([])
@@ -1560,6 +1651,8 @@ export function App() {
     conversationReloadingRef.current = false
     setMessages([])
     setReasoningMessages([])
+    setStagedAttachments([])
+    setAttachmentError(null)
     setRuns([])
     setToolExecutions([])
     setCompactions([])
@@ -1751,7 +1844,7 @@ export function App() {
 
     const loadInitialState = async () => {
       try {
-        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions] = await Promise.all([
+        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments] = await Promise.all([
           api<Message[]>(`/api/conversations/${conversationId}/messages`, {
             signal: controller.signal,
           }),
@@ -1770,6 +1863,9 @@ export function App() {
           api<ConversationCompaction[]>(`/api/conversations/${conversationId}/compactions`, {
             signal: controller.signal,
           }),
+          api<Attachment[]>(`/api/conversations/${conversationId}/attachments`, {
+            signal: controller.signal,
+          }),
         ])
         if (isCurrentLifecycle()) {
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
@@ -1780,6 +1876,13 @@ export function App() {
           setToolExecutions(loadedTools)
           setCompactions(loadedCompactions)
           setExecJobs(loadedExecJobs)
+          const queuedAttachmentIds = new Set(
+            (composerSessionRef.current.queues[conversationId] ?? [])
+              .flatMap((turn) => turn.attachmentIds ?? []),
+          )
+          setStagedAttachments(loadedAttachments.filter(
+            (attachment) => !queuedAttachmentIds.has(attachment.id),
+          ))
           setExecJobsConversationId(conversationId)
           if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
           if (!reportedSetupFailure) setChannelError('conversation', null)
@@ -2203,15 +2306,70 @@ export function App() {
     if (transition.shouldDelete) void deleteConversation()
   }
 
+  async function uploadAttachments(files: FileList | null) {
+    const conversationId = selectedConversationId
+    if (!conversationId || !files?.length || uploadingAttachments) return
+    const selected = Array.from(files)
+    if (stagedAttachments.length + selected.length > 8) {
+      setAttachmentError('A turn can include at most 8 files.')
+      return
+    }
+    if (selected.some((file) => file.size > 10 * 1024 * 1024)) {
+      setAttachmentError('Each file must be no larger than 10 MiB.')
+      return
+    }
+    const currentBytes = stagedAttachments.reduce((sum, attachment) => sum + attachment.byteLength, 0)
+    if (currentBytes + selected.reduce((sum, file) => sum + file.size, 0) > 25 * 1024 * 1024) {
+      setAttachmentError('Files in one turn can total at most 25 MiB.')
+      return
+    }
+    setUploadingAttachments(true)
+    setAttachmentError(null)
+    try {
+      for (const file of selected) {
+        const form = new FormData()
+        form.append('file', file, file.name)
+        const uploaded = await api<Attachment>(
+          `/api/conversations/${conversationId}/attachments`,
+          { method: 'POST', body: form },
+        )
+        if (selectedConversationIdRef.current === conversationId)
+          setStagedAttachments((current) => [...current, uploaded])
+      }
+    } catch (reason) {
+      setAttachmentError(reason instanceof Error ? reason.message : 'File upload failed.')
+    } finally {
+      setUploadingAttachments(false)
+      if (attachmentInputRef.current) attachmentInputRef.current.value = ''
+    }
+  }
+
+  async function removeStagedAttachment(attachmentId: string) {
+    const conversationId = selectedConversationId
+    if (!conversationId) return
+    try {
+      await api<void>(
+        `/api/conversations/${conversationId}/attachments/${attachmentId}`,
+        { method: 'DELETE' },
+      )
+      setStagedAttachments((current) => current.filter((item) => item.id !== attachmentId))
+      setAttachmentError(null)
+    } catch (reason) {
+      setAttachmentError(reason instanceof Error ? reason.message : 'Could not remove file.')
+    }
+  }
+
   function postMessage(event: FormEvent) {
     event.preventDefault()
     const content = messageContent
-    if (!selectedConversationId || !shouldForceChatScrollAfterSubmit(content)) return
+    if (!selectedConversationId || uploadingAttachments
+        || (!content.trim() && stagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
     forceMessagesScrollToBottom()
     const turn: QueuedTurn = {
       id: `queued-turn-${createQueueItemId()}`,
       content,
+      attachmentIds: stagedAttachments.map((attachment) => attachment.id),
       phase: 'pending',
     }
     setQueuedTurnsByConversation((current) => ({
@@ -2219,6 +2377,7 @@ export function App() {
       [conversationId]: appendQueuedTurn(current[conversationId] ?? [], turn),
     }))
     setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
+    setStagedAttachments([])
     setChannelError('mutation', null)
   }
 
@@ -2346,6 +2505,8 @@ export function App() {
   function discardQueuedTurn(turnId: string) {
     if (!selectedConversationId) return
     const conversationId = selectedConversationId
+    const discarded = (queuedTurnsByConversation[conversationId] ?? [])
+      .find((turn) => turn.id === turnId)
     setQueuedTurnsByConversation((current) => {
       const queue = current[conversationId] ?? []
       const remaining = removeLocalQueuedTurn(queue, turnId)
@@ -2356,6 +2517,12 @@ export function App() {
       }
       return { ...current, [conversationId]: remaining }
     })
+    for (const attachmentId of discarded?.attachmentIds ?? []) {
+      void api<void>(
+        `/api/conversations/${conversationId}/attachments/${attachmentId}`,
+        { method: 'DELETE' },
+      ).catch(() => undefined)
+    }
   }
 
   function selectAgent(agentId: string) {
@@ -2388,6 +2555,18 @@ export function App() {
       setSettingsError(error instanceof Error ? error.message : 'Settings could not be loaded.')
     } finally {
       setSettingsLoading(false)
+    }
+  }
+
+  async function loadStorageStatus() {
+    setStorageLoading(true)
+    setStorageError(null)
+    try {
+      setStorageStatus(await api<StorageGovernanceStatus>('/api/storage'))
+    } catch (error) {
+      setStorageError(error instanceof Error ? error.message : 'Storage status could not be loaded.')
+    } finally {
+      setStorageLoading(false)
     }
   }
 
@@ -2746,6 +2925,7 @@ export function App() {
     setActiveView(view)
     if (view === 'settings') {
       void loadRuntimeSettings()
+      void loadStorageStatus()
       void loadProviders()
     }
   }
@@ -3228,6 +3408,27 @@ export function App() {
               </>}
                 </form>
               </section>
+              <section aria-labelledby="storage-governance-title">
+                <WorkspaceHeader eyebrow="Durability" meta="Bounded cleanup without age-only memory loss." title="Storage governance" titleId="storage-governance-title" />
+                <div className={`${workspaceClasses.surface} storage-governance`}>
+                  {storageLoading && <p className="muted" role="status">Inspecting durable storage…</p>}
+                  {storageError && <p className="error" role="alert">{storageError}</p>}
+                  {!storageLoading && storageStatus && <>
+                    <p>Nothing newer than <strong>{storageStatus.minimumAgeDays} days</strong> is eligible for housekeeping. Canonical conversations and attached files are never deleted automatically.</p>
+                    <dl className="storage-metrics">
+                      <div><dt>Database (all owners)</dt><dd>{compactByteCount(storageStatus.databaseBytes)}</dd></div>
+                      <div><dt>Transcript</dt><dd>{storageStatus.messageCount.toLocaleString()} messages · {compactByteCount(storageStatus.messageBytes)}</dd></div>
+                      <div><dt>Attached files</dt><dd>{storageStatus.attachedFileCount.toLocaleString()} · {compactByteCount(storageStatus.attachedFileBytes)}</dd></div>
+                      <div><dt>Staged uploads</dt><dd>{storageStatus.stagedFileCount.toLocaleString()} · {compactByteCount(storageStatus.stagedFileBytes)}</dd></div>
+                      <div><dt>Memory wiki</dt><dd>{storageStatus.wikiPageCount.toLocaleString()} pages · {compactByteCount(storageStatus.wikiBytes)}</dd></div>
+                      <div><dt>Semantic index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} hot ({compactByteCount(storageStatus.semanticIndexBytes)}) · {storageStatus.retiredSemanticIndexCount.toLocaleString()} retired</dd></div>
+                      <div><dt>Dream backlog</dt><dd>{storageStatus.dreamBacklog.toLocaleString()} messages</dd></div>
+                      <div><dt>Channel ingress cache</dt><dd>{storageStatus.channelPayloadCount.toLocaleString()} payloads · {compactByteCount(storageStatus.channelPayloadBytes)}</dd></div>
+                    </dl>
+                    <p className="storage-policy-note"><strong>Currently eligible:</strong> {storageStatus.eligibleSemanticIndexCount.toLocaleString()} fully dreamed and consolidated semantic indexes; {storageStatus.eligibleStagedFileCount.toLocaleString()} abandoned staged files ({compactByteCount(storageStatus.eligibleStagedFileBytes)}); {storageStatus.eligibleChannelPayloadCount.toLocaleString()} duplicate channel payloads. Eligibility requires both age and lifecycle proof.</p>
+                  </>}
+                </div>
+              </section>
             </div>
           </section>
         </WorkspaceFrame>
@@ -3552,6 +3753,28 @@ export function App() {
                         <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
                       </div>
                       <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
+                      {(message.attachments?.length ?? 0) > 0 && (
+                        <ul className="message-attachments" aria-label="Message files">
+                          {message.attachments!.map((attachment) => (
+                            <li key={attachment.id}>
+                              <div className="attachment-item-main">
+                                <AttachmentInlineMedia attachment={attachment} />
+                                <span>
+                                  <strong>{attachment.fileName}</strong>
+                                  <small>{attachmentKindLabel(attachment.kind)} · {attachment.mediaType ?? 'type unknown'} · {compactByteCount(attachment.byteLength)} · {attachment.workspacePath}</small>
+                                </span>
+                              </div>
+                              <a
+                                aria-label={`Download ${attachment.fileName}`}
+                                download={attachment.fileName}
+                                href={`/api/attachments/${attachment.id}/content`}
+                              >
+                                Download
+                              </a>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </article>
                   )
                 },
@@ -3626,7 +3849,6 @@ export function App() {
                 aria-keyshortcuts="Enter"
                 id="message"
                 maxLength={20000}
-                required
                 rows={2}
                 value={messageContent}
                 onChange={(event) => {
@@ -3645,6 +3867,45 @@ export function App() {
                   event.currentTarget.form?.requestSubmit()
                 }}
               />
+              <div className="attachment-controls">
+                <input
+                  aria-label="Choose files"
+                  className="attachment-input"
+                  multiple
+                  onChange={(event) => void uploadAttachments(event.target.files)}
+                  ref={attachmentInputRef}
+                  type="file"
+                />
+                <button
+                  disabled={uploadingAttachments || stagedAttachments.length >= 8}
+                  onClick={() => attachmentInputRef.current?.click()}
+                  type="button"
+                >
+                  {uploadingAttachments ? 'Uploading…' : 'Attach files'}
+                </button>
+                <span>Up to 8 files, 10 MiB each, 25 MiB total.</span>
+              </div>
+              {stagedAttachments.length > 0 && (
+                <ul className="staged-attachments" aria-label="Files ready to send">
+                  {stagedAttachments.map((attachment) => (
+                    <li key={attachment.id}>
+                      <div className="attachment-item-main">
+                        <AttachmentInlineMedia attachment={attachment} />
+                        <span>
+                          <strong>{attachment.fileName}</strong>
+                          <small>{attachmentKindLabel(attachment.kind)} · {attachment.mediaType ?? 'type unknown'} · {compactByteCount(attachment.byteLength)}</small>
+                        </span>
+                      </div>
+                      <button
+                        aria-label={`Remove ${attachment.fileName}`}
+                        onClick={() => void removeStagedAttachment(attachment.id)}
+                        type="button"
+                      >Remove</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
               <div className="queue-status" id="message-queue-status">
                 <span aria-atomic="true" aria-live="polite" className="composer-status-text" role="status">
                   {contextStatus}
@@ -3677,7 +3938,9 @@ export function App() {
                   {queuedTurns.map((turn, index) => (
                     <li key={turn.id}>
                       <span className="queued-turn-preview">
-                        {index + 1}. {queuedTurnPreview(turn.content)}
+                        {index + 1}. {queuedTurnPreview(turn.content)}{(turn.attachmentIds?.length ?? 0) > 0
+                          ? ` · ${turn.attachmentIds!.length} file${turn.attachmentIds!.length === 1 ? '' : 's'}`
+                          : ''}
                       </span>
                       <span className="queued-turn-phase">
                         {turn.phase === 'dispatching' ? 'Sending' : turn.phase === 'failed' ? 'Failed' : 'Waiting'}
@@ -3696,7 +3959,7 @@ export function App() {
                   ))}
                 </ol>
               )}
-              <button className="message-submit" type="submit">
+              <button className="message-submit" disabled={uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0)} type="submit">
                 {composerActionLabel(Boolean(activeRun), queuedTurns.length)}
               </button>
             </form>

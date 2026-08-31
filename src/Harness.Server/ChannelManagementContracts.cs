@@ -100,20 +100,29 @@ internal sealed class ChannelIngressRouteResolver(IConfiguration configuration)
             nativeUserId, "Native user ID");
 
         const string sql = """
-            SELECT a.owner_user_id, a.id, b.id, b.agent_id, b.conversation_id,
+            SELECT a.owner_user_id, a.id, b.id, b.agent_id,
+                   COALESCE(sc.conversation_id,b.conversation_id),
                    a.type, b.conversation_kind
             FROM channel_accounts a
             INNER JOIN channel_bindings b
                 ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
             INNER JOIN channel_allowed_users u
                 ON u.binding_id = b.id AND u.owner_user_id = b.owner_user_id
+            LEFT JOIN channel_binding_subconversations sc
+              ON sc.binding_id=b.id AND sc.owner_user_id=b.owner_user_id
+             AND sc.native_subconversation_id=@native_thread_id
+             AND b.routing_mode='subconversation'
             WHERE a.id = @account_id
               AND a.enabled
               AND a.authentication_state IN ('not_required', 'authenticated')
               AND b.enabled
               AND b.native_scope_id IS NOT DISTINCT FROM @native_scope_id
               AND b.native_conversation_id = @native_conversation_id
-              AND b.native_thread_id IS NOT DISTINCT FROM @native_thread_id
+              AND ((b.routing_mode='single'
+                    AND b.native_thread_id IS NOT DISTINCT FROM @native_thread_id)
+                   OR (b.routing_mode='subconversation'
+                       AND b.native_thread_id IS NULL
+                       AND @native_thread_id IS NOT NULL AND sc.id IS NOT NULL))
               AND u.native_user_id = @native_user_id
               AND u.enabled;
             """;

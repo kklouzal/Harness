@@ -37,6 +37,43 @@ public sealed class MemoryStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AttachedTextAndBinaryMetadataAreReindexedWithTheMessage()
+    {
+        var fixture = await Fixture.CreateAsync();
+        try
+        {
+            var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+            var store = fixture.Store(handler);
+            var sourceId = await fixture.InsertMessageAsync(
+                fixture.AgentA, fixture.ConversationA, "user", "Please remember these files.");
+            await fixture.PrioritizeJobsAsync(sourceId);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+
+            await fixture.InsertAttachedFileAsync(
+                sourceId, "profile.txt", "file", "text/plain",
+                Encoding.UTF8.GetBytes("My birthday is February 8th."), 0);
+            await fixture.InsertAttachedFileAsync(
+                sourceId, "portrait.png", "image", "image/png",
+                [0x89, 0x50, 0x4E, 0x47], 1);
+
+            Assert.True(await fixture.JobExistsAsync(sourceId));
+            Assert.Empty(await store.SearchAsync(
+                fixture.OwnerA, fixture.AgentA, "birthday", 10, CancellationToken.None));
+            await fixture.PrioritizeJobsAsync(sourceId);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            var memory = await fixture.ReadMemoryMetadataAsync(sourceId);
+            Assert.Contains("My birthday is February 8th.", memory.Content, StringComparison.Ordinal);
+            Assert.Contains("name: portrait.png", memory.Content, StringComparison.Ordinal);
+            Assert.Contains("kind: image", memory.Content, StringComparison.Ordinal);
+            Assert.Equal(memory.Content, handler.Inputs[^1]);
+        }
+        finally
+        {
+            await fixture.DisposeAsync();
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task StaleContentAndEmbeddingModel_AreRegenerated()
     {
         var fixture = await Fixture.CreateAsync();
@@ -234,6 +271,49 @@ public sealed class MemoryStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task RetiredVectorKeepsItsNeutralIdAndRebuildsAttachmentProjectionForGet()
+    {
+        var fixture = await Fixture.CreateAsync();
+        try
+        {
+            var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+            var sourceId = await fixture.InsertMessageAsync(
+                fixture.AgentA, fixture.ConversationA, "user", "archived reference");
+            await fixture.InsertAttachedFileAsync(sourceId, "facts.txt", "file", "text/plain",
+                Encoding.UTF8.GetBytes("The durable detail is forty-two."), 0);
+            await fixture.PrioritizeJobsAsync(sourceId);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
+
+            await fixture.RetireMemoryAsync(sourceId, memoryId);
+
+            var recalled = await store.GetAsync(
+                fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None);
+            Assert.NotNull(recalled);
+            Assert.Equal(memoryId, recalled.Id);
+            Assert.Equal(sourceId, recalled.SourceMessageId);
+            Assert.Contains("facts.txt", recalled.Content, StringComparison.Ordinal);
+            Assert.Contains("The durable detail is forty-two.", recalled.Content,
+                StringComparison.Ordinal);
+            Assert.False(await fixture.MemoryExistsAsync(sourceId));
+
+            await fixture.UpdateMessageAsync(sourceId, "corrected archived reference");
+            await fixture.PrioritizeJobsAsync(sourceId);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            Assert.Equal(memoryId, await fixture.ReadMemoryIdAsync(sourceId));
+            var reactivated = await store.GetAsync(
+                fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None);
+            Assert.NotNull(reactivated);
+            Assert.Contains("corrected archived reference", reactivated.Content,
+                StringComparison.Ordinal);
+        }
+        finally
+        {
+            await fixture.DisposeAsync();
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ForgetSuppressionRemovesFallbackRecallWithoutDeletingConversationOrIndex()
     {
         var fixture = await Fixture.CreateAsync();
@@ -332,12 +412,14 @@ public sealed class MemoryStorePostgreSqlTests
     private sealed class EmbeddingHandler(Func<string, float[]> embedding) : HttpMessageHandler
     {
         internal int CallCount { get; private set; }
+        internal List<string> Inputs { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             CallCount++;
             using var document = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(cancellationToken));
             var input = document.RootElement.GetProperty("input").GetString()!;
+            Inputs.Add(input);
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(JsonSerializer.Serialize(new
@@ -506,6 +588,33 @@ public sealed class MemoryStorePostgreSqlTests
                 command.Parameters.AddWithValue("content", content);
             });
 
+        internal Task InsertAttachedFileAsync(
+            Guid messageId, string name, string kind, string mediaType,
+            byte[] content, int ordinal) => ExecuteAsync("""
+            INSERT INTO message_attachments (
+                id, owner_user_id, agent_id, conversation_id, message_id, ordinal,
+                original_file_name, kind, media_type, byte_length, sha256, content,
+                workspace_relative_path, attached_at)
+            VALUES (@id, @owner, @agent, @conversation, @message, @ordinal,
+                @name, @kind, @media, @length, @sha256, @content, @path, clock_timestamp())
+            """, command =>
+            {
+                var id = Guid.NewGuid();
+                command.Parameters.AddWithValue("id", id);
+                command.Parameters.AddWithValue("owner", OwnerA);
+                command.Parameters.AddWithValue("agent", AgentA);
+                command.Parameters.AddWithValue("conversation", ConversationA);
+                command.Parameters.AddWithValue("message", messageId);
+                command.Parameters.AddWithValue("ordinal", ordinal);
+                command.Parameters.AddWithValue("name", name);
+                command.Parameters.AddWithValue("kind", kind);
+                command.Parameters.AddWithValue("media", mediaType);
+                command.Parameters.AddWithValue("length", content.LongLength);
+                command.Parameters.AddWithValue("sha256", SHA256.HashData(content));
+                command.Parameters.AddWithValue("content", content);
+                command.Parameters.AddWithValue("path", $"inbox/{id:D}/{name}");
+            });
+
         internal async Task<bool> JobExistsAsync(Guid sourceId) => (long)await ScalarAsync(
             "SELECT count(*) FROM memory_index_jobs WHERE source_message_id = @id",
             command => command.Parameters.AddWithValue("id", sourceId)) > 0;
@@ -548,6 +657,20 @@ public sealed class MemoryStorePostgreSqlTests
         internal async Task<Guid> ReadMemoryIdAsync(Guid sourceId) => (Guid)await ScalarAsync(
             "SELECT memory_id FROM agent_memories WHERE source_message_id = @id",
             command => command.Parameters.AddWithValue("id", sourceId));
+
+        internal Task RetireMemoryAsync(Guid sourceId, Guid memoryId) => ExecuteAsync("""
+            INSERT INTO memory_index_retirements (
+                source_message_id, owner_user_id, agent_id, memory_id, reason)
+            VALUES (@source, @owner, @agent, @memory, 'dreamed_and_consolidated');
+            DELETE FROM memory_index_jobs WHERE source_message_id=@source;
+            DELETE FROM agent_memories WHERE source_message_id=@source;
+            """, command =>
+        {
+            command.Parameters.AddWithValue("source", sourceId);
+            command.Parameters.AddWithValue("owner", OwnerA);
+            command.Parameters.AddWithValue("agent", AgentA);
+            command.Parameters.AddWithValue("memory", memoryId);
+        });
 
         internal async Task<(byte[] Hash, string Provider, string Model, int Dimensions, string Content)> ReadMemoryMetadataAsync(Guid sourceId)
         {

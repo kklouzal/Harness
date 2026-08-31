@@ -576,7 +576,9 @@ internal static class ChannelManagementEndpoints
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         const string lockSql = """
             SELECT b.account_id, b.agent_id, b.conversation_id, b.revision,
-                   a.type, a.enabled, a.authentication_state
+                   a.type, a.enabled, a.authentication_state,
+                   b.conversation_kind, b.native_scope_id,
+                   b.native_conversation_id, b.native_thread_id, b.routing_mode
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -586,6 +588,11 @@ internal static class ChannelManagementEndpoints
         Guid currentAgentId;
         Guid currentConversationId;
         string accountType;
+        string currentConversationKind;
+        string? currentScopeId;
+        string currentNativeConversationId;
+        string? currentThreadId;
+        string currentRoutingMode;
         await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
         {
             command.Parameters.AddWithValue("id", bindingId);
@@ -602,6 +609,11 @@ internal static class ChannelManagementEndpoints
             if (!reader.GetBoolean(5)
                 || !ChannelAuthenticationStates.Parse(reader.GetString(6)).IsReady())
                 return Conflict("The channel account is not enabled and authenticated.");
+            currentConversationKind = reader.GetString(7);
+            currentScopeId = reader.IsDBNull(8) ? null : reader.GetString(8);
+            currentNativeConversationId = reader.GetString(9);
+            currentThreadId = reader.IsDBNull(10) ? null : reader.GetString(10);
+            currentRoutingMode = reader.GetString(11);
         }
         if (!adapters.TryGetDescriptor(accountType, out var descriptor))
             return Conflict("The channel adapter for this account is not installed.");
@@ -612,6 +624,19 @@ internal static class ChannelManagementEndpoints
         if (!await AgentExistsAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken))
             return Results.NotFound();
+
+        var resetsSubconversations = currentAgentId != request.AgentId
+            || currentConversationKind != input.ConversationKind
+            || currentScopeId != input.Address.ScopeId
+            || currentNativeConversationId != input.Address.ConversationId
+            || currentThreadId != input.Address.ThreadId
+            || currentRoutingMode != input.RoutingMode;
+        if (resetsSubconversations
+            && await HasActiveSubconversationWorkAsync(
+                connection, transaction, identity.User.Id, bindingId,
+                cancellationToken))
+            return Conflict(
+                "Cannot change this route while one of its sub-conversations has queued or running work.");
 
         var conversationId = currentConversationId;
         if (currentAgentId != request.AgentId)
@@ -671,6 +696,7 @@ internal static class ChannelManagementEndpoints
                 native_scope_id = @native_scope_id,
                 native_conversation_id = @native_conversation_id,
                 native_thread_id = @native_thread_id,
+                routing_mode = @routing_mode,
                 enabled = @enabled,
                 revision = revision + 1,
                 updated_at = clock_timestamp()
@@ -700,6 +726,16 @@ internal static class ChannelManagementEndpoints
                     "title", ChannelConversationControl.ConversationTitle(
                         input.DisplayName, conversationId));
                 await renameConversation.ExecuteNonQueryAsync(cancellationToken);
+            }
+            if (resetsSubconversations)
+            {
+                await using var clearChildren = new NpgsqlCommand("""
+                    DELETE FROM channel_binding_subconversations
+                    WHERE binding_id=@binding_id AND owner_user_id=@owner_user_id;
+                    """, connection, transaction);
+                clearChildren.Parameters.AddWithValue("binding_id", bindingId);
+                clearChildren.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+                await clearChildren.ExecuteNonQueryAsync(cancellationToken);
             }
             await ReplaceAllowedUsersAsync(
                 connection, transaction, identity.User.Id, bindingId,
@@ -747,6 +783,8 @@ internal static class ChannelManagementEndpoints
                 "Channel binding changed since it was loaded. Refresh and try again."),
             ChannelConversationRotationStatus.RequestConflict => Conflict(
                 "That channel conversation request ID was already used for a different request."),
+            ChannelConversationRotationStatus.SubconversationRequired => Conflict(
+                "Sub-conversations are rotated individually. Use the channel's new-conversation command inside one sub-conversation."),
             ChannelConversationRotationStatus.Busy => Conflict(
                 "Cannot start a fresh channel conversation while the current conversation has queued or running work."),
             ChannelConversationRotationStatus.ProviderUnavailable => ProviderUnavailable(),
@@ -791,8 +829,19 @@ internal static class ChannelManagementEndpoints
                 _ => throw new ChannelManagementValidationException(
                     "Conversation kind must be 'direct' or 'group'.")
             };
+            var routingMode = request.RoutingMode switch
+            {
+                null or "single" => "single",
+                "subconversation" => "subconversation",
+                _ => throw new ChannelManagementValidationException(
+                    "Routing mode must be 'single' or 'subconversation'.")
+            };
             var address = ChannelManagementValidation.ValidateNativeAddress(new(
                 request.NativeScopeId, request.NativeConversationId!, request.NativeThreadId));
+            if (routingMode == "subconversation"
+                && (kind != "group" || address.ThreadId is not null))
+                throw new ChannelManagementValidationException(
+                    "Sub-conversation routing requires a group container without a fixed thread ID.");
             if (request.AllowedUsers is null
                 || request.AllowedUsers.Count > ChannelManagementValidation.MaxAllowedUsers)
                 throw new ChannelManagementValidationException(
@@ -817,7 +866,8 @@ internal static class ChannelManagementEndpoints
                     user.Enabled));
             }
             input = new(
-                displayName, kind, address, request.Enabled, users.AsReadOnly());
+                displayName, kind, routingMode, address, request.Enabled,
+                users.AsReadOnly());
             error = null;
             return true;
         }
@@ -847,6 +897,13 @@ internal static class ChannelManagementEndpoints
             && !descriptor.Supports(ChannelCapabilities.InboundThreads))
         {
             error = "This channel adapter does not support inbound threads.";
+            return false;
+        }
+        if (input.RoutingMode == "subconversation"
+            && (!descriptor.Supports(ChannelCapabilities.InboundThreads)
+                || descriptor.BindingPresentation?.Group?.Subconversations is null))
+        {
+            error = "This channel adapter does not support one-conversation-per-sub-conversation routing.";
             return false;
         }
         try
@@ -883,6 +940,38 @@ internal static class ChannelManagementEndpoints
         command.Parameters.AddWithValue("agent_id", agentId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
+    private static async Task<bool> HasActiveSubconversationWorkAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid bindingId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM channel_binding_subconversations sc
+                INNER JOIN runs r
+                  ON r.conversation_id=sc.conversation_id
+                 AND r.owner_user_id=sc.owner_user_id
+                WHERE sc.owner_user_id=@owner_user_id
+                  AND sc.binding_id=@binding_id
+                  AND r.status IN ('queued','running')
+                UNION ALL
+                SELECT 1
+                FROM channel_binding_subconversations sc
+                INNER JOIN exec_jobs j
+                  ON j.conversation_id=sc.conversation_id
+                 AND j.owner_user_id=sc.owner_user_id
+                WHERE sc.owner_user_id=@owner_user_id
+                  AND sc.binding_id=@binding_id
+                  AND j.status IN ('queued','running'));
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("binding_id", bindingId);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     private static async Task<ProviderSelectionValidationResult> ValidateProviderSelectionAsync(
@@ -1119,11 +1208,11 @@ internal static class ChannelManagementEndpoints
             INSERT INTO channel_bindings (
                 id, owner_user_id, account_id, agent_id, conversation_id,
                 display_name, conversation_kind, native_scope_id,
-                native_conversation_id, native_thread_id, enabled)
+                native_conversation_id, native_thread_id, routing_mode, enabled)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
-                @native_conversation_id, @native_thread_id, @enabled);
+                @native_conversation_id, @native_thread_id, @routing_mode, @enabled);
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
         AddBindingParameters(
@@ -1151,6 +1240,7 @@ internal static class ChannelManagementEndpoints
             "native_conversation_id", input.Address.ConversationId);
         command.Parameters.AddWithValue(
             "native_thread_id", (object?)input.Address.ThreadId ?? DBNull.Value);
+        command.Parameters.AddWithValue("routing_mode", input.RoutingMode);
         command.Parameters.AddWithValue("enabled", input.Enabled);
     }
 
@@ -1202,7 +1292,7 @@ internal static class ChannelManagementEndpoints
             SELECT b.id, b.account_id, a.name, a.type, b.agent_id, g.name,
                    b.conversation_id, b.display_name, b.conversation_kind,
                    b.native_scope_id, b.native_conversation_id, b.native_thread_id,
-                   b.enabled, b.revision, b.created_at, b.updated_at,
+                   b.routing_mode, b.enabled, b.revision, b.created_at, b.updated_at,
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort
             FROM channel_bindings b
             INNER JOIN channel_accounts a
@@ -1240,9 +1330,10 @@ internal static class ChannelManagementEndpoints
                 reader.GetGuid(4), reader.GetString(5), reader.GetGuid(6), reader.GetString(7),
                 reader.GetString(8), reader.IsDBNull(9) ? null : reader.GetString(9),
                 reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11),
-                reader.GetBoolean(12), reader.GetInt64(13), reader.GetDateTime(14),
-                reader.GetDateTime(15), reader.GetGuid(16), reader.GetString(17),
-                reader.GetString(18), reader.IsDBNull(19) ? null : reader.GetString(19)));
+                reader.GetString(12), reader.GetBoolean(13), reader.GetInt64(14),
+                reader.GetDateTime(15), reader.GetDateTime(16), reader.GetGuid(17),
+                reader.GetString(18), reader.GetString(19),
+                reader.IsDBNull(20) ? null : reader.GetString(20)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -1258,7 +1349,7 @@ internal static class ChannelManagementEndpoints
             row.Id, row.AccountId, row.AccountName, row.ChannelType,
             row.AgentId, row.AgentName, row.ConversationId, row.DisplayName,
             row.ConversationKind, row.NativeScopeId, row.NativeConversationId,
-            row.NativeThreadId, row.Enabled, row.Revision, row.CreatedAt,
+            row.NativeThreadId, row.RoutingMode, row.Enabled, row.Revision, row.CreatedAt,
             row.UpdatedAt, row.ProviderId, row.ProviderName, row.SelectedModel,
             row.ReasoningEffort,
             users.TryGetValue(row.Id, out var allowed)
@@ -1440,6 +1531,7 @@ internal static class ChannelManagementEndpoints
         string? NativeScopeId,
         string? NativeConversationId,
         string? NativeThreadId,
+        string? RoutingMode,
         bool Enabled,
         IReadOnlyList<SaveAllowedUserRequest?>? AllowedUsers,
         long? ExpectedRevision = null,
@@ -1455,6 +1547,7 @@ internal static class ChannelManagementEndpoints
     private sealed record NormalizedBinding(
         string DisplayName,
         string ConversationKind,
+        string RoutingMode,
         ChannelNativeAddress Address,
         bool Enabled,
         IReadOnlyList<NormalizedAllowedUser> AllowedUsers);
@@ -1504,6 +1597,7 @@ internal static class ChannelManagementEndpoints
         string? NativeScopeId,
         string NativeConversationId,
         string? NativeThreadId,
+        string RoutingMode,
         bool Enabled,
         long Revision,
         DateTime CreatedAt,
@@ -1548,6 +1642,7 @@ internal static class ChannelManagementEndpoints
         string? NativeScopeId,
         string NativeConversationId,
         string? NativeThreadId,
+        string RoutingMode,
         bool Enabled,
         long Revision,
         DateTime CreatedAt,

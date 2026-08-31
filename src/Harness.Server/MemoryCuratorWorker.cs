@@ -15,6 +15,7 @@ internal sealed class MemoryCuratorWorker(
 {
     internal const int BatchSize = 10;
     internal const int MaxBatchesPerSweep = 8;
+    internal const int MaxMaintenanceUnitsPerSweep = 8;
     internal const int MaxContextPages = 20;
     internal const int MaxContextMemories = 12;
     internal const int MaxContextUtf8Bytes = 131_072;
@@ -45,9 +46,13 @@ internal sealed class MemoryCuratorWorker(
             try
             {
                 await ProcessAvailableAsync(stoppingToken);
-                var maintenanceResult = await maintenance.ProcessOneAsync(stoppingToken);
-                if (maintenanceResult.GeneratedCandidates)
-                    await ProcessAvailableAsync(stoppingToken);
+                for (var unit = 0; unit < MaxMaintenanceUnitsPerSweep; unit++)
+                {
+                    var maintenanceResult = await maintenance.ProcessOneAsync(stoppingToken);
+                    if (!maintenanceResult.Claimed) break;
+                    if (maintenanceResult.GeneratedCandidates)
+                        await ProcessAvailableAsync(stoppingToken);
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

@@ -365,6 +365,7 @@ internal sealed class DatabaseInitializer(
                 CHECK (origin IN ('explicit', 'dream')),
             effective_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             evidence_message_ids uuid[] NOT NULL DEFAULT ARRAY[]::uuid[],
+            dream_maintenance_run_id uuid,
             status text NOT NULL DEFAULT 'pending'
                 CHECK (status IN ('pending', 'processing', 'curated', 'failed')),
             attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -390,6 +391,7 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS origin text;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS effective_at timestamp with time zone;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS evidence_message_ids uuid[];
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS dream_maintenance_run_id uuid;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS status text;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS attempts integer;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS available_at timestamp with time zone;
@@ -1443,13 +1445,24 @@ internal sealed class DatabaseInitializer(
 
         CREATE TABLE IF NOT EXISTS memory_index_jobs (
             source_message_id uuid PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+            memory_id uuid,
             attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
             available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             locked_at timestamp with time zone,
+            lease_id uuid,
             last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 1000),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
+        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS memory_id uuid;
+        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS lease_id uuid;
+        UPDATE memory_index_jobs SET lease_id=gen_random_uuid()
+        WHERE locked_at IS NOT NULL AND lease_id IS NULL;
+        UPDATE memory_index_jobs SET lease_id=NULL WHERE locked_at IS NULL;
+        DO $$ BEGIN
+            ALTER TABLE memory_index_jobs ADD CONSTRAINT memory_index_jobs_lease_check
+                CHECK ((locked_at IS NULL) = (lease_id IS NULL));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
         CREATE INDEX IF NOT EXISTS memory_index_jobs_available_idx
             ON memory_index_jobs (available_at, created_at, source_message_id);
@@ -1460,13 +1473,21 @@ internal sealed class DatabaseInitializer(
         AS $function$
         BEGIN
             IF NEW.role IN ('user', 'assistant') THEN
-                INSERT INTO memory_index_jobs (source_message_id)
-                VALUES (NEW.id)
+                DELETE FROM memory_dream_receipts
+                WHERE source_message_id = NEW.id;
+                INSERT INTO memory_index_jobs (source_message_id, memory_id)
+                SELECT NEW.id, COALESCE(
+                    (SELECT memory_id FROM agent_memories WHERE source_message_id=NEW.id),
+                    (SELECT memory_id FROM memory_index_retirements WHERE source_message_id=NEW.id))
                 ON CONFLICT (source_message_id) DO UPDATE
                 SET available_at = clock_timestamp(),
+                    memory_id = COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
                     locked_at = NULL,
+                    lease_id = NULL,
                     last_error = NULL,
                     updated_at = clock_timestamp();
+                DELETE FROM memory_index_retirements
+                WHERE source_message_id = NEW.id;
             END IF;
             RETURN NEW;
         END
@@ -1496,7 +1517,6 @@ internal sealed class DatabaseInitializer(
                OR source.owner_user_id <> NEW.owner_user_id
                OR source.agent_id <> NEW.agent_id
                OR source.role <> NEW.role
-               OR source.content <> NEW.content
                OR source.created_at <> NEW.created_at THEN
                 RAISE EXCEPTION 'agent memory source does not match its durable message and agent scope';
             END IF;
@@ -2245,7 +2265,7 @@ internal sealed class DatabaseInitializer(
                      OR (provider_pair_summary IS NOT NULL
                          AND provider_arguments_json IS NULL
                          AND provider_result_content IS NULL
-                         AND raw_payload_retired_at >= provider_pair_compacted_at + interval '30 days'))),
+                         AND raw_payload_retired_at >= provider_pair_compacted_at + interval '120 days'))),
             UNIQUE (run_id, sequence),
             UNIQUE (run_id, run_sequence),
             UNIQUE (run_id, provider_call_id)
@@ -2478,7 +2498,7 @@ internal sealed class DatabaseInitializer(
                      OR (provider_pair_summary IS NOT NULL
                          AND provider_arguments_json IS NULL
                          AND provider_result_content IS NULL
-                         AND raw_payload_retired_at >= provider_pair_compacted_at + interval '30 days')))
+                         AND raw_payload_retired_at >= provider_pair_compacted_at + interval '120 days')))
         ) ON COMMIT DROP;
 
         CREATE TEMPORARY TABLE legacy_tool_execution_checks (
@@ -2675,6 +2695,7 @@ internal sealed class DatabaseInitializer(
             content text CHECK (content IS NULL OR char_length(content) <= 100000),
             recent_content text CHECK (recent_content IS NULL OR char_length(recent_content) <= 100000),
             error text CHECK (error IS NULL OR char_length(error) <= 1000),
+            payload_pruned_at timestamp with time zone,
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             completed_at timestamp with time zone,
             CONSTRAINT conversation_compactions_context_reduction_check CHECK (
@@ -3096,6 +3117,8 @@ internal sealed class DatabaseInitializer(
             agent_id uuid NOT NULL,
             maintenance_run_id uuid NOT NULL,
             outcome text NOT NULL CHECK (outcome IN ('processed', 'skipped_oversized')),
+            content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
+            projection_version integer NOT NULL DEFAULT 2 CHECK (projection_version >= 1),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             FOREIGN KEY (agent_id, owner_user_id)
                 REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
@@ -3103,8 +3126,85 @@ internal sealed class DatabaseInitializer(
                 REFERENCES memory_maintenance_runs (id, owner_user_id, agent_id) ON DELETE CASCADE
         );
 
+        ALTER TABLE memory_dream_receipts ADD COLUMN IF NOT EXISTS content_hash bytea;
+        ALTER TABLE memory_dream_receipts
+            ADD COLUMN IF NOT EXISTS projection_version integer NOT NULL DEFAULT 1;
+        UPDATE memory_dream_receipts receipt
+        SET content_hash = COALESCE(memory.content_hash,
+            sha256(convert_to(message.content, 'UTF8')))
+        FROM messages message
+        LEFT JOIN agent_memories memory ON memory.source_message_id = message.id
+        WHERE receipt.source_message_id = message.id
+          AND receipt.content_hash IS NULL;
+        -- A legacy receipt for a newly attachment-bearing message did not observe
+        -- the attachment projection. Re-dream it instead of certifying stale evidence.
+        DELETE FROM memory_dream_receipts WHERE content_hash IS NULL;
+        ALTER TABLE memory_dream_receipts ALTER COLUMN content_hash SET NOT NULL;
+        DO $$ BEGIN
+            ALTER TABLE memory_dream_receipts ADD CONSTRAINT memory_dream_receipts_content_hash_check
+                CHECK (octet_length(content_hash) = 32);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE memory_dream_receipts
+                ADD CONSTRAINT memory_dream_receipts_projection_version_check
+                CHECK (projection_version >= 1);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+        -- Bind legacy dreamed candidates to their one unambiguous receipt
+        -- generation. Candidates whose evidence no longer exists stay auditable
+        -- but can never certify cleanup.
+        UPDATE memory_write_candidates candidate
+        SET dream_maintenance_run_id = resolved.maintenance_run_id
+        FROM (
+            SELECT candidate_source.id,
+                   (array_agg(DISTINCT receipt.maintenance_run_id))[1] AS maintenance_run_id
+            FROM memory_write_candidates candidate_source
+            JOIN memory_dream_receipts receipt
+              ON receipt.source_message_id = ANY(candidate_source.evidence_message_ids)
+            WHERE candidate_source.origin = 'dream'
+              AND candidate_source.dream_maintenance_run_id IS NULL
+            GROUP BY candidate_source.id
+            HAVING count(DISTINCT receipt.maintenance_run_id) = 1
+               AND count(DISTINCT receipt.source_message_id)
+                   = cardinality(candidate_source.evidence_message_ids)
+        ) resolved
+        WHERE candidate.id = resolved.id;
+        DO $$ BEGIN
+            ALTER TABLE memory_write_candidates
+                ADD CONSTRAINT memory_write_candidates_dream_run_fkey
+                FOREIGN KEY (dream_maintenance_run_id)
+                REFERENCES memory_maintenance_runs (id) ON DELETE SET NULL;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
         CREATE INDEX IF NOT EXISTS memory_dream_receipts_scope_idx
             ON memory_dream_receipts (owner_user_id, agent_id, created_at, source_message_id);
+        CREATE INDEX IF NOT EXISTS memory_write_candidates_dream_evidence_idx
+            ON memory_write_candidates USING gin (evidence_message_ids)
+            WHERE origin = 'dream';
+
+        -- A retired vector is a reconstructible cold-tier cache entry, not a
+        -- deletion of its canonical message or curated wiki knowledge.
+        CREATE TABLE IF NOT EXISTS memory_index_retirements (
+            source_message_id uuid PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            memory_id uuid NOT NULL,
+            retired_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            reason text NOT NULL CHECK (reason IN ('dreamed_and_consolidated')),
+            FOREIGN KEY (agent_id, owner_user_id)
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE
+        );
+        ALTER TABLE memory_index_retirements ADD COLUMN IF NOT EXISTS memory_id uuid;
+        -- Early builds did not retain the neutral memory ID. It cannot be
+        -- reconstructed after its vector row is gone, so give those legacy
+        -- tombstones a stable replacement while preserving all canonical data.
+        UPDATE memory_index_retirements SET memory_id=source_message_id
+        WHERE memory_id IS NULL;
+        ALTER TABLE memory_index_retirements ALTER COLUMN memory_id SET NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS memory_index_retirements_memory_id_idx
+            ON memory_index_retirements (memory_id);
+        CREATE INDEX IF NOT EXISTS memory_index_retirements_scope_idx
+            ON memory_index_retirements (owner_user_id, agent_id, retired_at, source_message_id);
 
         -- External-channel configuration is deliberately separate from transport
         -- inbox/outbox state. Native identifiers are opaque, owner/account scoped,
@@ -3163,6 +3263,8 @@ internal sealed class DatabaseInitializer(
                 native_thread_id IS NULL OR (
                     native_thread_id = btrim(native_thread_id)
                     AND char_length(native_thread_id) BETWEEN 1 AND 500)),
+            routing_mode text NOT NULL DEFAULT 'single' CHECK (
+                routing_mode IN ('single', 'subconversation')),
             enabled boolean NOT NULL DEFAULT TRUE,
             revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
@@ -3183,6 +3285,41 @@ internal sealed class DatabaseInitializer(
             NULLS NOT DISTINCT;
         CREATE INDEX IF NOT EXISTS channel_bindings_owner_account_idx
             ON channel_bindings (owner_user_id, account_id, display_name, id);
+
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS routing_mode text NOT NULL DEFAULT 'single';
+        DO $$ BEGIN
+            ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_routing_mode_check
+                CHECK (routing_mode IN ('single', 'subconversation'));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+        -- Dynamic child routes are used by forum posts, topics, and equivalent
+        -- provider-native containers. The binding conversation remains the
+        -- provider/model/thinking template; each observed child owns its transcript.
+        CREATE TABLE IF NOT EXISTS channel_binding_subconversations (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            binding_id uuid NOT NULL,
+            agent_id uuid NOT NULL,
+            native_subconversation_id text NOT NULL CHECK (
+                native_subconversation_id = btrim(native_subconversation_id)
+                AND char_length(native_subconversation_id) BETWEEN 1 AND 500),
+            conversation_id uuid NOT NULL,
+            revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (binding_id, owner_user_id)
+                REFERENCES channel_bindings (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (conversation_id, owner_user_id, agent_id)
+                REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
+            UNIQUE (owner_user_id, binding_id, native_subconversation_id),
+            UNIQUE (conversation_id),
+            CHECK (updated_at >= created_at)
+        );
+
+        CREATE INDEX IF NOT EXISTS channel_binding_subconversations_binding_idx
+            ON channel_binding_subconversations (
+                owner_user_id, binding_id, updated_at DESC, id);
 
         CREATE TABLE IF NOT EXISTS channel_allowed_users (
             id uuid PRIMARY KEY,
@@ -3258,7 +3395,8 @@ internal sealed class DatabaseInitializer(
             event_key text NOT NULL CHECK (
                 event_key = btrim(event_key)
                 AND char_length(event_key) BETWEEN 1 AND 500),
-            kind text NOT NULL CHECK (kind IN ('message', 'start_fresh')),
+            kind text NOT NULL CHECK (kind IN (
+                'message', 'start_fresh', 'cancel', 'status', 'model', 'think', 'help')),
             conversation_kind text NOT NULL CHECK (
                 conversation_kind IN ('direct', 'group')),
             native_scope_id text CHECK (
@@ -3297,15 +3435,50 @@ internal sealed class DatabaseInitializer(
             UNIQUE (owner_user_id, account_id, event_key),
             UNIQUE (run_id),
             CHECK ((kind = 'message' AND (content IS NOT NULL OR status = 'ignored'))
-                   OR (kind = 'start_fresh' AND content IS NULL)),
+                   OR (kind IN ('start_fresh', 'cancel', 'status', 'help') AND content IS NULL)
+                   OR (kind IN ('model', 'think'))),
             CHECK (updated_at >= created_at)
         );
+
+        -- Channel commands are semantic Core operations. Adapters translate their
+        -- provider-native command syntax into these values before durable ingress.
+        ALTER TABLE channel_inbound_events
+            DROP CONSTRAINT IF EXISTS channel_inbound_events_kind_check;
+        ALTER TABLE channel_inbound_events
+            DROP CONSTRAINT IF EXISTS channel_inbound_events_check;
+        ALTER TABLE channel_inbound_events
+            DROP CONSTRAINT IF EXISTS channel_inbound_events_content_by_kind_check;
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS payload_pruned_at timestamp with time zone;
+        ALTER TABLE channel_inbound_events
+            ADD CONSTRAINT channel_inbound_events_kind_check CHECK (kind IN (
+                'message', 'start_fresh', 'cancel', 'status', 'model', 'think', 'help'));
+        ALTER TABLE channel_inbound_events
+            ADD CONSTRAINT channel_inbound_events_content_by_kind_check CHECK (
+                (kind = 'message' AND (content IS NOT NULL OR status = 'ignored'
+                                       OR payload_pruned_at IS NOT NULL))
+                OR (kind IN ('start_fresh', 'cancel', 'status', 'help') AND content IS NULL)
+                OR (kind IN ('model', 'think')));
+        DO $$ BEGIN
+            ALTER TABLE channel_inbound_events
+                ADD CONSTRAINT channel_inbound_events_pruned_payload_check CHECK (
+                    payload_pruned_at IS NULL OR (
+                        kind='message' AND status IN ('admitted', 'ignored') AND content IS NULL));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS activity_reaction_cleanup_required boolean
+                NOT NULL DEFAULT FALSE;
 
         CREATE INDEX IF NOT EXISTS channel_inbound_events_work_idx
             ON channel_inbound_events (available_at, created_at, id)
             WHERE status IN ('received', 'processing');
         CREATE INDEX IF NOT EXISTS channel_inbound_events_run_idx
             ON channel_inbound_events (run_id) WHERE run_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS channel_inbound_events_payload_cleanup_idx
+            ON channel_inbound_events (created_at, id)
+            WHERE content IS NOT NULL AND status IN ('admitted', 'ignored')
+              AND activity_reaction_cleanup_required=FALSE;
 
         -- A queued row means Core has committed the exact plaintext that should
         -- cross the adapter boundary. "indeterminate" is deliberately terminal:
@@ -3391,6 +3564,131 @@ internal sealed class DatabaseInitializer(
             FOREIGN KEY (account_id, owner_user_id)
                 REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS message_attachments (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
+            conversation_id uuid NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
+            message_id uuid REFERENCES messages (id) ON DELETE CASCADE,
+            ordinal integer,
+            original_file_name text NOT NULL CHECK (
+                original_file_name = btrim(original_file_name)
+                AND char_length(original_file_name) BETWEEN 1 AND 255),
+            kind text NOT NULL DEFAULT 'file'
+                CONSTRAINT message_attachments_kind_check
+                CHECK (kind IN ('file', 'image', 'video', 'audio')),
+            media_type text CHECK (
+                media_type IS NULL OR char_length(media_type) BETWEEN 1 AND 200),
+            byte_length bigint NOT NULL CHECK (
+                byte_length BETWEEN 0 AND 10485760),
+            sha256 bytea NOT NULL CHECK (octet_length(sha256) = 32),
+            content bytea NOT NULL CHECK (octet_length(content) = byte_length),
+            workspace_relative_path text NOT NULL CHECK (
+                workspace_relative_path = btrim(workspace_relative_path)
+                AND char_length(workspace_relative_path) BETWEEN 1 AND 500),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            attached_at timestamp with time zone,
+            CHECK ((message_id IS NULL AND ordinal IS NULL AND attached_at IS NULL)
+                OR (message_id IS NOT NULL AND ordinal IS NOT NULL
+                    AND ordinal >= 0 AND attached_at IS NOT NULL)),
+            UNIQUE (message_id, ordinal)
+        );
+        ALTER TABLE message_attachments
+            ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'file';
+        UPDATE message_attachments
+        SET kind = CASE
+            WHEN lower(split_part(media_type, ';', 1)) LIKE 'image/%'
+                 AND lower(split_part(media_type, ';', 1)) <> 'image/svg+xml' THEN 'image'
+            WHEN lower(split_part(media_type, ';', 1)) LIKE 'video/%' THEN 'video'
+            WHEN lower(split_part(media_type, ';', 1)) LIKE 'audio/%' THEN 'audio'
+            ELSE 'file'
+        END
+        WHERE kind = 'file' AND media_type IS NOT NULL
+          AND ((lower(split_part(media_type, ';', 1)) LIKE 'image/%'
+                AND lower(split_part(media_type, ';', 1)) <> 'image/svg+xml')
+               OR lower(split_part(media_type, ';', 1)) LIKE 'video/%'
+               OR lower(split_part(media_type, ';', 1)) LIKE 'audio/%');
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'message_attachments'::regclass
+                  AND conname = 'message_attachments_kind_check'
+            ) THEN
+                ALTER TABLE message_attachments
+                    ADD CONSTRAINT message_attachments_kind_check
+                    CHECK (kind IN ('file', 'image', 'video', 'audio'));
+            END IF;
+        END
+        $migration$;
+        CREATE INDEX IF NOT EXISTS message_attachments_conversation_idx
+            ON message_attachments (owner_user_id, conversation_id, created_at, id);
+        CREATE INDEX IF NOT EXISTS message_attachments_staged_cleanup_idx
+            ON message_attachments (created_at, id) WHERE message_id IS NULL;
+
+        -- Receipts created before attachment-aware dreaming only certified the
+        -- message body. Reprocess attached messages exactly once; receipts
+        -- written by the current projection survive later application restarts.
+        DELETE FROM memory_dream_receipts receipt
+        WHERE receipt.projection_version < 2
+          AND EXISTS (SELECT 1 FROM message_attachments attachment
+                      WHERE attachment.message_id = receipt.source_message_id);
+        UPDATE memory_dream_receipts
+        SET projection_version=2
+        WHERE projection_version < 2;
+        ALTER TABLE memory_dream_receipts ALTER COLUMN projection_version SET DEFAULT 2;
+
+        CREATE OR REPLACE FUNCTION harness_enqueue_attachment_memory_index()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $function$
+        DECLARE
+            source_id uuid;
+        BEGIN
+            source_id := COALESCE(NEW.message_id, OLD.message_id);
+            IF source_id IS NOT NULL THEN
+                DELETE FROM memory_dream_receipts
+                WHERE source_message_id = source_id;
+                INSERT INTO memory_index_jobs (source_message_id, memory_id)
+                SELECT source_id, COALESCE(
+                    (SELECT memory_id FROM agent_memories WHERE source_message_id=source_id),
+                    (SELECT memory_id FROM memory_index_retirements WHERE source_message_id=source_id))
+                WHERE EXISTS (SELECT 1 FROM messages WHERE id = source_id)
+                ON CONFLICT (source_message_id) DO UPDATE
+                SET available_at = clock_timestamp(),
+                    memory_id = COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
+                    locked_at = NULL, lease_id = NULL,
+                    last_error = NULL, updated_at = clock_timestamp();
+                DELETE FROM memory_index_retirements
+                WHERE source_message_id = source_id;
+            END IF;
+            IF TG_OP = 'UPDATE' AND OLD.message_id IS NOT NULL
+               AND OLD.message_id IS DISTINCT FROM NEW.message_id THEN
+                DELETE FROM memory_dream_receipts
+                WHERE source_message_id = OLD.message_id;
+                INSERT INTO memory_index_jobs (source_message_id, memory_id)
+                SELECT OLD.message_id, COALESCE(
+                    (SELECT memory_id FROM agent_memories WHERE source_message_id=OLD.message_id),
+                    (SELECT memory_id FROM memory_index_retirements WHERE source_message_id=OLD.message_id))
+                WHERE EXISTS (SELECT 1 FROM messages WHERE id = OLD.message_id)
+                ON CONFLICT (source_message_id) DO UPDATE
+                SET available_at = clock_timestamp(),
+                    memory_id = COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
+                    locked_at = NULL, lease_id = NULL,
+                    last_error = NULL, updated_at = clock_timestamp();
+                DELETE FROM memory_index_retirements
+                WHERE source_message_id = OLD.message_id;
+            END IF;
+            RETURN COALESCE(NEW, OLD);
+        END
+        $function$;
+
+        DROP TRIGGER IF EXISTS message_attachments_enqueue_memory_index ON message_attachments;
+        CREATE TRIGGER message_attachments_enqueue_memory_index
+        AFTER INSERT OR UPDATE OF message_id, ordinal, original_file_name, kind, media_type,
+            byte_length, sha256, content OR DELETE ON message_attachments
+        FOR EACH ROW EXECUTE FUNCTION harness_enqueue_attachment_memory_index();
 
         INSERT INTO users (id, trusted_lan_identity_key, display_name)
         VALUES (@id, @identity_key, @display_name)

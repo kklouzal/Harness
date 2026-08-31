@@ -464,6 +464,12 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .settings-timeouts legend { padding: 0 0.35rem; color: var(--color-text-soft); font-size: 0.78rem; font-weight: 800; }
 .settings-timeouts label:not(:first-of-type) { margin-top: var(--space-3); }
 .settings-form > button { width: 100%; }
+.storage-governance > p { margin: 0; color: var(--color-text-soft); font-size: 0.78rem; line-height: 1.55; }
+.storage-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); margin: var(--space-4) 0; }
+.storage-metrics > div { min-width: 0; padding: var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface-raised); }
+.storage-metrics dt { color: var(--color-muted); font-size: 0.68rem; font-weight: 750; letter-spacing: 0.04em; text-transform: uppercase; }
+.storage-metrics dd { margin: 0.25rem 0 0; overflow-wrap: anywhere; color: var(--color-text); font-size: 0.8rem; font-weight: 700; }
+.storage-policy-note { padding-top: var(--space-3); border-top: 1px solid var(--color-border); }
 .settings-success { padding: 0.55rem; border: 1px solid #397f72; border-radius: var(--radius-control); color: var(--color-success); background: #10251f; }
 .provider-auth-card { border-color: var(--color-border-strong); }
 .provider-auth-card .surface-header { align-items: center; }
@@ -574,6 +580,23 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .message-form { display: grid; grid-template-columns: minmax(0, 1fr) 5.5rem; gap: var(--space-2) var(--space-3); align-items: end; }
 .message-form label { grid-column: 1 / -1; margin-bottom: -0.2rem; }
 .message-form textarea { grid-column: 1 / -1; min-height: 3.5rem; max-height: 11rem; margin: 0; }
+.attachment-controls { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); color: var(--color-muted); font-size: 0.74rem; }
+.attachment-controls button { padding: 0.35rem 0.65rem; white-space: nowrap; }
+.attachment-input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+.staged-attachments, .message-attachments { margin: 0.4rem 0 0; padding: 0; list-style: none; }
+.staged-attachments { grid-column: 1 / -1; }
+.staged-attachments li, .message-attachments li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 0.4rem 0.55rem; border: 1px solid var(--color-border); border-radius: 0.35rem; background: #0d211d; }
+.staged-attachments li + li, .message-attachments li + li { margin-top: 0.3rem; }
+.staged-attachments span, .message-attachments span { min-width: 0; overflow-wrap: anywhere; }
+.staged-attachments button { padding: 0.25rem 0.5rem; }
+.message-attachments small { display: block; margin-top: 0.15rem; color: var(--color-muted); font-size: 0.7rem; }
+.staged-attachments small { display: block; margin-top: 0.15rem; color: var(--color-muted); font-size: 0.7rem; }
+.message-attachments a { flex: none; }
+.attachment-item-main { display: grid; min-width: 0; flex: 1; gap: 0.45rem; }
+.attachment-image, .attachment-video { display: block; width: auto; max-width: min(32rem, 100%); max-height: 24rem; border: 1px solid var(--color-border); border-radius: 0.35rem; background: #07110f; object-fit: contain; }
+.attachment-audio { display: block; width: min(32rem, 100%); }
+.staged-attachments .attachment-image, .staged-attachments .attachment-video { max-height: 12rem; }
+.attachment-error { grid-column: 1 / -1; margin: 0; color: var(--color-danger); font-size: 0.78rem; }
 .queue-status { display: flex; align-items: center; min-width: 0; min-height: var(--control-height); gap: var(--space-3); flex-wrap: wrap; color: var(--color-muted-strong); font-size: 0.78rem; }
 .queue-status .composer-status-text { min-width: 0; overflow-wrap: anywhere; line-height: 1.35; }
 .queue-status .cache-status { min-width: 0; color: #7dd3fc; font-size: 0.72rem; overflow-wrap: anywhere; line-height: 1.35; }
@@ -674,5 +697,6 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
   .provider-detail-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .provider-detail-actions button { min-height: 2.6rem; }
   .compaction-defaults { align-items: stretch; flex-direction: column; }
+  .storage-metrics { grid-template-columns: 1fr; }
   .conversation-selection-field { grid-template-columns: minmax(4.75rem, 6.5rem); }
 }

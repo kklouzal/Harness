@@ -12,6 +12,11 @@ if (args.Length > 0 && args[0] == ExecRuntimeHost.InvocationArgument)
 }
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
+{
+    options.MultipartBodyLengthLimit = AttachmentLimits.MaxMultipartBytes;
+    options.ValueLengthLimit = 16 * 1024;
+});
 builder.Services.AddApiErrors();
 builder.Services.AddSingleton<CurrentIdentity>();
 builder.Services.AddSingleton<DatabaseInitializationReadiness>();
@@ -29,11 +34,16 @@ builder.Services.AddSingleton<IRuntimeSettingsStore>(sp => sp.GetRequiredService
 builder.Services.AddSingleton<IRuntimeSettingsAccessor>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
 builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<MemoryStore>();
+builder.Services.AddSingleton(sp => new StorageGovernanceStore(
+    sp.GetRequiredService<IConfiguration>(),
+    sp.GetRequiredService<WorkspaceSettings>(),
+    sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton(sp => new MemoryWikiStore(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => new MemoryEditQueue(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => new MemoryMaintenanceStore(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<MemoryMaintenanceCoordinator>();
 builder.Services.AddHostedService<MemoryIndexWorker>();
+builder.Services.AddHostedService<StorageGovernanceWorker>();
 builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
@@ -64,6 +74,7 @@ builder.Services.AddSingleton(sp => new ChannelAdapterCatalog(sp.GetServices<ICh
 builder.Services.AddSingleton<ChannelPluginDescriptorCatalog>();
 builder.Services.AddSingleton<ChannelIngressRouteResolver>();
 builder.Services.AddSingleton<ChannelConversationControl>();
+builder.Services.AddSingleton<ChannelSubconversationRouter>();
 builder.Services.AddSingleton<IChannelConversationControl>(sp =>
     sp.GetRequiredService<ChannelConversationControl>());
 builder.Services.AddSingleton<CloakAdapterSettings>();
@@ -72,8 +83,11 @@ builder.Services.AddSingleton<ICloakBridgeLauncher, CloakBridgeLauncher>();
 builder.Services.AddSingleton<ChannelRuntimeWakeSignal>();
 builder.Services.AddSingleton<ChannelTransportWakeSignal>();
 builder.Services.AddSingleton<ChannelTypingWakeSignal>();
+builder.Services.AddSingleton<ChannelActivityWakeSignal>();
+builder.Services.AddSingleton<RunActivityTracker>();
 builder.Services.AddSingleton<ChannelInboxStore>();
 builder.Services.AddSingleton<ChannelOutboxStore>();
+builder.Services.AddSingleton<ChannelCommandService>();
 builder.Services.AddSingleton<CloakRuntimeControl>();
 builder.Services.AddSingleton<CloakRuntimeHost>();
 builder.Services.AddSingleton<IChannelRuntimeTransport>(sp =>
@@ -82,6 +96,7 @@ builder.Services.AddSingleton<ChannelRuntimeTransportCatalog>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<CloakRuntimeHost>());
 builder.Services.AddHostedService<ChannelInboxWorker>();
 builder.Services.AddHostedService<ChannelTypingWorker>();
+builder.Services.AddHostedService<ChannelActivityWorker>();
 builder.Services.AddHostedService<ChannelOutboxWorker>();
 builder.Services.AddSingleton<IChannelPlugin, CloakChannelAdapter>();
 builder.Services.AddSingleton<ProviderCompactionService>();
@@ -300,8 +315,10 @@ app.MapPut("/api/settings", async (
 });
 
 app.MapHarnessFeatures();
+app.MapAttachments();
 app.MapCronJobs();
 app.MapMemoryWiki();
+app.MapStorageGovernance();
 app.MapProviderAuthentication();
 app.MapChannelManagement();
 

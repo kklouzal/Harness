@@ -6,6 +6,7 @@ internal enum ConversationTurnAdmissionStatus
     Replayed,
     NotFound,
     ContentConflict,
+    AttachmentConflict,
     ProviderDisabled,
     ProviderUnsupported,
     Busy,
@@ -33,6 +34,7 @@ internal sealed class ConversationTurnAdmissionService(
         Guid conversationId,
         string content,
         string? requestId,
+        IReadOnlyList<Guid>? attachmentIds,
         CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -43,7 +45,7 @@ internal sealed class ConversationTurnAdmissionService(
         {
             outcome = await AdmitInTransactionAsync(
                 connection, transaction, ownerUserId, conversationId,
-                content, requestId, cancellationToken);
+                content, requestId, attachmentIds, cancellationToken);
         }
         catch (PostgresException exception) when (
             exception.SqlState == PostgresErrorCodes.UniqueViolation
@@ -73,8 +75,14 @@ internal sealed class ConversationTurnAdmissionService(
         Guid conversationId,
         string content,
         string? requestId,
+        IReadOnlyList<Guid>? attachmentIds,
         CancellationToken cancellationToken)
     {
+        var attachments = attachmentIds?.ToArray() ?? [];
+        if (attachments.Length > AttachmentLimits.MaxFilesPerTurn
+            || attachments.Any(id => id == Guid.Empty)
+            || attachments.Distinct().Count() != attachments.Length)
+            return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         const string lockSql = """
             SELECT p.enabled, p.type
             FROM conversations c
@@ -127,8 +135,16 @@ internal sealed class ConversationTurnAdmissionService(
                     if (!string.Equals(replayReader.GetString(1), content,
                             StringComparison.Ordinal))
                         return new(ConversationTurnAdmissionStatus.ContentConflict);
+                    var replayMessageId = replayReader.GetGuid(0);
+                    var replayRunId = replayReader.GetGuid(2);
+                    await replayReader.DisposeAsync();
+                    var replayAttachments = await ReadAttachmentIdsAsync(
+                        connection, transaction, ownerUserId, conversationId,
+                        replayMessageId, cancellationToken);
+                    if (!replayAttachments.SequenceEqual(attachments))
+                        return new(ConversationTurnAdmissionStatus.AttachmentConflict);
                     return new(ConversationTurnAdmissionStatus.Replayed, conversationId,
-                        replayReader.GetGuid(0), replayReader.GetGuid(2));
+                        replayMessageId, replayRunId);
                 }
             }
             if (!enabled)
@@ -142,6 +158,33 @@ internal sealed class ConversationTurnAdmissionService(
             active.Parameters.AddWithValue("conversation_id", conversationId);
             if ((bool)(await active.ExecuteScalarAsync(cancellationToken))!)
                 return new(ConversationTurnAdmissionStatus.Busy);
+        }
+
+        if (attachments.Length > 0)
+        {
+            const string attachmentSql = """
+                SELECT byte_length
+                FROM message_attachments
+                WHERE owner_user_id=@owner_user_id
+                  AND conversation_id=@conversation_id
+                  AND message_id IS NULL
+                  AND id = ANY(@attachment_ids)
+                FOR UPDATE;
+                """;
+            await using var command = new NpgsqlCommand(attachmentSql, connection, transaction);
+            command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            command.Parameters.AddWithValue("attachment_ids", attachments);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            var found = 0;
+            long totalBytes = 0;
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                found++;
+                totalBytes = checked(totalBytes + reader.GetInt64(0));
+            }
+            if (found != attachments.Length || totalBytes > AttachmentLimits.MaxTurnBytes)
+                return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         }
 
         var runId = Guid.NewGuid();
@@ -163,6 +206,46 @@ internal sealed class ConversationTurnAdmissionService(
             message.Parameters.AddWithValue("content", content);
             await message.ExecuteNonQueryAsync(cancellationToken);
         }
+        if (attachments.Length > 0)
+        {
+            const string attachSql = """
+                UPDATE message_attachments attachment
+                SET message_id=@message_id, ordinal=ordered.ordinal - 1,
+                    attached_at=clock_timestamp()
+                FROM unnest(@attachment_ids::uuid[]) WITH ORDINALITY ordered(id, ordinal)
+                WHERE attachment.id=ordered.id
+                  AND attachment.owner_user_id=@owner_user_id
+                  AND attachment.conversation_id=@conversation_id
+                  AND attachment.message_id IS NULL;
+                """;
+            await using var attach = new NpgsqlCommand(attachSql, connection, transaction);
+            attach.Parameters.AddWithValue("message_id", messageId);
+            attach.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            attach.Parameters.AddWithValue("conversation_id", conversationId);
+            attach.Parameters.AddWithValue("attachment_ids", attachments);
+            if (await attach.ExecuteNonQueryAsync(cancellationToken) != attachments.Length)
+                return new(ConversationTurnAdmissionStatus.AttachmentConflict);
+        }
         return new(ConversationTurnAdmissionStatus.Admitted, conversationId, messageId, runId);
+    }
+
+    private static async Task<Guid[]> ReadAttachmentIdsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
+        Guid conversationId, Guid messageId, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT id FROM message_attachments
+            WHERE owner_user_id=@owner AND conversation_id=@conversation
+              AND message_id=@message
+            ORDER BY ordinal;
+            """;
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("message", messageId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var result = new List<Guid>();
+        while (await reader.ReadAsync(cancellationToken)) result.Add(reader.GetGuid(0));
+        return result.ToArray();
     }
 }

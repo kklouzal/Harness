@@ -136,7 +136,13 @@ internal sealed class PostgreSqlFactAttribute : FactAttribute
 
 internal sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
 internal sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
-internal sealed record MessageResponse(Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
+internal sealed record AttachmentResponse(
+    Guid Id, string FileName, string Kind, string? MediaType, bool Previewable,
+    long ByteLength, string Sha256, string WorkspacePath, DateTime CreatedAt);
+internal sealed record MessageResponse(
+    Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role,
+    string Content, DateTime CreatedAt,
+    IReadOnlyList<AttachmentResponse>? Attachments = null);
 internal sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Guid RunId, int RunSequence, string Content, DateTime CreatedAt);
 internal sealed record RunResponse(
     Guid Id,

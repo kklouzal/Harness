@@ -39,6 +39,14 @@ internal sealed class CloakRuntimeControl(
         CancellationToken cancellationToken) =>
         services.GetRequiredService<CloakRuntimeHost>()
             .SetTypingAsync(accountId, indicator, isTyping, cancellationToken);
+
+    internal Task SetActivityAsync(
+        Guid accountId,
+        ChannelActivityTarget target,
+        ChannelTurnActivity activity,
+        CancellationToken cancellationToken) =>
+        services.GetRequiredService<CloakRuntimeHost>()
+            .SetActivityAsync(accountId, target, activity, cancellationToken);
 }
 
 internal static class CloakInboundMapper
@@ -46,7 +54,8 @@ internal static class CloakInboundMapper
     internal static ChannelInboundEnvelope Parse(JsonElement value)
     {
         var kind = Required(value, "kind", 50);
-        if (kind is not ("message" or "start_fresh"))
+        if (kind is not ("message" or "start_fresh" or "cancel" or "status"
+                or "model" or "think" or "help"))
             throw new ChannelProtocolException(
                 "Cloak bridge returned an unknown event kind.");
         var conversationKind = Required(value, "conversationKind", 20);
@@ -61,8 +70,11 @@ internal static class CloakInboundMapper
             throw new ChannelProtocolException(
                 "Cloak bridge returned inconsistent message topology.");
         var content = Optional(value, "content", 20_000);
+        var acceptsArgument = kind is "model" or "think";
         if (kind == "message" && string.IsNullOrWhiteSpace(content)
-            || kind == "start_fresh" && content is not null)
+            || !acceptsArgument && kind != "message" && content is not null
+            || acceptsArgument && content is not null
+                && (string.IsNullOrWhiteSpace(content) || content != content.Trim()))
             throw new ChannelProtocolException(
                 "Cloak bridge returned invalid event content.");
         DateTime? occurredAt = null;
@@ -176,6 +188,27 @@ internal sealed class CloakRuntimeHost(
         finally { _gate.Release(); }
         if (process is not null)
             await process.SetTypingAsync(indicator, isTyping, cancellationToken);
+    }
+
+    internal async Task SetActivityAsync(
+        Guid accountId,
+        ChannelActivityTarget target,
+        ChannelTurnActivity activity,
+        CancellationToken cancellationToken)
+    {
+        CloakBridgeProcess? process;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            process = _running.TryGetValue(accountId, out var running)
+                      && running.Ready && !running.Process.HasExited
+                ? running.Process : null;
+        }
+        finally { _gate.Release(); }
+        if (process is null)
+            throw new ChannelAuthenticationUnavailableException(
+                "The Cloak account is not connected.");
+        await process.SetActivityAsync(target, activity, cancellationToken);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -331,7 +364,8 @@ internal sealed class CloakRuntimeHost(
             case "permissions":
                 {
                     if (!TryReadPermissions(value, out var serverId,
-                            out var viewText, out var messageSend)) break;
+                            out var viewText, out var messageSend,
+                            out var reactionAdd, out var messageReadHistory)) break;
                     string? warning;
                     bool ready;
                     await _gate.WaitAsync();
@@ -339,13 +373,15 @@ internal sealed class CloakRuntimeHost(
                     {
                         if (!_permissionWarnings.TryGetValue(account.Id, out var warnings))
                             _permissionWarnings[account.Id] = warnings = [];
-                        if (viewText && messageSend)
+                        if (viewText && messageSend && reactionAdd && messageReadHistory)
                             warnings.Remove(serverId!);
                         else
                         {
-                            var missing = new List<string>(2);
+                            var missing = new List<string>(4);
                             if (!viewText) missing.Add("view_text");
                             if (!messageSend) missing.Add("message_send");
+                            if (!reactionAdd) missing.Add("reaction_add");
+                            if (!messageReadHistory) missing.Add("message_read_history");
                             warnings[serverId!] =
                                 $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
                         }
@@ -522,11 +558,15 @@ internal sealed class CloakRuntimeHost(
         JsonElement value,
         out string? serverId,
         out bool viewText,
-        out bool messageSend)
+        out bool messageSend,
+        out bool reactionAdd,
+        out bool messageReadHistory)
     {
         serverId = null;
         viewText = false;
         messageSend = false;
+        reactionAdd = false;
+        messageReadHistory = false;
         if (!value.TryGetProperty("serverId", out var server)
             || server.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(server.GetString())
@@ -534,11 +574,17 @@ internal sealed class CloakRuntimeHost(
             || !value.TryGetProperty("viewText", out var view)
             || view.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("messageSend", out var send)
-            || send.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            || send.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("reactionAdd", out var react)
+            || react.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("messageReadHistory", out var history)
+            || history.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return false;
         serverId = server.GetString();
         viewText = view.GetBoolean();
         messageSend = send.GetBoolean();
+        reactionAdd = react.GetBoolean();
+        messageReadHistory = history.GetBoolean();
         return true;
     }
 

@@ -533,6 +533,22 @@ test('conversation-state validation rejects malformed rendered message fields', 
   assert.equal(isConversationState(withMessage('runSequence', -1), 'conversation-a'), false)
 })
 
+test('conversation-state validation accepts bounded media metadata and rejects unsafe shapes', () => {
+  const attachment = {
+    id: 'attachment-a', fileName: 'photo.png', kind: 'image', mediaType: 'image/png',
+    previewable: true, byteLength: 12, sha256: 'a'.repeat(64),
+    workspacePath: 'inbox/attachment-a/photo.png', createdAt: '2026-01-01T00:00:00Z',
+  }
+  assert.equal(isConversationState(
+    withMessage('attachments', [attachment]), 'conversation-a'), true)
+  assert.equal(isConversationState(
+    withMessage('attachments', [{ ...attachment, kind: 'executable' }]), 'conversation-a'), false)
+  assert.equal(isConversationState(
+    withMessage('attachments', [{ ...attachment, previewable: 'yes' }]), 'conversation-a'), false)
+  assert.equal(isConversationState(
+    withMessage('attachments', [{ ...attachment, sha256: 'not-a-hash' }]), 'conversation-a'), false)
+})
+
 test('conversation-state validation rejects malformed run status and error fields', () => {
   assert.equal(isConversationState(withRun('status', 'unknown'), 'conversation-a'), false)
   assert.equal(isConversationState(withRun('status', { value: 'running' }), 'conversation-a'), false)

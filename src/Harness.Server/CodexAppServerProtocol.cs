@@ -15,6 +15,7 @@ internal static class CodexAppServerProtocol
     internal const string AgentMessageDeltaMethod = "item/agentMessage/delta";
     internal const string ReasoningTextDeltaMethod = "item/reasoning/textDelta";
     internal const string ReasoningSummaryTextDeltaMethod = "item/reasoning/summaryTextDelta";
+    internal const string ItemStartedMethod = "item/started";
     internal const string ItemCompletedMethod = "item/completed";
     internal const string DynamicToolCallMethod = "item/tool/call";
     internal const string AccountReadMethod = "account/read";
@@ -209,6 +210,11 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("delta")] string Delta);
 
     internal sealed record ItemCompletedNotification(
+        [property: JsonPropertyName("threadId")] string ThreadId,
+        [property: JsonPropertyName("turnId")] string TurnId,
+        [property: JsonPropertyName("item")] JsonElement Item);
+
+    internal sealed record ItemStartedNotification(
         [property: JsonPropertyName("threadId")] string ThreadId,
         [property: JsonPropertyName("turnId")] string TurnId,
         [property: JsonPropertyName("item")] JsonElement Item);

@@ -11,7 +11,8 @@ internal sealed record CodexAppServerExecution(
     IReadOnlyList<CodexAppServerProtocol.DynamicToolSpec>? DynamicTools = null,
     string? ReasoningEffort = null,
     string? DeveloperInstructions = null,
-    IReadOnlyList<JsonElement>? HistoryItems = null);
+    IReadOnlyList<JsonElement>? HistoryItems = null,
+    Func<HarnessSubagentActivity, ValueTask>? SubagentActivityCallback = null);
 
 internal sealed record CodexAppServerEvent(
     string Kind,
@@ -234,6 +235,7 @@ internal sealed class CodexAppServerRuntime(
             var result = await CollectAsync(
                 connection, notifications, threadId, turnId, null,
                 orderedDynamicToolHandler, onContentDelta, onReasoningDelta,
+                execution.SubagentActivityCallback,
                 executionTimeout, cancellationToken);
             return result;
         }
@@ -268,6 +270,7 @@ internal sealed class CodexAppServerRuntime(
             Task<CodexAppServerProtocol.DynamicToolCallResponse>>? orderedDynamicToolHandler,
         Func<string, ValueTask>? onContentDelta,
         Func<string, ValueTask>? onReasoningDelta,
+        Func<HarnessSubagentActivity, ValueTask>? onSubagentActivity,
         TimeSpan inactivityTimeout,
         CancellationToken cancellationToken)
     {
@@ -376,10 +379,21 @@ internal sealed class CodexAppServerRuntime(
                                     RetainEvent(events, new(notification.Method, threadId, turnId, itemId, Text: delta.Delta));
                                     break;
                                 }
+                            case CodexAppServerProtocol.ItemStartedMethod:
+                                {
+                                    var item = Deserialize<CodexAppServerProtocol.ItemStartedNotification>(
+                                        notification.Params, notification.Method);
+                                    ValidateScope(item.ThreadId, item.TurnId, threadId, turnId);
+                                    await PublishSubagentActivityAsync(
+                                        item.Item, onSubagentActivity);
+                                    break;
+                                }
                             case CodexAppServerProtocol.ItemCompletedMethod:
                                 {
                                     var item = Deserialize<CodexAppServerProtocol.ItemCompletedNotification>(notification.Params, notification.Method);
                                     ValidateScope(item.ThreadId, item.TurnId, threadId, turnId);
+                                    await PublishSubagentActivityAsync(
+                                        item.Item, onSubagentActivity);
                                     if (!item.Item.TryGetProperty("id", out var idElement) || idElement.ValueKind != JsonValueKind.String)
                                         throw new CodexAppServerProtocolException("Codex app-server item/completed omitted a valid item ID.");
                                     var itemId = RequireId(idElement.GetString(), "item");
@@ -567,6 +581,104 @@ internal sealed class CodexAppServerRuntime(
 
         throw new InvalidOperationException("Codex app-server collection ended without a terminal result.");
     }
+
+    internal static async ValueTask PublishSubagentActivityAsync(
+        JsonElement item,
+        Func<HarnessSubagentActivity, ValueTask>? callback)
+    {
+        if (callback is null || item.ValueKind != JsonValueKind.Object
+            || !item.TryGetProperty("type", out var type)
+            || type.ValueKind != JsonValueKind.String) return;
+
+        if (type.GetString() == "subAgentActivity")
+        {
+            var id = RequireSubagentId(item, "agentThreadId");
+            var kind = RequireString(item, "kind", "subagent activity kind");
+            var activity = kind switch
+            {
+                "started" or "interacted" => HarnessSubagentActivityKind.Started,
+                "interrupted" => HarnessSubagentActivityKind.Stopped,
+                _ => throw new CodexAppServerProtocolException(
+                    "Codex app-server returned an unknown subagent activity kind.")
+            };
+            await callback(new(id, activity));
+            return;
+        }
+
+        if (type.GetString() != "collabAgentToolCall") return;
+        var tool = RequireString(item, "tool", "collaboration tool");
+        var status = RequireString(item, "status", "collaboration tool status");
+        if (!item.TryGetProperty("receiverThreadIds", out var receivers)
+            || receivers.ValueKind != JsonValueKind.Array
+            || receivers.GetArrayLength() > 64
+            || !item.TryGetProperty("agentsStates", out var states)
+            || states.ValueKind != JsonValueKind.Object)
+            throw new CodexAppServerProtocolException(
+                "Codex app-server returned invalid collaboration state.");
+
+        var stateIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var state in states.EnumerateObject())
+        {
+            if (stateIds.Count >= 64)
+                throw new CodexAppServerProtocolException(
+                    "Codex app-server returned too many collaboration states.");
+            var id = ValidateSubagentId(state.Name);
+            if (state.Value.ValueKind != JsonValueKind.Object
+                || !state.Value.TryGetProperty("status", out var stateStatus)
+                || stateStatus.ValueKind != JsonValueKind.String)
+                throw new CodexAppServerProtocolException(
+                    "Codex app-server returned invalid agent state.");
+            var activity = stateStatus.GetString() switch
+            {
+                "pendingInit" or "running" => HarnessSubagentActivityKind.Started,
+                "interrupted" or "completed" or "errored" or "shutdown" or "notFound" =>
+                    HarnessSubagentActivityKind.Stopped,
+                _ => throw new CodexAppServerProtocolException(
+                    "Codex app-server returned an unknown agent status.")
+            };
+            stateIds.Add(id);
+            await callback(new(id, activity));
+        }
+
+        if (status is not ("inProgress" or "completed" or "failed"))
+            throw new CodexAppServerProtocolException(
+                "Codex app-server returned an unknown collaboration tool status.");
+        foreach (var receiver in receivers.EnumerateArray())
+        {
+            if (receiver.ValueKind != JsonValueKind.String)
+                throw new CodexAppServerProtocolException(
+                    "Codex app-server returned an invalid collaboration receiver.");
+            var id = ValidateSubagentId(receiver.GetString());
+            if (stateIds.Contains(id)) continue;
+            if (tool == "spawnAgent" && status == "completed")
+                await callback(new(id, HarnessSubagentActivityKind.Started));
+            else if (tool == "closeAgent" && status == "completed")
+                await callback(new(id, HarnessSubagentActivityKind.Stopped));
+        }
+    }
+
+    private static string RequireSubagentId(JsonElement value, string property) =>
+        value.TryGetProperty(property, out var id) && id.ValueKind == JsonValueKind.String
+            ? ValidateSubagentId(id.GetString())
+            : throw new CodexAppServerProtocolException(
+                "Codex app-server returned an invalid subagent identifier.");
+
+    private static string ValidateSubagentId(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && value == value.Trim() && value.Length <= 500
+            ? value
+            : throw new CodexAppServerProtocolException(
+                "Codex app-server returned an invalid subagent identifier.");
+
+    private static string RequireString(
+        JsonElement value,
+        string property,
+        string description) =>
+        value.TryGetProperty(property, out var result)
+        && result.ValueKind == JsonValueKind.String
+        && !string.IsNullOrWhiteSpace(result.GetString())
+            ? result.GetString()!
+            : throw new CodexAppServerProtocolException(
+                $"Codex app-server returned an invalid {description}.");
 
     private static void AppendOutput(
         List<CodexAppServerOutputItem> output,

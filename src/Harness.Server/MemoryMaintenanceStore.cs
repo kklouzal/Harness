@@ -144,7 +144,46 @@ internal sealed class MemoryMaintenanceStore
         while (await reader.ReadAsync(cancellationToken))
             messages.Add(new DreamMessage(reader.GetGuid(0), reader.GetGuid(1),
                 reader.GetString(2), reader.GetString(3), reader.GetDateTime(4)));
-        return messages;
+        await reader.DisposeAsync();
+        if (messages.Count == 0) return messages;
+
+        var attachments = messages.ToDictionary(message => message.Id,
+            _ => new List<AttachmentIndexSource>());
+        await using var attachmentCommand = new NpgsqlCommand("""
+            SELECT message_id, original_file_name, kind, media_type, byte_length,
+                   encode(sha256, 'hex'),
+                   CASE WHEN lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'text/%'
+                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) IN (
+                                  'application/json', 'application/ld+json',
+                                  'application/xml', 'application/yaml', 'application/x-yaml',
+                                  'application/javascript', 'application/x-javascript')
+                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'application/%+json'
+                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'application/%+xml'
+                        THEN substring(content from 1 for @text_prefix_bytes)
+                        ELSE NULL END,
+                   octet_length(content) > @text_prefix_bytes
+            FROM message_attachments
+            WHERE message_id = ANY(@message_ids)
+            ORDER BY message_id, ordinal, id;
+            """, connection);
+        attachmentCommand.Parameters.AddWithValue("message_ids", messages.Select(message => message.Id).ToArray());
+        attachmentCommand.Parameters.AddWithValue("text_prefix_bytes",
+            AttachmentIndexProjection.MaxTextBytesPerAttachment);
+        await using var attachmentReader = await attachmentCommand.ExecuteReaderAsync(cancellationToken);
+        while (await attachmentReader.ReadAsync(cancellationToken))
+        {
+            if (!attachments.TryGetValue(attachmentReader.GetGuid(0), out var sources)) continue;
+            sources.Add(new AttachmentIndexSource(
+                attachmentReader.GetString(1), attachmentReader.GetString(2),
+                attachmentReader.IsDBNull(3) ? null : attachmentReader.GetString(3),
+                attachmentReader.GetInt64(4), attachmentReader.GetString(5),
+                attachmentReader.IsDBNull(6) ? null : attachmentReader.GetFieldValue<byte[]>(6),
+                attachmentReader.GetBoolean(7)));
+        }
+        return messages.Select(message => message with
+        {
+            Content = AttachmentIndexProjection.Build(message.Content, attachments[message.Id])
+        }).ToArray();
     }
 
     internal async Task<MaintenanceRun?> RegisterProviderCallAsync(
@@ -191,15 +230,16 @@ internal sealed class MemoryMaintenanceStore
             await using var insert = new NpgsqlCommand("""
                 INSERT INTO memory_write_candidates (
                     id, owner_user_id, agent_id, action, content, content_hash,
-                    origin, effective_at, evidence_message_ids)
+                    origin, effective_at, evidence_message_ids, dream_maintenance_run_id)
                 VALUES (gen_random_uuid(), @owner_user_id, @agent_id, @action, @content,
-                    @content_hash, 'dream', @effective_at, @evidence_message_ids)
+                    @content_hash, 'dream', @effective_at, @evidence_message_ids, @run_id)
                 ON CONFLICT (owner_user_id, agent_id, origin, action, content_hash)
                     WHERE status IN ('pending', 'processing')
                 DO NOTHING;
                 """, connection, transaction);
             insert.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
             insert.Parameters.AddWithValue("agent_id", run.AgentId);
+            insert.Parameters.AddWithValue("run_id", run.Id);
             insert.Parameters.AddWithValue("action", edit.Action.ToContractValue());
             insert.Parameters.AddWithValue("content", edit.Content);
             insert.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea,
@@ -210,7 +250,7 @@ internal sealed class MemoryMaintenanceStore
         }
 
         if (await InsertReceiptsAsync(connection, transaction, run,
-                messages.Select(message => message.Id), "processed", cancellationToken)
+                messages, "processed", cancellationToken)
             != messages.Count)
         {
             await transaction.RollbackAsync(cancellationToken);
@@ -234,7 +274,7 @@ internal sealed class MemoryMaintenanceStore
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
-        if (await InsertReceiptsAsync(connection, transaction, run, [message.Id],
+        if (await InsertReceiptsAsync(connection, transaction, run, [message],
                 "skipped_oversized", cancellationToken) != 1)
         {
             await transaction.RollbackAsync(cancellationToken);
@@ -499,29 +539,40 @@ internal sealed class MemoryMaintenanceStore
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         MaintenanceRun run,
-        IEnumerable<Guid> ids,
+        IReadOnlyList<DreamMessage> messages,
         string outcome,
         CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("""
-            INSERT INTO memory_dream_receipts (
-                source_message_id, owner_user_id, agent_id, maintenance_run_id, outcome)
-            SELECT source.id, @owner_user_id, @agent_id, @run_id, @outcome
-            FROM unnest(@ids) AS source(id)
-            JOIN messages message
-              ON message.id = source.id AND message.owner_user_id = @owner_user_id
-            JOIN conversations conversation
-              ON conversation.id = message.conversation_id
-             AND conversation.owner_user_id = @owner_user_id
-             AND conversation.agent_id = @agent_id
-            ON CONFLICT (source_message_id) DO NOTHING;
-            """, connection, transaction);
-        command.Parameters.AddWithValue("ids", ids.ToArray());
-        command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
-        command.Parameters.AddWithValue("agent_id", run.AgentId);
-        command.Parameters.AddWithValue("run_id", run.Id);
-        command.Parameters.AddWithValue("outcome", outcome);
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+        var inserted = 0;
+        foreach (var message in messages)
+        {
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO memory_dream_receipts (
+                    source_message_id, owner_user_id, agent_id, maintenance_run_id,
+                    outcome, content_hash, projection_version)
+                SELECT message.id, @owner_user_id, @agent_id, @run_id,
+                       @outcome, @content_hash, @projection_version
+                FROM messages message
+                JOIN conversations conversation
+                  ON conversation.id = message.conversation_id
+                 AND conversation.owner_user_id = message.owner_user_id
+                 AND conversation.agent_id = @agent_id
+                WHERE message.id = @message_id
+                  AND message.owner_user_id = @owner_user_id
+                ON CONFLICT (source_message_id) DO NOTHING;
+                """, connection, transaction);
+            command.Parameters.AddWithValue("message_id", message.Id);
+            command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            command.Parameters.AddWithValue("agent_id", run.AgentId);
+            command.Parameters.AddWithValue("run_id", run.Id);
+            command.Parameters.AddWithValue("outcome", outcome);
+            command.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea,
+                SHA256.HashData(Encoding.UTF8.GetBytes(message.Content)));
+            command.Parameters.AddWithValue(
+                "projection_version", AttachmentIndexProjection.Version);
+            inserted += await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        return inserted;
     }
 
     private static async Task<bool> LockLeaseAsync(

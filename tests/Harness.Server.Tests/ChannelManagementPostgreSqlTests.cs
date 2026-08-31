@@ -450,6 +450,40 @@ public sealed class ChannelManagementPostgreSqlTests
             await AssertConversationExists(
                 connectionString, owner.Id, secondConversation, secondAgent);
 
+            using var createForumBinding = await client.PostAsJsonAsync(
+                "/api/channel-bindings", new
+                {
+                    accountId,
+                    agentId = firstAgent,
+                    displayName = "Guild / forum",
+                    conversationKind = "group",
+                    routingMode = "subconversation",
+                    nativeScopeId = "guild-1",
+                    nativeConversationId = "forum-1",
+                    nativeThreadId = (string?)null,
+                    providerId = provider.Id,
+                    model = provider.Model,
+                    reasoningEffort = (string?)null,
+                    enabled = true,
+                    allowedUsers = new[]
+                    {
+                        new { nativeUserId = "forum-user", displayName = "Forum user", enabled = true }
+                    }
+                });
+            Assert.Equal(HttpStatusCode.Created, createForumBinding.StatusCode);
+            var forumBinding = await Json(createForumBinding);
+            var forumBindingId = forumBinding.GetProperty("id").GetGuid();
+            var forumTemplate = forumBinding.GetProperty("conversationId").GetGuid();
+            Assert.Equal("subconversation",
+                forumBinding.GetProperty("routingMode").GetString());
+            using var ambiguousForumRotation = await client.PostAsJsonAsync(
+                $"/api/channel-bindings/{forumBindingId}/conversation", new
+                {
+                    requestId = "management:forum",
+                    expectedRevision = forumBinding.GetProperty("revision").GetInt64()
+                });
+            Assert.Equal(HttpStatusCode.Conflict, ambiguousForumRotation.StatusCode);
+
             using var createUnscopedBinding = await client.PostAsJsonAsync(
                 "/api/channel-bindings", new
                 {
@@ -502,6 +536,8 @@ public sealed class ChannelManagementPostgreSqlTests
                 connectionString, owner.Id, secondConversation, secondAgent);
             await AssertConversationExists(
                 connectionString, owner.Id, unscopedConversation, firstAgent);
+            await AssertConversationExists(
+                connectionString, owner.Id, forumTemplate, firstAgent);
         }
         finally
         {
@@ -657,7 +693,9 @@ public sealed class ChannelManagementPostgreSqlTests
                 Group = ChannelBindingPresentationDescriptor.Generic.Group! with
                 {
                     ThreadId = new("Native thread ID", "The exact provider thread ID.",
-                        Required: false)
+                        Required: false),
+                    Subconversations = new(
+                        "One conversation per child", "Dynamically route child conversations.")
                 }
             });
 

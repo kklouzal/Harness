@@ -47,6 +47,7 @@ type BindingDraft = {
   nativeScopeId: string
   nativeConversationId: string
   nativeThreadId: string
+  routingMode: 'single' | 'subconversation'
   agentId: string
   providerId: string
   model: string
@@ -85,6 +86,7 @@ const emptyBinding = (
     nativeScopeId: '',
     nativeConversationId: '',
     nativeThreadId: '',
+    routingMode: 'single',
     agentId: agents[0]?.id ?? '',
     providerId: provider?.id ?? '',
     model: provider?.model ?? '',
@@ -240,6 +242,7 @@ export function ChannelsView({
     : [], [selectedPlugin])
   const bindingPresentation = selectedPlugin?.bindingPresentation ?? null
   const activeBindingKind = bindingPresentation?.[bindingDraft.conversationKind] ?? null
+  const supportsSubconversations = activeBindingKind?.subconversations != null
   const eligibleProviders = useMemo(() => providers.filter((provider) => {
     const plugin = providerPlugins.find((item) => item.type === provider.type)
     return provider.enabled && providerSupportsPurpose(plugin, 'chat')
@@ -458,6 +461,7 @@ export function ChannelsView({
       nativeScopeId: binding.nativeScopeId ?? '',
       nativeConversationId: binding.nativeConversationId,
       nativeThreadId: binding.nativeThreadId ?? '',
+      routingMode: binding.routingMode,
       agentId: binding.agentId,
       providerId: binding.providerId,
       model: binding.selectedModel,
@@ -473,6 +477,8 @@ export function ChannelsView({
     setBindingDraft({
       ...bindingDraft,
       conversationKind,
+      routingMode: conversationKind === 'group' && kind?.subconversations
+        ? bindingDraft.routingMode : 'single',
       nativeScopeId: kind?.scopeId ? bindingDraft.nativeScopeId : '',
       nativeConversationId: '',
       nativeThreadId: kind?.threadId ? bindingDraft.nativeThreadId : '',
@@ -516,6 +522,7 @@ export function ChannelsView({
         nativeScopeId: bindingDraft.nativeScopeId || null,
         nativeConversationId: bindingDraft.nativeConversationId,
         nativeThreadId: bindingDraft.nativeThreadId || null,
+        routingMode: bindingDraft.routingMode,
         enabled: bindingDraft.enabled,
         allowedUsers,
         providerId: bindingDraft.providerId,
@@ -532,10 +539,10 @@ export function ChannelsView({
   }
 
   function deleteBinding(binding: ChannelBinding) {
-    if (!window.confirm(`Remove routing for “${binding.displayName}”? Its canonical Harness conversation and transcript will be preserved.`)) return
+    if (!window.confirm(`Remove routing for “${binding.displayName}”? Its Harness conversations and transcripts will be preserved.`)) return
     void mutate(async () => {
       await request(`/api/channel-bindings/${encodeURIComponent(binding.id)}`, { method: 'DELETE' })
-    }, 'Channel binding removed; its Harness transcript was preserved.')
+    }, 'Channel binding removed; its Harness transcripts were preserved.')
   }
 
   function startFreshConversation(binding: ChannelBinding) {
@@ -620,11 +627,12 @@ export function ChannelsView({
             {showBindingForm && bindingPresentation && activeBindingKind && <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
               <label><span>{bindingFieldLabel(bindingPresentation.displayName)}</span><input maxLength={200} placeholder={bindingPresentation.displayName.placeholder ?? undefined} required={bindingPresentation.displayName.required} value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value })} /><small>{bindingPresentation.displayName.helpText}</small></label>
               <label><span>Agent</span><select required value={bindingDraft.agentId} onChange={(event) => setBindingDraft({ ...bindingDraft, agentId: event.target.value })}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select><small>Changing this later starts a fresh canonical conversation for the new agent.</small></label>
-              <label><span>Provider</span><select required value={bindingDraft.providerId} onChange={(event) => setBindingProvider(event.target.value)}>{!eligibleProviders.some((provider) => provider.id === bindingDraft.providerId) && bindingDraft.providerId && <option value={bindingDraft.providerId}>{providers.find((provider) => provider.id === bindingDraft.providerId)?.name ?? 'Saved provider'} (unavailable)</option>}{eligibleProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select><small>The canonical Harness conversation owns this selection.</small></label>
+              <label><span>Provider</span><select required value={bindingDraft.providerId} onChange={(event) => setBindingProvider(event.target.value)}>{!eligibleProviders.some((provider) => provider.id === bindingDraft.providerId) && bindingDraft.providerId && <option value={bindingDraft.providerId}>{providers.find((provider) => provider.id === bindingDraft.providerId)?.name ?? 'Saved provider'} (unavailable)</option>}{eligibleProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select><small>{bindingDraft.routingMode === 'subconversation' ? 'Default provider for newly observed sub-conversations. Existing child conversations keep their own selection.' : 'The canonical Harness conversation owns this selection.'}</small></label>
               <label><span>Model</span><select disabled={providerCatalogLoading || providerCatalog?.availability !== 'available'} required value={bindingDraft.model} onChange={(event) => setBindingModel(event.target.value)}>{bindingDraft.model && !selectedProviderModel && <option value={bindingDraft.model}>{bindingDraft.model}{providerCatalogLoading ? ' (loading…)' : ' (unavailable)'}</option>}{providerCatalog?.availability === 'available' && providerCatalog.models.map((model) => <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>)}</select><small>Model availability is verified with the selected provider.</small></label>
-              <label><span>Thinking</span><select disabled={providerCatalogLoading || !selectedProviderModel || selectedReasoningEfforts === null || selectedReasoningEfforts.length === 0} value={bindingDraft.reasoningEffort ?? ''} onChange={(event) => setBindingDraft({ ...bindingDraft, reasoningEffort: event.target.value || null })}>{selectedReasoningEfforts === null ? <option value="">Not configurable</option> : <option value="">Provider default</option>}{bindingDraft.reasoningEffort !== null && !selectedReasoningEfforts?.includes(bindingDraft.reasoningEffort) && <option value={bindingDraft.reasoningEffort}>{bindingDraft.reasoningEffort} (unavailable)</option>}{selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}</select><small>Starting fresh inherits the active conversation’s latest provider, model, and thinking selection.</small></label>
+              <label><span>Thinking</span><select disabled={providerCatalogLoading || !selectedProviderModel || selectedReasoningEfforts === null || selectedReasoningEfforts.length === 0} value={bindingDraft.reasoningEffort ?? ''} onChange={(event) => setBindingDraft({ ...bindingDraft, reasoningEffort: event.target.value || null })}>{selectedReasoningEfforts === null ? <option value="">Not configurable</option> : <option value="">Provider default</option>}{bindingDraft.reasoningEffort !== null && !selectedReasoningEfforts?.includes(bindingDraft.reasoningEffort) && <option value={bindingDraft.reasoningEffort}>{bindingDraft.reasoningEffort} (unavailable)</option>}{selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}</select><small>{bindingDraft.routingMode === 'subconversation' ? 'Default thinking level for newly observed sub-conversations; /think changes only the current child conversation.' : 'Starting fresh inherits the active conversation’s latest provider, model, and thinking selection.'}</small></label>
               {providerCatalogError && <p className="error channel-provider-selection-error" role="alert">{providerCatalogError}</p>}
               <label><span>Conversation type</span><select value={bindingDraft.conversationKind} onChange={(event) => setBindingConversationKind(event.target.value as 'direct' | 'group')}>{supportedKinds.map((kind) => <option key={kind} value={kind}>{bindingPresentation[kind]?.label ?? kind}</option>)}</select><small>{activeBindingKind.helpText}</small></label>
+              {supportsSubconversations && <label><span>Channel format</span><select value={bindingDraft.routingMode} onChange={(event) => setBindingDraft({ ...bindingDraft, routingMode: event.target.value as BindingDraft['routingMode'], nativeThreadId: '' })}><option value="single">Text channel — one conversation</option><option value="subconversation">{activeBindingKind.subconversations!.label}</option></select><small>{bindingDraft.routingMode === 'subconversation' ? activeBindingKind.subconversations!.helpText : 'All allowed messages in this channel share one active Harness conversation.'}</small></label>}
               {activeBindingKind.scopeId && <label><span>{bindingFieldLabel(activeBindingKind.scopeId)}</span><input maxLength={500} placeholder={activeBindingKind.scopeId.placeholder ?? undefined} required={activeBindingKind.scopeId.required} value={bindingDraft.nativeScopeId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeScopeId: event.target.value })} /><small>{activeBindingKind.scopeId.helpText}</small></label>}
               <label><span>{bindingFieldLabel(activeBindingKind.conversationId)}</span><input maxLength={500} placeholder={activeBindingKind.conversationId.placeholder ?? undefined} required={activeBindingKind.conversationId.required} value={bindingDraft.nativeConversationId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeConversationId: event.target.value })} /><small>{activeBindingKind.conversationId.helpText}</small></label>
               {activeBindingKind.threadId && <label><span>{bindingFieldLabel(activeBindingKind.threadId)}</span><input maxLength={500} placeholder={activeBindingKind.threadId.placeholder ?? undefined} required={activeBindingKind.threadId.required} value={bindingDraft.nativeThreadId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeThreadId: event.target.value })} /><small>{activeBindingKind.threadId.helpText}</small></label>}
@@ -641,11 +649,11 @@ export function ChannelsView({
                   binding.nativeThreadId && kind?.threadId ? `${kind.threadId.label}: ${binding.nativeThreadId}` : null,
                 ].filter(Boolean).join(' · ')
                 return <article className="channel-binding" key={binding.id}>
-                  <div><strong>{binding.displayName}</strong><small>{kind?.label ?? binding.conversationKind} · {binding.agentName} · {binding.enabled ? 'enabled' : 'disabled'}</small></div>
-                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>Allowed users</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div><div><dt>Provider</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div><div><dt>Harness conversation</dt><dd>{binding.conversationId}</dd></div></dl>
+                  <div><strong>{binding.displayName}</strong><small>{binding.routingMode === 'subconversation' ? kind?.subconversations?.label ?? 'One conversation per sub-conversation' : kind?.label ?? binding.conversationKind} · {binding.agentName} · {binding.enabled ? 'enabled' : 'disabled'}</small></div>
+                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>Allowed users</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'Defaults template' : 'Harness conversation'}</dt><dd>{binding.conversationId}</dd></div></dl>
                   <div className={workspaceClasses.toolbar}>
-                    <button disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">Open chat</button>
-                    <button disabled={mutation} onClick={() => startFreshConversation(binding)} type="button">Start fresh</button>
+                    <button disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">{binding.routingMode === 'subconversation' ? 'Open defaults' : 'Open chat'}</button>
+                    {binding.routingMode === 'single' && <button disabled={mutation} onClick={() => startFreshConversation(binding)} type="button">Start fresh</button>}
                     <button disabled={mutation} onClick={() => openEditBinding(binding)} type="button">Edit</button>
                     <button className="danger" disabled={mutation} onClick={() => deleteBinding(binding)} type="button">Remove</button>
                   </div>
@@ -653,6 +661,7 @@ export function ChannelsView({
               })}
               {selectedBindings.length === 0 && <p className="muted">No external conversations are allowed for this account.</p>}
             </div>
+            {selectedBindings.some((binding) => binding.routingMode === 'subconversation') && <p className="muted">Child conversations are created when the first allowed message is observed, appear in Web Chat under the selected agent, and are rotated independently with the channel adapter’s new-conversation command. “Open defaults” shows the template used only for new child conversations.</p>}
           </section>
 
           <section className={`${workspaceClasses.surface} channel-history-policy`}>

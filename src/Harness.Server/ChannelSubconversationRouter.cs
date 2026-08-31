@@ -1,0 +1,131 @@
+using Npgsql;
+using NpgsqlTypes;
+
+internal enum ChannelRoutePreparationStatus
+{
+    Ready,
+    DeniedOrNotFound,
+    ProviderUnavailable
+}
+
+// Creates only the durable Harness-side child mapping. Provider-specific code
+// decides which native identifier is a post/topic and emits it as ThreadId.
+internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
+{
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException(
+            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    internal async Task<ChannelRoutePreparationStatus> EnsureAsync(
+        ChannelInboundReceipt receipt,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        const string sql = """
+            SELECT b.id, b.owner_user_id, b.agent_id, b.conversation_id,
+                   b.display_name, b.routing_mode
+            FROM channel_accounts a
+            INNER JOIN channel_bindings b
+              ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
+            INNER JOIN channel_allowed_users u
+              ON u.binding_id=b.id AND u.owner_user_id=b.owner_user_id
+            WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
+              AND a.enabled
+              AND a.authentication_state IN ('not_required','authenticated')
+              AND b.enabled AND b.conversation_kind=@conversation_kind
+              AND b.native_scope_id IS NOT DISTINCT FROM @scope_id
+              AND b.native_conversation_id=@conversation_id
+              AND (
+                (b.routing_mode='single'
+                 AND b.native_thread_id IS NOT DISTINCT FROM @thread_id)
+                OR
+                (b.routing_mode='subconversation'
+                 AND b.native_thread_id IS NULL AND @thread_id IS NOT NULL))
+              AND u.native_user_id=@user_id AND u.enabled
+            FOR UPDATE OF a, b;
+            """;
+        Guid bindingId;
+        Guid ownerUserId;
+        Guid agentId;
+        Guid templateConversationId;
+        string displayName;
+        string routingMode;
+        await using (var command = new NpgsqlCommand(sql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("account_id", receipt.AccountId);
+            command.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);
+            command.Parameters.AddWithValue("conversation_kind", receipt.ConversationKind);
+            AddNullable(command, "scope_id", receipt.Address.ScopeId);
+            command.Parameters.AddWithValue("conversation_id", receipt.Address.ConversationId);
+            AddNullable(command, "thread_id", receipt.Address.ThreadId);
+            command.Parameters.AddWithValue("user_id", receipt.NativeUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                return ChannelRoutePreparationStatus.DeniedOrNotFound;
+            bindingId = reader.GetGuid(0);
+            ownerUserId = reader.GetGuid(1);
+            agentId = reader.GetGuid(2);
+            templateConversationId = reader.GetGuid(3);
+            displayName = reader.GetString(4);
+            routingMode = reader.GetString(5);
+        }
+
+        if (routingMode == "single")
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return ChannelRoutePreparationStatus.Ready;
+        }
+
+        var nativeId = receipt.Address.ThreadId!;
+        await using (var existing = new NpgsqlCommand("""
+            SELECT 1 FROM channel_binding_subconversations
+            WHERE owner_user_id=@owner_user_id AND binding_id=@binding_id
+              AND native_subconversation_id=@native_id;
+            """, connection, transaction))
+        {
+            existing.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            existing.Parameters.AddWithValue("binding_id", bindingId);
+            existing.Parameters.AddWithValue("native_id", nativeId);
+            if (await existing.ExecuteScalarAsync(cancellationToken) is not null)
+            {
+                await transaction.CommitAsync(cancellationToken);
+                return ChannelRoutePreparationStatus.Ready;
+            }
+        }
+
+        var conversationId = Guid.NewGuid();
+        if (!await ChannelConversationControl.TryCloneConversationAsync(
+                connection, transaction, ownerUserId, agentId,
+                templateConversationId, conversationId,
+                ChannelConversationControl.SubconversationTitle(
+                    displayName, nativeId, conversationId),
+                cancellationToken))
+            return ChannelRoutePreparationStatus.ProviderUnavailable;
+
+        await using (var insert = new NpgsqlCommand("""
+            INSERT INTO channel_binding_subconversations (
+                id, owner_user_id, binding_id, agent_id,
+                native_subconversation_id, conversation_id)
+            VALUES (
+                @id, @owner_user_id, @binding_id, @agent_id,
+                @native_id, @conversation_id);
+            """, connection, transaction))
+        {
+            insert.Parameters.AddWithValue("id", Guid.NewGuid());
+            insert.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            insert.Parameters.AddWithValue("binding_id", bindingId);
+            insert.Parameters.AddWithValue("agent_id", agentId);
+            insert.Parameters.AddWithValue("native_id", nativeId);
+            insert.Parameters.AddWithValue("conversation_id", conversationId);
+            await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return ChannelRoutePreparationStatus.Ready;
+    }
+
+    private static void AddNullable(NpgsqlCommand command, string name, string? value) =>
+        command.Parameters.Add(name, NpgsqlDbType.Text).Value =
+            (object?)value ?? DBNull.Value;
+}

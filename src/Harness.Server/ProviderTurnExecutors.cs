@@ -309,7 +309,8 @@ internal sealed class CodexProviderAdapter(
                 DynamicTools: tools,
                 ReasoningEffort: request.ReasoningEffort,
                 DeveloperInstructions: input.DeveloperInstructions,
-                HistoryItems: input.HistoryItems);
+                HistoryItems: input.HistoryItems,
+                SubagentActivityCallback: request.SubagentActivityCallback);
 
         async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleLegacyAsync(
             CodexAppServerProtocol.DynamicToolCallParams call,

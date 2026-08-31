@@ -146,9 +146,6 @@ internal sealed class ChannelInboxStore(
         const string sql = """
             UPDATE channel_inbound_events
             SET status = @status, disposition = @disposition, error = @error,
-                content = CASE WHEN @status = 'ignored' THEN NULL ELSE content END,
-                native_user_display_name = CASE WHEN @status = 'ignored'
-                    THEN NULL ELSE native_user_display_name END,
                 lease_until = NULL, updated_at = clock_timestamp()
             WHERE id = @id AND status = 'processing';
             """;
@@ -234,12 +231,15 @@ internal sealed class ChannelInboxStore(
 
 internal sealed class ChannelInboxWorker(
     ChannelInboxStore store,
+    ChannelSubconversationRouter subconversationRouter,
     IChannelConversationControl conversationControl,
+    ChannelCommandService commandService,
     ConversationTurnAdmissionService turnAdmission,
     RunWorkerWakeSignal runWakeSignal,
     AssistantDeltaBroadcaster broadcaster,
     ChannelTransportWakeSignal wakeSignal,
     ChannelTypingWakeSignal typingWakeSignal,
+    ChannelActivityWakeSignal activityWakeSignal,
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelInboxWorker> logger) : BackgroundService
 {
@@ -301,6 +301,22 @@ internal sealed class ChannelInboxWorker(
         ChannelInboundReceipt receipt,
         CancellationToken cancellationToken)
     {
+        var prepared = await subconversationRouter.EnsureAsync(receipt, cancellationToken);
+        if (prepared == ChannelRoutePreparationStatus.DeniedOrNotFound)
+        {
+            await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
+                null, cancellationToken);
+            return;
+        }
+        if (prepared == ChannelRoutePreparationStatus.ProviderUnavailable)
+        {
+            await store.FinishWithResponseAsync(receipt.Id, "failed",
+                "provider_unavailable",
+                "Harness could not create this sub-conversation because the binding's chat provider is unavailable.",
+                cancellationToken);
+            return;
+        }
+
         if (receipt.Kind == "start_fresh")
         {
             var outcome = await conversationControl.StartFreshFromChannelAsync(new(
@@ -326,6 +342,12 @@ internal sealed class ChannelInboxWorker(
                         "A fresh Harness conversation could not be started because its agent has no available chat provider.",
                         cancellationToken);
                     return;
+                case ChannelConversationRotationStatus.SubconversationRequired:
+                    await store.FinishWithResponseAsync(receipt.Id, "failed",
+                        "invalid_subconversation",
+                        "Start a fresh conversation from inside an individual sub-conversation.",
+                        cancellationToken);
+                    return;
                 case ChannelConversationRotationStatus.DeniedOrNotFound:
                     await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
                         null, cancellationToken);
@@ -336,6 +358,20 @@ internal sealed class ChannelInboxWorker(
             }
         }
 
+        if (receipt.Kind != "message")
+        {
+            var outcome = await commandService.ExecuteAsync(receipt, cancellationToken);
+            if (!outcome.Authorized)
+            {
+                await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
+                    null, cancellationToken);
+                return;
+            }
+            await store.FinishWithResponseAsync(receipt.Id, "admitted",
+                outcome.Disposition, outcome.Response!, cancellationToken);
+            return;
+        }
+
         var admission = await AdmitTurnAsync(receipt, cancellationToken);
         switch (admission.Status)
         {
@@ -343,6 +379,7 @@ internal sealed class ChannelInboxWorker(
             case ConversationTurnAdmissionStatus.Replayed:
                 runWakeSignal.Signal();
                 typingWakeSignal.Signal();
+                activityWakeSignal.Signal();
                 broadcaster.NotifyDurableStateChanged(
                     receipt.OwnerUserId, admission.ConversationId!.Value);
                 break;
@@ -372,20 +409,29 @@ internal sealed class ChannelInboxWorker(
         CancellationToken cancellationToken)
     {
         const string routeSql = """
-            SELECT b.id, b.conversation_id
+            SELECT b.id, COALESCE(sc.conversation_id, b.conversation_id)
             FROM channel_accounts a
             INNER JOIN channel_bindings b
               ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
             INNER JOIN channel_allowed_users u
               ON u.binding_id = b.id AND u.owner_user_id = b.owner_user_id
+            LEFT JOIN channel_binding_subconversations sc
+              ON sc.binding_id=b.id AND sc.owner_user_id=b.owner_user_id
+             AND sc.native_subconversation_id=@thread_id
+             AND b.routing_mode='subconversation'
             INNER JOIN conversations c
-              ON c.id = b.conversation_id AND c.owner_user_id = b.owner_user_id
+              ON c.id = COALESCE(sc.conversation_id, b.conversation_id)
+             AND c.owner_user_id = b.owner_user_id
             WHERE a.id = @account_id AND a.owner_user_id = @owner_user_id
               AND a.enabled AND a.authentication_state IN ('not_required', 'authenticated')
               AND b.enabled AND b.conversation_kind = @conversation_kind
               AND b.native_scope_id IS NOT DISTINCT FROM @scope_id
               AND b.native_conversation_id = @conversation_id
-              AND b.native_thread_id IS NOT DISTINCT FROM @thread_id
+              AND ((b.routing_mode='single'
+                    AND b.native_thread_id IS NOT DISTINCT FROM @thread_id)
+                   OR (b.routing_mode='subconversation'
+                       AND b.native_thread_id IS NULL AND @thread_id IS NOT NULL
+                       AND sc.id IS NOT NULL))
               AND u.native_user_id = @user_id AND u.enabled
             FOR UPDATE OF b, c;
             """;
@@ -419,7 +465,7 @@ internal sealed class ChannelInboxWorker(
         }
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId,
-            receipt.Content!, $"channel:{receipt.Id:N}", cancellationToken);
+            receipt.Content!, $"channel:{receipt.Id:N}", null, cancellationToken);
         if (outcome.Status is not (
                 ConversationTurnAdmissionStatus.Admitted or
                 ConversationTurnAdmissionStatus.Replayed))
@@ -564,7 +610,8 @@ internal sealed record ChannelOutboxItem(
 internal sealed class ChannelOutboxStore(
     IConfiguration configuration,
     ChannelTransportWakeSignal wakeSignal,
-    ChannelTypingWakeSignal typingWakeSignal)
+    ChannelTypingWakeSignal typingWakeSignal,
+    ChannelActivityWakeSignal activityWakeSignal)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -592,7 +639,11 @@ internal sealed class ChannelOutboxStore(
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("event_id", eventId);
         command.Parameters.AddWithValue("content", content);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 1)
+        {
+            wakeSignal.Signal();
+            activityWakeSignal.Signal();
+        }
     }
 
     internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken)
@@ -617,7 +668,7 @@ internal sealed class ChannelOutboxStore(
                 ORDER BY run_sequence DESC, created_at DESC, id DESC LIMIT 1
             ) terminal ON TRUE
             WHERE e.status='admitted' AND e.kind='message'
-              AND r.status IN ('succeeded','failed','cancelled')
+              AND r.status IN ('succeeded','failed')
               AND (r.status <> 'succeeded' OR terminal.content IS NOT NULL)
             ON CONFLICT (source_event_id) DO NOTHING;
             """;
@@ -628,6 +679,7 @@ internal sealed class ChannelOutboxStore(
         {
             wakeSignal.Signal();
             typingWakeSignal.Signal();
+            activityWakeSignal.Signal();
         }
     }
 
@@ -740,6 +792,7 @@ internal sealed class ChannelOutboxStore(
             (object?)result.RejectionCode ?? DBNull.Value;
         await command.ExecuteNonQueryAsync(cancellationToken);
         if (status == "queued") wakeSignal.Signal();
+        activityWakeSignal.Signal();
     }
 
     private static TimeSpan RetryDelay(ChannelOutboxItem item)
@@ -786,6 +839,7 @@ internal sealed class ChannelOutboxStore(
         command.Parameters.AddWithValue("attribution", attribution);
         command.Parameters.Add("code", NpgsqlDbType.Integer).Value = (object?)code ?? DBNull.Value;
         await command.ExecuteNonQueryAsync(cancellationToken);
+        activityWakeSignal.Signal();
     }
 }
 

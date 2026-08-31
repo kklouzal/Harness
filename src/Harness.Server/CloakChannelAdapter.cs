@@ -287,6 +287,9 @@ internal sealed class CloakChannelAdapter(
       IChannelOutboundDirectMessagesCapability,
       IChannelInboundGroupMessagesCapability,
       IChannelOutboundGroupMessagesCapability,
+      IChannelInboundThreadsCapability,
+      IChannelOutboundThreadsCapability,
+      IChannelOutboundReactionsCapability,
       IChannelOutboundTypingIndicatorsCapability,
       IChannelHealthCapability,
       IChannelAuthenticationCapability,
@@ -305,6 +308,9 @@ internal sealed class CloakChannelAdapter(
         ChannelCapabilities.OutboundDirectMessages |
         ChannelCapabilities.InboundGroupMessages |
         ChannelCapabilities.OutboundGroupMessages |
+        ChannelCapabilities.InboundThreads |
+        ChannelCapabilities.OutboundThreads |
+        ChannelCapabilities.OutboundReactions |
         ChannelCapabilities.OutboundTypingIndicators |
         ChannelCapabilities.Health |
         ChannelCapabilities.Authentication,
@@ -333,13 +339,15 @@ internal sealed class CloakChannelAdapter(
                     "Enter the dmId carried by a message in this 1:1 DM. Cloak exposes the same value as that message's channelId.",
                     "dmId")),
             new("Server channel",
-                "Routes one text channel in one Cloak server. The bot must belong to that server and have permission to view and send in the channel.",
+                "Routes either one text channel or one forum container in a Cloak server. The bot must belong to that server and have view/send access; reaction_add and message_read_history enable live activity reactions and restart cleanup.",
                 new("Cloak channel ID",
-                    "Enter the channelId carried by a message in this channel. Do not enter the channel name or its groupId.",
+                    "For text, enter the channelId carried by a message. For forum, enter the parent forum channelId, not an individual post ID, channel name, or groupId.",
                     "channelId"),
                 new("Cloak server ID",
                     "Enter the non-null serverId carried by a message in this channel. Do not enter the server name.",
-                    "serverId"))));
+                    "serverId"),
+                Subconversations: new("Forum — one conversation per post",
+                    "Use this for a Cloak forum channel. Each observed post ID is isolated in its own durable Harness conversation. The binding's provider, model, and thinking selection are defaults for newly observed posts; /new rotates only the post where it was invoked."))));
 
     public async Task<ChannelAuthenticationStatus> GetAuthenticationStatusAsync(
         ChannelAccountContext account,
@@ -422,6 +430,22 @@ internal sealed class CloakChannelAdapter(
             ? runtime.SetTypingAsync(account.Id, indicator, isTyping, cancellationToken)
             : Task.CompletedTask;
 
+    public Task SetTurnActivityAsync(
+        ChannelAccountContext account,
+        ChannelActivityTarget target,
+        ChannelTurnActivity activity,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(activity);
+        if (activity.ActiveSubagentCount < 0)
+            throw new ChannelProtocolException(
+                "Channel activity returned a negative subagent count.");
+        // Cloak's SDK rejects all direct-message reaction operations.
+        return target.ConversationKind == "group"
+            ? runtime.SetActivityAsync(account.Id, target, activity, cancellationToken)
+            : Task.CompletedTask;
+    }
+
     internal static ChannelNativeAddress ValidateAddress(
         string conversationKind,
         ChannelNativeAddress address)
@@ -429,7 +453,7 @@ internal sealed class CloakChannelAdapter(
         address = ChannelManagementValidation.ValidateNativeAddress(address);
         if (address.ThreadId is not null)
             throw new ChannelManagementValidationException(
-                "Cloak text bindings do not support threads.");
+                "Cloak bindings accept parent channel IDs only. Choose the Forum channel format to discover post IDs automatically.");
         if (conversationKind == "direct" && address.ScopeId is not null)
             throw new ChannelManagementValidationException(
                 "A Cloak direct-message binding must not include a server ID.");
@@ -639,6 +663,8 @@ internal sealed class CloakBridgeProcess(
     private readonly Dictionary<Guid, TaskCompletionSource<ChannelSendResult>> _pending = [];
     private readonly Dictionary<Guid, TaskCompletionSource<(bool Succeeded, string? Error)>>
         _pendingTyping = [];
+    private readonly Dictionary<Guid, TaskCompletionSource<(bool Succeeded, string? Error)>>
+        _pendingActivity = [];
     private readonly object _gate = new();
     private Task? _reader;
     private bool _disposed;
@@ -692,10 +718,9 @@ internal sealed class CloakBridgeProcess(
         CancellationToken cancellationToken)
     {
         if (indicator.ConversationKind != "group"
-            || indicator.Address.ScopeId is null
-            || indicator.Address.ThreadId is not null)
+            || indicator.Address.ScopeId is null)
             throw new ChannelProtocolException(
-                "Cloak typing requires a server text-channel address.");
+                "Cloak typing requires a server channel address.");
         var completion = new TaskCompletionSource<(bool Succeeded, string? Error)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate) _pendingTyping.Add(indicator.Id, completion);
@@ -707,6 +732,7 @@ internal sealed class CloakBridgeProcess(
                 indicatorId = indicator.Id,
                 scopeId = indicator.Address.ScopeId,
                 conversationId = indicator.Address.ConversationId,
+                threadId = indicator.Address.ThreadId,
                 groupId = indicator.NativeGroupId,
                 isTyping
             }, cancellationToken);
@@ -724,6 +750,64 @@ internal sealed class CloakBridgeProcess(
         finally
         {
             lock (_gate) _pendingTyping.Remove(indicator.Id);
+        }
+    }
+
+    internal async Task SetActivityAsync(
+        ChannelActivityTarget target,
+        ChannelTurnActivity activity,
+        CancellationToken cancellationToken)
+    {
+        if (target.ConversationKind != "group"
+            || target.Address.ScopeId is null)
+            throw new ChannelProtocolException(
+                "Cloak reactions require a server channel message.");
+        var completion = new TaskCompletionSource<(bool Succeeded, string? Error)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var operationId = Guid.NewGuid();
+        lock (_gate) _pendingActivity.Add(operationId, completion);
+        try
+        {
+            await WriteAsync(new
+            {
+                type = "activity",
+                activityId = operationId,
+                scopeId = target.Address.ScopeId,
+                conversationId = target.Address.ConversationId,
+                threadId = target.Address.ThreadId,
+                groupId = target.NativeGroupId,
+                messageId = target.NativeMessageId,
+                userId = target.NativeUserId,
+                occurredAt = target.OccurredAt,
+                phase = activity.Phase switch
+                {
+                    ChannelTurnPhase.Seen => "seen",
+                    ChannelTurnPhase.Thinking => "thinking",
+                    ChannelTurnPhase.UsingTools => "using_tools",
+                    ChannelTurnPhase.Compacting => "compacting",
+                    ChannelTurnPhase.Responding => "responding",
+                    null => null,
+                    _ => throw new ChannelProtocolException(
+                        "Channel activity returned an unknown turn phase.")
+                },
+                isProviderDelayed = activity.IsProviderDelayed,
+                activeSubagentCount = activity.ActiveSubagentCount
+            }, cancellationToken);
+            var result = await completion.Task.WaitAsync(
+                TimeSpan.FromMinutes(1), cancellationToken);
+            if (!result.Succeeded)
+                throw new ChannelProtocolException(
+                    result.Error ?? "Cloak could not update its activity reactions.");
+        }
+        catch (TimeoutException exception)
+        {
+            throw new ChannelAuthenticationUnavailableException(
+                "Cloak did not report an activity-reaction outcome before the timeout.",
+                exception);
+        }
+        finally
+        {
+            lock (_gate) _pendingActivity.Remove(operationId);
         }
     }
 
@@ -781,6 +865,14 @@ internal sealed class CloakBridgeProcess(
                     lock (_gate) _pendingTyping.TryGetValue(indicatorId, out completion);
                     completion?.TrySetResult(typingResult);
                 }
+                else if (type == "activity_result"
+                         && TryReadActivityResult(value, out var activityId,
+                             out var activityResult))
+                {
+                    TaskCompletionSource<(bool Succeeded, string? Error)>? completion;
+                    lock (_gate) _pendingActivity.TryGetValue(activityId, out completion);
+                    completion?.TrySetResult(activityResult);
+                }
                 await onEvent(value);
             }
         }
@@ -807,6 +899,9 @@ internal sealed class CloakBridgeProcess(
                 foreach (var completion in _pendingTyping.Values)
                     completion.TrySetResult((false,
                         "The Cloak bridge stopped before updating its typing indicator."));
+                foreach (var completion in _pendingActivity.Values)
+                    completion.TrySetResult((false,
+                        "The Cloak bridge stopped before updating its activity reactions."));
             }
         }
     }
@@ -820,6 +915,25 @@ internal sealed class CloakBridgeProcess(
         result = default;
         if (!value.TryGetProperty("indicatorId", out var id)
             || !Guid.TryParse(id.GetString(), out indicatorId)
+            || !value.TryGetProperty("succeeded", out var succeeded)
+            || succeeded.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return false;
+        var error = value.TryGetProperty("error", out var errorValue)
+                    && errorValue.ValueKind == JsonValueKind.String
+            ? CloakBridgeLauncher.Bound(errorValue.GetString()!, 1_000) : null;
+        result = (succeeded.GetBoolean(), error);
+        return true;
+    }
+
+    internal static bool TryReadActivityResult(
+        JsonElement value,
+        out Guid activityId,
+        out (bool Succeeded, string? Error) result)
+    {
+        activityId = Guid.Empty;
+        result = default;
+        if (!value.TryGetProperty("activityId", out var id)
+            || !Guid.TryParse(id.GetString(), out activityId)
             || !value.TryGetProperty("succeeded", out var succeeded)
             || succeeded.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return false;

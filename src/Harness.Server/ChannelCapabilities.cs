@@ -31,7 +31,15 @@ internal sealed record ChannelBindingKindPresentationDescriptor(
     string HelpText,
     ChannelBindingFieldPresentationDescriptor ConversationId,
     ChannelBindingFieldPresentationDescriptor? ScopeId = null,
-    ChannelBindingFieldPresentationDescriptor? ThreadId = null);
+    ChannelBindingFieldPresentationDescriptor? ThreadId = null,
+    ChannelSubconversationPresentationDescriptor? Subconversations = null);
+
+// A sub-conversation is a provider-native child of a configured container:
+// forum post, topic, or equivalent. Core intentionally does not name a
+// provider's concrete topology here.
+internal sealed record ChannelSubconversationPresentationDescriptor(
+    string Label,
+    string HelpText);
 
 internal sealed record ChannelBindingPresentationDescriptor(
     string HelpText,
@@ -150,10 +158,81 @@ internal interface IChannelInboundThreadsCapability;
 internal interface IChannelOutboundThreadsCapability;
 internal interface IChannelInboundRepliesCapability;
 internal interface IChannelOutboundRepliesCapability;
-internal interface IChannelInboundAttachmentsCapability;
-internal interface IChannelOutboundAttachmentsCapability;
+// Adapters that advertise the attachment flags translate only transport details.
+// Core remains responsible for durable bytes, ownership, limits, and workspace
+// materialization. Streams avoid imposing a provider-specific URL or payload shape.
+internal sealed record ChannelAttachmentReference(
+    string NativeId,
+    string FileName,
+    string Kind,
+    string? MediaType,
+    long? ByteLength);
+
+internal sealed record ChannelAttachmentUpload(
+    string FileName,
+    string Kind,
+    string? MediaType,
+    long ByteLength,
+    Func<CancellationToken, Task<Stream>> OpenReadAsync);
+
+internal sealed record ChannelAttachmentReceipt(
+    string NativeId,
+    string FileName,
+    string Kind,
+    string? MediaType,
+    long ByteLength);
+
+internal interface IChannelInboundAttachmentsCapability
+{
+    Task DownloadAsync(
+        ChannelAccountContext account,
+        ChannelAttachmentReference attachment,
+        Stream destination,
+        CancellationToken cancellationToken);
+}
+
+internal interface IChannelOutboundAttachmentsCapability
+{
+    Task<ChannelAttachmentReceipt> UploadAsync(
+        ChannelAccountContext account,
+        ChannelNativeAddress address,
+        ChannelAttachmentUpload attachment,
+        CancellationToken cancellationToken);
+}
 internal interface IChannelInboundReactionsCapability;
-internal interface IChannelOutboundReactionsCapability;
+internal enum ChannelTurnPhase
+{
+    Seen,
+    Thinking,
+    UsingTools,
+    Compacting,
+    Responding
+}
+
+internal sealed record ChannelTurnActivity(
+    ChannelTurnPhase? Phase,
+    bool IsProviderDelayed = false,
+    int ActiveSubagentCount = 0)
+{
+    internal static ChannelTurnActivity None { get; } = new((ChannelTurnPhase?)null);
+}
+
+internal sealed record ChannelActivityTarget(
+    string ConversationKind,
+    ChannelNativeAddress Address,
+    string NativeUserId,
+    string NativeMessageId,
+    string? NativeGroupId,
+    DateTime? OccurredAt);
+
+internal interface IChannelOutboundReactionsCapability
+{
+    Task SetTurnActivityAsync(
+        ChannelAccountContext account,
+        ChannelActivityTarget target,
+        ChannelTurnActivity activity,
+        CancellationToken cancellationToken);
+}
 internal interface IChannelInboundMessageEditsCapability;
 internal interface IChannelOutboundMessageEditsCapability;
 internal interface IChannelInboundMessageDeletesCapability;
@@ -216,7 +295,8 @@ internal static class ChannelInboundContract
         ArgumentNullException.ThrowIfNull(input);
         var eventKey = ChannelManagementValidation.ValidateRequiredText(
             input.EventKey, "Channel event key", 500);
-        if (input.Kind is not ("message" or "start_fresh"))
+        if (input.Kind is not ("message" or "start_fresh" or "cancel" or "status"
+                or "model" or "think" or "help"))
             throw new ChannelProtocolException("Channel adapter returned an unknown event kind.");
         if (input.ConversationKind is not ("direct" or "group"))
             throw new ChannelProtocolException(
@@ -230,9 +310,14 @@ internal static class ChannelInboundContract
             input.NativeUserDisplayName, "Native user display name", 500);
         var groupId = ChannelManagementValidation.ValidateOptionalText(
             input.NativeGroupId, "Native group ID", 500);
+        var acceptsArgument = input.Kind is "model" or "think";
         if (input.Kind == "message"
             && (string.IsNullOrWhiteSpace(input.Content) || input.Content.Length > 20_000)
-            || input.Kind == "start_fresh" && input.Content is not null)
+            || !acceptsArgument && input.Kind != "message" && input.Content is not null
+            || acceptsArgument && input.Content is { Length: > 500 }
+            || acceptsArgument && input.Content is not null
+                && (string.IsNullOrWhiteSpace(input.Content)
+                    || input.Content != input.Content.Trim()))
             throw new ChannelProtocolException("Channel adapter returned invalid event content.");
         if (input.OccurredAt?.Kind == DateTimeKind.Unspecified)
             throw new ChannelProtocolException(
@@ -440,7 +525,12 @@ internal sealed class ChannelPluginDescriptorCatalog
         if (presentation.Group is not null)
             ValidateKind(descriptor, presentation.Group, "group");
         var describesThread = presentation.Direct?.ThreadId is not null
-                              || presentation.Group?.ThreadId is not null;
+                              || presentation.Group?.ThreadId is not null
+                              || presentation.Direct?.Subconversations is not null
+                              || presentation.Group?.Subconversations is not null;
+        if (!descriptor.Supports(ChannelCapabilities.InboundThreads) && describesThread)
+            throw new InvalidOperationException(
+                $"Channel plugin '{descriptor.Type}' describes inbound threads without advertising that capability.");
         if (descriptor.Supports(ChannelCapabilities.InboundThreads) && !describesThread)
             throw new InvalidOperationException(
                 $"Channel plugin '{descriptor.Type}' must describe its inbound thread ID field.");
@@ -458,6 +548,13 @@ internal sealed class ChannelPluginDescriptorCatalog
             ValidateField(descriptor, kind.ScopeId, $"{name} scope-id");
         if (kind.ThreadId is not null)
             ValidateField(descriptor, kind.ThreadId, $"{name} thread-id");
+        if (kind.Subconversations is not null)
+        {
+            ValidateText(descriptor, kind.Subconversations.Label,
+                $"{name} sub-conversation label", 100);
+            ValidateText(descriptor, kind.Subconversations.HelpText,
+                $"{name} sub-conversation help", 1_000);
+        }
     }
 
     private static void ValidateField(

@@ -1,0 +1,369 @@
+using Npgsql;
+
+internal sealed class ChannelActivityWakeSignal : IDisposable
+{
+    private readonly SemaphoreSlim _signal = new(0, 1);
+
+    internal void Signal()
+    {
+        try { _signal.Release(); }
+        catch (SemaphoreFullException) { }
+    }
+
+    internal Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+        _signal.WaitAsync(timeout, cancellationToken);
+
+    public void Dispose() => _signal.Dispose();
+}
+
+internal sealed record LiveRunActivity(
+    bool ProviderAwaiting,
+    DateTime? LastProviderActivityAt,
+    bool Responding,
+    int ActiveSubagentCount);
+
+// Only provider silence and subagent membership are volatile. Runs, tools,
+// compactions, and channel delivery remain durable PostgreSQL state.
+internal sealed class RunActivityTracker(
+    ChannelActivityWakeSignal wakeSignal,
+    TimeProvider timeProvider)
+{
+    private const int MaxActiveSubagents = 1_000;
+    private readonly object _gate = new();
+    private readonly Dictionary<Guid, Entry> _entries = [];
+
+    internal void BeginProviderTurn(Guid runId)
+    {
+        lock (_gate)
+        {
+            var entry = GetOrAdd(runId);
+            entry.ProviderAwaiting = true;
+            entry.LastProviderActivityAt = timeProvider.GetUtcNow().UtcDateTime;
+            entry.Responding = false;
+        }
+        wakeSignal.Signal();
+    }
+
+    internal void ProviderProgress(Guid runId, bool responding = false)
+    {
+        lock (_gate)
+        {
+            var entry = GetOrAdd(runId);
+            entry.ProviderAwaiting = true;
+            entry.LastProviderActivityAt = timeProvider.GetUtcNow().UtcDateTime;
+            if (responding) entry.Responding = true;
+        }
+        wakeSignal.Signal();
+    }
+
+    internal void EndProviderTurn(Guid runId)
+    {
+        lock (_gate)
+        {
+            if (_entries.TryGetValue(runId, out var entry))
+                entry.ProviderAwaiting = false;
+        }
+        wakeSignal.Signal();
+    }
+
+    internal void MarkResponding(Guid runId)
+    {
+        lock (_gate) GetOrAdd(runId).Responding = true;
+        wakeSignal.Signal();
+    }
+
+    internal void ApplySubagent(Guid runId, HarnessSubagentActivity activity)
+    {
+        ArgumentNullException.ThrowIfNull(activity);
+        if (string.IsNullOrWhiteSpace(activity.SubagentId)
+            || activity.SubagentId.Length > 500
+            || activity.SubagentId != activity.SubagentId.Trim())
+            throw new ProviderProtocolException(
+                "Provider returned an invalid subagent identifier.");
+        lock (_gate)
+        {
+            var entry = GetOrAdd(runId);
+            if (activity.Kind == HarnessSubagentActivityKind.Started)
+            {
+                if (!entry.ActiveSubagents.Contains(activity.SubagentId)
+                    && entry.ActiveSubagents.Count >= MaxActiveSubagents)
+                    throw new ProviderProtocolException(
+                        "Provider returned too many active subagents.");
+                entry.ActiveSubagents.Add(activity.SubagentId);
+            }
+            else if (activity.Kind == HarnessSubagentActivityKind.Stopped)
+                entry.ActiveSubagents.Remove(activity.SubagentId);
+            else
+                throw new ProviderProtocolException(
+                    "Provider returned an unknown subagent activity kind.");
+            entry.LastProviderActivityAt = timeProvider.GetUtcNow().UtcDateTime;
+        }
+        wakeSignal.Signal();
+    }
+
+    internal LiveRunActivity Read(Guid runId)
+    {
+        lock (_gate)
+        {
+            return _entries.TryGetValue(runId, out var entry)
+                ? new(entry.ProviderAwaiting, entry.LastProviderActivityAt,
+                    entry.Responding, entry.ActiveSubagents.Count)
+                : new(false, null, false, 0);
+        }
+    }
+
+    internal void Complete(Guid runId)
+    {
+        lock (_gate) _entries.Remove(runId);
+        wakeSignal.Signal();
+    }
+
+    private Entry GetOrAdd(Guid runId)
+    {
+        if (!_entries.TryGetValue(runId, out var entry))
+            _entries.Add(runId, entry = new());
+        return entry;
+    }
+
+    private sealed class Entry
+    {
+        internal bool ProviderAwaiting;
+        internal DateTime? LastProviderActivityAt;
+        internal bool Responding;
+        internal HashSet<string> ActiveSubagents { get; } = new(StringComparer.Ordinal);
+    }
+}
+
+internal sealed record ChannelActivityProjection(
+    Guid EventId,
+    Guid RunId,
+    ChannelAccountContext Account,
+    ChannelActivityTarget Target,
+    string RunStatus,
+    bool HasActiveTools,
+    bool IsCompacting,
+    string? DeliveryStatus);
+
+internal sealed class ChannelActivityWorker(
+    IConfiguration configuration,
+    ChannelAdapterCatalog adapters,
+    RunActivityTracker liveActivity,
+    ChannelActivityWakeSignal wakeSignal,
+    DatabaseInitializationReadiness readiness,
+    TimeProvider timeProvider,
+    ILogger<ChannelActivityWorker> logger) : BackgroundService
+{
+    private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(1);
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException(
+            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly TimeSpan _providerDelay = ReadProviderDelay(configuration);
+    private readonly Dictionary<Guid, ChannelTurnActivity> _applied = [];
+    private readonly Dictionary<Guid, ActivityRetry> _retries = [];
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await readiness.WaitAsync(stoppingToken);
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try { await ReconcileOnceAsync(stoppingToken); }
+                catch (Exception exception) when (
+                    exception is NpgsqlException or TimeoutException)
+                {
+                    logger.LogWarning(exception,
+                        "Channel activity reconciliation storage failed; retrying");
+                }
+                await wakeSignal.WaitAsync(RefreshInterval, stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    internal async Task ReconcileOnceAsync(CancellationToken cancellationToken)
+    {
+        var projections = await ReadProjectionsAsync(cancellationToken);
+        var currentIds = projections.Select(item => item.EventId).ToHashSet();
+        foreach (var stale in _applied.Keys.Where(id => !currentIds.Contains(id)).ToArray())
+            _applied.Remove(stale);
+        foreach (var stale in _retries.Keys.Where(id => !currentIds.Contains(id)).ToArray())
+            _retries.Remove(stale);
+
+        foreach (var projection in projections)
+        {
+            if (!adapters.TryResolveCapability<IChannelOutboundReactionsCapability>(
+                    projection.Account.Type, out var capability)
+                || capability is null)
+            {
+                await MarkCleanAsync(projection.EventId, cancellationToken);
+                _applied.Remove(projection.EventId);
+                _retries.Remove(projection.EventId);
+                continue;
+            }
+
+            var desired = DesiredActivity(projection);
+            if (_applied.TryGetValue(projection.EventId, out var previous)
+                && previous == desired) continue;
+            if (_retries.TryGetValue(projection.EventId, out var retry)
+                && retry.Activity == desired
+                && retry.RetryAt > timeProvider.GetUtcNow()) continue;
+
+            if (desired.Phase is not null || desired.IsProviderDelayed
+                || desired.ActiveSubagentCount > 0)
+                await MarkCleanupRequiredAsync(projection.EventId, cancellationToken);
+
+            try
+            {
+                await capability.SetTurnActivityAsync(
+                    projection.Account, projection.Target, desired, cancellationToken);
+                _retries.Remove(projection.EventId);
+                _applied[projection.EventId] = desired;
+                if (desired == ChannelTurnActivity.None)
+                {
+                    await MarkCleanAsync(projection.EventId, cancellationToken);
+                    _applied.Remove(projection.EventId);
+                }
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                var failures = _retries.TryGetValue(projection.EventId, out retry)
+                               && retry.Activity == desired
+                    ? retry.FailureCount + 1 : 1;
+                var retryDelay = TimeSpan.FromSeconds(
+                    Math.Min(60, 1 << Math.Min(failures - 1, 6)));
+                _retries[projection.EventId] = new(
+                    desired, failures, timeProvider.GetUtcNow() + retryDelay);
+                // Activity reactions are presentation only. They never change turn,
+                // tool, compaction, or delivery outcomes.
+                logger.LogWarning(exception,
+                    "Channel activity for inbound event {EventId} could not be updated",
+                    projection.EventId);
+            }
+        }
+    }
+
+    internal ChannelTurnActivity DesiredActivity(ChannelActivityProjection projection)
+    {
+        var live = liveActivity.Read(projection.RunId);
+        ChannelTurnPhase? phase = projection.RunStatus switch
+        {
+            "queued" => ChannelTurnPhase.Seen,
+            "running" when projection.IsCompacting => ChannelTurnPhase.Compacting,
+            "running" when projection.HasActiveTools => ChannelTurnPhase.UsingTools,
+            "running" when live.Responding => ChannelTurnPhase.Responding,
+            "running" => ChannelTurnPhase.Thinking,
+            "cancelled" => null,
+            _ when projection.DeliveryStatus is null or "queued" or "sending" =>
+                ChannelTurnPhase.Responding,
+            _ => null
+        };
+        var delayed = (phase is ChannelTurnPhase.Thinking or ChannelTurnPhase.Responding)
+                      && live.ProviderAwaiting
+                      && live.LastProviderActivityAt is DateTime last
+                      && timeProvider.GetUtcNow().UtcDateTime - last >= _providerDelay;
+        return phase is null && !delayed && live.ActiveSubagentCount == 0
+            ? ChannelTurnActivity.None
+            : new(phase, delayed, live.ActiveSubagentCount);
+    }
+
+    private async Task<IReadOnlyList<ChannelActivityProjection>> ReadProjectionsAsync(
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT e.id, e.run_id,
+                   a.id, a.owner_user_id, a.type, a.configuration::text,
+                   e.conversation_kind, e.native_scope_id,
+                   e.native_conversation_id, e.native_thread_id,
+                   e.native_user_id, e.native_message_id, e.native_group_id,
+                   e.occurred_at, r.status,
+                   EXISTS (
+                       SELECT 1 FROM tool_executions t
+                       WHERE t.run_id=r.id AND t.owner_user_id=r.owner_user_id
+                         AND t.status IN ('pending','running')),
+                   EXISTS (
+                       SELECT 1 FROM conversation_compactions cc
+                       WHERE cc.trigger_run_id=r.id
+                         AND cc.owner_user_id=r.owner_user_id
+                         AND cc.status='pending'),
+                   o.status
+            FROM channel_inbound_events e
+            INNER JOIN runs r
+              ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
+            INNER JOIN channel_accounts a
+              ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
+            LEFT JOIN channel_outbox o ON o.source_event_id=e.id
+            WHERE e.status='admitted' AND e.kind='message'
+              AND (r.status IN ('queued','running')
+                   OR e.activity_reaction_cleanup_required
+                   OR o.status IN ('queued','sending'))
+              AND a.enabled
+              AND a.authentication_state IN ('not_required','authenticated')
+            ORDER BY e.created_at, e.id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var result = new List<ChannelActivityProjection>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var eventId = reader.GetGuid(0);
+            var account = new ChannelAccountContext(
+                reader.GetGuid(2), reader.GetGuid(3), reader.GetString(4),
+                ChannelConfiguration.Parse(reader.GetString(5)));
+            var target = new ChannelActivityTarget(
+                reader.GetString(6),
+                new(reader.IsDBNull(7) ? null : reader.GetString(7),
+                    reader.GetString(8),
+                    reader.IsDBNull(9) ? null : reader.GetString(9)),
+                reader.GetString(10), reader.GetString(11),
+                reader.IsDBNull(12) ? null : reader.GetString(12),
+                reader.IsDBNull(13) ? null : reader.GetDateTime(13));
+            result.Add(new(eventId, reader.GetGuid(1), account, target,
+                reader.GetString(14), reader.GetBoolean(15), reader.GetBoolean(16),
+                reader.IsDBNull(17) ? null : reader.GetString(17)));
+        }
+        return result;
+    }
+
+    private async Task MarkCleanupRequiredAsync(Guid eventId, CancellationToken cancellationToken) =>
+        await SetCleanupRequiredAsync(eventId, true, cancellationToken);
+
+    private async Task MarkCleanAsync(Guid eventId, CancellationToken cancellationToken) =>
+        await SetCleanupRequiredAsync(eventId, false, cancellationToken);
+
+    private async Task SetCleanupRequiredAsync(
+        Guid eventId,
+        bool required,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_inbound_events
+            SET activity_reaction_cleanup_required=@required,
+                updated_at=clock_timestamp()
+            WHERE id=@id
+              AND activity_reaction_cleanup_required IS DISTINCT FROM @required;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", eventId);
+        command.Parameters.AddWithValue("required", required);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static TimeSpan ReadProviderDelay(IConfiguration configuration)
+    {
+        var value = configuration["Channels:Activity:ProviderDelaySeconds"] ?? "20";
+        if (!int.TryParse(value, out var seconds) || seconds is < 5 or > 300)
+            throw new InvalidOperationException(
+                "Configuration 'Channels:Activity:ProviderDelaySeconds' must be an integer from 5 to 300.");
+        return TimeSpan.FromSeconds(seconds);
+    }
+
+    private sealed record ActivityRetry(
+        ChannelTurnActivity Activity,
+        int FailureCount,
+        DateTimeOffset RetryAt);
+}
