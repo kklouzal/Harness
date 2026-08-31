@@ -7,9 +7,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "49a008e"
+    app.kubernetes.io/version: "3141a55"
   annotations:
-    harness.openclaw.dev/source-commit: 49a008edc02ebe53d162c1b25e337271a29f2c82
+    harness.openclaw.dev/source-commit: 3141a55a55efc60713f131ecb06e5724d25e84b5
 spec:
   replicas: 1
   strategy:
@@ -24,15 +24,15 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: server
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "49a008e"
+        app.kubernetes.io/version: "3141a55"
       annotations:
-        harness.openclaw.dev/source-commit: 49a008edc02ebe53d162c1b25e337271a29f2c82
+        harness.openclaw.dev/source-commit: 3141a55a55efc60713f131ecb06e5724d25e84b5
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:49a008e
+          image: harness-server:3141a55
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -89,7 +89,7 @@ spec:
               mountPath: /dev/shm
       containers:
         - name: server
-          image: harness-server:49a008e
+          image: harness-server:3141a55
           imagePullPolicy: IfNotPresent
           env:
             - name: ASPNETCORE_URLS
@@ -233,7 +233,7 @@ spec:
             - name: exec-control
               mountPath: /run/harness-exec
         - name: exec-runtime
-          image: harness-exec-runtime:49a008e
+          image: harness-exec-runtime:3141a55
           imagePullPolicy: IfNotPresent
           env:
             - name: HARNESS_EXEC_WORKSPACE_ROOT
@@ -329,9 +329,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "49a008e"
+    app.kubernetes.io/version: "3141a55"
   annotations:
-    harness.openclaw.dev/source-commit: 49a008edc02ebe53d162c1b25e337271a29f2c82
+    harness.openclaw.dev/source-commit: 3141a55a55efc60713f131ecb06e5724d25e84b5
 spec:
   type: ClusterIP
   selector:

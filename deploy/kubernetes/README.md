@@ -1,10 +1,10 @@
 # Kubernetes deployment
 
-These manifests deploy source commit `49a008edc02ebe53d162c1b25e337271a29f2c82` as one Harness server Pod (server plus execution sidecar) and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
+These manifests deploy source commit `3141a55a55efc60713f131ecb06e5724d25e84b5` as one Harness server Pod (server plus execution sidecar) and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
 
 ## Assumptions
 
-- `harness-server:49a008e`, `harness-exec-runtime:49a008e`, and `harness-web:49a008e` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
+- `harness-server:3141a55`, `harness-exec-runtime:3141a55`, and `harness-web:3141a55` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
 - PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value. The target database must already have the `vector` extension installed by a privileged database migration; the non-superuser Harness role only verifies that prerequisite at startup.
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
 - The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `Qwen3-Embedding-4B-Q8_0.gguf`, and returns 2560-dimensional vectors.
