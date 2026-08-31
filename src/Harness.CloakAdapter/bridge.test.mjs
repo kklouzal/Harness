@@ -16,6 +16,8 @@ test('startup rejects insecure gateways unless explicitly enabled', () => {
     keystorePath: '/state/keys.json' }), /Invalid Cloak bridge startup/)
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'a..secret',
     keystorePath: '/state/keys.json' }), /Invalid Cloak bridge startup/)
+  assert.equal(parseStartup({ mode: 'runtime', token: 'a.b.secret',
+    keystorePath: '/state/keys.json', gatewayUrl: null }).gatewayUrl, undefined)
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'a.b.secret',
     keystorePath: '/state/keys.json', gatewayUrl: 'ws://cloak.local:2001' }), /must use wss/)
   assert.equal(parseStartup({ mode: 'runtime', token: 'a.b.secret',

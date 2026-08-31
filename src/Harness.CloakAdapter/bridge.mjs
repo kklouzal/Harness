@@ -46,7 +46,7 @@ export function parseStartup(value) {
       || /\s/.test(value.token) || !validString(value.keystorePath, 4_096)) {
     throw new Error('Invalid Cloak bridge startup message.')
   }
-  if (value.gatewayUrl !== undefined
+  if (value.gatewayUrl != null
       && (!validString(value.gatewayUrl, 2_048)
           || !(value.gatewayUrl.startsWith('wss://')
                || value.allowInsecure === true && value.gatewayUrl.startsWith('ws://')))) {
@@ -56,7 +56,7 @@ export function parseStartup(value) {
     mode: value.mode,
     token: value.token,
     keystorePath: value.keystorePath,
-    gatewayUrl: value.gatewayUrl,
+    gatewayUrl: value.gatewayUrl ?? undefined,
     allowInsecure: value.allowInsecure === true,
   }
 }
