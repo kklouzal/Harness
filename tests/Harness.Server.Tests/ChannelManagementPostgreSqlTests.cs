@@ -14,19 +14,28 @@ public sealed class ChannelManagementPostgreSqlTests
     public async Task AccountsBindingsAndAllowedUsersEnforceExactOwnerScopedRouting()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
-            connectionString, $"channels-owner-{Guid.NewGuid():N}", "Channels Owner"));
+        var ownerConfiguration = PostgresTestSupport.Configuration(
+            connectionString, $"channels-owner-{Guid.NewGuid():N}", "Channels Owner");
+        var owner = await DatabaseInitializer.InitializeAsync(ownerConfiguration);
         var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channels-other-{Guid.NewGuid():N}", "Channels Other"));
         var plugin = new TestChannelPlugin();
 
         try
         {
+            var modelCatalog = new ModelCatalogHandler();
             await using var factory = new DatabaseApplicationFactory(
                 connectionString, owner,
                 configureServices: services =>
-                    services.AddSingleton<IChannelPlugin>(plugin));
+                {
+                    services.AddSingleton<IChannelPlugin>(plugin);
+                    services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
+                        .ConfigurePrimaryHttpMessageHandler(() => modelCatalog);
+                });
             using var client = factory.CreateClient();
+            var provider = await new ProviderRegistryStore(ownerConfiguration)
+                .GetDefaultChatAsync(owner.Id, TestContext.Current.CancellationToken);
+            Assert.NotNull(provider);
 
             using var createAccount = await client.PostAsJsonAsync(
                 "/api/channel-accounts", new
@@ -130,6 +139,9 @@ public sealed class ChannelManagementPostgreSqlTests
                     nativeScopeId = "guild-1",
                     nativeConversationId = "channel-9",
                     nativeThreadId = "thread-4",
+                    providerId = provider.Id,
+                    model = provider.Model,
+                    reasoningEffort = (string?)null,
                     enabled = true,
                     allowedUsers = new[]
                     {
@@ -142,6 +154,11 @@ public sealed class ChannelManagementPostgreSqlTests
             var bindingId = binding.GetProperty("id").GetGuid();
             var firstConversation = binding.GetProperty("conversationId").GetGuid();
             Assert.Equal(2, binding.GetProperty("allowedUsers").GetArrayLength());
+            Assert.Equal(provider.Id, binding.GetProperty("providerId").GetGuid());
+            Assert.Equal(provider.Name, binding.GetProperty("providerName").GetString());
+            Assert.Equal(provider.Model, binding.GetProperty("selectedModel").GetString());
+            Assert.Equal(JsonValueKind.Null,
+                binding.GetProperty("reasoningEffort").ValueKind);
             Assert.StartsWith("Guild / support / triage · ",
                 await ConversationTitle(connectionString, owner.Id, firstConversation));
 
@@ -189,6 +206,9 @@ public sealed class ChannelManagementPostgreSqlTests
                 CancellationToken.None))!.ConversationId);
             Assert.Equal(channelConversation,
                 concurrentReplay.Rotation!.ConversationId);
+            await AssertConversationSelection(
+                connectionString, owner.Id, channelConversation,
+                provider.Id, provider.Model, null);
 
             var replayedChannelRotation = await conversationControl
                 .StartFreshFromChannelAsync(
@@ -214,6 +234,15 @@ public sealed class ChannelManagementPostgreSqlTests
             Assert.Equal(HttpStatusCode.Conflict, rejectBusyRotation.StatusCode);
             await DeleteRun(connectionString, busyRun);
 
+            using var changeSourceSelection = await client.PutAsJsonAsync(
+                $"/api/conversations/{channelConversation}/provider-selection", new
+                {
+                    providerId = provider.Id,
+                    model = "alternate-model",
+                    reasoningEffort = (string?)null
+                });
+            Assert.Equal(HttpStatusCode.OK, changeSourceSelection.StatusCode);
+
             const string managementRequestId = "management:new-1";
             using var managementRotationResponse = await client.PostAsJsonAsync(
                 $"/api/channel-bindings/{bindingId}/conversation", new
@@ -230,6 +259,9 @@ public sealed class ChannelManagementPostgreSqlTests
             Assert.False(managementRotation.GetProperty("replayed").GetBoolean());
             var managedRevision = managementRotation
                 .GetProperty("bindingRevision").GetInt64();
+            await AssertConversationSelection(
+                connectionString, owner.Id, managedConversation,
+                provider.Id, "alternate-model", null);
 
             // HTTP retries retain the original optimistic revision and must not create
             // another conversation.
@@ -266,6 +298,9 @@ public sealed class ChannelManagementPostgreSqlTests
                     nativeScopeId = "guild-1",
                     nativeConversationId = "channel-9",
                     nativeThreadId = "thread-4",
+                    providerId = provider.Id,
+                    model = provider.Model,
+                    reasoningEffort = (string?)null,
                     enabled = true,
                     allowedUsers = new[]
                     {
@@ -278,6 +313,11 @@ public sealed class ChannelManagementPostgreSqlTests
             var renamedBinding = await Json(renameBinding);
             Assert.StartsWith("Guild / support / renamed · ",
                 await ConversationTitle(connectionString, owner.Id, managedConversation));
+            Assert.Equal(provider.Model,
+                renamedBinding.GetProperty("selectedModel").GetString());
+            await AssertConversationSelection(
+                connectionString, owner.Id, managedConversation,
+                provider.Id, provider.Model, null);
 
             using var duplicate = await client.PostAsJsonAsync(
                 "/api/channel-bindings", new
@@ -289,6 +329,9 @@ public sealed class ChannelManagementPostgreSqlTests
                     nativeScopeId = "guild-1",
                     nativeConversationId = "channel-9",
                     nativeThreadId = "thread-4",
+                    providerId = provider.Id,
+                    model = "alternate-model",
+                    reasoningEffort = (string?)null,
                     enabled = true,
                     allowedUsers = Array.Empty<object>()
                 });
@@ -296,6 +339,28 @@ public sealed class ChannelManagementPostgreSqlTests
 
             var reassignBusyRun = await InsertQueuedRun(
                 connectionString, owner.Id, managedConversation);
+            using var rejectBusySelectionChange = await client.PutAsJsonAsync(
+                $"/api/channel-bindings/{bindingId}", new
+                {
+                    accountId,
+                    agentId = firstAgent,
+                    displayName = "Guild / support / renamed",
+                    conversationKind = "group",
+                    nativeScopeId = "guild-1",
+                    nativeConversationId = "channel-9",
+                    nativeThreadId = "thread-4",
+                    providerId = provider.Id,
+                    model = "alternate-model",
+                    reasoningEffort = (string?)null,
+                    enabled = true,
+                    allowedUsers = new[]
+                    {
+                        new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true }
+                    },
+                    expectedRevision = renamedBinding.GetProperty("revision").GetInt64()
+                });
+            Assert.Equal(HttpStatusCode.Conflict,
+                rejectBusySelectionChange.StatusCode);
             using var rejectBusyReassign = await client.PutAsJsonAsync(
                 $"/api/channel-bindings/{bindingId}", new
                 {
@@ -306,6 +371,9 @@ public sealed class ChannelManagementPostgreSqlTests
                     nativeScopeId = "guild-1",
                     nativeConversationId = "channel-9",
                     nativeThreadId = "thread-4",
+                    providerId = provider.Id,
+                    model = "alternate-model",
+                    reasoningEffort = (string?)null,
                     enabled = true,
                     allowedUsers = new[]
                     {
@@ -326,6 +394,9 @@ public sealed class ChannelManagementPostgreSqlTests
                     nativeScopeId = "guild-1",
                     nativeConversationId = "channel-9",
                     nativeThreadId = "thread-4",
+                    providerId = provider.Id,
+                    model = "alternate-model",
+                    reasoningEffort = (string?)null,
                     enabled = true,
                     allowedUsers = new[]
                     {
@@ -337,6 +408,9 @@ public sealed class ChannelManagementPostgreSqlTests
             var reassigned = await Json(successfulReassign);
             var secondConversation = reassigned.GetProperty("conversationId").GetGuid();
             Assert.NotEqual(firstConversation, secondConversation);
+            await AssertConversationSelection(
+                connectionString, owner.Id, secondConversation,
+                provider.Id, "alternate-model", null);
             Assert.Equal(secondAgent, (await resolver.ResolveAsync(
                 accountId, new("guild-1", "channel-9", "thread-4"), "user-7",
                 CancellationToken.None))!.AgentId);
@@ -481,6 +555,31 @@ public sealed class ChannelManagementPostgreSqlTests
         return (string?)await command.ExecuteScalarAsync();
     }
 
+    private static async Task AssertConversationSelection(
+        string connectionString,
+        Guid ownerId,
+        Guid conversationId,
+        Guid providerId,
+        string model,
+        string? reasoningEffort)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT provider_id, selected_model, reasoning_effort
+            FROM conversations
+            WHERE id = @id AND owner_user_id = @owner;
+            """, connection);
+        command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("owner", ownerId);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal(providerId, reader.GetGuid(0));
+        Assert.Equal(model, reader.GetString(1));
+        Assert.Equal(reasoningEffort,
+            reader.IsDBNull(2) ? null : reader.GetString(2));
+    }
+
     private static async Task<Guid> InsertQueuedRun(
         string connectionString,
         Guid ownerId,
@@ -508,6 +607,24 @@ public sealed class ChannelManagementPostgreSqlTests
             "DELETE FROM runs WHERE id = @id", connection);
         command.Parameters.AddWithValue("id", runId);
         await command.ExecuteNonQueryAsync();
+    }
+
+    private sealed class ModelCatalogHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var json = request.RequestUri!.AbsolutePath.EndsWith(
+                "/v1/models", StringComparison.Ordinal)
+                ? "{\"data\":[{\"id\":\"test-model\",\"n_ctx\":8192},{\"id\":\"alternate-model\",\"n_ctx\":8192}]}"
+                : "{\"n_ctx\":8192}";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    json, System.Text.Encoding.UTF8, "application/json")
+            });
+        }
     }
 
     private sealed class TestChannelPlugin :

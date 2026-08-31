@@ -491,10 +491,17 @@ internal static class ChannelManagementEndpoints
         IConfiguration configuration,
         CurrentIdentity identity,
         ChannelAdapterCatalog adapters,
+        IProviderRegistryReader providerRegistry,
+        ProviderAdapterCatalog providerAdapters,
+        ProviderPluginDescriptorCatalog providerPlugins,
         CancellationToken cancellationToken)
     {
         if (!TryNormalizeBinding(request, out var input, out var error))
             return Invalid(error!);
+        var providerValidation = await ValidateProviderSelectionAsync(
+            request, providerRegistry, providerAdapters, providerPlugins,
+            identity.User.Id, cancellationToken);
+        if (providerValidation.Error is not null) return providerValidation.Error;
 
         await using var connection = await OpenAsync(configuration, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -520,8 +527,11 @@ internal static class ChannelManagementEndpoints
         {
             if (!await InsertConversationAsync(
                 connection, transaction, identity.User.Id, request.AgentId,
-                conversationId, input.DisplayName, cancellationToken))
-                return ProviderUnavailable();
+                conversationId, input.DisplayName, providerValidation.Selection,
+                cancellationToken))
+                return providerValidation.Selection is null
+                    ? ProviderUnavailable()
+                    : ProviderSelectionConflict();
             await InsertBindingAsync(
                 connection, transaction, identity.User.Id, bindingId,
                 request.AccountId, request.AgentId, conversationId, input,
@@ -548,12 +558,19 @@ internal static class ChannelManagementEndpoints
         IConfiguration configuration,
         CurrentIdentity identity,
         ChannelAdapterCatalog adapters,
+        IProviderRegistryReader providerRegistry,
+        ProviderAdapterCatalog providerAdapters,
+        ProviderPluginDescriptorCatalog providerPlugins,
         CancellationToken cancellationToken)
     {
         if (request.ExpectedRevision is null or < 0)
             return Invalid("Expected revision must be non-negative.");
         if (!TryNormalizeBinding(request, out var input, out var error))
             return Invalid(error!);
+        var providerValidation = await ValidateProviderSelectionAsync(
+            request, providerRegistry, providerAdapters, providerPlugins,
+            identity.User.Id, cancellationToken);
+        if (providerValidation.Error is not null) return providerValidation.Error;
 
         await using var connection = await OpenAsync(configuration, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -609,10 +626,40 @@ internal static class ChannelManagementEndpoints
                 return Conflict(
                     "Cannot reassign a channel binding while its conversation has queued or running work.");
             conversationId = Guid.NewGuid();
-            if (!await InsertConversationAsync(
-                connection, transaction, identity.User.Id, request.AgentId,
-                conversationId, input.DisplayName, cancellationToken))
-                return ProviderUnavailable();
+            var inserted = providerValidation.Selection is null
+                ? await ChannelConversationControl.TryCloneConversationAsync(
+                    connection, transaction, identity.User.Id, request.AgentId,
+                    currentConversationId, conversationId,
+                    ChannelConversationControl.ConversationTitle(
+                        input.DisplayName, conversationId), cancellationToken)
+                : await InsertConversationAsync(
+                    connection, transaction, identity.User.Id, request.AgentId,
+                    conversationId, input.DisplayName, providerValidation.Selection,
+                    cancellationToken);
+            if (!inserted)
+                return providerValidation.Selection is null
+                    ? ProviderUnavailable()
+                    : ProviderSelectionConflict();
+        }
+        else if (providerValidation.Selection is not null)
+        {
+            var currentSelection = await LockConversationProviderSelectionAsync(
+                connection, transaction, identity.User.Id, currentConversationId,
+                cancellationToken);
+            if (currentSelection is null) return Results.NotFound();
+            if (!currentSelection.Matches(providerValidation.Selection))
+            {
+                if (await ChannelConversationControl.HasActiveWorkAsync(
+                        connection, transaction, identity.User.Id,
+                        currentConversationId, cancellationToken))
+                    return Conflict(
+                        "Cannot change a channel conversation's provider selection while it has queued or running work.");
+                if (!await TryUpdateConversationProviderSelectionAsync(
+                        connection, transaction, identity.User.Id,
+                        currentConversationId, providerValidation.Selection,
+                        cancellationToken))
+                    return ProviderSelectionConflict();
+            }
         }
 
         const string updateSql = """
@@ -838,6 +885,88 @@ internal static class ChannelManagementEndpoints
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
 
+    private static async Task<ProviderSelectionValidationResult> ValidateProviderSelectionAsync(
+        SaveChannelBindingRequest request,
+        IProviderRegistryReader providerRegistry,
+        ProviderAdapterCatalog providerAdapters,
+        ProviderPluginDescriptorCatalog providerPlugins,
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+    {
+        var selectionSupplied = request.ProviderId is not null
+                                || request.Model is not null
+                                || request.ReasoningEffort is not null;
+        if (!selectionSupplied) return new(null, null);
+        if (request.ProviderId is not Guid providerId || providerId == Guid.Empty)
+            return SelectionInvalid("Provider ID is required.");
+        if (string.IsNullOrWhiteSpace(request.Model)
+            || request.Model.Length > ProviderConfig.MaxModelLength
+            || request.Model != request.Model.Trim())
+            return SelectionInvalid(
+                "Model must contain 1 to 500 characters without leading or trailing whitespace.");
+        if (request.ReasoningEffort is not null
+            && (string.IsNullOrWhiteSpace(request.ReasoningEffort)
+                || request.ReasoningEffort.Length > 100
+                || request.ReasoningEffort != request.ReasoningEffort.Trim()))
+            return SelectionInvalid(
+                "Thinking level must be null or contain 1 to 100 characters without surrounding whitespace.");
+
+        var provider = await providerRegistry.GetAsync(
+            ownerUserId, providerId, cancellationToken);
+        if (provider is null) return new(null, Results.NotFound());
+        if (!provider.Enabled)
+            return SelectionInvalid(
+                "A disabled provider cannot be selected for a channel conversation.",
+                conflict: true);
+        if (!providerPlugins.TryGet(provider.Type, out var descriptor)
+            || !descriptor.Supports(ProviderPurpose.Chat))
+            return SelectionInvalid(
+                "This provider does not support Harness chat orchestration.",
+                conflict: true);
+        if (request.ReasoningEffort is not null
+            && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
+            return SelectionInvalid("This provider does not support thinking-level selection.");
+
+        IReadOnlyList<ProviderModel> models;
+        try
+        {
+            models = await providerAdapters.ListModelsAsync(provider, cancellationToken);
+        }
+        catch (Exception exception) when (
+            exception is UnsupportedProviderCapabilityException
+                or UnsupportedProviderTypeException
+                or ProviderUnavailableException
+                or ProviderProtocolException
+            || (exception is OperationCanceledException
+                && !cancellationToken.IsCancellationRequested))
+        {
+            return new(null, Results.Json(
+                new
+                {
+                    error = "Provider model catalog is unavailable; the channel conversation was not saved."
+                },
+                statusCode: StatusCodes.Status503ServiceUnavailable));
+        }
+        var model = models.SingleOrDefault(item =>
+            string.Equals(item.Id, request.Model, StringComparison.Ordinal));
+        if (model is null)
+            return SelectionInvalid(
+                "The selected model is not present in the provider model catalog.");
+        if (request.ReasoningEffort is not null
+            && (model.SupportedReasoningEfforts is null
+                || !model.SupportedReasoningEfforts.Contains(
+                    request.ReasoningEffort, StringComparer.Ordinal)))
+            return SelectionInvalid(
+                "The selected thinking level is not supported by the selected model.");
+
+        return new(new(provider, request.Model!, request.ReasoningEffort), null);
+    }
+
+    private static ProviderSelectionValidationResult SelectionInvalid(
+        string error,
+        bool conflict = false) => new(null,
+        conflict ? Conflict(error) : Invalid(error));
+
     private static Task<bool> InsertConversationAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -845,11 +974,135 @@ internal static class ChannelManagementEndpoints
         Guid agentId,
         Guid conversationId,
         string title,
+        ValidatedProviderSelection? selection,
         CancellationToken cancellationToken)
-        => ChannelConversationControl.TryInsertConversationAsync(
-            connection, transaction, ownerUserId, agentId, conversationId,
-            ChannelConversationControl.ConversationTitle(title, conversationId),
-            cancellationToken);
+        => selection is null
+            ? ChannelConversationControl.TryInsertConversationAsync(
+                connection, transaction, ownerUserId, agentId, conversationId,
+                ChannelConversationControl.ConversationTitle(title, conversationId),
+                cancellationToken)
+            : TryInsertSelectedConversationAsync(
+                connection, transaction, ownerUserId, agentId, conversationId,
+                ChannelConversationControl.ConversationTitle(title, conversationId),
+                selection, cancellationToken);
+
+    private static async Task<bool> TryInsertSelectedConversationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid agentId,
+        Guid conversationId,
+        string title,
+        ValidatedProviderSelection selection,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO conversations (
+                id, owner_user_id, agent_id, title,
+                provider_id, selected_model, reasoning_effort)
+            SELECT @id, @owner_user_id, @agent_id, @title,
+                   p.id, @selected_model, @reasoning_effort
+            FROM providers p
+            WHERE p.id = @provider_id
+              AND p.owner_user_id = @owner_user_id
+              AND p.enabled
+              AND p.type = @provider_type
+              AND p.base_url IS NOT DISTINCT FROM @provider_base_url
+              AND p.model = @provider_model
+              AND p.request_timeout_seconds = @provider_timeout
+              AND p.configuration = @provider_configuration::jsonb
+            RETURNING id;
+            """, connection, transaction);
+        AddSelectedConversationParameters(
+            command, ownerUserId, selection);
+        command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("title", title);
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
+    private static async Task<StoredProviderSelection?> LockConversationProviderSelectionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid conversationId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT provider_id, selected_model, reasoning_effort
+            FROM conversations
+            WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            FOR UPDATE;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        return new(
+            reader.GetGuid(0), reader.GetString(1),
+            reader.IsDBNull(2) ? null : reader.GetString(2));
+    }
+
+    private static async Task<bool> TryUpdateConversationProviderSelectionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid conversationId,
+        ValidatedProviderSelection selection,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            UPDATE conversations c
+            SET provider_continuation_id = CASE
+                    WHEN c.provider_id IS DISTINCT FROM p.id
+                      OR c.selected_model IS DISTINCT FROM @selected_model THEN NULL
+                    ELSE c.provider_continuation_id
+                END,
+                provider_continuation_fingerprint = CASE
+                    WHEN c.provider_id IS DISTINCT FROM p.id
+                      OR c.selected_model IS DISTINCT FROM @selected_model THEN NULL
+                    ELSE c.provider_continuation_fingerprint
+                END,
+                provider_id = p.id,
+                selected_model = @selected_model,
+                reasoning_effort = @reasoning_effort
+            FROM providers p
+            WHERE c.id = @conversation_id
+              AND c.owner_user_id = @owner_user_id
+              AND p.id = @provider_id
+              AND p.owner_user_id = @owner_user_id
+              AND p.enabled
+              AND p.type = @provider_type
+              AND p.base_url IS NOT DISTINCT FROM @provider_base_url
+              AND p.model = @provider_model
+              AND p.request_timeout_seconds = @provider_timeout
+              AND p.configuration = @provider_configuration::jsonb;
+            """, connection, transaction);
+        AddSelectedConversationParameters(
+            command, ownerUserId, selection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    private static void AddSelectedConversationParameters(
+        NpgsqlCommand command,
+        Guid ownerUserId,
+        ValidatedProviderSelection selection)
+    {
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("provider_id", selection.Provider.Id);
+        command.Parameters.AddWithValue("provider_type", selection.Provider.Type);
+        command.Parameters.Add("provider_base_url", NpgsqlDbType.Text).Value =
+            (object?)selection.Provider.BaseUrl?.AbsoluteUri ?? DBNull.Value;
+        command.Parameters.AddWithValue("provider_model", selection.Provider.Model);
+        command.Parameters.AddWithValue(
+            "provider_timeout", (int)selection.Provider.RequestTimeout.TotalSeconds);
+        command.Parameters.AddWithValue(
+            "provider_configuration", selection.Provider.ConfigurationJson);
+        command.Parameters.AddWithValue("selected_model", selection.Model);
+        command.Parameters.Add("reasoning_effort", NpgsqlDbType.Text).Value =
+            (object?)selection.ReasoningEffort ?? DBNull.Value;
+    }
 
     private static async Task InsertBindingAsync(
         NpgsqlConnection connection,
@@ -949,12 +1202,17 @@ internal static class ChannelManagementEndpoints
             SELECT b.id, b.account_id, a.name, a.type, b.agent_id, g.name,
                    b.conversation_id, b.display_name, b.conversation_kind,
                    b.native_scope_id, b.native_conversation_id, b.native_thread_id,
-                   b.enabled, b.revision, b.created_at, b.updated_at
+                   b.enabled, b.revision, b.created_at, b.updated_at,
+                   c.provider_id, p.name, c.selected_model, c.reasoning_effort
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
             INNER JOIN agents g
                 ON g.id = b.agent_id AND g.owner_user_id = b.owner_user_id
+            INNER JOIN conversations c
+                ON c.id = b.conversation_id AND c.owner_user_id = b.owner_user_id
+            INNER JOIN providers p
+                ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
             WHERE b.owner_user_id = @owner_user_id
               AND (@binding_id IS NULL OR b.id = @binding_id)
             ORDER BY a.name, b.display_name, b.id;
@@ -983,7 +1241,8 @@ internal static class ChannelManagementEndpoints
                 reader.GetString(8), reader.IsDBNull(9) ? null : reader.GetString(9),
                 reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11),
                 reader.GetBoolean(12), reader.GetInt64(13), reader.GetDateTime(14),
-                reader.GetDateTime(15)));
+                reader.GetDateTime(15), reader.GetGuid(16), reader.GetString(17),
+                reader.GetString(18), reader.IsDBNull(19) ? null : reader.GetString(19)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -1000,7 +1259,8 @@ internal static class ChannelManagementEndpoints
             row.AgentId, row.AgentName, row.ConversationId, row.DisplayName,
             row.ConversationKind, row.NativeScopeId, row.NativeConversationId,
             row.NativeThreadId, row.Enabled, row.Revision, row.CreatedAt,
-            row.UpdatedAt,
+            row.UpdatedAt, row.ProviderId, row.ProviderName, row.SelectedModel,
+            row.ReasoningEffort,
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
                 : Array.Empty<ChannelAllowedUserResponse>())).ToArray();
@@ -1137,6 +1397,8 @@ internal static class ChannelManagementEndpoints
     private static IResult ProviderUnavailable() => Results.Json(
         new { error = "The default chat provider is unavailable." },
         statusCode: StatusCodes.Status503ServiceUnavailable);
+    private static IResult ProviderSelectionConflict() => Conflict(
+        "Provider configuration changed while the channel conversation was being saved. Refresh and try again.");
     private static IResult UnsupportedAuthentication() => Results.Json(
         new { error = "Channel authentication capability is unsupported." },
         statusCode: StatusCodes.Status404NotFound);
@@ -1180,7 +1442,10 @@ internal static class ChannelManagementEndpoints
         string? NativeThreadId,
         bool Enabled,
         IReadOnlyList<SaveAllowedUserRequest?>? AllowedUsers,
-        long? ExpectedRevision = null);
+        long? ExpectedRevision = null,
+        Guid? ProviderId = null,
+        string? Model = null,
+        string? ReasoningEffort = null);
 
     private sealed record SaveAllowedUserRequest(
         string? NativeUserId,
@@ -1243,6 +1508,10 @@ internal static class ChannelManagementEndpoints
         long Revision,
         DateTime CreatedAt,
         DateTime UpdatedAt,
+        Guid ProviderId,
+        string ProviderName,
+        string SelectedModel,
+        string? ReasoningEffort,
         IReadOnlyList<ChannelAllowedUserResponse> AllowedUsers);
 
     private static object RotationResponse(
@@ -1282,5 +1551,30 @@ internal static class ChannelManagementEndpoints
         bool Enabled,
         long Revision,
         DateTime CreatedAt,
-        DateTime UpdatedAt);
+        DateTime UpdatedAt,
+        Guid ProviderId,
+        string ProviderName,
+        string SelectedModel,
+        string? ReasoningEffort);
+
+    private sealed record ValidatedProviderSelection(
+        ProviderConfig Provider,
+        string Model,
+        string? ReasoningEffort);
+
+    private sealed record StoredProviderSelection(
+        Guid ProviderId,
+        string Model,
+        string? ReasoningEffort)
+    {
+        internal bool Matches(ValidatedProviderSelection selection) =>
+            ProviderId == selection.Provider.Id
+            && string.Equals(Model, selection.Model, StringComparison.Ordinal)
+            && string.Equals(
+                ReasoningEffort, selection.ReasoningEffort, StringComparison.Ordinal);
+    }
+
+    private sealed record ProviderSelectionValidationResult(
+        ValidatedProviderSelection? Selection,
+        IResult? Error);
 }

@@ -105,6 +105,8 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
   const [binding] = decodeChannelBindings([{
     id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'discord',
     agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
+    providerId: 'provider', providerName: 'Provider', selectedModel: 'model',
+    reasoningEffort: 'high',
     displayName: 'support / triage', conversationKind: 'group', nativeScopeId: 'guild',
     nativeConversationId: 'channel', nativeThreadId: 'thread', enabled: true,
     revision: 1, createdAt: timestamp, updatedAt: timestamp,
@@ -112,8 +114,9 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
   }])
   assert.ok(binding)
   assert.deepEqual(
-    [binding.nativeScopeId, binding.nativeConversationId, binding.nativeThreadId, binding.agentId],
-    ['guild', 'channel', 'thread', 'agent'],
+    [binding.nativeScopeId, binding.nativeConversationId, binding.nativeThreadId,
+      binding.agentId, binding.providerId, binding.selectedModel, binding.reasoningEffort],
+    ['guild', 'channel', 'thread', 'agent', 'provider', 'model', 'high'],
   )
   assert.throws(() => decodeChannelBindings([{ ...binding, allowedUsers: [
     binding.allowedUsers[0], binding.allowedUsers[0],

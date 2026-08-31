@@ -22,6 +22,8 @@ The installed `cloak` descriptor advertises only inbound/outbound text for direc
 
 PostgreSQL is authoritative for owners, accounts, bindings, allowlists, agents, conversations, runs, canonical messages, and delivery bookkeeping. Cloak is authoritative for its identity, membership, permission grants, native IDs/times, E2EE key state, connection state, and any eventual rejection. Native display names never authorize anything.
 
+Provider, model, and thinking-level selection belongs to the binding's active canonical conversation, not to the channel adapter. The Channels form configures that conversation when a route is created or edited; Web Chat may later change the same selection. A channel-side or management-side `/new` rotation atomically copies the active conversation's latest selection into its replacement, while the preserved prior conversation retains its own selection and transcript.
+
 ## Provider-neutral plugin boundary
 
 `IChannelPlugin` supplies a validated descriptor. `ChannelAdapterCatalog` snapshots all installed plugins at startup and rejects duplicate types, unknown flags, invalid field schemas, missing binding guidance, and descriptor/interface drift. Secret descriptor fields can only cross the no-store, write-only authentication endpoint; they never enter generic JSON configuration or API reads.
@@ -97,7 +99,7 @@ Harness does not import or search Cloak history. The agent receives the admitted
 
 The bridge registers `/new` before SDK login. Structured server invocations are handled through the SDK command registry; exact case-insensitive DM text is a fallback for the DM lane. The command becomes a `start_fresh` inbox event, never transcript text.
 
-Core rechecks the same account/address/user authorization under lock. It rejects rotation while the current conversation has active runs or background jobs, otherwise creates an ordinary conversation using the agent's current default chat provider, moves the binding atomically, and records an idempotent rotation receipt. Concurrent/redelivered copies converge on one result. The old conversation and transcript remain visible in Web Chat. Harness atomically finalizes the inbound command and creates its channel-native confirmation (or bounded busy/provider-unavailable response), so a crash cannot retain a terminal command without its durable response.
+Core rechecks the same account/address/user authorization under lock. It rejects rotation while the current conversation has active runs or background jobs, otherwise creates an ordinary conversation by copying the active conversation's provider/model/thinking selection, moves the binding atomically, and records an idempotent rotation receipt. Concurrent/redelivered copies converge on one result. The old conversation and transcript remain visible in Web Chat. Harness atomically finalizes the inbound command and creates its channel-native confirmation (or bounded busy/provider-unavailable response), so a crash cannot retain a terminal command without its durable response.
 
 The management-side “Start fresh” action calls the same service with owner, binding revision, and a stable request ID.
 

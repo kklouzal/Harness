@@ -95,6 +95,10 @@ export type ChannelBinding = {
   agentId: string
   agentName: string
   conversationId: string
+  providerId: string
+  providerName: string
+  selectedModel: string
+  reasoningEffort: string | null
   displayName: string
   conversationKind: 'direct' | 'group'
   nativeScopeId: string | null
@@ -350,6 +354,8 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || !string(item.accountName, 100) || !string(item.channelType, 100)
         || !string(item.agentId, 100) || !string(item.agentName, 100)
         || !string(item.conversationId, 100) || !string(item.displayName, 200)
+        || !string(item.providerId, 100) || !string(item.providerName, 100)
+        || !string(item.selectedModel, 500) || !nullableString(item.reasoningEffort, 100)
         || !['direct', 'group'].includes(String(item.conversationKind))
         || !nullableString(item.nativeScopeId) || !string(item.nativeConversationId)
         || !nullableString(item.nativeThreadId) || typeof item.enabled !== 'boolean'
@@ -384,6 +390,10 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       agentId: item.agentId,
       agentName: item.agentName,
       conversationId: item.conversationId,
+      providerId: item.providerId,
+      providerName: item.providerName,
+      selectedModel: item.selectedModel,
+      reasoningEffort: item.reasoningEffort,
       displayName: item.displayName,
       conversationKind: item.conversationKind as ChannelBinding['conversationKind'],
       nativeScopeId: item.nativeScopeId,

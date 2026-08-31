@@ -18,6 +18,18 @@ import {
   type ChannelPluginDescriptor,
   type ChannelRuntime,
 } from './channelManagement.ts'
+import {
+  decodeProviderModelCatalog,
+  deriveProviderSelection,
+  providerModelLabel,
+  selectionForModel,
+  type ProviderModelCatalog,
+} from './providerSelection.ts'
+import {
+  providerSupportsPurpose,
+  type ProviderPluginDescriptor,
+  type ProviderRecord,
+} from './providerRegistry.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 
 type AgentOption = { id: string; name: string }
@@ -36,6 +48,9 @@ type BindingDraft = {
   nativeConversationId: string
   nativeThreadId: string
   agentId: string
+  providerId: string
+  model: string
+  reasoningEffort: string | null
   allowedUsers: string
   enabled: boolean
 }
@@ -46,16 +61,38 @@ const jsonRequest = (body: unknown, method: 'POST' | 'PUT'): RequestInit => ({
   body: JSON.stringify(body),
 })
 
-const emptyBinding = (agents: AgentOption[]): BindingDraft => ({
-  displayName: '',
-  conversationKind: 'group',
-  nativeScopeId: '',
-  nativeConversationId: '',
-  nativeThreadId: '',
-  agentId: agents[0]?.id ?? '',
-  allowedUsers: '',
-  enabled: true,
+const defaultProvider = (
+  providers: ProviderRecord[],
+  providerPlugins: ProviderPluginDescriptor[],
+): ProviderRecord | undefined => providers.find((provider) => {
+  const plugin = providerPlugins.find((item) => item.type === provider.type)
+  return provider.enabled && provider.isDefaultChat
+    && providerSupportsPurpose(plugin, 'chat')
+}) ?? providers.find((provider) => {
+  const plugin = providerPlugins.find((item) => item.type === provider.type)
+  return provider.enabled && providerSupportsPurpose(plugin, 'chat')
 })
+
+const emptyBinding = (
+  agents: AgentOption[],
+  providers: ProviderRecord[],
+  providerPlugins: ProviderPluginDescriptor[],
+): BindingDraft => {
+  const provider = defaultProvider(providers, providerPlugins)
+  return {
+    displayName: '',
+    conversationKind: 'group',
+    nativeScopeId: '',
+    nativeConversationId: '',
+    nativeThreadId: '',
+    agentId: agents[0]?.id ?? '',
+    providerId: provider?.id ?? '',
+    model: provider?.model ?? '',
+    reasoningEffort: null,
+    allowedUsers: '',
+    enabled: true,
+  }
+}
 
 const bindingFieldLabel = (field: ChannelBindingFieldPresentation): string =>
   `${field.label}${field.required ? '' : ' (optional)'}`
@@ -126,10 +163,14 @@ function ConfigurationFields({
 
 export function ChannelsView({
   agents,
+  providers,
+  providerPlugins,
   request,
   onOpenConversation,
 }: {
   agents: AgentOption[]
+  providers: ProviderRecord[]
+  providerPlugins: ProviderPluginDescriptor[]
   request: Request
   onOpenConversation: (agentId: string, conversationId: string) => void
 }) {
@@ -147,7 +188,11 @@ export function ChannelsView({
   const [credentialValues, setCredentialValues] = useState<Record<string, string | boolean>>({})
   const [editingBindingId, setEditingBindingId] = useState<string | null>(null)
   const [showBindingForm, setShowBindingForm] = useState(false)
-  const [bindingDraft, setBindingDraft] = useState<BindingDraft>(() => emptyBinding(agents))
+  const [bindingDraft, setBindingDraft] = useState<BindingDraft>(() =>
+    emptyBinding(agents, providers, providerPlugins))
+  const [providerCatalog, setProviderCatalog] = useState<ProviderModelCatalog | null>(null)
+  const [providerCatalogLoading, setProviderCatalogLoading] = useState(false)
+  const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null)
 
   async function load() {
     setLoading(true)
@@ -195,10 +240,25 @@ export function ChannelsView({
     : [], [selectedPlugin])
   const bindingPresentation = selectedPlugin?.bindingPresentation ?? null
   const activeBindingKind = bindingPresentation?.[bindingDraft.conversationKind] ?? null
+  const eligibleProviders = useMemo(() => providers.filter((provider) => {
+    const plugin = providerPlugins.find((item) => item.type === provider.type)
+    return provider.enabled && providerSupportsPurpose(plugin, 'chat')
+  }), [providerPlugins, providers])
+  const selectedProviderModel = providerCatalog?.providerId === bindingDraft.providerId
+    && providerCatalog.availability === 'available'
+    ? providerCatalog.models.find((model) => model.id === bindingDraft.model) ?? null
+    : null
+  const selectedReasoningEfforts = selectedProviderModel?.supportedReasoningEfforts ?? null
+  const providerSelectionReady = Boolean(
+    bindingDraft.providerId
+    && selectedProviderModel
+    && (bindingDraft.reasoningEffort === null
+      || selectedReasoningEfforts?.includes(bindingDraft.reasoningEffort)))
   const canBind = Boolean(selectedAccount?.enabled
     && accountAuthenticationReady(selectedAccount)
     && selectedPlugin
     && bindingPresentation
+    && eligibleProviders.length > 0
     && supportedKinds.length > 0)
 
   useEffect(() => {
@@ -206,8 +266,51 @@ export function ChannelsView({
     setRuntime(null)
     setShowBindingForm(false)
     setEditingBindingId(null)
-    setBindingDraft(emptyBinding(agents))
+    setBindingDraft(emptyBinding(agents, providers, providerPlugins))
   }, [selectedAccountId, selectedPlugin?.type])
+
+  useEffect(() => {
+    if (!showBindingForm || !bindingDraft.providerId) {
+      setProviderCatalog(null)
+      setProviderCatalogLoading(false)
+      setProviderCatalogError(null)
+      return
+    }
+    const providerId = bindingDraft.providerId
+    const controller = new AbortController()
+    setProviderCatalog(null)
+    setProviderCatalogLoading(true)
+    setProviderCatalogError(null)
+    void request<unknown>(
+      `/api/providers/${encodeURIComponent(providerId)}/models`,
+      { signal: controller.signal },
+    ).then(decodeProviderModelCatalog).then((catalog) => {
+      if (controller.signal.aborted || catalog.providerId !== providerId) return
+      setProviderCatalog(catalog)
+      if (catalog.availability !== 'available') {
+        setProviderCatalogError(catalog.error ?? 'Provider models are unavailable.')
+        return
+      }
+      setBindingDraft((current) => {
+        if (current.providerId !== providerId) return current
+        const selection = deriveProviderSelection(catalog, {
+          providerId,
+          model: current.model,
+          reasoningEffort: current.reasoningEffort,
+        })
+        return selection ? { ...current, ...selection } : current
+      })
+    }).catch((reason) => {
+      if (!controller.signal.aborted) {
+        setProviderCatalogError(reason instanceof Error
+          ? reason.message
+          : 'Provider models could not be loaded.')
+      }
+    }).finally(() => {
+      if (!controller.signal.aborted) setProviderCatalogLoading(false)
+    })
+    return () => controller.abort()
+  }, [showBindingForm, bindingDraft.providerId, request])
 
   useEffect(() => {
     if (!selectedAccountId) return
@@ -340,7 +443,10 @@ export function ChannelsView({
 
   function openNewBinding() {
     setEditingBindingId(null)
-    setBindingDraft({ ...emptyBinding(agents), conversationKind: supportedKinds[0] ?? 'group' })
+    setBindingDraft({
+      ...emptyBinding(agents, providers, providerPlugins),
+      conversationKind: supportedKinds[0] ?? 'group',
+    })
     setShowBindingForm(true)
   }
 
@@ -353,6 +459,9 @@ export function ChannelsView({
       nativeConversationId: binding.nativeConversationId,
       nativeThreadId: binding.nativeThreadId ?? '',
       agentId: binding.agentId,
+      providerId: binding.providerId,
+      model: binding.selectedModel,
+      reasoningEffort: binding.reasoningEffort,
       allowedUsers: formatAllowedUsers(binding.allowedUsers),
       enabled: binding.enabled,
     })
@@ -368,6 +477,23 @@ export function ChannelsView({
       nativeConversationId: '',
       nativeThreadId: kind?.threadId ? bindingDraft.nativeThreadId : '',
     })
+  }
+
+  function setBindingProvider(providerId: string) {
+    const provider = eligibleProviders.find((item) => item.id === providerId)
+    if (!provider) return
+    setBindingDraft({
+      ...bindingDraft,
+      providerId: provider.id,
+      model: provider.model,
+      reasoningEffort: null,
+    })
+  }
+
+  function setBindingModel(modelId: string) {
+    if (!providerCatalog) return
+    const selection = selectionForModel(providerCatalog, modelId)
+    if (selection) setBindingDraft({ ...bindingDraft, ...selection })
   }
 
   function saveBinding(event: FormEvent) {
@@ -392,6 +518,9 @@ export function ChannelsView({
         nativeThreadId: bindingDraft.nativeThreadId || null,
         enabled: bindingDraft.enabled,
         allowedUsers,
+        providerId: bindingDraft.providerId,
+        model: bindingDraft.model,
+        reasoningEffort: bindingDraft.reasoningEffort,
         expectedRevision: editing?.revision ?? null,
       }
       await request(editing
@@ -483,17 +612,25 @@ export function ChannelsView({
 
           <section className={`${workspaceClasses.surface} channel-routing-card`}>
             <div className="channel-section-heading"><div><strong>Allowed conversations</strong><p>{bindingPresentation?.helpText ?? 'Only an exact native address and an enabled native user ID are admitted. Names are labels only.'}</p></div><button disabled={!canBind || agents.length === 0 || mutation} onClick={openNewBinding} type="button">Add conversation</button></div>
-            {!canBind && <p className="muted">Authenticate and enable this account before adding routing.</p>}
+            {!selectedAccount.enabled || !accountAuthenticationReady(selectedAccount)
+              ? <p className="muted">Authenticate and enable this account before adding routing.</p>
+              : eligibleProviders.length === 0
+                ? <p className="muted">Configure and enable a chat-capable provider before adding routing.</p>
+                : !canBind && <p className="muted">This adapter cannot accept inbound conversation bindings.</p>}
             {showBindingForm && bindingPresentation && activeBindingKind && <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
               <label><span>{bindingFieldLabel(bindingPresentation.displayName)}</span><input maxLength={200} placeholder={bindingPresentation.displayName.placeholder ?? undefined} required={bindingPresentation.displayName.required} value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value })} /><small>{bindingPresentation.displayName.helpText}</small></label>
               <label><span>Agent</span><select required value={bindingDraft.agentId} onChange={(event) => setBindingDraft({ ...bindingDraft, agentId: event.target.value })}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select><small>Changing this later starts a fresh canonical conversation for the new agent.</small></label>
+              <label><span>Provider</span><select required value={bindingDraft.providerId} onChange={(event) => setBindingProvider(event.target.value)}>{!eligibleProviders.some((provider) => provider.id === bindingDraft.providerId) && bindingDraft.providerId && <option value={bindingDraft.providerId}>{providers.find((provider) => provider.id === bindingDraft.providerId)?.name ?? 'Saved provider'} (unavailable)</option>}{eligibleProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select><small>The canonical Harness conversation owns this selection.</small></label>
+              <label><span>Model</span><select disabled={providerCatalogLoading || providerCatalog?.availability !== 'available'} required value={bindingDraft.model} onChange={(event) => setBindingModel(event.target.value)}>{bindingDraft.model && !selectedProviderModel && <option value={bindingDraft.model}>{bindingDraft.model}{providerCatalogLoading ? ' (loading…)' : ' (unavailable)'}</option>}{providerCatalog?.availability === 'available' && providerCatalog.models.map((model) => <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>)}</select><small>Model availability is verified with the selected provider.</small></label>
+              <label><span>Thinking</span><select disabled={providerCatalogLoading || !selectedProviderModel || selectedReasoningEfforts === null || selectedReasoningEfforts.length === 0} value={bindingDraft.reasoningEffort ?? ''} onChange={(event) => setBindingDraft({ ...bindingDraft, reasoningEffort: event.target.value || null })}>{selectedReasoningEfforts === null ? <option value="">Not configurable</option> : <option value="">Provider default</option>}{bindingDraft.reasoningEffort !== null && !selectedReasoningEfforts?.includes(bindingDraft.reasoningEffort) && <option value={bindingDraft.reasoningEffort}>{bindingDraft.reasoningEffort} (unavailable)</option>}{selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}</select><small>Starting fresh inherits the active conversation’s latest provider, model, and thinking selection.</small></label>
+              {providerCatalogError && <p className="error channel-provider-selection-error" role="alert">{providerCatalogError}</p>}
               <label><span>Conversation type</span><select value={bindingDraft.conversationKind} onChange={(event) => setBindingConversationKind(event.target.value as 'direct' | 'group')}>{supportedKinds.map((kind) => <option key={kind} value={kind}>{bindingPresentation[kind]?.label ?? kind}</option>)}</select><small>{activeBindingKind.helpText}</small></label>
               {activeBindingKind.scopeId && <label><span>{bindingFieldLabel(activeBindingKind.scopeId)}</span><input maxLength={500} placeholder={activeBindingKind.scopeId.placeholder ?? undefined} required={activeBindingKind.scopeId.required} value={bindingDraft.nativeScopeId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeScopeId: event.target.value })} /><small>{activeBindingKind.scopeId.helpText}</small></label>}
               <label><span>{bindingFieldLabel(activeBindingKind.conversationId)}</span><input maxLength={500} placeholder={activeBindingKind.conversationId.placeholder ?? undefined} required={activeBindingKind.conversationId.required} value={bindingDraft.nativeConversationId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeConversationId: event.target.value })} /><small>{activeBindingKind.conversationId.helpText}</small></label>
               {activeBindingKind.threadId && <label><span>{bindingFieldLabel(activeBindingKind.threadId)}</span><input maxLength={500} placeholder={activeBindingKind.threadId.placeholder ?? undefined} required={activeBindingKind.threadId.required} value={bindingDraft.nativeThreadId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeThreadId: event.target.value })} /><small>{activeBindingKind.threadId.helpText}</small></label>}
               <label className="channel-users-field"><span>{bindingFieldLabel(bindingPresentation.allowedUsers)}</span><textarea required={bindingPresentation.allowedUsers.required} rows={6} value={bindingDraft.allowedUsers} onChange={(event) => setBindingDraft({ ...bindingDraft, allowedUsers: event.target.value })} placeholder={bindingPresentation.allowedUsers.placeholder ?? undefined} /><small>{bindingPresentation.allowedUsers.helpText}</small></label>
               <label className="checkbox-label"><input checked={bindingDraft.enabled} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, enabled: event.target.checked })} /><span>Routing enabled</span></label>
-              <div className={workspaceClasses.toolbar}><button disabled={mutation || supportedKinds.length === 0} type="submit">{editingBindingId ? 'Save routing' : 'Create routing'}</button><button onClick={() => setShowBindingForm(false)} type="button">Cancel</button></div>
+              <div className={workspaceClasses.toolbar}><button disabled={mutation || supportedKinds.length === 0 || providerCatalogLoading || !providerSelectionReady} type="submit">{editingBindingId ? 'Save routing' : 'Create routing'}</button><button onClick={() => setShowBindingForm(false)} type="button">Cancel</button></div>
             </form>}
             <div className="channel-binding-list">
               {selectedBindings.map((binding) => {
@@ -505,7 +642,7 @@ export function ChannelsView({
                 ].filter(Boolean).join(' · ')
                 return <article className="channel-binding" key={binding.id}>
                   <div><strong>{binding.displayName}</strong><small>{kind?.label ?? binding.conversationKind} · {binding.agentName} · {binding.enabled ? 'enabled' : 'disabled'}</small></div>
-                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>Allowed users</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div><div><dt>Harness conversation</dt><dd>{binding.conversationId}</dd></div></dl>
+                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>Allowed users</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div><div><dt>Provider</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div><div><dt>Harness conversation</dt><dd>{binding.conversationId}</dd></div></dl>
                   <div className={workspaceClasses.toolbar}>
                     <button disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">Open chat</button>
                     <button disabled={mutation} onClick={() => startFreshConversation(binding)} type="button">Start fresh</button>

@@ -2942,7 +2942,13 @@ export function App() {
       )}
 
       {renderWorkspaceView(activeView, {
-        channels: () => <ChannelsView agents={agents} onOpenConversation={openChannelConversation} request={api} />,
+        channels: () => <ChannelsView
+          agents={agents}
+          onOpenConversation={openChannelConversation}
+          providerPlugins={providerPlugins}
+          providers={providers}
+          request={api}
+        />,
         cron: () => (
           <CronJobsView
             agent={selectedAgent}

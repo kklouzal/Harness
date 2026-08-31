@@ -343,7 +343,7 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .channel-section-heading > div { min-width: 0; }
 .channel-section-heading > button { flex: none; }
 .channel-binding-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 var(--space-3); margin-top: var(--space-3); padding: var(--space-3); border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); background: var(--color-frame); }
-.channel-binding-form .channel-users-field, .channel-binding-form .checkbox-label, .channel-binding-form .workspace-toolbar { grid-column: 1 / -1; }
+.channel-binding-form .channel-users-field, .channel-binding-form .channel-provider-selection-error, .channel-binding-form .checkbox-label, .channel-binding-form .workspace-toolbar { grid-column: 1 / -1; }
 .channel-binding-form small { display: block; margin-top: 0.3rem; color: var(--color-muted); font-size: 0.65rem; font-weight: 500; line-height: 1.4; }
 .channel-binding-form .checkbox-label { display: flex; align-items: center; gap: var(--space-2); }
 .channel-binding-form .checkbox-label input { width: auto; min-height: auto; margin: 0; }
@@ -633,7 +633,7 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
   [data-view="settings"] .workspace-content { min-height: 28rem; }
   [data-view="channels"] .workspace-content { min-height: 32rem; }
   .channel-binding-form, .channel-binding { grid-template-columns: minmax(0, 1fr); }
-  .channel-binding-form .channel-users-field, .channel-binding-form .checkbox-label, .channel-binding-form .workspace-toolbar { grid-column: 1; }
+  .channel-binding-form .channel-users-field, .channel-binding-form .channel-provider-selection-error, .channel-binding-form .checkbox-label, .channel-binding-form .workspace-toolbar { grid-column: 1; }
   [data-view="settings"] .provider-rail-list { overflow: visible; }
   .provider-settings-body { overflow: visible; }
   .conversation-selection-field { grid-template-columns: minmax(5.5rem, 8rem); }

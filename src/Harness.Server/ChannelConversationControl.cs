@@ -156,10 +156,10 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
             return new(ChannelConversationRotationStatus.Busy);
 
         var conversationId = Guid.NewGuid();
-        if (!await TryInsertConversationAsync(
+        if (!await TryCloneConversationAsync(
                 connection, transaction, binding.OwnerUserId, binding.AgentId,
-                conversationId, ConversationTitle(binding.DisplayName, conversationId),
-                cancellationToken))
+                binding.ConversationId, conversationId,
+                ConversationTitle(binding.DisplayName, conversationId), cancellationToken))
             return new(ChannelConversationRotationStatus.ProviderUnavailable);
 
         const string updateSql = """
@@ -390,6 +390,39 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         command.Parameters.AddWithValue("id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("title", title);
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
+    internal static async Task<bool> TryCloneConversationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid agentId,
+        Guid sourceConversationId,
+        Guid conversationId,
+        string title,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO conversations (
+                id, owner_user_id, agent_id, title,
+                provider_id, selected_model, reasoning_effort)
+            SELECT @id, @owner_user_id, @agent_id, @title,
+                   source.provider_id, source.selected_model, source.reasoning_effort
+            FROM conversations source
+            INNER JOIN providers p
+                ON p.id = source.provider_id
+               AND p.owner_user_id = source.owner_user_id
+            WHERE source.id = @source_conversation_id
+              AND source.owner_user_id = @owner_user_id
+              AND p.enabled
+            RETURNING id;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("source_conversation_id", sourceConversationId);
         command.Parameters.AddWithValue("title", title);
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
