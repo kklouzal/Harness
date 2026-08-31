@@ -34,6 +34,14 @@ export function fatalEnvelope(reason) {
   }
 }
 
+export function readyEnvelope(user) {
+  return {
+    type: 'ready',
+    botId: user?.id,
+    displayName: validString(user?.username) ? user.username : user?.id,
+  }
+}
+
 function validString(value, maximum = 500) {
   return typeof value === 'string' && value.length > 0 && value.length <= maximum
 }
@@ -215,7 +223,7 @@ async function start(raw) {
     emit(inboundEnvelope(msg, groupId))
   })
   client.once('ready', async () => {
-    emit({ type: 'ready', botId: client.user.id, displayName: client.user.username })
+    emit(readyEnvelope(client.user))
     if (config.mode === 'verify') await shutdown(0)
   })
   await client.login()

@@ -7,6 +7,7 @@ import {
   fatalEnvelope,
   inboundEnvelope,
   parseStartup,
+  readyEnvelope,
   splitForSend,
   validateSendCommand,
 } from './bridge.mjs'
@@ -33,6 +34,13 @@ test('fatal startup classifies terminal login rejections', () => {
   const outdated = Object.assign(new Error('SDK below backend minimum'), { loginCode: -12 })
   assert.equal(fatalEnvelope(outdated).category, 'sdk_outdated')
   assert.equal(fatalEnvelope(new Error('socket unavailable')).category, 'unavailable')
+})
+
+test('ready identity falls back to the bot id when Cloak omits its username', () => {
+  assert.deepEqual(readyEnvelope({ id: 'bot-id', username: '' }), {
+    type: 'ready', botId: 'bot-id', displayName: 'bot-id',
+  })
+  assert.equal(readyEnvelope({ id: 'bot-id', username: 'Harness' }).displayName, 'Harness')
 })
 
 test('outbound commands enforce Cloak DM and server-channel topology', () => {

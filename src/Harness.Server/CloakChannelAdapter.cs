@@ -461,7 +461,16 @@ internal sealed class CloakBridgeLauncher(
                 var type = value.TryGetProperty("type", out var typeValue)
                     ? typeValue.GetString() : null;
                 if (type == "ready")
-                    ready.TrySetResult(ReadIdentity(value));
+                {
+                    try { ready.TrySetResult(ReadIdentity(value)); }
+                    catch (ChannelProtocolException exception)
+                    {
+                        logger.LogWarning(
+                            "Cloak returned invalid authentication identity for account {AccountId}",
+                            account.Id);
+                        ready.TrySetException(exception);
+                    }
+                }
                 else if (type == "fatal")
                 {
                     var error = ReadError(value);
