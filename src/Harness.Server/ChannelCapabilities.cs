@@ -1,0 +1,418 @@
+internal enum ChannelConfigurationFieldType
+{
+    String,
+    HttpUrl,
+    Integer,
+    Boolean,
+    Secret
+}
+
+internal sealed record ChannelConfigurationFieldDescriptor(
+    string Key,
+    string Label,
+    ChannelConfigurationFieldType Type,
+    bool Required = false,
+    string? HelpText = null,
+    int? Minimum = null,
+    int? Maximum = null,
+    int? MaximumLength = null)
+{
+    public string Kind => char.ToLowerInvariant(Type.ToString()[0]) + Type.ToString()[1..];
+}
+
+[Flags]
+internal enum ChannelCapabilities : long
+{
+    None = 0,
+    InboundText = 1L << 0,
+    OutboundText = 1L << 1,
+    InboundDirectMessages = 1L << 2,
+    OutboundDirectMessages = 1L << 3,
+    InboundGroupMessages = 1L << 4,
+    OutboundGroupMessages = 1L << 5,
+    InboundThreads = 1L << 6,
+    OutboundThreads = 1L << 7,
+    InboundReplies = 1L << 8,
+    OutboundReplies = 1L << 9,
+    InboundAttachments = 1L << 10,
+    OutboundAttachments = 1L << 11,
+    InboundReactions = 1L << 12,
+    OutboundReactions = 1L << 13,
+    InboundMessageEdits = 1L << 14,
+    OutboundMessageEdits = 1L << 15,
+    InboundMessageDeletes = 1L << 16,
+    OutboundMessageDeletes = 1L << 17,
+    InboundReadReceipts = 1L << 18,
+    OutboundReadReceipts = 1L << 19,
+    OutboundTypingIndicators = 1L << 20,
+    OutboundStreaming = 1L << 21,
+    Health = 1L << 22,
+    Authentication = 1L << 23,
+    InteractiveAuthentication = 1L << 24
+}
+
+internal sealed record ChannelPluginDescriptor(
+    string Type,
+    string DisplayName,
+    ChannelCapabilities Capabilities,
+    IReadOnlyList<ChannelConfigurationFieldDescriptor> ConfigurationFields)
+{
+    internal const ChannelCapabilities KnownCapabilities =
+        ChannelCapabilities.InboundText |
+        ChannelCapabilities.OutboundText |
+        ChannelCapabilities.InboundDirectMessages |
+        ChannelCapabilities.OutboundDirectMessages |
+        ChannelCapabilities.InboundGroupMessages |
+        ChannelCapabilities.OutboundGroupMessages |
+        ChannelCapabilities.InboundThreads |
+        ChannelCapabilities.OutboundThreads |
+        ChannelCapabilities.InboundReplies |
+        ChannelCapabilities.OutboundReplies |
+        ChannelCapabilities.InboundAttachments |
+        ChannelCapabilities.OutboundAttachments |
+        ChannelCapabilities.InboundReactions |
+        ChannelCapabilities.OutboundReactions |
+        ChannelCapabilities.InboundMessageEdits |
+        ChannelCapabilities.OutboundMessageEdits |
+        ChannelCapabilities.InboundMessageDeletes |
+        ChannelCapabilities.OutboundMessageDeletes |
+        ChannelCapabilities.InboundReadReceipts |
+        ChannelCapabilities.OutboundReadReceipts |
+        ChannelCapabilities.OutboundTypingIndicators |
+        ChannelCapabilities.OutboundStreaming |
+        ChannelCapabilities.Health |
+        ChannelCapabilities.Authentication |
+        ChannelCapabilities.InteractiveAuthentication;
+
+    public IReadOnlyList<string> CapabilityNames => Enum.GetValues<ChannelCapabilities>()
+        .Where(capability => capability != ChannelCapabilities.None
+                             && Supports(capability))
+        .Select(capability =>
+            char.ToLowerInvariant(capability.ToString()[0]) + capability.ToString()[1..])
+        .ToArray();
+
+    internal bool Supports(ChannelCapabilities capability) =>
+        (Capabilities & capability) == capability;
+}
+
+internal interface IChannelPlugin
+{
+    ChannelPluginDescriptor Descriptor { get; }
+}
+
+// These narrow interfaces describe stable Core-visible semantics only. Runtime
+// ingress and delivery use the normalized contracts below; webhook, polling, and
+// gateway supervision remain adapter-specific rather than polluting IChannelPlugin.
+internal interface IChannelInboundTextCapability;
+internal interface IChannelOutboundTextCapability;
+internal interface IChannelInboundDirectMessagesCapability;
+internal interface IChannelOutboundDirectMessagesCapability;
+internal interface IChannelInboundGroupMessagesCapability;
+internal interface IChannelOutboundGroupMessagesCapability;
+internal interface IChannelInboundThreadsCapability;
+internal interface IChannelOutboundThreadsCapability;
+internal interface IChannelInboundRepliesCapability;
+internal interface IChannelOutboundRepliesCapability;
+internal interface IChannelInboundAttachmentsCapability;
+internal interface IChannelOutboundAttachmentsCapability;
+internal interface IChannelInboundReactionsCapability;
+internal interface IChannelOutboundReactionsCapability;
+internal interface IChannelInboundMessageEditsCapability;
+internal interface IChannelOutboundMessageEditsCapability;
+internal interface IChannelInboundMessageDeletesCapability;
+internal interface IChannelOutboundMessageDeletesCapability;
+internal interface IChannelInboundReadReceiptsCapability;
+internal interface IChannelOutboundReadReceiptsCapability;
+internal interface IChannelOutboundTypingIndicatorsCapability;
+internal interface IChannelOutboundStreamingCapability;
+internal interface IChannelHealthCapability;
+internal interface IChannelAuthenticationCapability
+{
+    Task<ChannelAuthenticationStatus> GetAuthenticationStatusAsync(
+        ChannelAccountContext account,
+        CancellationToken cancellationToken);
+    Task<ChannelAuthenticationStatus> ConfigureAuthenticationAsync(
+        ChannelAccountContext account,
+        IReadOnlyDictionary<string, string> credentials,
+        CancellationToken cancellationToken);
+    Task ClearAuthenticationAsync(
+        ChannelAccountContext account,
+        CancellationToken cancellationToken);
+}
+internal interface IChannelInteractiveAuthenticationCapability;
+internal interface IChannelBindingValidationCapability
+{
+    ChannelNativeAddress ValidateBindingAddress(
+        string conversationKind,
+        ChannelNativeAddress address);
+}
+
+internal sealed record ChannelInboundEnvelope(
+    string EventKey,
+    string Kind,
+    string ConversationKind,
+    ChannelNativeAddress Address,
+    string NativeUserId,
+    string? NativeUserDisplayName,
+    string NativeMessageId,
+    string? NativeGroupId,
+    string? Content,
+    DateTime? OccurredAt);
+
+internal static class ChannelInboundContract
+{
+    internal static ChannelInboundEnvelope Validate(ChannelInboundEnvelope input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        var eventKey = ChannelManagementValidation.ValidateRequiredText(
+            input.EventKey, "Channel event key", 500);
+        if (input.Kind is not ("message" or "start_fresh"))
+            throw new ChannelProtocolException("Channel adapter returned an unknown event kind.");
+        if (input.ConversationKind is not ("direct" or "group"))
+            throw new ChannelProtocolException(
+                "Channel adapter returned an unknown conversation kind.");
+        var address = ChannelManagementValidation.ValidateNativeAddress(input.Address);
+        var nativeUserId = ChannelManagementValidation.ValidateNativeIdentifier(
+            input.NativeUserId, "Native user ID");
+        var nativeMessageId = ChannelManagementValidation.ValidateNativeIdentifier(
+            input.NativeMessageId, "Native message ID");
+        var displayName = ChannelManagementValidation.ValidateOptionalText(
+            input.NativeUserDisplayName, "Native user display name", 500);
+        var groupId = ChannelManagementValidation.ValidateOptionalText(
+            input.NativeGroupId, "Native group ID", 500);
+        if (input.Kind == "message"
+            && (string.IsNullOrWhiteSpace(input.Content) || input.Content.Length > 20_000)
+            || input.Kind == "start_fresh" && input.Content is not null)
+            throw new ChannelProtocolException("Channel adapter returned invalid event content.");
+        if (input.OccurredAt?.Kind == DateTimeKind.Unspecified)
+            throw new ChannelProtocolException(
+                "Channel adapter returned an ambiguous event timestamp.");
+        return input with
+        {
+            EventKey = eventKey,
+            Address = address,
+            NativeUserId = nativeUserId,
+            NativeUserDisplayName = displayName,
+            NativeMessageId = nativeMessageId,
+            NativeGroupId = groupId,
+            OccurredAt = input.OccurredAt?.ToUniversalTime()
+        };
+    }
+}
+
+internal sealed record ChannelDelivery(
+    Guid Id,
+    string ConversationKind,
+    ChannelNativeAddress Address,
+    string? TargetUserId,
+    string? GroupId,
+    string Content);
+
+internal enum ChannelSendOutcome
+{
+    Retryable,
+    Indeterminate,
+    Rejected,
+    Failed
+}
+
+internal sealed record ChannelSendResult(
+    ChannelSendOutcome Outcome,
+    string? Error = null,
+    int? RejectionCode = null);
+
+internal interface IChannelRuntimeTransport
+{
+    string ChannelType { get; }
+    Task<ChannelSendResult> SendAsync(
+        Guid accountId,
+        ChannelDelivery delivery,
+        CancellationToken cancellationToken);
+}
+
+internal sealed class ChannelRuntimeTransportCatalog
+{
+    private readonly IReadOnlyDictionary<string, IChannelRuntimeTransport> _transports;
+
+    public ChannelRuntimeTransportCatalog(
+        IEnumerable<IChannelRuntimeTransport> transports,
+        ChannelAdapterCatalog adapters)
+    {
+        var values = new Dictionary<string, IChannelRuntimeTransport>(StringComparer.Ordinal);
+        foreach (var transport in transports)
+        {
+            if (string.IsNullOrWhiteSpace(transport.ChannelType)
+                || !values.TryAdd(transport.ChannelType, transport))
+                throw new InvalidOperationException(
+                    "Channel runtime transport types must be nonblank and unique.");
+        }
+        foreach (var descriptor in adapters.Descriptors)
+        {
+            var hasOutbound = descriptor.Supports(ChannelCapabilities.OutboundText);
+            var hasTransport = values.ContainsKey(descriptor.Type);
+            if (hasOutbound != hasTransport)
+                throw new InvalidOperationException(
+                    $"Channel plugin '{descriptor.Type}' outbound runtime registration is inconsistent with its descriptor.");
+        }
+        foreach (var channelType in values.Keys)
+        {
+            if (!adapters.TryGetDescriptor(channelType, out _))
+                throw new InvalidOperationException(
+                    $"Channel runtime transport '{channelType}' has no installed plugin.");
+        }
+        _transports = values;
+    }
+
+    internal IChannelRuntimeTransport Resolve(string channelType) =>
+        _transports.TryGetValue(channelType, out var transport)
+            ? transport
+            : throw new UnsupportedChannelCapabilityException(
+                channelType, nameof(IChannelRuntimeTransport));
+}
+
+internal sealed class ChannelPluginDescriptorCatalog
+{
+    private readonly ChannelAdapterCatalog _plugins;
+
+    public ChannelPluginDescriptorCatalog(ChannelAdapterCatalog plugins) =>
+        _plugins = plugins;
+
+    internal ChannelPluginDescriptorCatalog(IEnumerable<IChannelPlugin> plugins)
+        : this(new ChannelAdapterCatalog(plugins)) { }
+
+    internal IReadOnlyList<ChannelPluginDescriptor> All => _plugins.Descriptors;
+
+    internal bool TryGet(string? type, out ChannelPluginDescriptor descriptor)
+    {
+        if (type is not null && _plugins.TryGetDescriptor(type, out descriptor!)) return true;
+        descriptor = null!;
+        return false;
+    }
+
+    internal ChannelPluginDescriptor Get(string type) =>
+        TryGet(type, out var descriptor)
+            ? descriptor
+            : throw new UnsupportedChannelTypeException(type);
+
+    internal static void ValidateDescriptor(ChannelPluginDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (string.IsNullOrWhiteSpace(descriptor.Type)
+            || descriptor.Type != descriptor.Type.Trim()
+            || descriptor.Type.Length > 100)
+            throw new InvalidOperationException(
+                "Channel plugin type must contain 1 to 100 trim-stable characters.");
+        if (string.IsNullOrWhiteSpace(descriptor.DisplayName)
+            || descriptor.DisplayName != descriptor.DisplayName.Trim()
+            || descriptor.DisplayName.Length > 100)
+            throw new InvalidOperationException(
+                $"Channel plugin '{descriptor.Type}' display name must contain 1 to 100 trim-stable characters.");
+        if ((descriptor.Capabilities & ~ChannelPluginDescriptor.KnownCapabilities) != 0)
+            throw new InvalidOperationException(
+                $"Channel plugin '{descriptor.Type}' advertised unknown capability flags.");
+
+        RequireAny(descriptor, ChannelCapabilities.InboundText,
+            ChannelCapabilities.InboundDirectMessages |
+            ChannelCapabilities.InboundGroupMessages,
+            "inbound direct or group messages");
+        RequireAny(descriptor, ChannelCapabilities.OutboundText,
+            ChannelCapabilities.OutboundDirectMessages |
+            ChannelCapabilities.OutboundGroupMessages,
+            "outbound direct or group messages");
+        RequireAll(descriptor, ChannelCapabilities.InboundDirectMessages,
+            ChannelCapabilities.InboundText, "inbound text");
+        RequireAll(descriptor, ChannelCapabilities.OutboundDirectMessages,
+            ChannelCapabilities.OutboundText, "outbound text");
+        RequireAll(descriptor, ChannelCapabilities.InboundGroupMessages,
+            ChannelCapabilities.InboundText, "inbound text");
+        RequireAll(descriptor, ChannelCapabilities.OutboundGroupMessages,
+            ChannelCapabilities.OutboundText, "outbound text");
+
+        RequireAll(descriptor, ChannelCapabilities.InboundThreads,
+            ChannelCapabilities.InboundText, "inbound text");
+        RequireAll(descriptor, ChannelCapabilities.OutboundThreads,
+            ChannelCapabilities.OutboundText, "outbound text");
+        RequireAll(descriptor, ChannelCapabilities.InboundReplies,
+            ChannelCapabilities.InboundText, "inbound text");
+        RequireAll(descriptor, ChannelCapabilities.OutboundReplies,
+            ChannelCapabilities.OutboundText, "outbound text");
+        RequireAny(descriptor, ChannelCapabilities.InboundAttachments,
+            ChannelCapabilities.InboundText, "inbound text");
+        RequireAny(descriptor, ChannelCapabilities.OutboundAttachments,
+            ChannelCapabilities.OutboundText, "outbound text");
+        RequireAny(descriptor, ChannelCapabilities.InboundReactions,
+            ChannelCapabilities.InboundText | ChannelCapabilities.OutboundText,
+            "inbound or outbound text");
+        RequireAny(descriptor, ChannelCapabilities.OutboundReactions,
+            ChannelCapabilities.InboundText | ChannelCapabilities.OutboundText,
+            "inbound or outbound text");
+        RequireAny(descriptor, ChannelCapabilities.InboundMessageEdits,
+            ChannelCapabilities.InboundText, "inbound text");
+        RequireAny(descriptor, ChannelCapabilities.OutboundMessageEdits,
+            ChannelCapabilities.OutboundText, "outbound text");
+        RequireAny(descriptor, ChannelCapabilities.InboundMessageDeletes,
+            ChannelCapabilities.InboundText, "inbound text");
+        RequireAny(descriptor, ChannelCapabilities.OutboundMessageDeletes,
+            ChannelCapabilities.OutboundText, "outbound text");
+        RequireAll(descriptor, ChannelCapabilities.InboundReadReceipts,
+            ChannelCapabilities.OutboundText, "outbound text");
+        RequireAll(descriptor, ChannelCapabilities.OutboundReadReceipts,
+            ChannelCapabilities.InboundText, "inbound text");
+        RequireAny(descriptor, ChannelCapabilities.OutboundTypingIndicators,
+            ChannelCapabilities.OutboundText, "outbound text");
+        RequireAll(descriptor, ChannelCapabilities.OutboundStreaming,
+            ChannelCapabilities.OutboundText | ChannelCapabilities.OutboundMessageEdits,
+            "outbound text and outbound message edits");
+        RequireAll(descriptor, ChannelCapabilities.InteractiveAuthentication,
+            ChannelCapabilities.Authentication, "authentication");
+
+        ChannelConfiguration.ValidateDescriptor(descriptor);
+    }
+
+    private static void RequireAny(
+        ChannelPluginDescriptor descriptor,
+        ChannelCapabilities capability,
+        ChannelCapabilities required,
+        string requiredDescription)
+    {
+        if (descriptor.Supports(capability)
+            && (descriptor.Capabilities & required) == 0)
+            throw new InvalidOperationException(
+                $"Channel plugin '{descriptor.Type}' requires {requiredDescription} when {capability} is advertised.");
+    }
+
+    private static void RequireAll(
+        ChannelPluginDescriptor descriptor,
+        ChannelCapabilities capability,
+        ChannelCapabilities required,
+        string requiredDescription)
+    {
+        if (descriptor.Supports(capability) && !descriptor.Supports(required))
+            throw new InvalidOperationException(
+                $"Channel plugin '{descriptor.Type}' requires {requiredDescription} when {capability} is advertised.");
+    }
+}
+
+internal static class ChannelCapabilityContract
+{
+    internal static ChannelCapabilities ValidateEffective(
+        ChannelPluginDescriptor installed,
+        ChannelCapabilities effective)
+    {
+        ArgumentNullException.ThrowIfNull(installed);
+        ChannelPluginDescriptorCatalog.ValidateDescriptor(installed);
+        if ((effective & ~ChannelPluginDescriptor.KnownCapabilities) != 0)
+            throw new InvalidOperationException(
+                $"Channel plugin '{installed.Type}' returned unknown effective capability flags.");
+        if ((effective & ~installed.Capabilities) != 0)
+            throw new InvalidOperationException(
+                $"Channel plugin '{installed.Type}' returned effective capabilities it did not advertise.");
+
+        ChannelPluginDescriptorCatalog.ValidateDescriptor(installed with
+        {
+            Capabilities = effective,
+            ConfigurationFields = []
+        });
+        return effective;
+    }
+}

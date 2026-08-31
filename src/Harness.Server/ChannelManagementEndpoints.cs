@@ -1,0 +1,1286 @@
+using System.Text.Json;
+using Npgsql;
+using NpgsqlTypes;
+
+internal static class ChannelManagementEndpoints
+{
+    internal static IEndpointRouteBuilder MapChannelManagement(
+        this IEndpointRouteBuilder endpoints)
+    {
+        endpoints.MapGet("/api/channel-accounts", ListAccountsAsync);
+        endpoints.MapPost("/api/channel-accounts", CreateAccountAsync);
+        endpoints.MapPut("/api/channel-accounts/{accountId:guid}", UpdateAccountAsync);
+        endpoints.MapDelete("/api/channel-accounts/{accountId:guid}", DeleteAccountAsync);
+        endpoints.MapGet(
+            "/api/channel-accounts/{accountId:guid}/authentication", ReadAuthenticationAsync);
+        endpoints.MapPut(
+            "/api/channel-accounts/{accountId:guid}/authentication", ConfigureAuthenticationAsync);
+        endpoints.MapDelete(
+            "/api/channel-accounts/{accountId:guid}/authentication", ClearAuthenticationAsync);
+        endpoints.MapGet(
+            "/api/channel-accounts/{accountId:guid}/runtime", ReadRuntimeAsync);
+
+        endpoints.MapGet("/api/channel-bindings", ListBindingsAsync);
+        endpoints.MapPost("/api/channel-bindings", CreateBindingAsync);
+        endpoints.MapPut("/api/channel-bindings/{bindingId:guid}", UpdateBindingAsync);
+        endpoints.MapPost(
+            "/api/channel-bindings/{bindingId:guid}/conversation",
+            StartFreshConversationAsync);
+        endpoints.MapDelete("/api/channel-bindings/{bindingId:guid}", DeleteBindingAsync);
+        return endpoints;
+    }
+
+    private static async Task<IResult> ReadRuntimeAsync(
+        Guid accountId,
+        HttpContext httpContext,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        CancellationToken cancellationToken)
+    {
+        PreventCaching(httpContext);
+        const string sql = """
+            SELECT a.id,
+                   COALESCE(r.status, 'stopped'), r.bot_id, r.bot_display_name,
+                   r.last_error, r.connected_at, r.updated_at,
+                   count(i.id) FILTER (WHERE i.status IN ('received','processing'))::integer,
+                   count(i.id) FILTER (WHERE i.status='failed')::integer,
+                   (SELECT count(*)::integer FROM channel_outbox o
+                    WHERE o.account_id=a.id AND o.owner_user_id=a.owner_user_id
+                      AND o.status IN ('queued','sending')),
+                   (SELECT count(*)::integer FROM channel_outbox o
+                    WHERE o.account_id=a.id AND o.owner_user_id=a.owner_user_id
+                      AND o.status IN ('rejected','failed')),
+                   (SELECT count(*)::integer FROM channel_outbox o
+                    WHERE o.account_id=a.id AND o.owner_user_id=a.owner_user_id
+                      AND o.status='indeterminate')
+            FROM channel_accounts a
+            LEFT JOIN channel_account_runtime r
+              ON r.account_id=a.id AND r.owner_user_id=a.owner_user_id
+            LEFT JOIN channel_inbound_events i
+              ON i.account_id=a.id AND i.owner_user_id=a.owner_user_id
+            WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
+            GROUP BY a.id, r.status, r.bot_id, r.bot_display_name,
+                     r.last_error, r.connected_at, r.updated_at;
+            """;
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("account_id", accountId);
+        command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+        return Results.Ok(new
+        {
+            accountId = reader.GetGuid(0),
+            status = reader.GetString(1),
+            botId = reader.IsDBNull(2) ? null : reader.GetString(2),
+            botDisplayName = reader.IsDBNull(3) ? null : reader.GetString(3),
+            lastError = reader.IsDBNull(4) ? null : reader.GetString(4),
+            connectedAt = reader.IsDBNull(5) ? (DateTime?)null : reader.GetDateTime(5),
+            updatedAt = reader.IsDBNull(6) ? (DateTime?)null : reader.GetDateTime(6),
+            pendingInbound = reader.GetInt32(7),
+            failedInbound = reader.GetInt32(8),
+            queuedOutbound = reader.GetInt32(9),
+            failedOutbound = reader.GetInt32(10),
+            indeterminateOutbound = reader.GetInt32(11)
+        });
+    }
+
+    private static async Task<IResult> ListAccountsAsync(
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT a.id, a.name, a.type, a.configuration::text,
+                   a.authentication_state, a.authentication_display_name,
+                   a.enabled, a.revision, a.created_at, a.updated_at,
+                   count(b.id)::integer
+            FROM channel_accounts a
+            LEFT JOIN channel_bindings b
+                ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
+            WHERE a.owner_user_id = @owner_user_id
+            GROUP BY a.id
+            ORDER BY a.name, a.id;
+            """;
+        var accounts = new List<ChannelAccountResponse>();
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) accounts.Add(ReadAccount(reader));
+        return Results.Ok(accounts);
+    }
+
+    private static async Task<IResult> CreateAccountAsync(
+        CreateChannelAccountRequest request,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelPluginDescriptorCatalog plugins,
+        CancellationToken cancellationToken)
+    {
+        if (!plugins.TryGet(request.Type, out var descriptor))
+            return Invalid("Channel adapter type is not installed.");
+        string name;
+        try
+        {
+            name = ChannelManagementValidation.ValidateRequiredText(
+                request.Name, "Name", ChannelManagementValidation.MaxNameLength);
+        }
+        catch (ChannelManagementValidationException exception)
+        {
+            return Invalid(exception.Message);
+        }
+        if (!ChannelConfiguration.TryNormalizePublic(
+                descriptor, request.Configuration, out var normalized, out var error))
+            return Invalid(error!);
+
+        var accountId = Guid.NewGuid();
+        var state = descriptor.Supports(ChannelCapabilities.Authentication)
+            ? ChannelAuthenticationState.Unconfigured
+            : ChannelAuthenticationState.NotRequired;
+        const string sql = """
+            INSERT INTO channel_accounts (
+                id, owner_user_id, name, type, configuration, authentication_state)
+            VALUES (
+                @id, @owner_user_id, @name, @type, @configuration::jsonb,
+                @authentication_state)
+            RETURNING id, name, type, configuration::text, authentication_state,
+                      authentication_display_name, enabled, revision,
+                      created_at, updated_at, 0;
+            """;
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", accountId);
+        command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+        command.Parameters.AddWithValue("name", name);
+        command.Parameters.AddWithValue("type", descriptor.Type);
+        command.Parameters.AddWithValue("configuration", normalized!.Json);
+        command.Parameters.AddWithValue("authentication_state", state.ToStorage());
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return Results.Json(ReadAccount(reader), statusCode: StatusCodes.Status201Created);
+    }
+
+    private static async Task<IResult> UpdateAccountAsync(
+        Guid accountId,
+        UpdateChannelAccountRequest request,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        ChannelRuntimeWakeSignal channelRuntime,
+        CancellationToken cancellationToken)
+    {
+        if (request.ExpectedRevision < 0)
+            return Invalid("Expected revision must be non-negative.");
+        string name;
+        try
+        {
+            name = ChannelManagementValidation.ValidateRequiredText(
+                request.Name, "Name", ChannelManagementValidation.MaxNameLength);
+        }
+        catch (ChannelManagementValidationException exception)
+        {
+            return Invalid(exception.Message);
+        }
+
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var current = await ReadAccountContextAsync(
+            connection, transaction, identity.User.Id, accountId, true, cancellationToken);
+        if (current is null) return Results.NotFound();
+        if (current.Revision != request.ExpectedRevision)
+            return Conflict("Channel account changed since it was loaded. Refresh and try again.");
+        if (!adapters.TryGetDescriptor(current.Type, out var descriptor))
+            return Conflict("The channel adapter for this account is not installed.");
+        if (!ChannelConfiguration.TryNormalizePublic(
+                descriptor, request.Configuration, out var normalized, out var error))
+            return Invalid(error!);
+        var configurationChanged = !JsonElement.DeepEquals(
+            current.Context.Configuration, ChannelConfiguration.Parse(normalized!.Json));
+        if (request.Enabled && configurationChanged
+            && descriptor.Supports(ChannelCapabilities.Authentication))
+            return Conflict(
+                "Changing channel configuration requires authentication to be configured again before enabling the account.");
+        if (request.Enabled && !current.AuthenticationState.IsReady())
+            return Conflict("Authenticate this channel account before enabling it.");
+
+        const string sql = """
+            UPDATE channel_accounts
+            SET name = @name,
+                configuration = @configuration::jsonb,
+                authentication_state = CASE
+                    WHEN @invalidate_authentication THEN 'unconfigured'
+                    ELSE authentication_state
+                END,
+                authentication_display_name = CASE
+                    WHEN @invalidate_authentication THEN NULL
+                    ELSE authentication_display_name
+                END,
+                enabled = CASE
+                    WHEN @invalidate_authentication THEN FALSE
+                    ELSE @enabled
+                END,
+                revision = revision + 1,
+                updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner_user_id
+            RETURNING id, name, type, configuration::text, authentication_state,
+                      authentication_display_name, enabled, revision,
+                      created_at, updated_at,
+                      (SELECT count(*)::integer FROM channel_bindings
+                       WHERE account_id = channel_accounts.id
+                         AND owner_user_id = channel_accounts.owner_user_id);
+            """;
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("id", accountId);
+        command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+        command.Parameters.AddWithValue("name", name);
+        command.Parameters.AddWithValue("configuration", normalized!.Json);
+        command.Parameters.AddWithValue("enabled", request.Enabled);
+        command.Parameters.AddWithValue(
+            "invalidate_authentication",
+            configurationChanged
+            && descriptor.Supports(ChannelCapabilities.Authentication));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        var response = ReadAccount(reader);
+        await reader.DisposeAsync();
+        await transaction.CommitAsync(cancellationToken);
+        if (configurationChanged
+            && descriptor.Supports(ChannelCapabilities.Authentication))
+        {
+            if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
+                    current.Type, out var authentication))
+                return Conflict(
+                    "The channel adapter cannot clear credentials for the changed configuration.");
+            try
+            {
+                // The database is already fail-closed (disabled/unconfigured). Clear
+                // adapter-owned credentials afterward so a status refresh cannot
+                // accidentally validate stale credentials against a new endpoint.
+                await authentication!.ClearAuthenticationAsync(
+                    current.Context, cancellationToken);
+            }
+            catch (Exception exception) when (
+                AuthenticationUnavailable(exception, cancellationToken))
+            {
+                return AuthenticationUnavailableResult();
+            }
+        }
+        channelRuntime.Signal();
+        return Results.Ok(response);
+    }
+
+    private static async Task<IResult> DeleteAccountAsync(
+        Guid accountId,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken)
+    {
+        ChannelAccountRecord? current;
+        await using (var connection = await OpenAsync(configuration, cancellationToken))
+        {
+            current = await ReadAccountContextAsync(
+                connection, null, identity.User.Id, accountId, false, cancellationToken);
+            if (current is null) return Results.NotFound();
+            await using var disable = new NpgsqlCommand("""
+                UPDATE channel_accounts
+                SET enabled = FALSE, revision = revision + 1,
+                    updated_at = clock_timestamp()
+                WHERE id = @id AND owner_user_id = @owner_user_id;
+                """, connection);
+            disable.Parameters.AddWithValue("id", accountId);
+            disable.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+            await disable.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (adapters.TryResolveCapability<IChannelAccountDeletionCapability>(
+                current.Type, out var accountDeletion))
+        {
+            try
+            {
+                await accountDeletion!.DeleteAccountStateAsync(
+                    current.Context, cancellationToken);
+            }
+            catch (Exception exception) when (
+                AuthenticationUnavailable(exception, cancellationToken))
+            {
+                return AuthenticationUnavailableResult();
+            }
+        }
+        else if (current.AuthenticationState != ChannelAuthenticationState.NotRequired)
+        {
+            if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
+                    current.Type, out var authentication))
+                return Conflict(
+                    "Reinstall the channel adapter so its credentials can be cleared before deleting this account.");
+            try
+            {
+                await authentication!.ClearAuthenticationAsync(
+                    current.Context, cancellationToken);
+            }
+            catch (Exception exception) when (
+                AuthenticationUnavailable(exception, cancellationToken))
+            {
+                return AuthenticationUnavailableResult();
+            }
+        }
+
+        await using (var connection = await OpenAsync(configuration, cancellationToken))
+        await using (var command = new NpgsqlCommand("""
+            DELETE FROM channel_accounts
+            WHERE id = @id AND owner_user_id = @owner_user_id;
+            """, connection))
+        {
+            command.Parameters.AddWithValue("id", accountId);
+            command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> ReadAuthenticationAsync(
+        Guid accountId,
+        HttpContext httpContext,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken)
+    {
+        PreventCaching(httpContext);
+        ChannelAccountRecord? account;
+        await using (var connection = await OpenAsync(configuration, cancellationToken))
+            account = await ReadAccountContextAsync(
+                connection, null, identity.User.Id, accountId, false, cancellationToken);
+        if (account is null) return Results.NotFound();
+        if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
+                account.Type, out var authentication))
+        {
+            if (account.AuthenticationState == ChannelAuthenticationState.NotRequired)
+                return Results.Ok(AuthenticationResponse(account, null));
+            return UnsupportedAuthentication();
+        }
+
+        try
+        {
+            var status = ChannelAuthenticationContract.Validate(
+                await authentication!.GetAuthenticationStatusAsync(
+                    account.Context, cancellationToken));
+            var persistence = await PersistAuthenticationStatusAsync(
+                configuration, identity.User.Id, account, status,
+                forceRevision: false, cancellationToken);
+            account = persistence.Account;
+            return Results.Ok(AuthenticationResponse(
+                account, persistence.StatusApplied ? status : null));
+        }
+        catch (Exception exception) when (
+            AuthenticationUnavailable(exception, cancellationToken))
+        {
+            return AuthenticationUnavailableResult();
+        }
+    }
+
+    private static async Task<IResult> ConfigureAuthenticationAsync(
+        Guid accountId,
+        ConfigureChannelAuthenticationRequest request,
+        HttpContext httpContext,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken)
+    {
+        PreventCaching(httpContext);
+        ChannelAccountRecord? account;
+        await using (var connection = await OpenAsync(configuration, cancellationToken))
+            account = await ReadAccountContextAsync(
+                connection, null, identity.User.Id, accountId, false, cancellationToken);
+        if (account is null) return Results.NotFound();
+        if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
+                account.Type, out var authentication))
+            return UnsupportedAuthentication();
+        if (account.Enabled)
+            return Conflict(
+                "Disable this channel account before replacing its authentication.");
+        var descriptor = adapters.GetDescriptor(account.Type);
+        if (!ChannelConfiguration.TryNormalizeCredentials(
+                descriptor, request.Credentials, out var credentials, out var error))
+            return Invalid(error!);
+
+        try
+        {
+            var status = ChannelAuthenticationContract.Validate(
+                await authentication!.ConfigureAuthenticationAsync(
+                    account.Context, credentials!, cancellationToken));
+            account = (await PersistAuthenticationStatusAsync(
+                configuration, identity.User.Id, account, status,
+                forceRevision: true, cancellationToken)).Account;
+            if (!status.Authenticated)
+                return Invalid("The channel adapter did not accept those credentials.");
+            return Results.Ok(AuthenticationResponse(account, status));
+        }
+        catch (Exception exception) when (
+            AuthenticationUnavailable(exception, cancellationToken))
+        {
+            return AuthenticationUnavailableResult();
+        }
+    }
+
+    private static async Task<IResult> ClearAuthenticationAsync(
+        Guid accountId,
+        HttpContext httpContext,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken)
+    {
+        PreventCaching(httpContext);
+        ChannelAccountRecord? account;
+        await using (var readConnection = await OpenAsync(configuration, cancellationToken))
+            account = await ReadAccountContextAsync(
+                readConnection, null, identity.User.Id, accountId, false, cancellationToken);
+        if (account is null) return Results.NotFound();
+        if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
+                account.Type, out var authentication))
+            return UnsupportedAuthentication();
+
+        // Persist the fail-closed state before touching adapter-owned credentials.
+        // If process shutdown or filesystem cleanup then fails, no new ingress or
+        // outbound work can be authorized from the stale database state.
+        const string sql = """
+            UPDATE channel_accounts
+            SET authentication_state = 'unconfigured',
+                authentication_display_name = NULL,
+                enabled = FALSE,
+                revision = revision + 1,
+                updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner_user_id;
+            """;
+        await using (var connection = await OpenAsync(configuration, cancellationToken))
+        await using (var command = new NpgsqlCommand(sql, connection))
+        {
+            command.Parameters.AddWithValue("id", accountId);
+            command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+            if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
+                return Results.NotFound();
+        }
+        try
+        {
+            await authentication!.ClearAuthenticationAsync(account.Context, cancellationToken);
+        }
+        catch (Exception exception) when (
+            AuthenticationUnavailable(exception, cancellationToken))
+        {
+            return AuthenticationUnavailableResult();
+        }
+
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> ListBindingsAsync(
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        CancellationToken cancellationToken)
+    {
+        var bindings = await ReadBindingsAsync(
+            configuration, identity.User.Id, null, cancellationToken);
+        return Results.Ok(bindings);
+    }
+
+    private static async Task<IResult> CreateBindingAsync(
+        SaveChannelBindingRequest request,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken)
+    {
+        if (!TryNormalizeBinding(request, out var input, out var error))
+            return Invalid(error!);
+
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var account = await ReadAccountContextAsync(
+            connection, transaction, identity.User.Id, request.AccountId, true,
+            cancellationToken);
+        if (account is null) return Results.NotFound();
+        if (!account.Enabled || !account.AuthenticationState.IsReady())
+            return Conflict("Enable and authenticate the channel account before adding a binding.");
+        if (!adapters.TryGetDescriptor(account.Type, out var descriptor))
+            return Conflict("The channel adapter for this account is not installed.");
+        if (!SupportsInboundKind(descriptor, input!.ConversationKind))
+            return Invalid("This channel adapter does not support inbound text for that conversation kind.");
+        if (!TryValidateAdapterAddress(adapters, descriptor, input, out input, out error))
+            return Invalid(error!);
+        if (!await AgentExistsAsync(
+                connection, transaction, identity.User.Id, request.AgentId, cancellationToken))
+            return Results.NotFound();
+
+        var conversationId = Guid.NewGuid();
+        var bindingId = Guid.NewGuid();
+        try
+        {
+            if (!await InsertConversationAsync(
+                connection, transaction, identity.User.Id, request.AgentId,
+                conversationId, input.DisplayName, cancellationToken))
+                return ProviderUnavailable();
+            await InsertBindingAsync(
+                connection, transaction, identity.User.Id, bindingId,
+                request.AccountId, request.AgentId, conversationId, input,
+                cancellationToken);
+            await ReplaceAllowedUsersAsync(
+                connection, transaction, identity.User.Id, bindingId,
+                input.AllowedUsers, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+        catch (PostgresException exception) when (
+            exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            return Conflict("That external conversation is already bound for this channel account.");
+        }
+
+        var created = await ReadBindingsAsync(
+            configuration, identity.User.Id, bindingId, cancellationToken);
+        return Results.Json(created.Single(), statusCode: StatusCodes.Status201Created);
+    }
+
+    private static async Task<IResult> UpdateBindingAsync(
+        Guid bindingId,
+        SaveChannelBindingRequest request,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken)
+    {
+        if (request.ExpectedRevision is null or < 0)
+            return Invalid("Expected revision must be non-negative.");
+        if (!TryNormalizeBinding(request, out var input, out var error))
+            return Invalid(error!);
+
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        const string lockSql = """
+            SELECT b.account_id, b.agent_id, b.conversation_id, b.revision,
+                   a.type, a.enabled, a.authentication_state
+            FROM channel_bindings b
+            INNER JOIN channel_accounts a
+                ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
+            WHERE b.id = @id AND b.owner_user_id = @owner_user_id
+            FOR UPDATE OF b, a;
+            """;
+        Guid currentAgentId;
+        Guid currentConversationId;
+        string accountType;
+        await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("id", bindingId);
+            command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (reader.GetGuid(0) != request.AccountId)
+                return Invalid("A binding cannot move to a different channel account.");
+            currentAgentId = reader.GetGuid(1);
+            currentConversationId = reader.GetGuid(2);
+            if (reader.GetInt64(3) != request.ExpectedRevision)
+                return Conflict("Channel binding changed since it was loaded. Refresh and try again.");
+            accountType = reader.GetString(4);
+            if (!reader.GetBoolean(5)
+                || !ChannelAuthenticationStates.Parse(reader.GetString(6)).IsReady())
+                return Conflict("The channel account is not enabled and authenticated.");
+        }
+        if (!adapters.TryGetDescriptor(accountType, out var descriptor))
+            return Conflict("The channel adapter for this account is not installed.");
+        if (!SupportsInboundKind(descriptor, input!.ConversationKind))
+            return Invalid("This channel adapter does not support inbound text for that conversation kind.");
+        if (!TryValidateAdapterAddress(adapters, descriptor, input, out input, out error))
+            return Invalid(error!);
+        if (!await AgentExistsAsync(
+                connection, transaction, identity.User.Id, request.AgentId, cancellationToken))
+            return Results.NotFound();
+
+        var conversationId = currentConversationId;
+        if (currentAgentId != request.AgentId)
+        {
+            if (!await ChannelConversationControl.LockConversationAsync(
+                    connection, transaction, identity.User.Id,
+                    currentConversationId, cancellationToken))
+                return Results.NotFound();
+            if (await ChannelConversationControl.HasActiveWorkAsync(
+                    connection, transaction, identity.User.Id,
+                    currentConversationId, cancellationToken))
+                return Conflict(
+                    "Cannot reassign a channel binding while its conversation has queued or running work.");
+            conversationId = Guid.NewGuid();
+            if (!await InsertConversationAsync(
+                connection, transaction, identity.User.Id, request.AgentId,
+                conversationId, input.DisplayName, cancellationToken))
+                return ProviderUnavailable();
+        }
+
+        const string updateSql = """
+            UPDATE channel_bindings
+            SET agent_id = @agent_id,
+                conversation_id = @conversation_id,
+                display_name = @display_name,
+                conversation_kind = @conversation_kind,
+                native_scope_id = @native_scope_id,
+                native_conversation_id = @native_conversation_id,
+                native_thread_id = @native_thread_id,
+                enabled = @enabled,
+                revision = revision + 1,
+                updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner_user_id;
+            """;
+        try
+        {
+            await using (var command = new NpgsqlCommand(updateSql, connection, transaction))
+            {
+                AddBindingParameters(command, identity.User.Id, bindingId,
+                    request.AgentId, conversationId, input);
+                await command.ExecuteNonQueryAsync(cancellationToken);
+            }
+            if (currentAgentId == request.AgentId)
+            {
+                await using var renameConversation = new NpgsqlCommand("""
+                    UPDATE conversations
+                    SET title = @title
+                    WHERE id = @id AND owner_user_id = @owner_user_id
+                      AND agent_id = @agent_id;
+                    """, connection, transaction);
+                renameConversation.Parameters.AddWithValue("id", conversationId);
+                renameConversation.Parameters.AddWithValue(
+                    "owner_user_id", identity.User.Id);
+                renameConversation.Parameters.AddWithValue("agent_id", request.AgentId);
+                renameConversation.Parameters.AddWithValue(
+                    "title", ChannelConversationControl.ConversationTitle(
+                        input.DisplayName, conversationId));
+                await renameConversation.ExecuteNonQueryAsync(cancellationToken);
+            }
+            await ReplaceAllowedUsersAsync(
+                connection, transaction, identity.User.Id, bindingId,
+                input.AllowedUsers, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+        catch (PostgresException exception) when (
+            exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            return Conflict("That external conversation is already bound for this channel account.");
+        }
+
+        var updated = await ReadBindingsAsync(
+            configuration, identity.User.Id, bindingId, cancellationToken);
+        return Results.Ok(updated.Single());
+    }
+
+    private static async Task<IResult> StartFreshConversationAsync(
+        Guid bindingId,
+        StartFreshConversationManagementRequest request,
+        CurrentIdentity identity,
+        IChannelConversationControl conversationControl,
+        CancellationToken cancellationToken)
+    {
+        ChannelConversationRotationOutcome outcome;
+        try
+        {
+            outcome = await conversationControl.StartFreshFromManagementAsync(
+                identity.User.Id, bindingId, request.ExpectedRevision,
+                request.RequestId!, cancellationToken);
+        }
+        catch (ChannelManagementValidationException exception)
+        {
+            return Invalid(exception.Message);
+        }
+
+        return outcome.Status switch
+        {
+            ChannelConversationRotationStatus.Started => Results.Ok(
+                RotationResponse(outcome.Rotation!, replayed: false)),
+            ChannelConversationRotationStatus.Replayed => Results.Ok(
+                RotationResponse(outcome.Rotation!, replayed: true)),
+            ChannelConversationRotationStatus.DeniedOrNotFound => Results.NotFound(),
+            ChannelConversationRotationStatus.RevisionConflict => Conflict(
+                "Channel binding changed since it was loaded. Refresh and try again."),
+            ChannelConversationRotationStatus.RequestConflict => Conflict(
+                "That channel conversation request ID was already used for a different request."),
+            ChannelConversationRotationStatus.Busy => Conflict(
+                "Cannot start a fresh channel conversation while the current conversation has queued or running work."),
+            ChannelConversationRotationStatus.ProviderUnavailable => ProviderUnavailable(),
+            _ => throw new InvalidOperationException(
+                "Unknown channel conversation rotation outcome.")
+        };
+    }
+
+    private static async Task<IResult> DeleteBindingAsync(
+        Guid bindingId,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            DELETE FROM channel_bindings
+            WHERE id = @id AND owner_user_id = @owner_user_id;
+            """, connection);
+        command.Parameters.AddWithValue("id", bindingId);
+        command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 0
+            ? Results.NotFound()
+            : Results.NoContent();
+    }
+
+    private static bool TryNormalizeBinding(
+        SaveChannelBindingRequest request,
+        out NormalizedBinding? input,
+        out string? error)
+    {
+        input = null;
+        try
+        {
+            var displayName = ChannelManagementValidation.ValidateRequiredText(
+                request.DisplayName, "Display name",
+                ChannelManagementValidation.MaxBindingDisplayNameLength);
+            var kind = request.ConversationKind switch
+            {
+                "direct" => "direct",
+                "group" => "group",
+                _ => throw new ChannelManagementValidationException(
+                    "Conversation kind must be 'direct' or 'group'.")
+            };
+            var address = ChannelManagementValidation.ValidateNativeAddress(new(
+                request.NativeScopeId, request.NativeConversationId!, request.NativeThreadId));
+            if (request.AllowedUsers is null
+                || request.AllowedUsers.Count > ChannelManagementValidation.MaxAllowedUsers)
+                throw new ChannelManagementValidationException(
+                    $"Allowed users must contain no more than {ChannelManagementValidation.MaxAllowedUsers} entries.");
+            var users = new List<NormalizedAllowedUser>(request.AllowedUsers.Count);
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var user in request.AllowedUsers)
+            {
+                if (user is null)
+                    throw new ChannelManagementValidationException(
+                        "Allowed users cannot contain null entries.");
+                var nativeUserId = ChannelManagementValidation.ValidateNativeIdentifier(
+                    user.NativeUserId, "Native user ID");
+                if (!ids.Add(nativeUserId))
+                    throw new ChannelManagementValidationException(
+                        "Allowed users cannot repeat a native user ID.");
+                users.Add(new(
+                    nativeUserId,
+                    ChannelManagementValidation.ValidateOptionalText(
+                        user.DisplayName, "User display name",
+                        ChannelManagementValidation.MaxDisplayNameLength),
+                    user.Enabled));
+            }
+            input = new(
+                displayName, kind, address, request.Enabled, users.AsReadOnly());
+            error = null;
+            return true;
+        }
+        catch (ChannelManagementValidationException exception)
+        {
+            error = exception.Message;
+            return false;
+        }
+    }
+
+    private static bool SupportsInboundKind(
+        ChannelPluginDescriptor descriptor,
+        string kind) => descriptor.Supports(ChannelCapabilities.InboundText)
+        && descriptor.Supports(kind == "direct"
+            ? ChannelCapabilities.InboundDirectMessages
+            : ChannelCapabilities.InboundGroupMessages);
+
+    private static bool TryValidateAdapterAddress(
+        ChannelAdapterCatalog adapters,
+        ChannelPluginDescriptor descriptor,
+        NormalizedBinding input,
+        out NormalizedBinding normalized,
+        out string? error)
+    {
+        normalized = input;
+        if (input.Address.ThreadId is not null
+            && !descriptor.Supports(ChannelCapabilities.InboundThreads))
+        {
+            error = "This channel adapter does not support inbound threads.";
+            return false;
+        }
+        try
+        {
+            if (adapters.TryResolveCapability<IChannelBindingValidationCapability>(
+                    descriptor.Type, out var validator))
+                normalized = input with
+                {
+                    Address = validator!.ValidateBindingAddress(
+                        input.ConversationKind, input.Address)
+                };
+            error = null;
+            return true;
+        }
+        catch (ChannelManagementValidationException exception)
+        {
+            error = exception.Message;
+            return false;
+        }
+    }
+
+    private static async Task<bool> AgentExistsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid agentId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT 1 FROM agents
+            WHERE id = @agent_id AND owner_user_id = @owner_user_id
+            FOR KEY SHARE;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
+    private static Task<bool> InsertConversationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid agentId,
+        Guid conversationId,
+        string title,
+        CancellationToken cancellationToken)
+        => ChannelConversationControl.TryInsertConversationAsync(
+            connection, transaction, ownerUserId, agentId, conversationId,
+            ChannelConversationControl.ConversationTitle(title, conversationId),
+            cancellationToken);
+
+    private static async Task InsertBindingAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid bindingId,
+        Guid accountId,
+        Guid agentId,
+        Guid conversationId,
+        NormalizedBinding input,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO channel_bindings (
+                id, owner_user_id, account_id, agent_id, conversation_id,
+                display_name, conversation_kind, native_scope_id,
+                native_conversation_id, native_thread_id, enabled)
+            VALUES (
+                @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
+                @display_name, @conversation_kind, @native_scope_id,
+                @native_conversation_id, @native_thread_id, @enabled);
+            """, connection, transaction);
+        command.Parameters.AddWithValue("account_id", accountId);
+        AddBindingParameters(
+            command, ownerUserId, bindingId, agentId, conversationId, input);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static void AddBindingParameters(
+        NpgsqlCommand command,
+        Guid ownerUserId,
+        Guid bindingId,
+        Guid agentId,
+        Guid conversationId,
+        NormalizedBinding input)
+    {
+        command.Parameters.AddWithValue("id", bindingId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("display_name", input.DisplayName);
+        command.Parameters.AddWithValue("conversation_kind", input.ConversationKind);
+        command.Parameters.AddWithValue(
+            "native_scope_id", (object?)input.Address.ScopeId ?? DBNull.Value);
+        command.Parameters.AddWithValue(
+            "native_conversation_id", input.Address.ConversationId);
+        command.Parameters.AddWithValue(
+            "native_thread_id", (object?)input.Address.ThreadId ?? DBNull.Value);
+        command.Parameters.AddWithValue("enabled", input.Enabled);
+    }
+
+    private static async Task ReplaceAllowedUsersAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid bindingId,
+        IReadOnlyList<NormalizedAllowedUser> users,
+        CancellationToken cancellationToken)
+    {
+        await using (var delete = new NpgsqlCommand("""
+            DELETE FROM channel_allowed_users
+            WHERE binding_id = @binding_id AND owner_user_id = @owner_user_id;
+            """, connection, transaction))
+        {
+            delete.Parameters.AddWithValue("binding_id", bindingId);
+            delete.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            await delete.ExecuteNonQueryAsync(cancellationToken);
+        }
+        foreach (var user in users)
+        {
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO channel_allowed_users (
+                    id, owner_user_id, binding_id, native_user_id,
+                    display_name, enabled)
+                VALUES (
+                    @id, @owner_user_id, @binding_id, @native_user_id,
+                    @display_name, @enabled);
+                """, connection, transaction);
+            insert.Parameters.AddWithValue("id", Guid.NewGuid());
+            insert.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            insert.Parameters.AddWithValue("binding_id", bindingId);
+            insert.Parameters.AddWithValue("native_user_id", user.NativeUserId);
+            insert.Parameters.AddWithValue(
+                "display_name", (object?)user.DisplayName ?? DBNull.Value);
+            insert.Parameters.AddWithValue("enabled", user.Enabled);
+            await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
+    private static async Task<IReadOnlyList<ChannelBindingResponse>> ReadBindingsAsync(
+        IConfiguration configuration,
+        Guid ownerUserId,
+        Guid? bindingId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT b.id, b.account_id, a.name, a.type, b.agent_id, g.name,
+                   b.conversation_id, b.display_name, b.conversation_kind,
+                   b.native_scope_id, b.native_conversation_id, b.native_thread_id,
+                   b.enabled, b.revision, b.created_at, b.updated_at
+            FROM channel_bindings b
+            INNER JOIN channel_accounts a
+                ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
+            INNER JOIN agents g
+                ON g.id = b.agent_id AND g.owner_user_id = b.owner_user_id
+            WHERE b.owner_user_id = @owner_user_id
+              AND (@binding_id IS NULL OR b.id = @binding_id)
+            ORDER BY a.name, b.display_name, b.id;
+
+            SELECT u.id, u.binding_id, u.native_user_id, u.display_name,
+                   u.enabled, u.created_at, u.updated_at
+            FROM channel_allowed_users u
+            INNER JOIN channel_bindings b
+                ON b.id = u.binding_id AND b.owner_user_id = u.owner_user_id
+            WHERE u.owner_user_id = @owner_user_id
+              AND (@binding_id IS NULL OR u.binding_id = @binding_id)
+            ORDER BY u.native_user_id, u.id;
+            """;
+        var rows = new List<BindingRow>();
+        var users = new Dictionary<Guid, List<ChannelAllowedUserResponse>>();
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.Add("binding_id", NpgsqlDbType.Uuid).Value =
+            (object?)bindingId ?? DBNull.Value;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            rows.Add(new(
+                reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+                reader.GetGuid(4), reader.GetString(5), reader.GetGuid(6), reader.GetString(7),
+                reader.GetString(8), reader.IsDBNull(9) ? null : reader.GetString(9),
+                reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11),
+                reader.GetBoolean(12), reader.GetInt64(13), reader.GetDateTime(14),
+                reader.GetDateTime(15)));
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var user = new ChannelAllowedUserResponse(
+                reader.GetGuid(0), reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.GetBoolean(4), reader.GetDateTime(5), reader.GetDateTime(6));
+            if (!users.TryGetValue(reader.GetGuid(1), out var list))
+                users.Add(reader.GetGuid(1), list = []);
+            list.Add(user);
+        }
+        return rows.Select(row => new ChannelBindingResponse(
+            row.Id, row.AccountId, row.AccountName, row.ChannelType,
+            row.AgentId, row.AgentName, row.ConversationId, row.DisplayName,
+            row.ConversationKind, row.NativeScopeId, row.NativeConversationId,
+            row.NativeThreadId, row.Enabled, row.Revision, row.CreatedAt,
+            row.UpdatedAt,
+            users.TryGetValue(row.Id, out var allowed)
+                ? allowed.AsReadOnly()
+                : Array.Empty<ChannelAllowedUserResponse>())).ToArray();
+    }
+
+    private static ChannelAccountResponse ReadAccount(NpgsqlDataReader reader)
+    {
+        var state = ChannelAuthenticationStates.Parse(reader.GetString(4));
+        return new(
+            reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+            ChannelConfiguration.Parse(reader.GetString(3)), state.ToApi(),
+            reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetBoolean(6),
+            reader.GetInt64(7), reader.GetDateTime(8), reader.GetDateTime(9),
+            reader.GetInt32(10));
+    }
+
+    private static async Task<ChannelAccountRecord?> ReadAccountContextAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        Guid ownerUserId,
+        Guid accountId,
+        bool forUpdate,
+        CancellationToken cancellationToken)
+    {
+        var sql = """
+            SELECT id, owner_user_id, type, configuration::text,
+                   authentication_state, authentication_display_name,
+                   enabled, revision
+            FROM channel_accounts
+            WHERE id = @id AND owner_user_id = @owner_user_id
+            """ + (forUpdate ? " FOR UPDATE;" : ";");
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("id", accountId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var context = new ChannelAccountContext(
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
+            ChannelConfiguration.Parse(reader.GetString(3)));
+        return new(
+            context,
+            ChannelAuthenticationStates.Parse(reader.GetString(4)),
+            reader.IsDBNull(5) ? null : reader.GetString(5),
+            reader.GetBoolean(6), reader.GetInt64(7));
+    }
+
+    private static async Task<AuthenticationPersistenceResult> PersistAuthenticationStatusAsync(
+        IConfiguration configuration,
+        Guid ownerUserId,
+        ChannelAccountRecord account,
+        ChannelAuthenticationStatus status,
+        bool forceRevision,
+        CancellationToken cancellationToken)
+    {
+        var state = status.Authenticated
+            ? ChannelAuthenticationState.Authenticated
+            : ChannelAuthenticationState.Invalid;
+        var needsPersistence = forceRevision
+            || account.AuthenticationState != state
+            || account.AuthenticationDisplayName != status.DisplayName
+            || !status.Authenticated && account.Enabled;
+        if (!needsPersistence) return new(account, StatusApplied: true);
+        const string sql = """
+            UPDATE channel_accounts
+            SET authentication_state = @authentication_state,
+                authentication_display_name = @display_name,
+                enabled = CASE WHEN @authenticated THEN enabled ELSE FALSE END,
+                revision = revision + 1,
+                updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner_user_id
+              AND revision = @expected_revision
+            RETURNING enabled, revision;
+            """;
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", account.Context.Id);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("expected_revision", account.Revision);
+        command.Parameters.AddWithValue("authentication_state", state.ToStorage());
+        command.Parameters.AddWithValue(
+            "display_name", (object?)status.DisplayName ?? DBNull.Value);
+        command.Parameters.AddWithValue("authenticated", status.Authenticated);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            await reader.DisposeAsync();
+            if (forceRevision)
+                throw new ChannelAuthenticationUnavailableException(
+                    "Channel account changed while authentication was being updated.");
+            var current = await ReadAccountContextAsync(
+                connection, null, ownerUserId, account.Context.Id, false,
+                cancellationToken);
+            return current is null
+                ? throw new ChannelAuthenticationUnavailableException(
+                    "Channel account disappeared while authentication was being refreshed.")
+                : new(current, StatusApplied: false);
+        }
+        return new(account with
+        {
+            AuthenticationState = state,
+            AuthenticationDisplayName = status.DisplayName,
+            Enabled = reader.GetBoolean(0),
+            Revision = reader.GetInt64(1)
+        }, StatusApplied: true);
+    }
+
+    private static object AuthenticationResponse(
+        ChannelAccountRecord account,
+        ChannelAuthenticationStatus? status) => new
+        {
+            accountId = account.Context.Id,
+            authenticated = status?.Authenticated ?? account.AuthenticationState.IsReady(),
+            state = account.AuthenticationState.ToApi(),
+            displayName = status?.DisplayName ?? account.AuthenticationDisplayName,
+            account.Enabled,
+            account.Revision
+        };
+
+    private static async Task<NpgsqlConnection> OpenAsync(
+        IConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        var connectionString = configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException(
+                "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+        var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        return connection;
+    }
+
+    private static IResult Invalid(string error) => Results.BadRequest(new { error });
+    private static IResult Conflict(string error) =>
+        Results.Conflict(new { error });
+    private static IResult ProviderUnavailable() => Results.Json(
+        new { error = "The default chat provider is unavailable." },
+        statusCode: StatusCodes.Status503ServiceUnavailable);
+    private static IResult UnsupportedAuthentication() => Results.Json(
+        new { error = "Channel authentication capability is unsupported." },
+        statusCode: StatusCodes.Status404NotFound);
+    private static IResult AuthenticationUnavailableResult() => Results.Json(
+        new { error = "Channel authentication is temporarily unavailable." },
+        statusCode: StatusCodes.Status503ServiceUnavailable);
+    private static bool AuthenticationUnavailable(
+        Exception exception,
+        CancellationToken cancellationToken) => exception is
+        ChannelAuthenticationUnavailableException or ChannelProtocolException
+        or NpgsqlException
+        || exception is OperationCanceledException
+            && !cancellationToken.IsCancellationRequested;
+    private static void PreventCaching(HttpContext context) =>
+        context.Response.Headers.CacheControl = "no-store";
+
+    private sealed record CreateChannelAccountRequest(
+        string? Name,
+        string? Type,
+        JsonElement? Configuration);
+
+    private sealed record UpdateChannelAccountRequest(
+        string? Name,
+        JsonElement? Configuration,
+        bool Enabled,
+        long ExpectedRevision);
+
+    private sealed record ConfigureChannelAuthenticationRequest(JsonElement? Credentials);
+
+    private sealed record StartFreshConversationManagementRequest(
+        string? RequestId,
+        long ExpectedRevision);
+
+    private sealed record SaveChannelBindingRequest(
+        Guid AccountId,
+        Guid AgentId,
+        string? DisplayName,
+        string? ConversationKind,
+        string? NativeScopeId,
+        string? NativeConversationId,
+        string? NativeThreadId,
+        bool Enabled,
+        IReadOnlyList<SaveAllowedUserRequest?>? AllowedUsers,
+        long? ExpectedRevision = null);
+
+    private sealed record SaveAllowedUserRequest(
+        string? NativeUserId,
+        string? DisplayName,
+        bool Enabled = true);
+
+    private sealed record NormalizedBinding(
+        string DisplayName,
+        string ConversationKind,
+        ChannelNativeAddress Address,
+        bool Enabled,
+        IReadOnlyList<NormalizedAllowedUser> AllowedUsers);
+
+    private sealed record NormalizedAllowedUser(
+        string NativeUserId,
+        string? DisplayName,
+        bool Enabled);
+
+    private sealed record ChannelAccountRecord(
+        ChannelAccountContext Context,
+        ChannelAuthenticationState AuthenticationState,
+        string? AuthenticationDisplayName,
+        bool Enabled,
+        long Revision)
+    {
+        internal string Type => Context.Type;
+    }
+
+    private sealed record AuthenticationPersistenceResult(
+        ChannelAccountRecord Account,
+        bool StatusApplied);
+
+    private sealed record ChannelAccountResponse(
+        Guid Id,
+        string Name,
+        string Type,
+        JsonElement Configuration,
+        string AuthenticationState,
+        string? AuthenticationDisplayName,
+        bool Enabled,
+        long Revision,
+        DateTime CreatedAt,
+        DateTime UpdatedAt,
+        int BindingCount);
+
+    private sealed record ChannelBindingResponse(
+        Guid Id,
+        Guid AccountId,
+        string AccountName,
+        string ChannelType,
+        Guid AgentId,
+        string AgentName,
+        Guid ConversationId,
+        string DisplayName,
+        string ConversationKind,
+        string? NativeScopeId,
+        string NativeConversationId,
+        string? NativeThreadId,
+        bool Enabled,
+        long Revision,
+        DateTime CreatedAt,
+        DateTime UpdatedAt,
+        IReadOnlyList<ChannelAllowedUserResponse> AllowedUsers);
+
+    private static object RotationResponse(
+        ChannelConversationRotation rotation,
+        bool replayed) => new
+        {
+            rotation.BindingId,
+            rotation.AgentId,
+            rotation.PreviousConversationId,
+            rotation.ConversationId,
+            rotation.BindingRevision,
+            replayed,
+            rotation.CreatedAt
+        };
+
+    private sealed record ChannelAllowedUserResponse(
+        Guid Id,
+        string NativeUserId,
+        string? DisplayName,
+        bool Enabled,
+        DateTime CreatedAt,
+        DateTime UpdatedAt);
+
+    private sealed record BindingRow(
+        Guid Id,
+        Guid AccountId,
+        string AccountName,
+        string ChannelType,
+        Guid AgentId,
+        string AgentName,
+        Guid ConversationId,
+        string DisplayName,
+        string ConversationKind,
+        string? NativeScopeId,
+        string NativeConversationId,
+        string? NativeThreadId,
+        bool Enabled,
+        long Revision,
+        DateTime CreatedAt,
+        DateTime UpdatedAt);
+}

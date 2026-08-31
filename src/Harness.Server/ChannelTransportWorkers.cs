@@ -1,0 +1,716 @@
+using System.Text.Json;
+using Npgsql;
+using NpgsqlTypes;
+
+internal sealed class ChannelTransportWakeSignal : IDisposable
+{
+    private readonly SemaphoreSlim _signal = new(0, 1);
+    internal void Signal()
+    {
+        try { _signal.Release(); }
+        catch (SemaphoreFullException) { }
+    }
+    internal Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+        _signal.WaitAsync(timeout, cancellationToken);
+    public void Dispose() => _signal.Dispose();
+}
+
+internal sealed record ChannelInboundReceipt(
+    Guid Id,
+    Guid OwnerUserId,
+    Guid AccountId,
+    string EventKey,
+    string Kind,
+    string ConversationKind,
+    ChannelNativeAddress Address,
+    string NativeUserId,
+    string? NativeUserDisplayName,
+    string NativeMessageId,
+    string? NativeGroupId,
+    string? Content,
+    DateTime? OccurredAt,
+    int AttemptCount);
+
+internal sealed class ChannelInboxStore(
+    IConfiguration configuration,
+    ChannelTransportWakeSignal wakeSignal)
+{
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException(
+            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    internal async Task ReceiveAsync(
+        ChannelAccountContext account,
+        ChannelInboundEnvelope input,
+        CancellationToken cancellationToken)
+    {
+        input = ChannelInboundContract.Validate(input);
+        const string sql = """
+            INSERT INTO channel_inbound_events (
+                id, owner_user_id, account_id, event_key, kind, conversation_kind,
+                native_scope_id, native_conversation_id, native_thread_id,
+                native_user_id, native_user_display_name, native_message_id,
+                native_group_id, content, occurred_at)
+            VALUES (
+                @id, @owner_user_id, @account_id, @event_key, @kind,
+                @conversation_kind, @scope_id, @conversation_id, @thread_id,
+                @user_id, @user_display_name, @message_id, @group_id, @content,
+                @occurred_at)
+            ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", Guid.NewGuid());
+        command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
+        command.Parameters.AddWithValue("account_id", account.Id);
+        command.Parameters.AddWithValue("event_key", input.EventKey);
+        command.Parameters.AddWithValue("kind", input.Kind);
+        command.Parameters.AddWithValue("conversation_kind", input.ConversationKind);
+        AddNullableText(command, "scope_id", input.Address.ScopeId);
+        command.Parameters.AddWithValue("conversation_id", input.Address.ConversationId);
+        AddNullableText(command, "thread_id", input.Address.ThreadId);
+        command.Parameters.AddWithValue("user_id", input.NativeUserId);
+        AddNullableText(command, "user_display_name", input.NativeUserDisplayName);
+        command.Parameters.AddWithValue("message_id", input.NativeMessageId);
+        AddNullableText(command, "group_id", input.NativeGroupId);
+        AddNullableText(command, "content", input.Content);
+        command.Parameters.Add("occurred_at", NpgsqlDbType.TimestampTz).Value =
+            (object?)input.OccurredAt ?? DBNull.Value;
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
+    }
+
+    internal async Task<ChannelInboundReceipt?> ClaimAsync(CancellationToken cancellationToken)
+    {
+        const string sql = """
+            WITH candidate AS (
+                SELECT id
+                FROM channel_inbound_events
+                WHERE available_at <= clock_timestamp()
+                  AND (status = 'received'
+                       OR status = 'processing' AND lease_until < clock_timestamp())
+                ORDER BY available_at, created_at, id
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            UPDATE channel_inbound_events e
+            SET status = 'processing',
+                attempt_count = attempt_count + 1,
+                lease_until = clock_timestamp() + interval '2 minutes',
+                updated_at = clock_timestamp()
+            FROM candidate
+            WHERE e.id = candidate.id
+            RETURNING e.id, e.owner_user_id, e.account_id, e.event_key, e.kind,
+                      e.conversation_kind, e.native_scope_id,
+                      e.native_conversation_id, e.native_thread_id,
+                      e.native_user_id, e.native_user_display_name,
+                      e.native_message_id, e.native_group_id, e.content,
+                      e.occurred_at, e.attempt_count;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        return new(
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
+            reader.GetString(4), reader.GetString(5),
+            new(reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetString(7),
+                reader.IsDBNull(8) ? null : reader.GetString(8)),
+            reader.GetString(9), reader.IsDBNull(10) ? null : reader.GetString(10),
+            reader.GetString(11), reader.IsDBNull(12) ? null : reader.GetString(12),
+            reader.IsDBNull(13) ? null : reader.GetString(13),
+            reader.IsDBNull(14) ? null : reader.GetDateTime(14), reader.GetInt32(15));
+    }
+
+    internal async Task FinishAsync(
+        Guid id,
+        string status,
+        string disposition,
+        string? error,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_inbound_events
+            SET status = @status, disposition = @disposition, error = @error,
+                content = CASE WHEN @status = 'ignored' THEN NULL ELSE content END,
+                native_user_display_name = CASE WHEN @status = 'ignored'
+                    THEN NULL ELSE native_user_display_name END,
+                lease_until = NULL, updated_at = clock_timestamp()
+            WHERE id = @id AND status = 'processing';
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("status", status);
+        command.Parameters.AddWithValue("disposition", disposition);
+        AddNullableText(command, "error", error is null ? null : Bound(error, 1_000));
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task FinishWithResponseAsync(
+        Guid id,
+        string status,
+        string disposition,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            WITH finished AS (
+                UPDATE channel_inbound_events
+                SET status = @status, disposition = @disposition, error = NULL,
+                    lease_until = NULL, updated_at = clock_timestamp()
+                WHERE id = @id AND status = 'processing'
+                RETURNING id, owner_user_id, account_id, conversation_kind,
+                          native_scope_id, native_conversation_id, native_thread_id,
+                          native_user_id, native_group_id
+            )
+            INSERT INTO channel_outbox (
+                id, owner_user_id, account_id, source_event_id, conversation_kind,
+                native_scope_id, native_conversation_id, native_thread_id,
+                native_target_user_id, native_group_id, content)
+            SELECT gen_random_uuid(), owner_user_id, account_id, id, conversation_kind,
+                   native_scope_id, native_conversation_id, native_thread_id,
+                   CASE WHEN conversation_kind='direct' THEN native_user_id ELSE NULL END,
+                   native_group_id, @content
+            FROM finished
+            ON CONFLICT (source_event_id) DO NOTHING;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("status", status);
+        command.Parameters.AddWithValue("disposition", disposition);
+        command.Parameters.AddWithValue("content", content);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
+    }
+
+    internal async Task RequeueAsync(
+        Guid id,
+        TimeSpan delay,
+        string disposition,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_inbound_events
+            SET status = 'received', disposition = @disposition,
+                available_at = clock_timestamp() + @delay,
+                lease_until = NULL, updated_at = clock_timestamp()
+            WHERE id = @id AND status = 'processing';
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("disposition", disposition);
+        command.Parameters.AddWithValue("delay", delay);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        wakeSignal.Signal();
+    }
+
+    internal string ConnectionString => _connectionString;
+
+    internal static void AddNullableText(NpgsqlCommand command, string name, string? value) =>
+        command.Parameters.Add(name, NpgsqlDbType.Text).Value = (object?)value ?? DBNull.Value;
+
+    internal static string Bound(string value, int maximum) =>
+        value.Length <= maximum ? value : value[..maximum];
+}
+
+internal sealed class ChannelInboxWorker(
+    ChannelInboxStore store,
+    IChannelConversationControl conversationControl,
+    ConversationTurnAdmissionService turnAdmission,
+    RunWorkerWakeSignal runWakeSignal,
+    AssistantDeltaBroadcaster broadcaster,
+    ChannelTransportWakeSignal wakeSignal,
+    DatabaseInitializationReadiness readiness,
+    ILogger<ChannelInboxWorker> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await readiness.WaitAsync(stoppingToken);
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                ChannelInboundReceipt? receipt;
+                try { receipt = await store.ClaimAsync(stoppingToken); }
+                catch (Exception exception) when (
+                    exception is NpgsqlException or TimeoutException)
+                {
+                    logger.LogWarning(exception, "Channel inbox claim failed; retrying");
+                    await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                    continue;
+                }
+                if (receipt is null)
+                {
+                    await wakeSignal.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken);
+                    continue;
+                }
+                try { await ProcessAsync(receipt, stoppingToken); }
+                catch (Exception exception) when (
+                    exception is NpgsqlException or TimeoutException)
+                {
+                    logger.LogWarning(exception,
+                        "Channel inbound event {EventId} hit a transient storage failure",
+                        receipt.Id);
+                    try
+                    {
+                        await store.RequeueAsync(receipt.Id, TimeSpan.FromSeconds(2),
+                            "storage_retry", stoppingToken);
+                    }
+                    catch (Exception requeueException) when (
+                        requeueException is NpgsqlException or TimeoutException)
+                    {
+                        // The lease is the final recovery boundary if the database is down.
+                        logger.LogWarning(requeueException,
+                            "Channel inbound event {EventId} could not be requeued; its lease will recover it",
+                            receipt.Id);
+                    }
+                }
+                catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(exception,
+                        "Channel inbound event {EventId} failed", receipt.Id);
+                    await store.FinishAsync(receipt.Id, "failed", "processing_error",
+                        exception.Message, stoppingToken);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    internal async Task ProcessAsync(
+        ChannelInboundReceipt receipt,
+        CancellationToken cancellationToken)
+    {
+        if (receipt.Kind == "start_fresh")
+        {
+            var outcome = await conversationControl.StartFreshFromChannelAsync(new(
+                receipt.AccountId, receipt.Address, receipt.NativeUserId,
+                receipt.EventKey), cancellationToken);
+            switch (outcome.Status)
+            {
+                case ChannelConversationRotationStatus.Started:
+                case ChannelConversationRotationStatus.Replayed:
+                    await store.FinishWithResponseAsync(receipt.Id, "admitted",
+                        "conversation_rotated", "Started a fresh Harness conversation.",
+                        cancellationToken);
+                    return;
+                case ChannelConversationRotationStatus.Busy:
+                    await store.FinishWithResponseAsync(receipt.Id, "failed",
+                        "conversation_busy",
+                        "The current Harness conversation is still running. Try /new again when it finishes.",
+                        cancellationToken);
+                    return;
+                case ChannelConversationRotationStatus.ProviderUnavailable:
+                    await store.FinishWithResponseAsync(receipt.Id, "failed",
+                        "provider_unavailable",
+                        "A fresh Harness conversation could not be started because its agent has no available chat provider.",
+                        cancellationToken);
+                    return;
+                case ChannelConversationRotationStatus.DeniedOrNotFound:
+                    await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
+                        null, cancellationToken);
+                    return;
+                default:
+                    throw new InvalidOperationException(
+                        $"Unexpected channel conversation rotation outcome '{outcome.Status}'.");
+            }
+        }
+
+        var admission = await AdmitTurnAsync(receipt, cancellationToken);
+        switch (admission.Status)
+        {
+            case ConversationTurnAdmissionStatus.Admitted:
+            case ConversationTurnAdmissionStatus.Replayed:
+                runWakeSignal.Signal();
+                broadcaster.NotifyDurableStateChanged(
+                    receipt.OwnerUserId, admission.ConversationId!.Value);
+                break;
+            case ConversationTurnAdmissionStatus.Busy:
+                await store.RequeueAsync(receipt.Id, TimeSpan.FromSeconds(1),
+                    "waiting_for_active_run", cancellationToken);
+                break;
+            case ConversationTurnAdmissionStatus.NotFound:
+                await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
+                    null, cancellationToken);
+                break;
+            case ConversationTurnAdmissionStatus.ProviderDisabled:
+            case ConversationTurnAdmissionStatus.ProviderUnsupported:
+                await store.FinishWithResponseAsync(receipt.Id, "failed",
+                    "provider_unavailable",
+                    "Harness could not accept that message because the bound agent has no available chat provider.",
+                    cancellationToken);
+                break;
+            default:
+                throw new InvalidOperationException(
+                    $"Unexpected channel turn admission outcome '{admission.Status}'.");
+        }
+    }
+
+    private async Task<ConversationTurnAdmissionOutcome> AdmitTurnAsync(
+        ChannelInboundReceipt receipt,
+        CancellationToken cancellationToken)
+    {
+        const string routeSql = """
+            SELECT b.id, b.conversation_id
+            FROM channel_accounts a
+            INNER JOIN channel_bindings b
+              ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
+            INNER JOIN channel_allowed_users u
+              ON u.binding_id = b.id AND u.owner_user_id = b.owner_user_id
+            INNER JOIN conversations c
+              ON c.id = b.conversation_id AND c.owner_user_id = b.owner_user_id
+            WHERE a.id = @account_id AND a.owner_user_id = @owner_user_id
+              AND a.enabled AND a.authentication_state IN ('not_required', 'authenticated')
+              AND b.enabled AND b.conversation_kind = @conversation_kind
+              AND b.native_scope_id IS NOT DISTINCT FROM @scope_id
+              AND b.native_conversation_id = @conversation_id
+              AND b.native_thread_id IS NOT DISTINCT FROM @thread_id
+              AND u.native_user_id = @user_id AND u.enabled
+            FOR UPDATE OF b, c;
+            """;
+        const string admitSql = "UPDATE channel_inbound_events SET status='admitted', disposition='turn_admitted', binding_id=@binding_id, conversation_id=@conversation_id, run_id=@run_id, lease_until=NULL, error=NULL, updated_at=clock_timestamp() WHERE id=@id AND status='processing'";
+
+        await using var connection = new NpgsqlConnection(store.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var ownerLock = new NpgsqlCommand(
+            "SELECT 1 FROM users WHERE id=@owner_user_id FOR UPDATE", connection, transaction))
+        {
+            ownerLock.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);
+            await ownerLock.ExecuteScalarAsync(cancellationToken);
+        }
+        Guid bindingId;
+        Guid conversationId;
+        await using (var route = new NpgsqlCommand(routeSql, connection, transaction))
+        {
+            route.Parameters.AddWithValue("account_id", receipt.AccountId);
+            route.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);
+            route.Parameters.AddWithValue("conversation_kind", receipt.ConversationKind);
+            ChannelInboxStore.AddNullableText(route, "scope_id", receipt.Address.ScopeId);
+            route.Parameters.AddWithValue("conversation_id", receipt.Address.ConversationId);
+            ChannelInboxStore.AddNullableText(route, "thread_id", receipt.Address.ThreadId);
+            route.Parameters.AddWithValue("user_id", receipt.NativeUserId);
+            await using var reader = await route.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                return new(ConversationTurnAdmissionStatus.NotFound);
+            bindingId = reader.GetGuid(0);
+            conversationId = reader.GetGuid(1);
+        }
+        var outcome = await turnAdmission.AdmitInTransactionAsync(
+            connection, transaction, receipt.OwnerUserId, conversationId,
+            receipt.Content!, $"channel:{receipt.Id:N}", cancellationToken);
+        if (outcome.Status is not (
+                ConversationTurnAdmissionStatus.Admitted or
+                ConversationTurnAdmissionStatus.Replayed))
+            return outcome;
+        await using (var admit = new NpgsqlCommand(admitSql, connection, transaction))
+        {
+            admit.Parameters.AddWithValue("binding_id", bindingId);
+            admit.Parameters.AddWithValue("conversation_id", conversationId);
+            admit.Parameters.AddWithValue("run_id", outcome.RunId!.Value);
+            admit.Parameters.AddWithValue("id", receipt.Id);
+            if (await admit.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("Channel event was no longer leased while admitting it.");
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return outcome;
+    }
+}
+
+internal sealed record ChannelOutboxItem(
+    Guid Id,
+    Guid AccountId,
+    string ChannelType,
+    int AttemptNumber,
+    ChannelDelivery Delivery);
+
+internal sealed class ChannelOutboxStore(
+    IConfiguration configuration,
+    ChannelTransportWakeSignal wakeSignal)
+{
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException(
+            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    internal async Task EnqueueResponseAsync(
+        Guid eventId,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            INSERT INTO channel_outbox (
+                id, owner_user_id, account_id, source_event_id, conversation_kind,
+                native_scope_id, native_conversation_id, native_thread_id,
+                native_target_user_id, native_group_id, content)
+            SELECT gen_random_uuid(), owner_user_id, account_id, id, conversation_kind,
+                   native_scope_id, native_conversation_id, native_thread_id,
+                   CASE WHEN conversation_kind='direct' THEN native_user_id ELSE NULL END,
+                   native_group_id, @content
+            FROM channel_inbound_events WHERE id=@event_id
+            ON CONFLICT (source_event_id) DO NOTHING;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("event_id", eventId);
+        command.Parameters.AddWithValue("content", content);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
+    }
+
+    internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken)
+    {
+        const string sql = """
+            INSERT INTO channel_outbox (
+                id, owner_user_id, account_id, source_event_id, conversation_kind,
+                native_scope_id, native_conversation_id, native_thread_id,
+                native_target_user_id, native_group_id, content)
+            SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id,
+                   e.conversation_kind, e.native_scope_id, e.native_conversation_id,
+                   e.native_thread_id,
+                   CASE WHEN e.conversation_kind='direct' THEN e.native_user_id ELSE NULL END,
+                   e.native_group_id,
+                   CASE WHEN r.status='succeeded' THEN terminal.content
+                        ELSE 'Harness could not complete that request.' END
+            FROM channel_inbound_events e
+            INNER JOIN runs r ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
+            LEFT JOIN LATERAL (
+                SELECT content FROM messages
+                WHERE run_id=r.id AND owner_user_id=r.owner_user_id AND role='assistant'
+                ORDER BY run_sequence DESC, created_at DESC, id DESC LIMIT 1
+            ) terminal ON TRUE
+            WHERE e.status='admitted' AND e.kind='message'
+              AND r.status IN ('succeeded','failed','cancelled')
+              AND (r.status <> 'succeeded' OR terminal.content IS NOT NULL)
+            ON CONFLICT (source_event_id) DO NOTHING;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) > 0) wakeSignal.Signal();
+    }
+
+    internal async Task<ChannelOutboxItem?> ClaimAsync(CancellationToken cancellationToken)
+    {
+        const string sql = """
+            WITH recovered AS (
+                UPDATE channel_outbox
+                SET status='indeterminate', lease_until=NULL,
+                    dispatched_at=COALESCE(dispatched_at, clock_timestamp()),
+                    last_error='Harness restarted or lost storage while a channel send was in progress; delivery is unknown.',
+                    updated_at=clock_timestamp()
+                WHERE status='sending' AND lease_until < clock_timestamp()
+                RETURNING id, attempt_count
+            ), recovered_attempts AS (
+                UPDATE channel_delivery_attempts d
+                SET outcome='indeterminate',
+                    error='Harness restarted or lost storage while a channel send was in progress; delivery is unknown.',
+                    completed_at=clock_timestamp()
+                FROM recovered r
+                WHERE d.outbox_id=r.id AND d.attempt_number=r.attempt_count
+                  AND d.outcome='sending'
+            ), candidate AS (
+                SELECT o.id FROM channel_outbox o
+                INNER JOIN channel_accounts a
+                  ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
+                WHERE a.enabled
+                  AND a.authentication_state IN ('not_required', 'authenticated')
+                  AND o.available_at <= clock_timestamp()
+                  AND o.status='queued'
+                ORDER BY o.available_at, o.created_at, o.id
+                FOR UPDATE OF o SKIP LOCKED LIMIT 1
+            ), claimed AS (
+                UPDATE channel_outbox o
+                SET status='sending', attempt_count=attempt_count+1,
+                    lease_until=clock_timestamp()+interval '3 minutes',
+                    updated_at=clock_timestamp()
+                FROM candidate WHERE o.id=candidate.id
+                RETURNING o.*
+            ), attempt AS (
+                INSERT INTO channel_delivery_attempts (
+                    id, outbox_id, attempt_number, outcome)
+                SELECT gen_random_uuid(), id, attempt_count, 'sending' FROM claimed
+            )
+            SELECT claimed.id, claimed.account_id, a.type, claimed.attempt_count,
+                   conversation_kind,
+                   native_scope_id, native_conversation_id, native_thread_id,
+                   native_target_user_id, native_group_id, content
+            FROM claimed
+            INNER JOIN channel_accounts a
+              ON a.id=claimed.account_id AND a.owner_user_id=claimed.owner_user_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var id = reader.GetGuid(0);
+        var delivery = new ChannelDelivery(id, reader.GetString(4),
+            new(reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetString(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7)),
+            reader.IsDBNull(8) ? null : reader.GetString(8),
+            reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetString(10));
+        return new(id, reader.GetGuid(1), reader.GetString(2), reader.GetInt32(3), delivery);
+    }
+
+    internal async Task CompleteAsync(
+        ChannelOutboxItem item,
+        ChannelSendResult result,
+        CancellationToken cancellationToken)
+    {
+        var (status, attemptOutcome, delay) = result.Outcome switch
+        {
+            ChannelSendOutcome.Retryable when item.AttemptNumber < 8 =>
+                ("queued", "retryable", RetryDelay(item)),
+            ChannelSendOutcome.Retryable => ("failed", "failed", TimeSpan.Zero),
+            ChannelSendOutcome.Indeterminate => ("indeterminate", "indeterminate", TimeSpan.Zero),
+            ChannelSendOutcome.Rejected => ("rejected", "rejected", TimeSpan.Zero),
+            _ => ("failed", "failed", TimeSpan.Zero)
+        };
+        const string sql = """
+            WITH changed AS (
+            UPDATE channel_outbox
+            SET status=@status, available_at=clock_timestamp()+@delay,
+                lease_until=NULL, last_error=@error, rejection_code=@code,
+                dispatched_at=CASE WHEN @status='indeterminate'
+                    THEN clock_timestamp() ELSE dispatched_at END,
+                updated_at=clock_timestamp()
+            WHERE id=@id AND status='sending' AND attempt_count=@attempt
+            RETURNING id, attempt_count
+            )
+            UPDATE channel_delivery_attempts
+            SET outcome=@outcome, error=@error, rejection_code=@code,
+                completed_at=clock_timestamp()
+            FROM changed
+            WHERE outbox_id=changed.id
+              AND attempt_number=changed.attempt_count AND outcome='sending';
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", item.Id);
+        command.Parameters.AddWithValue("attempt", item.AttemptNumber);
+        command.Parameters.AddWithValue("status", status);
+        command.Parameters.AddWithValue("outcome", attemptOutcome);
+        command.Parameters.AddWithValue("delay", delay);
+        ChannelInboxStore.AddNullableText(command, "error", result.Error is null
+            ? null : ChannelInboxStore.Bound(result.Error, 1_000));
+        command.Parameters.Add("code", NpgsqlDbType.Integer).Value =
+            (object?)result.RejectionCode ?? DBNull.Value;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        if (status == "queued") wakeSignal.Signal();
+    }
+
+    private static TimeSpan RetryDelay(ChannelOutboxItem item)
+    {
+        var baseline = Math.Min(60, 1 << Math.Min(item.AttemptNumber, 6));
+        var hash = (uint)item.Id.GetHashCode();
+        var jitter = 0.8 + hash % 401 / 1_000d;
+        return TimeSpan.FromSeconds(baseline * jitter);
+    }
+
+    internal async Task ApplyRejectionAsync(
+        ChannelAccountContext account,
+        Guid deliveryId,
+        int? code,
+        string error,
+        string attribution,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            WITH changed AS (
+            UPDATE channel_outbox
+            SET status='rejected', rejection_code=@code,
+                rejection_attribution=@attribution, last_error=@error,
+                lease_until=NULL,
+                dispatched_at=COALESCE(dispatched_at, clock_timestamp()),
+                updated_at=clock_timestamp()
+            WHERE id=@id AND account_id=@account_id AND owner_user_id=@owner_user_id
+              AND status IN ('sending', 'indeterminate')
+            RETURNING id, attempt_count
+            )
+            UPDATE channel_delivery_attempts d
+            SET outcome='rejected', error=@error, rejection_code=@code,
+                completed_at=COALESCE(completed_at, clock_timestamp())
+            FROM changed c
+            WHERE d.outbox_id=c.id AND d.attempt_number=c.attempt_count;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", deliveryId);
+        command.Parameters.AddWithValue("account_id", account.Id);
+        command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
+        command.Parameters.AddWithValue("error", ChannelInboxStore.Bound(error, 1_000));
+        command.Parameters.AddWithValue("attribution", attribution);
+        command.Parameters.Add("code", NpgsqlDbType.Integer).Value = (object?)code ?? DBNull.Value;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+}
+
+internal sealed class ChannelOutboxWorker(
+    ChannelOutboxStore store,
+    ChannelRuntimeTransportCatalog runtimes,
+    ChannelTransportWakeSignal wakeSignal,
+    DatabaseInitializationReadiness readiness,
+    ILogger<ChannelOutboxWorker> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await readiness.WaitAsync(stoppingToken);
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                ChannelOutboxItem? item;
+                try
+                {
+                    await store.ProjectTerminalRunsAsync(stoppingToken);
+                    item = await store.ClaimAsync(stoppingToken);
+                }
+                catch (Exception exception) when (
+                    exception is NpgsqlException or TimeoutException)
+                {
+                    logger.LogWarning(exception, "Channel outbox storage failed; retrying");
+                    await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                    continue;
+                }
+                if (item is null)
+                {
+                    await wakeSignal.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);
+                    continue;
+                }
+                ChannelSendResult result;
+                try
+                {
+                    result = await runtimes.Resolve(item.ChannelType)
+                        .SendAsync(item.AccountId, item.Delivery, stoppingToken);
+                }
+                catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(exception,
+                        "Channel delivery {DeliveryId} failed locally", item.Id);
+                    // A transport must explicitly return Retryable only when it knows
+                    // nothing crossed the wire. An exception provides no such proof.
+                    result = new(ChannelSendOutcome.Indeterminate, exception.Message);
+                }
+                try { await store.CompleteAsync(item, result, stoppingToken); }
+                catch (Exception exception) when (
+                    exception is NpgsqlException or TimeoutException)
+                {
+                    // Never redispatch an expired "sending" row: recovery marks it
+                    // indeterminate because the frame may already be on the wire.
+                    logger.LogWarning(exception,
+                        "Channel delivery {DeliveryId} outcome could not be persisted; its lease will recover it as indeterminate",
+                        item.Id);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+}

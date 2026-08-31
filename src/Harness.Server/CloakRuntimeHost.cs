@@ -1,0 +1,580 @@
+using System.Text.Json;
+using Npgsql;
+using NpgsqlTypes;
+
+internal sealed class ChannelRuntimeWakeSignal : IDisposable
+{
+    private readonly SemaphoreSlim _signal = new(0, 1);
+    internal void Signal()
+    {
+        try { _signal.Release(); }
+        catch (SemaphoreFullException) { }
+    }
+    internal async Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        await _signal.WaitAsync(timeout, cancellationToken);
+    }
+    public void Dispose() => _signal.Dispose();
+}
+
+internal sealed record CloakRuntimeAccount(
+    ChannelAccountContext Context,
+    long Revision,
+    CloakAccountConfiguration Configuration);
+
+internal sealed class CloakRuntimeControl(
+    IServiceProvider services,
+    ChannelRuntimeWakeSignal wakeSignal)
+{
+    internal void Signal() => wakeSignal.Signal();
+
+    internal Task StopAccountAsync(Guid accountId, CancellationToken cancellationToken) =>
+        services.GetRequiredService<CloakRuntimeHost>()
+            .StopAccountAsync(accountId, cancellationToken);
+}
+
+internal static class CloakInboundMapper
+{
+    internal static ChannelInboundEnvelope Parse(JsonElement value)
+    {
+        var kind = Required(value, "kind", 50);
+        if (kind is not ("message" or "start_fresh"))
+            throw new ChannelProtocolException(
+                "Cloak bridge returned an unknown event kind.");
+        var conversationKind = Required(value, "conversationKind", 20);
+        if (conversationKind is not ("direct" or "group"))
+            throw new ChannelProtocolException(
+                "Cloak bridge returned an unknown conversation kind.");
+        var address = ChannelManagementValidation.ValidateNativeAddress(new(
+            Optional(value, "scopeId", 500), Required(value, "conversationId", 500),
+            Optional(value, "threadId", 500)));
+        if (conversationKind == "direct" && address.ScopeId is not null
+            || conversationKind == "group" && address.ScopeId is null)
+            throw new ChannelProtocolException(
+                "Cloak bridge returned inconsistent message topology.");
+        var content = Optional(value, "content", 20_000);
+        if (kind == "message" && string.IsNullOrWhiteSpace(content)
+            || kind == "start_fresh" && content is not null)
+            throw new ChannelProtocolException(
+                "Cloak bridge returned invalid event content.");
+        DateTime? occurredAt = null;
+        if (Optional(value, "occurredAt", 100) is { } occurredText)
+        {
+            if (!DateTime.TryParse(occurredText, null,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var occurred)
+                || occurred.Kind == DateTimeKind.Unspecified)
+                throw new ChannelProtocolException(
+                    "Cloak bridge returned an invalid timestamp.");
+            occurredAt = occurred.ToUniversalTime();
+        }
+        return new(
+            Required(value, "eventKey", 500), kind, conversationKind, address,
+            Required(value, "userId", 500), Optional(value, "userDisplayName", 500),
+            Required(value, "messageId", 500), Optional(value, "groupId", 500),
+            content, occurredAt);
+    }
+
+    private static string Required(JsonElement value, string name, int maximum) =>
+        Optional(value, name, maximum)
+        ?? throw new ChannelProtocolException(
+            $"Cloak bridge returned an invalid {name} field.");
+
+    private static string? Optional(JsonElement value, string name, int maximum)
+    {
+        if (!value.TryGetProperty(name, out var property)
+            || property.ValueKind == JsonValueKind.Null) return null;
+        if (property.ValueKind != JsonValueKind.String)
+            throw new ChannelProtocolException(
+                $"Cloak bridge returned an invalid {name} field.");
+        var result = property.GetString();
+        if (string.IsNullOrWhiteSpace(result) || result.Length > maximum)
+            throw new ChannelProtocolException(
+                $"Cloak bridge returned an invalid {name} field.");
+        return result;
+    }
+}
+
+internal sealed class CloakRuntimeHost(
+    IConfiguration configuration,
+    DatabaseInitializationReadiness readiness,
+    CloakCredentialStore credentials,
+    ICloakBridgeLauncher bridge,
+    ChannelInboxStore inbox,
+    ChannelOutboxStore outbox,
+    ChannelRuntimeWakeSignal wakeSignal,
+    ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport
+{
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException(
+            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Dictionary<Guid, RunningAccount> _running = [];
+    private readonly Dictionary<Guid, RetryState> _retries = [];
+    private readonly Dictionary<Guid, Dictionary<string, string>> _permissionWarnings = [];
+
+    public string ChannelType => CloakChannelAdapter.Type;
+
+    internal void Signal() => wakeSignal.Signal();
+
+    internal async Task StopAccountAsync(Guid accountId, CancellationToken cancellationToken)
+    {
+        RunningAccount? running = null;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_running.Remove(accountId, out var found)) running = found;
+            _retries.Remove(accountId);
+            _permissionWarnings.Remove(accountId);
+        }
+        finally { _gate.Release(); }
+        if (running is not null) await running.Process.DisposeAsync();
+        await MarkStoppedAsync(accountId, cancellationToken);
+        wakeSignal.Signal();
+    }
+
+    public async Task<ChannelSendResult> SendAsync(
+        Guid accountId,
+        ChannelDelivery delivery,
+        CancellationToken cancellationToken)
+    {
+        CloakBridgeProcess? process;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            process = _running.TryGetValue(accountId, out var running)
+                      && running.Ready && !running.Process.HasExited
+                ? running.Process : null;
+        }
+        finally { _gate.Release(); }
+        return process is null
+            ? new(ChannelSendOutcome.Retryable, "Cloak account is not connected.")
+            : await process.SendAsync(delivery, cancellationToken);
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await readiness.WaitAsync(stoppingToken);
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try { await SynchronizeAsync(stoppingToken); }
+                catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(exception, "Cloak account synchronization failed");
+                }
+                await wakeSignal.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally
+        {
+            RunningAccount[] processes;
+            await _gate.WaitAsync(CancellationToken.None);
+            try { processes = _running.Values.ToArray(); _running.Clear(); }
+            finally { _gate.Release(); }
+            await Task.WhenAll(processes.Select(
+                running => running.Process.DisposeAsync().AsTask()));
+        }
+    }
+
+    private async Task SynchronizeAsync(CancellationToken cancellationToken)
+    {
+        var desired = await ReadDesiredAsync(cancellationToken);
+        List<(RunningAccount Account, bool Exited)> stopped = [];
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            foreach (var (id, running) in _running.ToArray())
+            {
+                if (!desired.TryGetValue(id, out var account)
+                    || account.Revision != running.Revision
+                    || running.Process.HasExited)
+                {
+                    _running.Remove(id);
+                    var exited = running.Process.HasExited
+                                 && desired.TryGetValue(id, out account)
+                                 && account.Revision == running.Revision;
+                    stopped.Add((running, exited));
+                    if (exited) ScheduleRetryLocked(id, running.Revision);
+                    else
+                    {
+                        _retries.Remove(id);
+                        _permissionWarnings.Remove(id);
+                    }
+                }
+            }
+        }
+        finally { _gate.Release(); }
+        foreach (var (running, _) in stopped) await running.Process.DisposeAsync();
+        foreach (var (running, exited) in stopped)
+            if (exited) await MarkExitedAsync(running.AccountId, cancellationToken);
+            else await MarkStoppedAsync(running.AccountId, cancellationToken);
+
+        foreach (var account in desired.Values)
+        {
+            await _gate.WaitAsync(cancellationToken);
+            try
+            {
+                if (_running.ContainsKey(account.Context.Id)) continue;
+                if (_retries.TryGetValue(account.Context.Id, out var retry))
+                {
+                    if (retry.Revision != account.Revision)
+                        _retries.Remove(account.Context.Id);
+                    else if (retry.NextAttemptAt > DateTime.UtcNow)
+                        continue;
+                }
+            }
+            finally { _gate.Release(); }
+            await StartAccountAsync(account, cancellationToken);
+        }
+    }
+
+    private async Task StartAccountAsync(
+        CloakRuntimeAccount account,
+        CancellationToken cancellationToken)
+    {
+        await WriteStatusAsync(account.Context, "starting", null, null, null,
+            cancellationToken);
+        await _gate.WaitAsync(cancellationToken);
+        try { _permissionWarnings.Remove(account.Context.Id); }
+        finally { _gate.Release(); }
+        try
+        {
+            var token = await credentials.ReadTokenAsync(account.Context, cancellationToken)
+                        ?? throw new ChannelAuthenticationUnavailableException(
+                            "Stored Cloak credentials are unavailable.");
+            var readyObserved = 0;
+            var process = await bridge.StartAsync(
+                account.Context, account.Configuration, token,
+                credentials.PrepareKeystorePath(account.Context), verification: false,
+                value =>
+                {
+                    if (value.TryGetProperty("type", out var eventType)
+                        && eventType.GetString() == "ready")
+                        Interlocked.Exchange(ref readyObserved, 1);
+                    return HandleEventAsync(account.Context, value);
+                }, cancellationToken);
+            await _gate.WaitAsync(cancellationToken);
+            try
+            {
+                if (!_running.TryAdd(account.Context.Id,
+                        new(account.Context.Id, account.Revision, process,
+                            Ready: Volatile.Read(ref readyObserved) == 1)))
+                    await process.DisposeAsync();
+                else
+                    _retries.Remove(account.Context.Id);
+            }
+            finally { _gate.Release(); }
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(exception, "Cloak account {AccountId} could not start",
+                account.Context.Id);
+            await WriteStatusAsync(account.Context, "error", null, null,
+                SafeError(exception), cancellationToken);
+            await _gate.WaitAsync(cancellationToken);
+            try { ScheduleRetryLocked(account.Context.Id, account.Revision); }
+            finally { _gate.Release(); }
+        }
+    }
+
+    private async Task HandleEventAsync(ChannelAccountContext account, JsonElement value)
+    {
+        if (!value.TryGetProperty("type", out var typeValue)) return;
+        switch (typeValue.GetString())
+        {
+            case "ready":
+                {
+                    var identity = CloakBridgeLauncher.ReadIdentity(value);
+                    string? warning;
+                    await _gate.WaitAsync();
+                    try
+                    {
+                        if (_running.TryGetValue(account.Id, out var running))
+                            _running[account.Id] = running with { Ready = true };
+                        _retries.Remove(account.Id);
+                        warning = PermissionWarningLocked(account.Id);
+                    }
+                    finally { _gate.Release(); }
+                    await WriteStatusAsync(account, "ready", identity.BotId,
+                        identity.DisplayName, warning, CancellationToken.None);
+                    break;
+                }
+            case "permissions":
+                {
+                    if (!TryReadPermissions(value, out var serverId,
+                            out var viewText, out var messageSend)) break;
+                    string? warning;
+                    bool ready;
+                    await _gate.WaitAsync();
+                    try
+                    {
+                        if (!_permissionWarnings.TryGetValue(account.Id, out var warnings))
+                            _permissionWarnings[account.Id] = warnings = [];
+                        if (viewText && messageSend)
+                            warnings.Remove(serverId!);
+                        else
+                        {
+                            var missing = new List<string>(2);
+                            if (!viewText) missing.Add("view_text");
+                            if (!messageSend) missing.Add("message_send");
+                            warnings[serverId!] =
+                                $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
+                        }
+                        warning = PermissionWarningLocked(account.Id);
+                        ready = _running.TryGetValue(account.Id, out var running)
+                                && running.Ready;
+                    }
+                    finally { _gate.Release(); }
+                    await WriteStatusAsync(account, ready ? "ready" : "starting",
+                        null, null, warning, CancellationToken.None);
+                    break;
+                }
+            case "inbound":
+                await inbox.ReceiveAsync(
+                    account, CloakInboundMapper.Parse(value), CancellationToken.None);
+                break;
+            case "send_rejected":
+                if (ReadRejection(value) is { } rejection)
+                    await outbox.ApplyRejectionAsync(
+                        account, rejection.DeliveryId, rejection.Code, rejection.Error,
+                        "best_effort", CancellationToken.None);
+                break;
+            case "lifecycle":
+                {
+                    var status = value.TryGetProperty("status", out var statusValue)
+                        ? statusValue.GetString() : null;
+                    if (status is "reconnecting" or "disconnected")
+                    {
+                        await _gate.WaitAsync();
+                        try
+                        {
+                            if (_running.TryGetValue(account.Id, out var running))
+                                _running[account.Id] = running with { Ready = false };
+                        }
+                        finally { _gate.Release(); }
+                        await WriteStatusAsync(account,
+                            status == "reconnecting" ? "reconnecting" : "error",
+                            null, null,
+                            status == "disconnected" ? ReadOptionalError(value) : null,
+                            CancellationToken.None);
+                    }
+                    else if (status == "ready")
+                    {
+                        string? warning;
+                        await _gate.WaitAsync();
+                        try
+                        {
+                            if (_running.TryGetValue(account.Id, out var running))
+                                _running[account.Id] = running with { Ready = true };
+                            warning = PermissionWarningLocked(account.Id);
+                        }
+                        finally { _gate.Release(); }
+                        await WriteStatusAsync(account, "ready", null, null, warning,
+                            CancellationToken.None);
+                    }
+                    break;
+                }
+            case "fatal":
+                await WriteStatusAsync(account, "error", null, null,
+                    ReadOptionalError(value) ?? "Cloak adapter failed.",
+                    CancellationToken.None);
+                break;
+            case "error":
+                {
+                    bool ready;
+                    await _gate.WaitAsync();
+                    try
+                    {
+                        ready = _running.TryGetValue(account.Id, out var running)
+                                && running.Ready;
+                    }
+                    finally { _gate.Release(); }
+                    await WriteStatusAsync(account, ready ? "ready" : "error", null, null,
+                        ReadOptionalError(value) ?? "Cloak adapter reported an error.",
+                        CancellationToken.None);
+                    break;
+                }
+        }
+    }
+
+    private async Task<Dictionary<Guid, CloakRuntimeAccount>> ReadDesiredAsync(
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT id, owner_user_id, type, configuration::text, revision
+            FROM channel_accounts
+            WHERE type = 'cloak' AND enabled
+              AND authentication_state = 'authenticated';
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var result = new Dictionary<Guid, CloakRuntimeAccount>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var context = new ChannelAccountContext(
+                reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
+                ChannelConfiguration.Parse(reader.GetString(3)));
+            result.Add(context.Id, new(context, reader.GetInt64(4),
+                CloakAccountConfiguration.Parse(context.Configuration)));
+        }
+        return result;
+    }
+
+    private async Task WriteStatusAsync(
+        ChannelAccountContext account,
+        string status,
+        string? botId,
+        string? displayName,
+        string? error,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            INSERT INTO channel_account_runtime (
+                account_id, owner_user_id, status, bot_id, bot_display_name,
+                last_error, connected_at)
+            VALUES (
+                @account_id, @owner_user_id, @status, @bot_id, @display_name,
+                @error, CASE WHEN @status = 'ready' THEN clock_timestamp() ELSE NULL END)
+            ON CONFLICT (account_id, owner_user_id) DO UPDATE
+            SET status = EXCLUDED.status,
+                bot_id = COALESCE(EXCLUDED.bot_id, channel_account_runtime.bot_id),
+                bot_display_name = COALESCE(
+                    EXCLUDED.bot_display_name, channel_account_runtime.bot_display_name),
+                last_error = EXCLUDED.last_error,
+                connected_at = CASE WHEN EXCLUDED.status = 'ready'
+                    THEN COALESCE(channel_account_runtime.connected_at, clock_timestamp())
+                    ELSE channel_account_runtime.connected_at END,
+                updated_at = clock_timestamp();
+            """;
+        try
+        {
+            await using var connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("account_id", account.Id);
+            command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
+            command.Parameters.AddWithValue("status", status);
+            command.Parameters.Add("bot_id", NpgsqlDbType.Text).Value =
+                (object?)botId ?? DBNull.Value;
+            command.Parameters.Add("display_name", NpgsqlDbType.Text).Value =
+                (object?)displayName ?? DBNull.Value;
+            command.Parameters.Add("error", NpgsqlDbType.Text).Value =
+                (object?)error ?? DBNull.Value;
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        catch (PostgresException exception) when (exception.SqlState == "23503")
+        {
+            // Account deletion racing a late bridge event is expected.
+        }
+    }
+
+    private static string SafeError(Exception exception) =>
+        CloakBridgeLauncher.Bound(exception.Message, 1_000);
+
+    private static string? ReadOptionalError(JsonElement value) =>
+        value.TryGetProperty("error", out var error)
+        && error.ValueKind == JsonValueKind.String
+            ? CloakBridgeLauncher.Bound(error.GetString()!, 1_000) : null;
+
+    private static CloakRejection? ReadRejection(JsonElement value)
+    {
+        if (!value.TryGetProperty("deliveryId", out var idValue)
+            || idValue.ValueKind != JsonValueKind.String
+            || !Guid.TryParse(idValue.GetString(), out var deliveryId)) return null;
+        int? code = value.TryGetProperty("code", out var codeValue)
+                    && codeValue.TryGetInt32(out var parsed) ? parsed : null;
+        var error = ReadOptionalError(value) ?? "Cloak rejected the send.";
+        return new(deliveryId, code, error);
+    }
+
+    internal static bool TryReadPermissions(
+        JsonElement value,
+        out string? serverId,
+        out bool viewText,
+        out bool messageSend)
+    {
+        serverId = null;
+        viewText = false;
+        messageSend = false;
+        if (!value.TryGetProperty("serverId", out var server)
+            || server.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(server.GetString())
+            || server.GetString()!.Length > 500
+            || !value.TryGetProperty("viewText", out var view)
+            || view.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("messageSend", out var send)
+            || send.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return false;
+        serverId = server.GetString();
+        viewText = view.GetBoolean();
+        messageSend = send.GetBoolean();
+        return true;
+    }
+
+    private string? PermissionWarningLocked(Guid accountId) =>
+        _permissionWarnings.TryGetValue(accountId, out var warnings)
+        && warnings.Count > 0
+            ? warnings.OrderBy(item => item.Key, StringComparer.Ordinal).First().Value
+            : null;
+
+    private async Task MarkStoppedAsync(Guid accountId, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_account_runtime
+            SET status='stopped', last_error=NULL, updated_at=clock_timestamp()
+            WHERE account_id=@account_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("account_id", accountId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private async Task MarkExitedAsync(Guid accountId, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_account_runtime
+            SET status='error',
+                last_error=CASE
+                    WHEN status='error' AND last_error IS NOT NULL THEN last_error
+                    ELSE 'Cloak adapter process exited; restart is scheduled.'
+                END,
+                updated_at=clock_timestamp()
+            WHERE account_id=@account_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("account_id", accountId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private void ScheduleRetryLocked(Guid accountId, long revision)
+    {
+        var count = _retries.TryGetValue(accountId, out var current)
+                    && current.Revision == revision
+            ? current.AttemptCount + 1 : 1;
+        var baseline = Math.Min(300, 1 << Math.Min(count, 8));
+        var jitter = 0.8 + (uint)accountId.GetHashCode() % 401 / 1_000d;
+        _retries[accountId] = new(revision, count,
+            DateTime.UtcNow.AddSeconds(baseline * jitter));
+    }
+
+    private sealed record RunningAccount(
+        Guid AccountId,
+        long Revision,
+        CloakBridgeProcess Process,
+        bool Ready);
+
+    private sealed record RetryState(
+        long Revision,
+        int AttemptCount,
+        DateTime NextAttemptAt);
+
+    private sealed record CloakRejection(Guid DeliveryId, int? Code, string Error);
+}

@@ -42,9 +42,13 @@ services:
       Codex__ExecutablePath: /usr/local/bin/codex
       Codex__HomePath: /var/lib/harness/codex
       Codex__RequiredVersion: codex-cli 0.149.0
+      Channels__Cloak__StatePath: /var/lib/harness/channels/cloak
+      Channels__Cloak__NodeExecutablePath: /usr/local/bin/node
+      Channels__Cloak__BridgeScriptPath: /app/CloakAdapter/bridge.mjs
     volumes:
       - workspace-data:/var/lib/harness/workspaces
       - codex-data:/var/lib/harness/codex
+      - channel-data:/var/lib/harness/channels
       - exec-control:/run/harness-exec
     tmpfs:
       - /tmp:size=1073741824,mode=1777
@@ -54,6 +58,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    stop_grace_period: 30s
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -150,4 +155,5 @@ volumes:
   postgres-data:
   workspace-data:
   codex-data:
+  channel-data:
   exec-control:

@@ -65,6 +65,7 @@ import {
 import { createdConversationNavigation } from './conversationCreation.ts'
 import { MessageBody } from './messageBody.ts'
 import { CronJobsView } from './CronJobsView.tsx'
+import { ChannelsView } from './ChannelsView.tsx'
 import {
   MEMORY_WIKI_QUERY_MAX_LENGTH,
   normalizeMemoryWikiQuery,
@@ -2773,6 +2774,20 @@ export function App() {
     else setSelectedAgentId(agentId)
   }
 
+  function openChannelConversation(agentId: string, conversationId: string) {
+    if (!agents.some((agent) => agent.id === agentId)) return
+    explicitNavigationGenerationRef.current += 1
+    pendingUnsentNavigationRef.current = {
+      generation: ++unsentNavigationGenerationRef.current,
+      agentId,
+      conversationId,
+    }
+    setActiveView('chat')
+    if (agentId === selectedAgentIdRef.current)
+      setConversationListRevision((current) => current + 1)
+    else setSelectedAgentId(agentId)
+  }
+
   function removeOrphanedUnsentWork(conversationId: string) {
     const summary = summarizeConversationUnsentWork(composerSessionRef.current, conversationId)
     if (!window.confirm(`Remove this orphaned local unsent work? ${describeLocalUnsentWork(summary)} Deletion is permanent for this tab and cannot be undone.`)) return
@@ -2927,6 +2942,7 @@ export function App() {
       )}
 
       {renderWorkspaceView(activeView, {
+        channels: () => <ChannelsView agents={agents} onOpenConversation={openChannelConversation} request={api} />,
         cron: () => (
           <CronJobsView
             agent={selectedAgent}

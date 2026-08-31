@@ -8,4 +8,11 @@
   <ItemGroup>
     <PackageReference Include="Npgsql" Version="10.0.3" />
   </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="../Harness.CloakAdapter/bridge.mjs"
+             Link="CloakAdapter/bridge.mjs"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

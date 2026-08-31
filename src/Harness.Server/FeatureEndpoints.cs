@@ -1010,6 +1010,7 @@ internal static class FeatureEndpoints
         TimeProvider timeProvider,
         CancellationToken cancellationToken)
     {
+        const string lockBindingsSql = "SELECT id FROM channel_bindings WHERE agent_id = @agent_id AND owner_user_id = @owner_user_id ORDER BY id FOR UPDATE";
         const string lockAgentSql = "SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string lockConversationsSql = "SELECT id FROM conversations WHERE agent_id = @agent_id AND owner_user_id = @owner_user_id ORDER BY id FOR UPDATE";
         const string activeSql = """
@@ -1028,6 +1029,14 @@ internal static class FeatureEndpoints
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await cronJobStore.LockScheduleForMutationAsync(
             connection, transaction, cancellationToken);
+        // Channel mutations lock a binding before its agent/conversation. Preserve that
+        // order here so agent deletion cannot deadlock a concurrent rotation.
+        await using (var command = new NpgsqlCommand(lockBindingsSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("agent_id", agentId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
         await using (var command = new NpgsqlCommand(lockAgentSql, connection, transaction))
         {
             command.Parameters.AddWithValue("agent_id", agentId);
@@ -1326,6 +1335,13 @@ internal static class FeatureEndpoints
         AssistantDeltaBroadcaster deltaBroadcaster,
         CancellationToken cancellationToken)
     {
+        const string boundSql = """
+            SELECT 1
+            FROM channel_bindings
+            WHERE conversation_id = @conversation_id
+              AND owner_user_id = @owner_user_id
+            FOR UPDATE;
+            """;
         const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string activeSql = """
             SELECT EXISTS (
@@ -1338,6 +1354,19 @@ internal static class FeatureEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // Lock bindings before conversations, matching channel rotation/update lock order.
+        // This prevents both a deadlock and the binding FK's ON DELETE CASCADE from
+        // silently turning conversation deletion into routing deletion.
+        await using (var command = new NpgsqlCommand(boundSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            if (await command.ExecuteScalarAsync(cancellationToken) is not null)
+                return Results.Conflict(new
+                {
+                    error = "Cannot delete a conversation while it is active for a channel binding. Start a fresh channel conversation or remove the binding first."
+                });
+        }
         await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -1491,9 +1520,7 @@ internal static class FeatureEndpoints
         CreateTurnRequest request,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
-        AssistantDeltaBroadcaster deltaBroadcaster,
-        RunWorkerWakeSignal runWorkerWakeSignal,
-        ProviderPluginDescriptorCatalog providerPlugins,
+        ConversationTurnAdmissionService turnAdmission,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > MaxMessageLength)
@@ -1508,16 +1535,38 @@ internal static class FeatureEndpoints
             return Invalid($"Request ID must contain 1 to {MaxTurnRequestIdLength} characters without leading or trailing whitespace.");
         }
 
-        const string lockSql = """
-            SELECT p.enabled, p.type
-            FROM conversations c
-            INNER JOIN providers p
-                ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
-            WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id
-            FOR UPDATE OF c;
-            """;
-        const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
-        const string replaySql = """
+        var outcome = await turnAdmission.AdmitAsync(
+            currentIdentity.User.Id, conversationId, request.Content!, request.RequestId,
+            cancellationToken);
+        switch (outcome.Status)
+        {
+            case ConversationTurnAdmissionStatus.NotFound:
+                return Results.NotFound();
+            case ConversationTurnAdmissionStatus.ContentConflict:
+                return Results.Conflict(new
+                {
+                    error = "This request ID was already used with different turn content."
+                });
+            case ConversationTurnAdmissionStatus.ProviderDisabled:
+                return Results.Conflict(new { error = "The selected provider is disabled." });
+            case ConversationTurnAdmissionStatus.ProviderUnsupported:
+                return Results.Conflict(new
+                {
+                    error = "The selected provider does not support Harness chat orchestration."
+                });
+            case ConversationTurnAdmissionStatus.Busy:
+                return Results.Conflict(new
+                {
+                    error = "This conversation already has a queued or running run."
+                });
+            case ConversationTurnAdmissionStatus.RequestConflict:
+                return Results.Conflict(new
+                {
+                    error = "This request ID was already used for this conversation."
+                });
+        }
+
+        const string sql = """
             SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at,
                    r.id, r.owner_user_id, r.conversation_id, r.status,
                    r.created_at, r.started_at, r.completed_at, r.error,
@@ -1529,109 +1578,25 @@ internal static class FeatureEndpoints
                AND m.owner_user_id = r.owner_user_id
                AND m.conversation_id = r.conversation_id
                AND m.role = 'user'
-            WHERE r.owner_user_id = @owner_user_id
-              AND r.conversation_id = @conversation_id
-              AND r.request_id = @request_id;
+            WHERE r.owner_user_id = @owner_user_id AND r.id = @run_id
+              AND m.id = @message_id;
             """;
-        const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content) RETURNING id, conversation_id, run_id, run_sequence, role, content, created_at";
-        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, request_id, status) VALUES (@id, @owner_user_id, @conversation_id, @request_id, 'queued') RETURNING id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics, provider_id, provider_name, provider_model, provider_reasoning_effort";
-
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        // Provider-registry mutations take this owner lock before touching provider or
-        // conversation rows. Taking it first here makes the enabled check and run
-        // snapshot one linearizable operation without introducing a lock inversion.
-        await LockProviderRegistryAsync(
-            connection,
-            transaction,
-            currentIdentity.User.Id,
-            cancellationToken);
-        await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
-        {
-            command.Parameters.AddWithValue("conversation_id", conversationId);
-            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-            await using var providerReader = await command.ExecuteReaderAsync(cancellationToken);
-            if (!await providerReader.ReadAsync(cancellationToken)) return Results.NotFound();
-            var enabled = providerReader.GetBoolean(0);
-            var providerType = providerReader.GetString(1);
-            await providerReader.DisposeAsync();
-            if (request.RequestId is not null)
-            {
-                await using var replayCommand = new NpgsqlCommand(replaySql, connection, transaction);
-                replayCommand.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-                replayCommand.Parameters.AddWithValue("conversation_id", conversationId);
-                replayCommand.Parameters.AddWithValue("request_id", request.RequestId);
-                await using var reader = await replayCommand.ExecuteReaderAsync(cancellationToken);
-                if (await reader.ReadAsync(cancellationToken))
-                {
-                    if (!string.Equals(reader.GetString(5), request.Content, StringComparison.Ordinal))
-                    {
-                        return Results.Conflict(new { error = "This request ID was already used with different turn content." });
-                    }
-
-                    var message = new MessageResponse(
-                        reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
-                        reader.GetString(4), reader.GetString(5), reader.GetDateTime(6));
-                    return Results.Json(
-                        new TurnResponse(message, ReadRun(reader, 7)),
-                        statusCode: StatusCodes.Status202Accepted);
-                }
-            }
-            if (!enabled)
-                return Results.Conflict(new { error = "The selected provider is disabled." });
-            if (!providerPlugins.TryGet(providerType, out var descriptor)
-                || !descriptor.Supports(ProviderPurpose.Chat))
-                return Results.Conflict(new { error = "The selected provider does not support Harness chat orchestration." });
-        }
-        await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
-        {
-            command.Parameters.AddWithValue("conversation_id", conversationId);
-            if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
-                return Results.Conflict(new { error = "This conversation already has a queued or running run." });
-        }
-
-        try
-        {
-            var runId = Guid.NewGuid();
-            RunResponse run;
-            await using (var command = new NpgsqlCommand(runSql, connection, transaction))
-            {
-                command.Parameters.AddWithValue("id", runId);
-                command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-                command.Parameters.AddWithValue("conversation_id", conversationId);
-                command.Parameters.AddWithValue("request_id", (object?)request.RequestId ?? DBNull.Value);
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-                await reader.ReadAsync(cancellationToken);
-                run = ReadRun(reader);
-            }
-            MessageResponse message;
-            await using (var command = new NpgsqlCommand(messageSql, connection, transaction))
-            {
-                command.Parameters.AddWithValue("id", Guid.NewGuid());
-                command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-                command.Parameters.AddWithValue("conversation_id", conversationId);
-                command.Parameters.AddWithValue("run_id", runId);
-                command.Parameters.AddWithValue("content", request.Content!);
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-                await reader.ReadAsync(cancellationToken);
-                message = new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2), reader.GetInt32(3), reader.GetString(4), reader.GetString(5), reader.GetDateTime(6));
-            }
-            await transaction.CommitAsync(cancellationToken);
-            runWorkerWakeSignal.Signal();
-            deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
-            return Results.Json(new TurnResponse(message, run), statusCode: StatusCodes.Status202Accepted);
-        }
-        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation
-            && exception.ConstraintName == "runs_one_active_per_conversation_idx")
-        {
-            return Results.Conflict(new { error = "This conversation already has a queued or running run." });
-        }
-        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation
-            && exception.ConstraintName == "runs_conversation_request_id_idx")
-        {
-            return Results.Conflict(new { error = "This request ID was already used for this conversation." });
-        }
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        command.Parameters.AddWithValue("run_id", outcome.RunId!.Value);
+        command.Parameters.AddWithValue("message_id", outcome.MessageId!.Value);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            throw new InvalidOperationException(
+                "Admitted turn could not be read after its durable commit.");
+        var message = new MessageResponse(
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
+            reader.GetString(4), reader.GetString(5), reader.GetDateTime(6));
+        return Results.Json(
+            new TurnResponse(message, ReadRun(reader, 7)),
+            statusCode: StatusCodes.Status202Accepted);
     }
 
     private static async Task<IResult> GetRunAsync(

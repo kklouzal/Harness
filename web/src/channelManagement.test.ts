@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  accountAuthenticationReady,
+  createChannelRequestId,
+  decodeChannelAccounts,
+  decodeChannelAuthentication,
+  decodeChannelBindings,
+  decodeChannelConversationRotation,
+  decodeChannelPlugins,
+  decodeChannelRuntime,
+  formatAllowedUsers,
+  parseAllowedUsers,
+  pluginSupportsInboundKind,
+} from './channelManagement.ts'
+
+const timestamp = '2026-08-30T12:00:00Z'
+
+test('channel descriptors retain provider-neutral fields and capability discovery', () => {
+  const [plugin] = decodeChannelPlugins([{
+    type: 'discord',
+    displayName: 'Discord',
+    capabilityNames: ['authentication', 'inboundText', 'inboundGroupMessages'],
+    configurationFields: [
+      { key: 'token', label: 'Bot token', kind: 'secret', required: true, helpText: null, minimum: null, maximum: null, maximumLength: 4096 },
+    ],
+  }])
+  assert.ok(plugin)
+  assert.equal(pluginSupportsInboundKind(plugin, 'group'), true)
+  assert.equal(pluginSupportsInboundKind(plugin, 'direct'), false)
+})
+
+test('accounts expose no credential material and enforce authentication readiness', () => {
+  const [account] = decodeChannelAccounts([{
+    id: 'account', name: 'Community bot', type: 'discord', configuration: {},
+    authenticationState: 'unconfigured', authenticationDisplayName: null,
+    enabled: false, revision: 0, createdAt: timestamp, updatedAt: timestamp,
+    bindingCount: 0,
+  }])
+  assert.ok(account)
+  assert.deepEqual(account.configuration, {})
+  assert.equal(accountAuthenticationReady(account), false)
+  assert.equal(accountAuthenticationReady({ ...account, authenticationState: 'authenticated' }), true)
+  assert.throws(() => decodeChannelAccounts([{ ...account, configuration: 'secret' }]))
+  assert.deepEqual(decodeChannelAuthentication({
+    accountId: 'account', authenticated: true, state: 'authenticated',
+    displayName: 'bot', enabled: true, revision: 2,
+  }), {
+    accountId: 'account', authenticated: true, state: 'authenticated',
+    displayName: 'bot', enabled: true, revision: 2,
+  })
+})
+
+test('runtime diagnostics distinguish unknown delivery from failures', () => {
+  assert.deepEqual(decodeChannelRuntime({
+    accountId: 'account', status: 'ready', botId: 'bot-id', botDisplayName: 'Bot',
+    lastError: null, connectedAt: timestamp, updatedAt: timestamp,
+    pendingInbound: 1, failedInbound: 2, queuedOutbound: 3,
+    failedOutbound: 4, indeterminateOutbound: 5,
+  }), {
+    accountId: 'account', status: 'ready', botId: 'bot-id', botDisplayName: 'Bot',
+    lastError: null, connectedAt: timestamp, updatedAt: timestamp,
+    pendingInbound: 1, failedInbound: 2, queuedOutbound: 3,
+    failedOutbound: 4, indeterminateOutbound: 5,
+  })
+  assert.throws(() => decodeChannelRuntime({
+    accountId: 'account', status: 'delivered', botId: null, botDisplayName: null,
+    lastError: null, connectedAt: null, updatedAt: null,
+    pendingInbound: 0, failedInbound: 0, queuedOutbound: 0,
+    failedOutbound: 0, indeterminateOutbound: 0,
+  }))
+})
+
+test('allowed users use exact opaque IDs, optional labels, and default deny', () => {
+  assert.deepEqual(parseAllowedUsers(''), [])
+  const users = parseAllowedUsers('123 | Alice\nopaque:user:456')
+  assert.deepEqual(users, [
+    { nativeUserId: '123', displayName: 'Alice', enabled: true },
+    { nativeUserId: 'opaque:user:456', displayName: null, enabled: true },
+  ])
+  assert.equal(formatAllowedUsers([
+    ...users.map((user, index) => ({
+      ...user, id: String(index), createdAt: timestamp, updatedAt: timestamp,
+    })),
+    { id: 'disabled', nativeUserId: 'blocked', displayName: 'Blocked', enabled: false, createdAt: timestamp, updatedAt: timestamp },
+  ]), '123 | Alice\nopaque:user:456')
+  assert.throws(() => parseAllowedUsers('123\n123 | Renamed'), /repeated/)
+})
+
+test('bindings retain exact scope, conversation, thread, agent, and user routing', () => {
+  const [binding] = decodeChannelBindings([{
+    id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'discord',
+    agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
+    displayName: 'support / triage', conversationKind: 'group', nativeScopeId: 'guild',
+    nativeConversationId: 'channel', nativeThreadId: 'thread', enabled: true,
+    revision: 1, createdAt: timestamp, updatedAt: timestamp,
+    allowedUsers: [{ id: 'allowed', nativeUserId: 'user', displayName: 'User', enabled: true, createdAt: timestamp, updatedAt: timestamp }],
+  }])
+  assert.ok(binding)
+  assert.deepEqual(
+    [binding.nativeScopeId, binding.nativeConversationId, binding.nativeThreadId, binding.agentId],
+    ['guild', 'channel', 'thread', 'agent'],
+  )
+  assert.throws(() => decodeChannelBindings([{ ...binding, allowedUsers: [
+    binding.allowedUsers[0], binding.allowedUsers[0],
+  ] }]))
+})
+
+test('conversation rotations retain the active and preserved conversation identities', () => {
+  assert.deepEqual(decodeChannelConversationRotation({
+    bindingId: 'binding',
+    agentId: 'agent',
+    previousConversationId: 'old-conversation',
+    conversationId: 'new-conversation',
+    bindingRevision: 4,
+    replayed: false,
+    createdAt: timestamp,
+  }), {
+    bindingId: 'binding',
+    agentId: 'agent',
+    previousConversationId: 'old-conversation',
+    conversationId: 'new-conversation',
+    bindingRevision: 4,
+    replayed: false,
+    createdAt: timestamp,
+  })
+  assert.throws(() => decodeChannelConversationRotation({
+    bindingId: 'binding', conversationId: 'new-conversation',
+  }))
+})
+
+test('channel mutation IDs remain available outside a secure browser context', () => {
+  assert.equal(createChannelRequestId({
+    crypto: { randomUUID: () => 'native-random-id' },
+  }), 'native-random-id')
+  const first = createChannelRequestId({ crypto: null, now: () => 1, random: () => 0.5 })
+  const second = createChannelRequestId({ crypto: null, now: () => 1, random: () => 0.5 })
+  assert.ok(first.startsWith('channel-conversation-'))
+  assert.notEqual(first, second)
+})

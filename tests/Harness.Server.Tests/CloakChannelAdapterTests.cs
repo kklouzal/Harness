@@ -1,0 +1,199 @@
+using System.Text.Json;
+using Microsoft.Extensions.Configuration;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class CloakChannelAdapterTests
+{
+    [Fact]
+    public void InboundMapperPreservesCloakTopologyAndRejectsContradictions()
+    {
+        var group = CloakInboundMapper.Parse(JsonSerializer.SerializeToElement(new
+        {
+            type = "inbound",
+            eventKey = "message:m1",
+            kind = "message",
+            conversationKind = "group",
+            scopeId = "server",
+            conversationId = "channel",
+            threadId = (string?)null,
+            userId = "user",
+            userDisplayName = "Person",
+            messageId = "m1",
+            groupId = "group",
+            content = "hello",
+            occurredAt = "2026-08-30T12:00:00.000Z"
+        }));
+
+        Assert.Equal("message:m1", group.EventKey);
+        Assert.Equal("server", group.Address.ScopeId);
+        Assert.Equal("channel", group.Address.ConversationId);
+        Assert.Equal("group", group.NativeGroupId);
+        Assert.Equal(DateTimeKind.Utc, group.OccurredAt!.Value.Kind);
+
+        var contradictory = JsonSerializer.SerializeToElement(new
+        {
+            eventKey = "message:m2",
+            kind = "message",
+            conversationKind = "direct",
+            scopeId = "server",
+            conversationId = "dm",
+            userId = "user",
+            messageId = "m2",
+            content = "hello"
+        });
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakInboundMapper.Parse(contradictory));
+    }
+
+    [Fact]
+    public void CoreIngressContractRejectsBlankMessagesAndAmbiguousTimes()
+    {
+        var input = new ChannelInboundEnvelope(
+            "message:1", "message", "direct", new(null, "dm", null),
+            "user", null, "1", null, "   ", DateTime.UtcNow);
+        Assert.Throws<ChannelProtocolException>(() =>
+            ChannelInboundContract.Validate(input));
+
+        input = input with
+        {
+            Content = "hello",
+            OccurredAt = DateTime.SpecifyKind(DateTime.UtcNow, DateTimeKind.Unspecified)
+        };
+        Assert.Throws<ChannelProtocolException>(() =>
+            ChannelInboundContract.Validate(input));
+    }
+
+    [Fact]
+    public async Task CredentialStoreIsWriteOnlyPreservesKeysOnClearAndPurgesOnDelete()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"harness-cloak-{Guid.NewGuid():N}");
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["Channels:Cloak:StatePath"] = root
+            }).Build();
+        var store = new CloakCredentialStore(new CloakAdapterSettings(configuration));
+        var account = new ChannelAccountContext(
+            Guid.NewGuid(), Guid.NewGuid(), CloakChannelAdapter.Type,
+            JsonSerializer.SerializeToElement(new { }));
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(store.KeystorePath(account))!);
+            await File.WriteAllTextAsync(store.KeystorePath(account), "durable-keys");
+            await store.WriteAsync(account, "bot.token.secret",
+                new("bot-id", "Harness bot"), CancellationToken.None);
+
+            Assert.Equal("bot.token.secret",
+                await store.ReadTokenAsync(account, CancellationToken.None));
+            Assert.Equal(new CloakStoredIdentity("bot-id", "Harness bot"),
+                await store.ReadIdentityAsync(account, CancellationToken.None));
+            if (!OperatingSystem.IsWindows())
+            {
+                var mode = File.GetUnixFileMode(Path.Combine(
+                    Path.GetDirectoryName(store.KeystorePath(account))!, "token"));
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode);
+            }
+
+            await File.WriteAllTextAsync(
+                Path.Combine(Path.GetDirectoryName(store.KeystorePath(account))!, "token"),
+                "corrupt-token");
+            await Assert.ThrowsAsync<ChannelAuthenticationUnavailableException>(() =>
+                store.ReadTokenAsync(account, CancellationToken.None));
+            await store.WriteAsync(account, "bot.token.secret",
+                new("bot-id", "Harness bot"), CancellationToken.None);
+            await File.WriteAllTextAsync(
+                Path.Combine(Path.GetDirectoryName(store.KeystorePath(account))!, "identity.json"),
+                "{\"botId\":null,\"displayName\":\"Harness bot\"}");
+            await Assert.ThrowsAsync<ChannelAuthenticationUnavailableException>(() =>
+                store.ReadIdentityAsync(account, CancellationToken.None));
+            await store.WriteAsync(account, "bot.token.secret",
+                new("bot-id", "Harness bot"), CancellationToken.None);
+
+            store.ClearToken(account);
+            Assert.Null(await store.ReadTokenAsync(account, CancellationToken.None));
+            Assert.True(File.Exists(store.KeystorePath(account)));
+
+            store.DeleteAccountState(account);
+            Assert.False(Directory.Exists(Path.GetDirectoryName(store.KeystorePath(account))!));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RuntimeCatalogRequiresOutboundDescriptorsAndTransportsToAgree()
+    {
+        var adapter = new OutboundPlugin();
+        var adapters = new ChannelAdapterCatalog([adapter]);
+        Assert.Throws<InvalidOperationException>(() =>
+            new ChannelRuntimeTransportCatalog([], adapters));
+        var transport = new TestTransport("other");
+        Assert.Throws<InvalidOperationException>(() =>
+            new ChannelRuntimeTransportCatalog([transport], adapters));
+        var catalog = new ChannelRuntimeTransportCatalog(
+            [new TestTransport("outbound")], adapters);
+        Assert.Equal("outbound", catalog.Resolve("outbound").ChannelType);
+    }
+
+    [Fact]
+    public void PermissionUpdatesRequireBoundedServerAndBothRequiredVerdicts()
+    {
+        var value = JsonSerializer.SerializeToElement(new
+        {
+            serverId = "server-1",
+            viewText = true,
+            messageSend = false
+        });
+        Assert.True(CloakRuntimeHost.TryReadPermissions(
+            value, out var serverId, out var viewText, out var messageSend));
+        Assert.Equal("server-1", serverId);
+        Assert.True(viewText);
+        Assert.False(messageSend);
+        Assert.False(CloakRuntimeHost.TryReadPermissions(
+            JsonSerializer.SerializeToElement(new
+            {
+                serverId = "server-1",
+                viewText = true
+            }), out _, out _, out _));
+    }
+
+    [Fact]
+    public void CloakBindingTopologyRequiresServerChannelsAndUnscopedDms()
+    {
+        Assert.Equal(new ChannelNativeAddress("server", "channel", null),
+            CloakChannelAdapter.ValidateAddress("group", new("server", "channel", null)));
+        Assert.Equal(new ChannelNativeAddress(null, "dm", null),
+            CloakChannelAdapter.ValidateAddress("direct", new(null, "dm", null)));
+        Assert.Throws<ChannelManagementValidationException>(() =>
+            CloakChannelAdapter.ValidateAddress("group", new(null, "channel", null)));
+        Assert.Throws<ChannelManagementValidationException>(() =>
+            CloakChannelAdapter.ValidateAddress("direct", new("server", "dm", null)));
+        Assert.Throws<ChannelManagementValidationException>(() =>
+            CloakChannelAdapter.ValidateAddress("group", new("server", "channel", "thread")));
+    }
+
+    private sealed class OutboundPlugin :
+        IChannelPlugin,
+        IChannelOutboundTextCapability,
+        IChannelOutboundDirectMessagesCapability
+    {
+        public ChannelPluginDescriptor Descriptor { get; } = new(
+            "outbound", "Outbound",
+            ChannelCapabilities.OutboundText |
+            ChannelCapabilities.OutboundDirectMessages, []);
+    }
+
+    private sealed class TestTransport(string type) : IChannelRuntimeTransport
+    {
+        public string ChannelType => type;
+        public Task<ChannelSendResult> SendAsync(
+            Guid accountId,
+            ChannelDelivery delivery,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new ChannelSendResult(ChannelSendOutcome.Indeterminate));
+    }
+}

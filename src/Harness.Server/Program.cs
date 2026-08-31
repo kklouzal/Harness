@@ -60,6 +60,28 @@ builder.Services.AddSingleton<IProviderPlugin, VllmProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, CodexProviderAdapter>();
 builder.Services.AddSingleton(sp => new ProviderAdapterCatalog(sp.GetServices<IProviderPlugin>()));
 builder.Services.AddSingleton<ProviderPluginDescriptorCatalog>();
+builder.Services.AddSingleton(sp => new ChannelAdapterCatalog(sp.GetServices<IChannelPlugin>()));
+builder.Services.AddSingleton<ChannelPluginDescriptorCatalog>();
+builder.Services.AddSingleton<ChannelIngressRouteResolver>();
+builder.Services.AddSingleton<ChannelConversationControl>();
+builder.Services.AddSingleton<IChannelConversationControl>(sp =>
+    sp.GetRequiredService<ChannelConversationControl>());
+builder.Services.AddSingleton<CloakAdapterSettings>();
+builder.Services.AddSingleton<CloakCredentialStore>();
+builder.Services.AddSingleton<ICloakBridgeLauncher, CloakBridgeLauncher>();
+builder.Services.AddSingleton<ChannelRuntimeWakeSignal>();
+builder.Services.AddSingleton<ChannelTransportWakeSignal>();
+builder.Services.AddSingleton<ChannelInboxStore>();
+builder.Services.AddSingleton<ChannelOutboxStore>();
+builder.Services.AddSingleton<CloakRuntimeControl>();
+builder.Services.AddSingleton<CloakRuntimeHost>();
+builder.Services.AddSingleton<IChannelRuntimeTransport>(sp =>
+    sp.GetRequiredService<CloakRuntimeHost>());
+builder.Services.AddSingleton<ChannelRuntimeTransportCatalog>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<CloakRuntimeHost>());
+builder.Services.AddHostedService<ChannelInboxWorker>();
+builder.Services.AddHostedService<ChannelOutboxWorker>();
+builder.Services.AddSingleton<IChannelPlugin, CloakChannelAdapter>();
 builder.Services.AddSingleton<ProviderCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<ToolPairCompactionMaintenance>();
@@ -69,6 +91,7 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
 builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());
 builder.Services.AddSingleton<RunWorkerWakeSignal>();
+builder.Services.AddSingleton<ConversationTurnAdmissionService>();
 builder.Services.AddSingleton<CronJobWakeSignal>();
 builder.Services.AddSingleton<RunCancellationCoordinator>();
 builder.Services.AddSingleton<CronJobStore>();
@@ -81,6 +104,9 @@ builder.Services.AddSingleton<IExecRuntime, ExecRuntimeClient>();
 builder.Services.AddHostedService<ExecJobWorker>();
 
 var app = builder.Build();
+// Channel descriptors are a startup contract. Force the otherwise-lazy singleton
+// graph to snapshot and validate every installed plugin before serving requests.
+_ = app.Services.GetRequiredService<ChannelPluginDescriptorCatalog>().All;
 app.UseApiErrors();
 
 app.MapGet("/api/health/live", () => Results.Ok(new { status = "live" }));
@@ -170,6 +196,9 @@ app.MapGet("/api/provider/status", async (
 });
 
 app.MapGet("/api/provider-plugins", (ProviderPluginDescriptorCatalog descriptors) =>
+    Results.Ok(descriptors.All));
+
+app.MapGet("/api/channel-plugins", (ChannelPluginDescriptorCatalog descriptors) =>
     Results.Ok(descriptors.All));
 
 app.MapGet("/api/me", (CurrentIdentity currentIdentity) => Results.Ok(currentIdentity.User));
@@ -272,6 +301,7 @@ app.MapHarnessFeatures();
 app.MapCronJobs();
 app.MapMemoryWiki();
 app.MapProviderAuthentication();
+app.MapChannelManagement();
 
 app.Run();
 

@@ -1,0 +1,378 @@
+export type ChannelConfigurationField = {
+  key: string
+  label: string
+  kind: 'string' | 'httpUrl' | 'integer' | 'boolean' | 'secret'
+  required: boolean
+  helpText: string | null
+  minimum: number | null
+  maximum: number | null
+  maximumLength: number | null
+}
+
+export type ChannelPluginDescriptor = {
+  type: string
+  displayName: string
+  capabilityNames: string[]
+  configurationFields: ChannelConfigurationField[]
+}
+
+export type ChannelAccount = {
+  id: string
+  name: string
+  type: string
+  configuration: Record<string, unknown>
+  authenticationState: 'notRequired' | 'unconfigured' | 'authenticated' | 'invalid'
+  authenticationDisplayName: string | null
+  enabled: boolean
+  revision: number
+  createdAt: string
+  updatedAt: string
+  bindingCount: number
+}
+
+export type ChannelAllowedUser = {
+  id: string
+  nativeUserId: string
+  displayName: string | null
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export type ChannelAuthentication = {
+  accountId: string
+  authenticated: boolean
+  state: ChannelAccount['authenticationState']
+  displayName: string | null
+  enabled: boolean
+  revision: number
+}
+
+export type ChannelRuntime = {
+  accountId: string
+  status: 'stopped' | 'starting' | 'ready' | 'reconnecting' | 'error'
+  botId: string | null
+  botDisplayName: string | null
+  lastError: string | null
+  connectedAt: string | null
+  updatedAt: string | null
+  pendingInbound: number
+  failedInbound: number
+  queuedOutbound: number
+  failedOutbound: number
+  indeterminateOutbound: number
+}
+
+export type ChannelBinding = {
+  id: string
+  accountId: string
+  accountName: string
+  channelType: string
+  agentId: string
+  agentName: string
+  conversationId: string
+  displayName: string
+  conversationKind: 'direct' | 'group'
+  nativeScopeId: string | null
+  nativeConversationId: string
+  nativeThreadId: string | null
+  enabled: boolean
+  revision: number
+  createdAt: string
+  updatedAt: string
+  allowedUsers: ChannelAllowedUser[]
+}
+
+export type ChannelConversationRotation = {
+  bindingId: string
+  agentId: string
+  previousConversationId: string
+  conversationId: string
+  bindingRevision: number
+  replayed: boolean
+  createdAt: string
+}
+
+export type AllowedUserDraft = {
+  nativeUserId: string
+  displayName: string | null
+  enabled: boolean
+}
+
+let fallbackRequestSequence = 0
+type RequestIdDependencies = {
+  crypto?: { randomUUID?: () => string } | null
+  now?: () => number
+  random?: () => number
+}
+
+export function createChannelRequestId(
+  dependencies: RequestIdDependencies = {},
+): string {
+  const crypto = dependencies.crypto === undefined ? globalThis.crypto : dependencies.crypto
+  if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID()
+  const now = dependencies.now ?? Date.now
+  const random = dependencies.random ?? Math.random
+  fallbackRequestSequence += 1
+  return [
+    'channel-conversation',
+    now().toString(36),
+    fallbackRequestSequence.toString(36),
+    random().toString(36).slice(2),
+  ].join('-')
+}
+
+const object = (value: unknown): Record<string, unknown> | null =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null
+
+const string = (value: unknown, maximum = 500): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= maximum
+
+const nullableString = (value: unknown, maximum = 500): value is string | null =>
+  value === null || string(value, maximum)
+
+const timestamp = (value: unknown): value is string =>
+  string(value, 100) && !Number.isNaN(Date.parse(value))
+
+const integer = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+
+export function decodeChannelPlugins(value: unknown): ChannelPluginDescriptor[] {
+  if (!Array.isArray(value)) throw new Error('Channel adapter catalog is invalid.')
+  const seen = new Set<string>()
+  return value.map((candidate) => {
+    const item = object(candidate)
+    if (!item || !string(item.type, 100) || !string(item.displayName, 100)
+        || seen.has(item.type) || !Array.isArray(item.capabilityNames)
+        || !Array.isArray(item.configurationFields)
+        || !item.capabilityNames.every((name) => string(name, 100))) {
+      throw new Error('Channel adapter catalog is invalid.')
+    }
+    seen.add(item.type)
+    const fieldKeys = new Set<string>()
+    const fields = item.configurationFields.map((candidateField) => {
+      const field = object(candidateField)
+      if (!field || !string(field.key, 100) || fieldKeys.has(field.key)
+          || !string(field.label, 100)
+          || !['string', 'httpUrl', 'integer', 'boolean', 'secret'].includes(String(field.kind))
+          || typeof field.required !== 'boolean'
+          || !nullableString(field.helpText, 500)
+          || !(field.minimum === null || typeof field.minimum === 'number' && Number.isInteger(field.minimum))
+          || !(field.maximum === null || typeof field.maximum === 'number' && Number.isInteger(field.maximum))
+          || !(field.maximumLength === null || integer(field.maximumLength) && field.maximumLength > 0)) {
+        throw new Error('Channel adapter catalog is invalid.')
+      }
+      fieldKeys.add(field.key)
+      return {
+        key: field.key,
+        label: field.label,
+        kind: field.kind as ChannelConfigurationField['kind'],
+        required: field.required,
+        helpText: field.helpText,
+        minimum: field.minimum,
+        maximum: field.maximum,
+        maximumLength: field.maximumLength,
+      }
+    })
+    return {
+      type: item.type,
+      displayName: item.displayName,
+      capabilityNames: [...item.capabilityNames] as string[],
+      configurationFields: fields,
+    }
+  })
+}
+
+export function decodeChannelAccounts(value: unknown): ChannelAccount[] {
+  if (!Array.isArray(value)) throw new Error('Channel accounts response is invalid.')
+  return value.map((candidate) => {
+    const item = object(candidate)
+    const state = item?.authenticationState
+    const configuration = object(item?.configuration)
+    if (!item || !string(item.id, 100) || !string(item.name, 100)
+        || !string(item.type, 100) || !configuration
+        || !['notRequired', 'unconfigured', 'authenticated', 'invalid'].includes(String(state))
+        || !nullableString(item.authenticationDisplayName)
+        || typeof item.enabled !== 'boolean' || !integer(item.revision)
+        || !timestamp(item.createdAt) || !timestamp(item.updatedAt)
+        || !integer(item.bindingCount)) {
+      throw new Error('Channel accounts response is invalid.')
+    }
+    return {
+      id: item.id,
+      name: item.name,
+      type: item.type,
+      configuration,
+      authenticationState: state as ChannelAccount['authenticationState'],
+      authenticationDisplayName: item.authenticationDisplayName,
+      enabled: item.enabled,
+      revision: item.revision,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+      bindingCount: item.bindingCount,
+    }
+  })
+}
+
+export function decodeChannelAuthentication(value: unknown): ChannelAuthentication {
+  const item = object(value)
+  if (!item || !string(item.accountId, 100) || typeof item.authenticated !== 'boolean'
+      || !['notRequired', 'unconfigured', 'authenticated', 'invalid'].includes(String(item.state))
+      || !nullableString(item.displayName) || typeof item.enabled !== 'boolean'
+      || !integer(item.revision)) {
+    throw new Error('Channel authentication response is invalid.')
+  }
+  return {
+    accountId: item.accountId,
+    authenticated: item.authenticated,
+    state: item.state as ChannelAccount['authenticationState'],
+    displayName: item.displayName,
+    enabled: item.enabled,
+    revision: item.revision,
+  }
+}
+
+export function decodeChannelRuntime(value: unknown): ChannelRuntime {
+  const item = object(value)
+  if (!item || !string(item.accountId, 100)
+      || !['stopped', 'starting', 'ready', 'reconnecting', 'error'].includes(String(item.status))
+      || !nullableString(item.botId) || !nullableString(item.botDisplayName)
+      || !nullableString(item.lastError, 1_000)
+      || !(item.connectedAt === null || timestamp(item.connectedAt))
+      || !(item.updatedAt === null || timestamp(item.updatedAt))
+      || !integer(item.pendingInbound) || !integer(item.failedInbound)
+      || !integer(item.queuedOutbound) || !integer(item.failedOutbound)
+      || !integer(item.indeterminateOutbound)) {
+    throw new Error('Channel runtime response is invalid.')
+  }
+  return {
+    accountId: item.accountId,
+    status: item.status as ChannelRuntime['status'],
+    botId: item.botId,
+    botDisplayName: item.botDisplayName,
+    lastError: item.lastError,
+    connectedAt: item.connectedAt,
+    updatedAt: item.updatedAt,
+    pendingInbound: item.pendingInbound,
+    failedInbound: item.failedInbound,
+    queuedOutbound: item.queuedOutbound,
+    failedOutbound: item.failedOutbound,
+    indeterminateOutbound: item.indeterminateOutbound,
+  }
+}
+
+export function decodeChannelBindings(value: unknown): ChannelBinding[] {
+  if (!Array.isArray(value)) throw new Error('Channel bindings response is invalid.')
+  return value.map((candidate) => {
+    const item = object(candidate)
+    if (!item || !string(item.id, 100) || !string(item.accountId, 100)
+        || !string(item.accountName, 100) || !string(item.channelType, 100)
+        || !string(item.agentId, 100) || !string(item.agentName, 100)
+        || !string(item.conversationId, 100) || !string(item.displayName, 200)
+        || !['direct', 'group'].includes(String(item.conversationKind))
+        || !nullableString(item.nativeScopeId) || !string(item.nativeConversationId)
+        || !nullableString(item.nativeThreadId) || typeof item.enabled !== 'boolean'
+        || !integer(item.revision) || !timestamp(item.createdAt)
+        || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)) {
+      throw new Error('Channel bindings response is invalid.')
+    }
+    const userIds = new Set<string>()
+    const allowedUsers = item.allowedUsers.map((candidateUser) => {
+      const user = object(candidateUser)
+      if (!user || !string(user.id, 100) || !string(user.nativeUserId)
+          || userIds.has(user.nativeUserId) || !nullableString(user.displayName)
+          || typeof user.enabled !== 'boolean' || !timestamp(user.createdAt)
+          || !timestamp(user.updatedAt)) {
+        throw new Error('Channel bindings response is invalid.')
+      }
+      userIds.add(user.nativeUserId)
+      return {
+        id: user.id,
+        nativeUserId: user.nativeUserId,
+        displayName: user.displayName,
+        enabled: user.enabled,
+        createdAt: user.createdAt,
+        updatedAt: user.updatedAt,
+      }
+    })
+    return {
+      id: item.id,
+      accountId: item.accountId,
+      accountName: item.accountName,
+      channelType: item.channelType,
+      agentId: item.agentId,
+      agentName: item.agentName,
+      conversationId: item.conversationId,
+      displayName: item.displayName,
+      conversationKind: item.conversationKind as ChannelBinding['conversationKind'],
+      nativeScopeId: item.nativeScopeId,
+      nativeConversationId: item.nativeConversationId,
+      nativeThreadId: item.nativeThreadId,
+      enabled: item.enabled,
+      revision: item.revision,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+      allowedUsers,
+    }
+  })
+}
+
+export function decodeChannelConversationRotation(
+  value: unknown,
+): ChannelConversationRotation {
+  const item = object(value)
+  if (!item || !string(item.bindingId, 100) || !string(item.agentId, 100)
+      || !string(item.previousConversationId, 100)
+      || !string(item.conversationId, 100) || !integer(item.bindingRevision)
+      || typeof item.replayed !== 'boolean' || !timestamp(item.createdAt)) {
+    throw new Error('Channel conversation rotation response is invalid.')
+  }
+  return {
+    bindingId: item.bindingId,
+    agentId: item.agentId,
+    previousConversationId: item.previousConversationId,
+    conversationId: item.conversationId,
+    bindingRevision: item.bindingRevision,
+    replayed: item.replayed,
+    createdAt: item.createdAt,
+  }
+}
+
+export function parseAllowedUsers(value: string): AllowedUserDraft[] {
+  const users: AllowedUserDraft[] = []
+  const ids = new Set<string>()
+  for (const [index, source] of value.split('\n').entries()) {
+    const line = source.trim()
+    if (!line) continue
+    const separator = line.indexOf('|')
+    const nativeUserId = (separator < 0 ? line : line.slice(0, separator)).trim()
+    const displayName = separator < 0 ? null : line.slice(separator + 1).trim() || null
+    if (!nativeUserId || nativeUserId.length > 500 || (displayName?.length ?? 0) > 500)
+      throw new Error(`Allowed user line ${index + 1} is invalid.`)
+    if (ids.has(nativeUserId))
+      throw new Error(`Allowed user ID '${nativeUserId}' is repeated.`)
+    ids.add(nativeUserId)
+    users.push({ nativeUserId, displayName, enabled: true })
+  }
+  if (users.length > 1_000) throw new Error('No more than 1,000 allowed users may be configured.')
+  return users
+}
+
+export function formatAllowedUsers(users: ChannelAllowedUser[]): string {
+  return users.filter((user) => user.enabled).map((user) => user.displayName
+    ? `${user.nativeUserId} | ${user.displayName}`
+    : user.nativeUserId).join('\n')
+}
+
+export const accountAuthenticationReady = (account: ChannelAccount): boolean =>
+  account.authenticationState === 'notRequired' || account.authenticationState === 'authenticated'
+
+export const pluginSupportsInboundKind = (
+  plugin: ChannelPluginDescriptor,
+  kind: 'direct' | 'group',
+): boolean => plugin.capabilityNames.includes('inboundText')
+  && plugin.capabilityNames.includes(kind === 'direct'
+    ? 'inboundDirectMessages'
+    : 'inboundGroupMessages')

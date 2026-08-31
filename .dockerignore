@@ -9,6 +9,7 @@ tests
 **/bin
 **/obj
 web/node_modules
+src/Harness.CloakAdapter/node_modules
 web/dist
 web/*.tsbuildinfo
 *.zip

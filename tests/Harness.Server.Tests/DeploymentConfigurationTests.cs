@@ -76,7 +76,7 @@ public sealed class DeploymentConfigurationTests
             RepositoryRoot, "deploy/kubernetes/workspace-storage.yaml"));
         var resources = yaml.Split("---", StringSplitOptions.TrimEntries);
 
-        Assert.Equal(4, resources.Length);
+        Assert.Equal(6, resources.Length);
         var versions = resources.Select(resource => Regex.Match(
             resource, "app\\.kubernetes\\.io/version: \\\"(?<value>[0-9a-f]{7})\\\""));
         var commits = resources.Select(resource => Regex.Match(
@@ -86,5 +86,29 @@ public sealed class DeploymentConfigurationTests
         Assert.All(commits, match => Assert.True(match.Success));
         Assert.Single(versions.Select(match => match.Groups["value"].Value).Distinct());
         Assert.Single(commits.Select(match => match.Groups["value"].Value).Distinct());
+    }
+
+    [Fact]
+    public void CloakRuntimeIsPinnedAndUsesDedicatedPersistentSecretState()
+    {
+        var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
+        var kubernetes = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        var dockerfile = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.Server/Dockerfile"));
+        var package = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.CloakAdapter/package.json"));
+
+        Assert.Contains("FROM node:24.13.1-bookworm-slim AS cloak-adapter", dockerfile,
+            StringComparison.Ordinal);
+        Assert.Contains("\"@cloak-software/bot-sdk\": \"0.2.1\"", package,
+            StringComparison.Ordinal);
+        Assert.Contains("channel-data:/var/lib/harness/channels", compose,
+            StringComparison.Ordinal);
+        Assert.Contains("Channels__Cloak__StatePath: /var/lib/harness/channels/cloak",
+            compose, StringComparison.Ordinal);
+        Assert.Matches(
+            @"(?s)name: channel-state\s+mountPath: /var/lib/harness/channels",
+            kubernetes);
     }
 }

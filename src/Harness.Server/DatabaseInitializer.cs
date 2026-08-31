@@ -3106,6 +3106,292 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS memory_dream_receipts_scope_idx
             ON memory_dream_receipts (owner_user_id, agent_id, created_at, source_message_id);
 
+        -- External-channel configuration is deliberately separate from transport
+        -- inbox/outbox state. Native identifiers are opaque, owner/account scoped,
+        -- and display names never participate in routing or authorization.
+        CREATE TABLE IF NOT EXISTS channel_accounts (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            name text NOT NULL CHECK (
+                name = btrim(name) AND char_length(name) BETWEEN 1 AND 100),
+            type text NOT NULL CHECK (
+                type = btrim(type) AND char_length(type) BETWEEN 1 AND 100),
+            configuration jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (
+                jsonb_typeof(configuration) = 'object'
+                AND octet_length(configuration::text) <= 65536),
+            authentication_state text NOT NULL CHECK (
+                authentication_state IN (
+                    'not_required', 'unconfigured', 'authenticated', 'invalid')),
+            authentication_display_name text CHECK (
+                authentication_display_name IS NULL OR (
+                    authentication_display_name = btrim(authentication_display_name)
+                    AND char_length(authentication_display_name) BETWEEN 1 AND 500)),
+            enabled boolean NOT NULL DEFAULT FALSE,
+            revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            UNIQUE (id, owner_user_id),
+            CHECK (updated_at >= created_at),
+            CHECK (NOT enabled OR authentication_state IN ('not_required', 'authenticated'))
+        );
+
+        CREATE INDEX IF NOT EXISTS channel_accounts_owner_name_idx
+            ON channel_accounts (owner_user_id, name, id);
+
+        CREATE UNIQUE INDEX IF NOT EXISTS conversations_id_owner_agent_idx
+            ON conversations (id, owner_user_id, agent_id);
+
+        CREATE TABLE IF NOT EXISTS channel_bindings (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            account_id uuid NOT NULL,
+            agent_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            display_name text NOT NULL CHECK (
+                display_name = btrim(display_name)
+                AND char_length(display_name) BETWEEN 1 AND 200),
+            conversation_kind text NOT NULL CHECK (
+                conversation_kind IN ('direct', 'group')),
+            native_scope_id text CHECK (
+                native_scope_id IS NULL OR (
+                    native_scope_id = btrim(native_scope_id)
+                    AND char_length(native_scope_id) BETWEEN 1 AND 500)),
+            native_conversation_id text NOT NULL CHECK (
+                native_conversation_id = btrim(native_conversation_id)
+                AND char_length(native_conversation_id) BETWEEN 1 AND 500),
+            native_thread_id text CHECK (
+                native_thread_id IS NULL OR (
+                    native_thread_id = btrim(native_thread_id)
+                    AND char_length(native_thread_id) BETWEEN 1 AND 500)),
+            enabled boolean NOT NULL DEFAULT TRUE,
+            revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (account_id, owner_user_id)
+                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (conversation_id, owner_user_id, agent_id)
+                REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
+            UNIQUE (id, owner_user_id),
+            UNIQUE (conversation_id),
+            CHECK (updated_at >= created_at)
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS channel_bindings_native_address_idx
+            ON channel_bindings (
+                owner_user_id, account_id, native_scope_id,
+                native_conversation_id, native_thread_id)
+            NULLS NOT DISTINCT;
+        CREATE INDEX IF NOT EXISTS channel_bindings_owner_account_idx
+            ON channel_bindings (owner_user_id, account_id, display_name, id);
+
+        CREATE TABLE IF NOT EXISTS channel_allowed_users (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            binding_id uuid NOT NULL,
+            native_user_id text NOT NULL CHECK (
+                native_user_id = btrim(native_user_id)
+                AND char_length(native_user_id) BETWEEN 1 AND 500),
+            display_name text CHECK (
+                display_name IS NULL OR (
+                    display_name = btrim(display_name)
+                    AND char_length(display_name) BETWEEN 1 AND 500)),
+            enabled boolean NOT NULL DEFAULT TRUE,
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (binding_id, owner_user_id)
+                REFERENCES channel_bindings (id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (id, owner_user_id),
+            UNIQUE (owner_user_id, binding_id, native_user_id),
+            CHECK (updated_at >= created_at)
+        );
+
+        CREATE INDEX IF NOT EXISTS channel_allowed_users_binding_idx
+            ON channel_allowed_users (owner_user_id, binding_id, native_user_id);
+
+        -- One durable receipt per adapter/management command makes conversation
+        -- rotation idempotent across retries and restarts. Conversation IDs remain
+        -- intentionally non-FK audit facts so old conversations may later be deleted.
+        CREATE TABLE IF NOT EXISTS channel_conversation_rotations (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            binding_id uuid NOT NULL,
+            origin text NOT NULL CHECK (origin IN ('inbound', 'management')),
+            request_key text NOT NULL CHECK (
+                request_key = btrim(request_key)
+                AND char_length(request_key) BETWEEN 1 AND 500),
+            requested_by_native_user_id text CHECK (
+                requested_by_native_user_id IS NULL OR (
+                    requested_by_native_user_id = btrim(requested_by_native_user_id)
+                    AND char_length(requested_by_native_user_id) BETWEEN 1 AND 500)),
+            expected_binding_revision bigint CHECK (
+                expected_binding_revision IS NULL OR expected_binding_revision >= 0),
+            account_id uuid NOT NULL,
+            agent_id uuid NOT NULL,
+            previous_conversation_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            binding_revision bigint NOT NULL CHECK (binding_revision >= 1),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (binding_id, owner_user_id)
+                REFERENCES channel_bindings (id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (owner_user_id, binding_id, origin, request_key),
+            CHECK (
+                (origin = 'inbound'
+                 AND requested_by_native_user_id IS NOT NULL
+                 AND expected_binding_revision IS NULL)
+                OR
+                (origin = 'management'
+                 AND requested_by_native_user_id IS NULL
+                 AND expected_binding_revision IS NOT NULL))
+        );
+
+        CREATE INDEX IF NOT EXISTS channel_conversation_rotations_binding_time_idx
+            ON channel_conversation_rotations (
+                owner_user_id, binding_id, created_at, id);
+
+        -- Adapter processes write immutable, idempotent receipts before Core
+        -- performs authorization or creates a run. This preserves the provider
+        -- firehose boundary and makes process/database restarts safe.
+        CREATE TABLE IF NOT EXISTS channel_inbound_events (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            account_id uuid NOT NULL,
+            event_key text NOT NULL CHECK (
+                event_key = btrim(event_key)
+                AND char_length(event_key) BETWEEN 1 AND 500),
+            kind text NOT NULL CHECK (kind IN ('message', 'start_fresh')),
+            conversation_kind text NOT NULL CHECK (
+                conversation_kind IN ('direct', 'group')),
+            native_scope_id text CHECK (
+                native_scope_id IS NULL OR char_length(native_scope_id) BETWEEN 1 AND 500),
+            native_conversation_id text NOT NULL CHECK (
+                char_length(native_conversation_id) BETWEEN 1 AND 500),
+            native_thread_id text CHECK (
+                native_thread_id IS NULL OR char_length(native_thread_id) BETWEEN 1 AND 500),
+            native_user_id text NOT NULL CHECK (
+                char_length(native_user_id) BETWEEN 1 AND 500),
+            native_user_display_name text CHECK (
+                native_user_display_name IS NULL
+                OR char_length(native_user_display_name) BETWEEN 1 AND 500),
+            native_message_id text NOT NULL CHECK (
+                char_length(native_message_id) BETWEEN 1 AND 500),
+            native_group_id text CHECK (
+                native_group_id IS NULL OR char_length(native_group_id) BETWEEN 1 AND 500),
+            content text CHECK (
+                content IS NULL OR char_length(content) BETWEEN 1 AND 20000),
+            occurred_at timestamp with time zone,
+            status text NOT NULL DEFAULT 'received' CHECK (
+                status IN ('received', 'processing', 'admitted', 'ignored', 'failed')),
+            disposition text CHECK (
+                disposition IS NULL OR char_length(disposition) BETWEEN 1 AND 100),
+            binding_id uuid,
+            conversation_id uuid,
+            run_id uuid,
+            attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+            available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            lease_until timestamp with time zone,
+            error text CHECK (error IS NULL OR char_length(error) <= 1000),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (account_id, owner_user_id)
+                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (owner_user_id, account_id, event_key),
+            UNIQUE (run_id),
+            CHECK ((kind = 'message' AND (content IS NOT NULL OR status = 'ignored'))
+                   OR (kind = 'start_fresh' AND content IS NULL)),
+            CHECK (updated_at >= created_at)
+        );
+
+        CREATE INDEX IF NOT EXISTS channel_inbound_events_work_idx
+            ON channel_inbound_events (available_at, created_at, id)
+            WHERE status IN ('received', 'processing');
+        CREATE INDEX IF NOT EXISTS channel_inbound_events_run_idx
+            ON channel_inbound_events (run_id) WHERE run_id IS NOT NULL;
+
+        -- A queued row means Core has committed the exact plaintext that should
+        -- cross the adapter boundary. "indeterminate" is deliberately terminal:
+        -- Cloak send promises acknowledge only that a frame reached the wire.
+        CREATE TABLE IF NOT EXISTS channel_outbox (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            account_id uuid NOT NULL,
+            source_event_id uuid NOT NULL UNIQUE
+                REFERENCES channel_inbound_events (id) ON DELETE CASCADE,
+            conversation_kind text NOT NULL CHECK (
+                conversation_kind IN ('direct', 'group')),
+            native_scope_id text,
+            native_conversation_id text NOT NULL,
+            native_thread_id text,
+            native_target_user_id text,
+            native_group_id text,
+            content text NOT NULL CHECK (char_length(content) BETWEEN 1 AND 1048576),
+            status text NOT NULL DEFAULT 'queued' CHECK (
+                status IN ('queued', 'sending', 'indeterminate', 'rejected', 'failed')),
+            attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+            available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            lease_until timestamp with time zone,
+            last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 1000),
+            rejection_code integer,
+            rejection_attribution text CHECK (
+                rejection_attribution IS NULL
+                OR rejection_attribution IN ('exact', 'best_effort')),
+            dispatched_at timestamp with time zone,
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (account_id, owner_user_id)
+                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
+            CONSTRAINT channel_outbox_topology_check CHECK (
+                (conversation_kind = 'group' AND native_target_user_id IS NULL)
+                OR (conversation_kind = 'direct'
+                    AND native_target_user_id IS NOT NULL)),
+            CHECK (updated_at >= created_at)
+        );
+
+        -- Earlier channel-prep builds coupled group/direct topology to Discord-like
+        -- scope semantics. Scope is provider-native and optional in Core; adapters
+        -- validate their own requirements (Cloak groups still require a server ID).
+        ALTER TABLE channel_outbox
+            DROP CONSTRAINT IF EXISTS channel_outbox_check;
+        ALTER TABLE channel_outbox
+            DROP CONSTRAINT IF EXISTS channel_outbox_topology_check;
+        ALTER TABLE channel_outbox
+            ADD CONSTRAINT channel_outbox_topology_check CHECK (
+                (conversation_kind = 'group' AND native_target_user_id IS NULL)
+                OR (conversation_kind = 'direct'
+                    AND native_target_user_id IS NOT NULL));
+
+        CREATE INDEX IF NOT EXISTS channel_outbox_work_idx
+            ON channel_outbox (available_at, created_at, id)
+            WHERE status IN ('queued', 'sending');
+
+        CREATE TABLE IF NOT EXISTS channel_delivery_attempts (
+            id uuid PRIMARY KEY,
+            outbox_id uuid NOT NULL REFERENCES channel_outbox (id) ON DELETE CASCADE,
+            attempt_number integer NOT NULL CHECK (attempt_number >= 1),
+            outcome text NOT NULL CHECK (
+                outcome IN ('sending', 'retryable', 'indeterminate', 'rejected', 'failed')),
+            error text CHECK (error IS NULL OR char_length(error) <= 1000),
+            rejection_code integer,
+            started_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            completed_at timestamp with time zone,
+            UNIQUE (outbox_id, attempt_number),
+            CHECK (completed_at IS NULL OR completed_at >= started_at)
+        );
+
+        CREATE TABLE IF NOT EXISTS channel_account_runtime (
+            account_id uuid NOT NULL,
+            owner_user_id uuid NOT NULL,
+            status text NOT NULL CHECK (
+                status IN ('stopped', 'starting', 'ready', 'reconnecting', 'error')),
+            bot_id text,
+            bot_display_name text,
+            last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 1000),
+            connected_at timestamp with time zone,
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY (account_id, owner_user_id),
+            FOREIGN KEY (account_id, owner_user_id)
+                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE
+        );
+
         INSERT INTO users (id, trusted_lan_identity_key, display_name)
         VALUES (@id, @identity_key, @display_name)
         ON CONFLICT (trusted_lan_identity_key) DO UPDATE

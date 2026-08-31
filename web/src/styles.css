@@ -329,6 +329,36 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .workspace-empty { margin: auto; padding: 2rem; text-align: center; }
 .workspace-empty p { margin: 0.4rem 0 0; }
 
+/* Channel accounts and exact, default-deny external routing. */
+.channels-body { display: grid; align-content: start; gap: var(--space-3); }
+.channels-workspace .workspace-rail > .workspace-form { border-bottom: 1px solid var(--color-border); }
+.channels-workspace .workspace-row { grid-template-columns: minmax(0, 1fr); }
+.channel-auth-card, .channel-runtime-card, .channel-history-policy { display: grid; gap: var(--space-3); }
+.channel-auth-card p, .channel-runtime-card p, .channel-history-policy p, .channel-section-heading p { margin: 0.25rem 0 0; color: var(--color-muted); font-size: 0.72rem; line-height: 1.5; }
+.channel-auth-card > .workspace-form { padding: 0; }
+.channel-runtime-card dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); margin: 0; }
+.channel-runtime-card dt, .channel-runtime-card dd { margin: 0; }
+.channel-runtime-card dt { color: var(--color-muted); font-size: 0.68rem; }
+.channel-section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); padding-bottom: var(--space-3); border-bottom: 1px solid var(--color-border); }
+.channel-section-heading > div { min-width: 0; }
+.channel-section-heading > button { flex: none; }
+.channel-binding-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 var(--space-3); margin-top: var(--space-3); padding: var(--space-3); border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); background: var(--color-frame); }
+.channel-binding-form .channel-users-field, .channel-binding-form .checkbox-label, .channel-binding-form .workspace-toolbar { grid-column: 1 / -1; }
+.channel-binding-form small { display: block; margin-top: 0.3rem; color: var(--color-muted); font-size: 0.65rem; font-weight: 500; line-height: 1.4; }
+.channel-binding-form .checkbox-label { display: flex; align-items: center; gap: var(--space-2); }
+.channel-binding-form .checkbox-label input { width: auto; min-height: auto; margin: 0; }
+.channel-binding-list { display: grid; gap: var(--space-3); margin-top: var(--space-3); }
+.channel-binding { display: grid; grid-template-columns: minmax(10rem, 0.65fr) minmax(16rem, 1fr) auto; align-items: start; gap: var(--space-4); padding: var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-frame); }
+.channel-binding > div:first-child strong, .channel-binding > div:first-child small { display: block; }
+.channel-binding > div:first-child small { margin-top: 0.2rem; color: var(--color-muted); font-size: 0.67rem; }
+.channel-binding dl { display: grid; min-width: 0; gap: 0.35rem; margin: 0; }
+.channel-binding dl > div { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: var(--space-2); }
+.channel-binding dt { color: var(--color-muted); font-size: 0.64rem; text-transform: uppercase; }
+.channel-binding dd { min-width: 0; margin: 0; overflow-wrap: anywhere; font-size: 0.7rem; }
+.channel-binding .workspace-toolbar { gap: var(--space-2); }
+.channels-workspace button.danger { border-color: var(--color-danger-border); color: var(--color-danger); background: var(--color-danger-bg); }
+.channels-workspace .success { margin: var(--space-3) var(--space-3) 0; padding: 0.55rem 0.7rem; border: 1px solid #176b58; border-radius: var(--radius-control); color: var(--color-success); background: #102923; }
+
 /* Agent-only identity content; all shell, surface, row, form, and toolbar styles stay shared. */
 .rail-action { display: grid; align-items: center; width: calc(100% - 1rem); min-height: 3rem; grid-template-columns: 1.8rem minmax(0, 1fr) auto; gap: 0.55rem; margin: 0.5rem; padding: var(--space-2) 0.55rem; border: 1px solid var(--color-accent-border); border-radius: var(--radius-control); color: var(--color-text); text-align: left; background: var(--color-surface-raised); }
 .rail-action:hover { background: var(--color-surface-selected); }
@@ -597,10 +627,13 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
   .conversation-controls > summary { display: flex; align-items: center; min-height: 2.75rem; padding: var(--space-2) 0.6rem; }
   .conversation-controls[open] { grid-column: 1 / -1; }
   .conversation-controls[open] + .conversation-controls { border-left: 0; }
-  [data-view="cron"] .workspace-rail, [data-view="agents"] .workspace-rail, [data-view="memory-wiki"] .workspace-rail, [data-view="settings"] .workspace-rail { max-height: 15rem; overflow-y: auto; }
+  [data-view="cron"] .workspace-rail, [data-view="channels"] .workspace-rail, [data-view="agents"] .workspace-rail, [data-view="memory-wiki"] .workspace-rail, [data-view="settings"] .workspace-rail { max-height: 15rem; overflow-y: auto; }
   [data-view="cron"] .workspace-list, [data-view="agents"] .workspace-list { max-height: 8rem; flex: none; }
   [data-view="agents"] .workspace-content { min-height: 32rem; }
   [data-view="settings"] .workspace-content { min-height: 28rem; }
+  [data-view="channels"] .workspace-content { min-height: 32rem; }
+  .channel-binding-form, .channel-binding { grid-template-columns: minmax(0, 1fr); }
+  .channel-binding-form .channel-users-field, .channel-binding-form .checkbox-label, .channel-binding-form .workspace-toolbar { grid-column: 1; }
   [data-view="settings"] .provider-rail-list { overflow: visible; }
   .provider-settings-body { overflow: visible; }
   .conversation-selection-field { grid-template-columns: minmax(5.5rem, 8rem); }

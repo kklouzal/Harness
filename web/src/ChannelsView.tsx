@@ -1,0 +1,501 @@
+import { FormEvent, useEffect, useMemo, useState } from 'react'
+import {
+  accountAuthenticationReady,
+  createChannelRequestId,
+  decodeChannelAuthentication,
+  decodeChannelAccounts,
+  decodeChannelBindings,
+  decodeChannelConversationRotation,
+  decodeChannelPlugins,
+  decodeChannelRuntime,
+  formatAllowedUsers,
+  parseAllowedUsers,
+  pluginSupportsInboundKind,
+  type ChannelAccount,
+  type ChannelBinding,
+  type ChannelConfigurationField,
+  type ChannelPluginDescriptor,
+  type ChannelRuntime,
+} from './channelManagement.ts'
+import { workspaceClasses } from './viewArchitecture.ts'
+
+type AgentOption = { id: string; name: string }
+type Request = <T>(path: string, init?: RequestInit) => Promise<T>
+
+type AccountDraft = {
+  name: string
+  type: string
+  values: Record<string, string | boolean>
+}
+
+type BindingDraft = {
+  displayName: string
+  conversationKind: 'direct' | 'group'
+  nativeScopeId: string
+  nativeConversationId: string
+  nativeThreadId: string
+  agentId: string
+  allowedUsers: string
+  enabled: boolean
+}
+
+const jsonRequest = (body: unknown, method: 'POST' | 'PUT'): RequestInit => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+const emptyBinding = (agents: AgentOption[]): BindingDraft => ({
+  displayName: '',
+  conversationKind: 'group',
+  nativeScopeId: '',
+  nativeConversationId: '',
+  nativeThreadId: '',
+  agentId: agents[0]?.id ?? '',
+  allowedUsers: '',
+  enabled: true,
+})
+
+const accountValues = (
+  plugin: ChannelPluginDescriptor | undefined,
+  source: Record<string, unknown> = {},
+  secrets = false,
+): Record<string, string | boolean> => Object.fromEntries(
+  (plugin?.configurationFields ?? [])
+    .filter((field) => (field.kind === 'secret') === secrets)
+    .map((field) => [field.key, field.kind === 'boolean'
+      ? source[field.key] === true
+      : typeof source[field.key] === 'string' || typeof source[field.key] === 'number'
+        ? String(source[field.key])
+        : '']),
+)
+
+const configurationPayload = (
+  fields: ChannelConfigurationField[],
+  values: Record<string, string | boolean>,
+): Record<string, unknown> => {
+  const entries: [string, unknown][] = []
+  for (const field of fields.filter((candidate) => candidate.kind !== 'secret')) {
+    const value = values[field.key]
+    if (field.kind === 'boolean') entries.push([field.key, value === true])
+    else if (typeof value === 'string' && value !== '')
+      entries.push([field.key, field.kind === 'integer' ? Number(value) : value])
+  }
+  return Object.fromEntries(entries)
+}
+
+const credentialPayload = (
+  fields: ChannelConfigurationField[],
+  values: Record<string, string | boolean>,
+): Record<string, string> => Object.fromEntries(fields
+  .filter((field) => field.kind === 'secret')
+  .flatMap((field) => typeof values[field.key] === 'string' && values[field.key] !== ''
+    ? [[field.key, values[field.key] as string]]
+    : []))
+
+function ConfigurationFields({
+  fields,
+  values,
+  onChange,
+}: {
+  fields: ChannelConfigurationField[]
+  values: Record<string, string | boolean>
+  onChange: (key: string, value: string | boolean) => void
+}) {
+  return fields.map((field) => <label key={field.key}>
+    <span>{field.label}{field.required ? ' *' : ''}</span>
+    {field.kind === 'boolean'
+      ? <input checked={values[field.key] === true} onChange={(event) => onChange(field.key, event.target.checked)} type="checkbox" />
+      : <input
+          autoComplete={field.kind === 'secret' ? 'new-password' : 'off'}
+          maxLength={field.maximumLength ?? undefined}
+          min={field.minimum ?? undefined}
+          max={field.maximum ?? undefined}
+          onChange={(event) => onChange(field.key, event.target.value)}
+          required={field.required}
+          type={field.kind === 'secret' ? 'password' : field.kind === 'integer' ? 'number' : field.kind === 'httpUrl' ? 'url' : 'text'}
+          value={String(values[field.key] ?? '')}
+        />}
+    {field.helpText && <small>{field.helpText}</small>}
+  </label>)
+}
+
+export function ChannelsView({
+  agents,
+  request,
+  onOpenConversation,
+}: {
+  agents: AgentOption[]
+  request: Request
+  onOpenConversation: (agentId: string, conversationId: string) => void
+}) {
+  const [plugins, setPlugins] = useState<ChannelPluginDescriptor[]>([])
+  const [accounts, setAccounts] = useState<ChannelAccount[]>([])
+  const [bindings, setBindings] = useState<ChannelBinding[]>([])
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [mutation, setMutation] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [runtime, setRuntime] = useState<ChannelRuntime | null>(null)
+  const [showAccountForm, setShowAccountForm] = useState(false)
+  const [accountDraft, setAccountDraft] = useState<AccountDraft>({ name: '', type: '', values: {} })
+  const [credentialValues, setCredentialValues] = useState<Record<string, string | boolean>>({})
+  const [editingBindingId, setEditingBindingId] = useState<string | null>(null)
+  const [showBindingForm, setShowBindingForm] = useState(false)
+  const [bindingDraft, setBindingDraft] = useState<BindingDraft>(() => emptyBinding(agents))
+
+  async function load() {
+    setLoading(true)
+    setError(null)
+    try {
+      const [pluginValue, accountValue, bindingValue] = await Promise.all([
+        request<unknown>('/api/channel-plugins'),
+        request<unknown>('/api/channel-accounts'),
+        request<unknown>('/api/channel-bindings'),
+      ])
+      const nextPlugins = decodeChannelPlugins(pluginValue)
+      const nextAccounts = decodeChannelAccounts(accountValue)
+      const nextBindings = decodeChannelBindings(bindingValue)
+      setPlugins(nextPlugins)
+      setAccounts(nextAccounts)
+      setBindings(nextBindings)
+      setSelectedAccountId((current) => nextAccounts.some((account) => account.id === current)
+        ? current
+        : nextAccounts[0]?.id ?? null)
+      if (!accountDraft.type && nextPlugins[0]) {
+        setAccountDraft({
+          name: '',
+          type: nextPlugins[0].type,
+          values: accountValues(nextPlugins[0]),
+        })
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Channels could not be loaded.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => { void load() }, [])
+
+  const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? null
+  const selectedPlugin = plugins.find((plugin) => plugin.type === selectedAccount?.type)
+  const selectedBindings = bindings.filter((binding) => binding.accountId === selectedAccountId)
+  const draftPlugin = plugins.find((plugin) => plugin.type === accountDraft.type)
+  const credentialFields = selectedPlugin?.configurationFields.filter((field) => field.kind === 'secret') ?? []
+  const supportedKinds = useMemo(() => selectedPlugin
+    ? (['direct', 'group'] as const).filter((kind) => pluginSupportsInboundKind(selectedPlugin, kind))
+    : [], [selectedPlugin])
+  const canBind = Boolean(selectedAccount?.enabled
+    && accountAuthenticationReady(selectedAccount)
+    && selectedPlugin
+    && supportedKinds.length > 0)
+
+  useEffect(() => {
+    setCredentialValues(accountValues(selectedPlugin, {}, true))
+    setRuntime(null)
+    setShowBindingForm(false)
+    setEditingBindingId(null)
+    setBindingDraft(emptyBinding(agents))
+  }, [selectedAccountId, selectedPlugin?.type])
+
+  useEffect(() => {
+    if (!selectedAccountId) return
+    let active = true
+    const refresh = () => void request<unknown>(
+      `/api/channel-accounts/${encodeURIComponent(selectedAccountId)}/runtime`,
+    )
+      .then(decodeChannelRuntime)
+      .then((value) => {
+        if (active && value.accountId === selectedAccountId) setRuntime(value)
+      })
+      .catch((reason) => {
+        if (active) setError(reason instanceof Error
+          ? reason.message
+          : 'Channel runtime status could not be refreshed.')
+      })
+    refresh()
+    const timer = window.setInterval(refresh, 5_000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [selectedAccountId, selectedAccount?.revision])
+
+  useEffect(() => {
+    if (!selectedAccountId || !selectedPlugin?.capabilityNames.includes('authentication')) return
+    let active = true
+    void request<unknown>(`/api/channel-accounts/${encodeURIComponent(selectedAccountId)}/authentication`)
+      .then(decodeChannelAuthentication)
+      .then((authentication) => {
+        if (!active || authentication.accountId !== selectedAccountId) return
+        setAccounts((current) => current.map((account) => account.id === selectedAccountId
+          ? {
+              ...account,
+              authenticationState: authentication.state,
+              authenticationDisplayName: authentication.displayName,
+              enabled: authentication.enabled,
+              revision: authentication.revision,
+            }
+          : account))
+      })
+      .catch((reason) => {
+        if (active) setError(reason instanceof Error
+          ? reason.message
+          : 'Channel authentication status could not be refreshed.')
+      })
+    return () => { active = false }
+  }, [selectedAccountId, selectedPlugin?.type])
+
+  async function mutate(action: () => Promise<void>, success: string) {
+    if (mutation) return
+    setMutation(true)
+    setError(null)
+    setNotice(null)
+    try {
+      await action()
+      await load()
+      setNotice(success)
+    } catch (reason) {
+      const message = reason instanceof Error
+        ? reason.message
+        : 'Channel configuration could not be saved.'
+      await load()
+      setError(message)
+    } finally {
+      setMutation(false)
+    }
+  }
+
+  function selectDraftPlugin(type: string) {
+    const plugin = plugins.find((candidate) => candidate.type === type)
+    setAccountDraft({ ...accountDraft, type, values: accountValues(plugin) })
+  }
+
+  function saveAccount(event: FormEvent) {
+    event.preventDefault()
+    if (!draftPlugin) return
+    void mutate(async () => {
+      const created = decodeChannelAccounts([await request<unknown>('/api/channel-accounts', jsonRequest({
+        name: accountDraft.name,
+        type: accountDraft.type,
+        configuration: configurationPayload(draftPlugin.configurationFields, accountDraft.values),
+      }, 'POST'))])[0]
+      if (!created) throw new Error('Channel account creation returned no account.')
+      setSelectedAccountId(created.id)
+      setShowAccountForm(false)
+      setAccountDraft({ name: '', type: draftPlugin.type, values: accountValues(draftPlugin) })
+    }, draftPlugin.capabilityNames.includes('authentication')
+      ? 'Channel account created. Configure authentication before enabling it.'
+      : 'Channel account created. Enable it before adding routing.')
+  }
+
+  function configureAuthentication(event: FormEvent) {
+    event.preventDefault()
+    if (!selectedAccount || !selectedPlugin) return
+    void mutate(async () => {
+      await request(`/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}/authentication`, jsonRequest({
+        credentials: credentialPayload(selectedPlugin.configurationFields, credentialValues),
+      }, 'PUT'))
+    }, 'Channel authentication verified. You may now enable the account.')
+      .finally(() => setCredentialValues(accountValues(selectedPlugin, {}, true)))
+  }
+
+  function setAccountEnabled(enabled: boolean) {
+    if (!selectedAccount || !selectedPlugin) return
+    void mutate(async () => {
+      await request(`/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}`, jsonRequest({
+        name: selectedAccount.name,
+        configuration: selectedAccount.configuration,
+        enabled,
+        expectedRevision: selectedAccount.revision,
+      }, 'PUT'))
+    }, enabled ? 'Channel account enabled.' : 'Channel account disabled.')
+  }
+
+  function clearAuthentication() {
+    if (!selectedAccount) return
+    if (!window.confirm(`Clear authentication for “${selectedAccount.name}”? The account will be disabled immediately.`)) return
+    void mutate(async () => {
+      await request(`/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}/authentication`, {
+        method: 'DELETE',
+      })
+    }, 'Channel authentication cleared and account disabled.')
+  }
+
+  function deleteAccount() {
+    if (!selectedAccount || !window.confirm(`Delete channel account “${selectedAccount.name}”? Its bindings will be removed, but canonical Harness conversations and transcripts will be preserved.`)) return
+    void mutate(async () => {
+      await request(`/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}`, { method: 'DELETE' })
+      setSelectedAccountId(null)
+    }, 'Channel account and its routing bindings deleted.')
+  }
+
+  function openNewBinding() {
+    setEditingBindingId(null)
+    setBindingDraft({ ...emptyBinding(agents), conversationKind: supportedKinds[0] ?? 'group' })
+    setShowBindingForm(true)
+  }
+
+  function openEditBinding(binding: ChannelBinding) {
+    setEditingBindingId(binding.id)
+    setBindingDraft({
+      displayName: binding.displayName,
+      conversationKind: binding.conversationKind,
+      nativeScopeId: binding.nativeScopeId ?? '',
+      nativeConversationId: binding.nativeConversationId,
+      nativeThreadId: binding.nativeThreadId ?? '',
+      agentId: binding.agentId,
+      allowedUsers: formatAllowedUsers(binding.allowedUsers),
+      enabled: binding.enabled,
+    })
+    setShowBindingForm(true)
+  }
+
+  function saveBinding(event: FormEvent) {
+    event.preventDefault()
+    if (!selectedAccount) return
+    const editing = bindings.find((binding) => binding.id === editingBindingId)
+    let allowedUsers
+    try {
+      allowedUsers = parseAllowedUsers(bindingDraft.allowedUsers)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Allowed users are invalid.')
+      return
+    }
+    void mutate(async () => {
+      const body = {
+        accountId: selectedAccount.id,
+        agentId: bindingDraft.agentId,
+        displayName: bindingDraft.displayName,
+        conversationKind: bindingDraft.conversationKind,
+        nativeScopeId: bindingDraft.nativeScopeId || null,
+        nativeConversationId: bindingDraft.nativeConversationId,
+        nativeThreadId: bindingDraft.nativeThreadId || null,
+        enabled: bindingDraft.enabled,
+        allowedUsers,
+        expectedRevision: editing?.revision ?? null,
+      }
+      await request(editing
+        ? `/api/channel-bindings/${encodeURIComponent(editing.id)}`
+        : '/api/channel-bindings', jsonRequest(body, editing ? 'PUT' : 'POST'))
+      setShowBindingForm(false)
+      setEditingBindingId(null)
+    }, editing ? 'Allowed conversation routing updated.' : 'Allowed conversation routing created.')
+  }
+
+  function deleteBinding(binding: ChannelBinding) {
+    if (!window.confirm(`Remove routing for “${binding.displayName}”? Its canonical Harness conversation and transcript will be preserved.`)) return
+    void mutate(async () => {
+      await request(`/api/channel-bindings/${encodeURIComponent(binding.id)}`, { method: 'DELETE' })
+    }, 'Channel binding removed; its Harness transcript was preserved.')
+  }
+
+  function startFreshConversation(binding: ChannelBinding) {
+    if (!window.confirm(`Start a fresh Harness conversation for “${binding.displayName}”? The current conversation and transcript will be preserved.`)) return
+    void mutate(async () => {
+      const rotation = decodeChannelConversationRotation(await request<unknown>(
+        `/api/channel-bindings/${encodeURIComponent(binding.id)}/conversation`,
+        jsonRequest({
+          requestId: createChannelRequestId(),
+          expectedRevision: binding.revision,
+        }, 'POST'),
+      ))
+      if (rotation.bindingId !== binding.id || rotation.agentId !== binding.agentId)
+        throw new Error('Fresh channel conversation returned an unexpected binding.')
+    }, 'Fresh Harness conversation started. The previous transcript remains available in Chat.')
+  }
+
+  return <section className={`${workspaceClasses.frame} channels-workspace`} data-view="channels" aria-labelledby="channels-title">
+    <aside className={`${workspaceClasses.pane} ${workspaceClasses.rail}`} aria-label="Channel accounts">
+      <header className={workspaceClasses.header}>
+        <div className="workspace-heading-copy"><span className="eyebrow">External adapters</span><h2 id="channels-title">Channels</h2><p className="workspace-header-meta">Default-deny routing</p></div>
+        <div className={workspaceClasses.toolbar}><button disabled={plugins.length === 0 || mutation} onClick={() => setShowAccountForm((value) => !value)} type="button">Add account</button></div>
+      </header>
+      {showAccountForm && draftPlugin && <form className={workspaceClasses.form} onSubmit={saveAccount}>
+        <label><span>Name</span><input maxLength={100} onChange={(event) => setAccountDraft({ ...accountDraft, name: event.target.value })} required value={accountDraft.name} /></label>
+        <label><span>Adapter</span><select onChange={(event) => selectDraftPlugin(event.target.value)} value={accountDraft.type}>{plugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>
+        <ConfigurationFields fields={draftPlugin.configurationFields.filter((field) => field.kind !== 'secret')} values={accountDraft.values} onChange={(key, value) => setAccountDraft({ ...accountDraft, values: { ...accountDraft.values, [key]: value } })} />
+        <button disabled={mutation} type="submit">Create account</button>
+      </form>}
+      <div className={workspaceClasses.list} aria-busy={loading}>
+        {accounts.map((account) => <button aria-current={account.id === selectedAccountId ? 'true' : undefined} className={workspaceClasses.row} key={account.id} onClick={() => setSelectedAccountId(account.id)} type="button"><span><strong>{account.name}</strong><small>{account.type} · {account.authenticationState} · {account.enabled ? 'enabled' : 'disabled'} · {account.bindingCount} bound</small></span></button>)}
+      </div>
+      {!loading && plugins.length === 0 && <div className="workspace-empty"><h3>No channel adapters installed</h3><p className="muted">Install the first adapter to create an authenticated channel account.</p></div>}
+      {!loading && plugins.length > 0 && accounts.length === 0 && <div className="workspace-empty"><h3>No channel accounts</h3><p className="muted">Add an adapter account, authenticate it, then enable explicit conversations and users.</p></div>}
+    </aside>
+
+    <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`}>
+      {error && <p className="error" role="alert">{error}</p>}
+      {notice && <p className="success" role="status">{notice}</p>}
+      {!selectedAccount && !loading && <div className="workspace-empty"><h2>No channel account selected</h2><p className="muted">Channel traffic remains denied until an account and exact routing binding are configured.</p></div>}
+      {selectedAccount && <>
+        <header className={workspaceClasses.header}>
+          <div className="workspace-heading-copy"><span className="eyebrow">{selectedPlugin?.displayName ?? selectedAccount.type}</span><h2>{selectedAccount.name}</h2><p className="workspace-header-meta">{selectedAccount.authenticationDisplayName ?? selectedAccount.authenticationState}</p></div>
+          <div className={workspaceClasses.toolbar}>
+            <button disabled={mutation || !accountAuthenticationReady(selectedAccount)} onClick={() => setAccountEnabled(!selectedAccount.enabled)} type="button">{selectedAccount.enabled ? 'Disable' : 'Enable'}</button>
+            <button className="danger" disabled={mutation} onClick={deleteAccount} type="button">Delete</button>
+          </div>
+        </header>
+        <div className="workspace-body channels-body">
+          {selectedPlugin?.capabilityNames.includes('authentication') && <section className={`${workspaceClasses.surface} channel-auth-card`}>
+            <div><strong>Authentication</strong><p>Credentials are write-only and are handed directly to the adapter; Harness configuration responses never return them.</p></div>
+            {credentialFields.length > 0 && <form className={workspaceClasses.form} onSubmit={configureAuthentication}>
+              <ConfigurationFields fields={credentialFields} values={credentialValues} onChange={(key, value) => setCredentialValues({ ...credentialValues, [key]: value })} />
+              {selectedAccount.enabled && <small>Disable the account before replacing credentials so only one adapter process can use its durable identity.</small>}
+              <div className={workspaceClasses.toolbar}>
+                {selectedAccount.authenticationState === 'authenticated' && <button className="danger" disabled={mutation} onClick={clearAuthentication} type="button">Clear authentication</button>}
+                <button disabled={mutation || selectedAccount.enabled} type="submit">{selectedAccount.authenticationState === 'authenticated' ? 'Replace credentials' : 'Authenticate'}</button>
+              </div>
+            </form>}
+          </section>}
+
+          <section className={`${workspaceClasses.surface} channel-runtime-card`}>
+            <div><strong>Adapter runtime</strong><p>{runtime
+              ? `${runtime.status}${runtime.botDisplayName ? ` · ${runtime.botDisplayName}` : ''}`
+              : 'Loading runtime status…'}</p></div>
+            {runtime && <dl>
+              <div><dt>Inbound waiting / failed</dt><dd>{runtime.pendingInbound} / {runtime.failedInbound}</dd></div>
+              <div><dt>Outbound waiting / failed</dt><dd>{runtime.queuedOutbound} / {runtime.failedOutbound}</dd></div>
+              <div><dt>Delivery unknown</dt><dd>{runtime.indeterminateOutbound}</dd></div>
+            </dl>}
+            {runtime?.lastError && <p className="error" role="status">{runtime.lastError}</p>}
+            {runtime && <small>“Delivery unknown” is expected when Cloak accepted a frame locally: Cloak does not provide positive delivery acknowledgements.</small>}
+          </section>
+
+          <section className={`${workspaceClasses.surface} channel-routing-card`}>
+            <div className="channel-section-heading"><div><strong>Allowed conversations</strong><p>Only an exact native address and an enabled native user ID are admitted. Names are labels only.</p></div><button disabled={!canBind || agents.length === 0 || mutation} onClick={openNewBinding} type="button">Add conversation</button></div>
+            {!canBind && <p className="muted">Authenticate and enable this account before adding routing.</p>}
+            {showBindingForm && <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
+              <label><span>Display name</span><input maxLength={200} required value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value })} /></label>
+              <label><span>Agent</span><select required value={bindingDraft.agentId} onChange={(event) => setBindingDraft({ ...bindingDraft, agentId: event.target.value })}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select><small>Changing this later starts a fresh canonical conversation for the new agent.</small></label>
+              <label><span>Conversation kind</span><select value={bindingDraft.conversationKind} onChange={(event) => setBindingDraft({ ...bindingDraft, conversationKind: event.target.value as 'direct' | 'group' })}>{supportedKinds.map((kind) => <option key={kind} value={kind}>{kind}</option>)}</select></label>
+              <label><span>Native scope ID (optional)</span><input maxLength={500} value={bindingDraft.nativeScopeId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeScopeId: event.target.value })} /><small>For example a Discord guild or Slack workspace ID.</small></label>
+              <label><span>Native conversation ID</span><input maxLength={500} required value={bindingDraft.nativeConversationId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeConversationId: event.target.value })} /></label>
+              {selectedPlugin?.capabilityNames.includes('inboundThreads') && <label><span>Native thread ID (optional)</span><input maxLength={500} value={bindingDraft.nativeThreadId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeThreadId: event.target.value })} /><small>Thread bindings are exact; a parent binding does not implicitly include every child thread.</small></label>}
+              <label className="channel-users-field"><span>Allowed native users</span><textarea rows={6} value={bindingDraft.allowedUsers} onChange={(event) => setBindingDraft({ ...bindingDraft, allowedUsers: event.target.value })} placeholder={'native-user-id | Optional display label\none-user-per-line'} /><small>One opaque user ID per line. An empty list admits nobody.</small></label>
+              <label className="checkbox-label"><input checked={bindingDraft.enabled} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, enabled: event.target.checked })} /><span>Routing enabled</span></label>
+              <div className={workspaceClasses.toolbar}><button disabled={mutation || supportedKinds.length === 0} type="submit">{editingBindingId ? 'Save routing' : 'Create routing'}</button><button onClick={() => setShowBindingForm(false)} type="button">Cancel</button></div>
+            </form>}
+            <div className="channel-binding-list">
+              {selectedBindings.map((binding) => <article className="channel-binding" key={binding.id}>
+                <div><strong>{binding.displayName}</strong><small>{binding.conversationKind} · {binding.agentName} · {binding.enabled ? 'enabled' : 'disabled'}</small></div>
+                <dl><div><dt>Native address</dt><dd>{[binding.nativeScopeId, binding.nativeConversationId, binding.nativeThreadId].filter(Boolean).join(' / ')}</dd></div><div><dt>Allowed users</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div><div><dt>Harness conversation</dt><dd>{binding.conversationId}</dd></div></dl>
+                <div className={workspaceClasses.toolbar}>
+                  <button disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">Open chat</button>
+                  <button disabled={mutation} onClick={() => startFreshConversation(binding)} type="button">Start fresh</button>
+                  <button disabled={mutation} onClick={() => openEditBinding(binding)} type="button">Edit</button>
+                  <button className="danger" disabled={mutation} onClick={() => deleteBinding(binding)} type="button">Remove</button>
+                </div>
+              </article>)}
+              {selectedBindings.length === 0 && <p className="muted">No external conversations are allowed for this account.</p>}
+            </div>
+          </section>
+
+          <section className={`${workspaceClasses.surface} channel-history-policy`}>
+            <strong>Transcript and history policy</strong>
+            <p>Only newly observed messages from enabled allowed users may become canonical Harness user messages. Adapters do not implicitly import or search the provider’s full channel history. A future history capability must be separately enabled, bounded, and audited.</p>
+          </section>
+        </div>
+      </>}
+    </section>
+  </section>
+}

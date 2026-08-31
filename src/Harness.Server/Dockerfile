@@ -3,7 +3,15 @@ WORKDIR /src
 COPY src/Harness.Server/Harness.Server.csproj src/Harness.Server/
 RUN dotnet restore src/Harness.Server/Harness.Server.csproj
 COPY src/Harness.Server/ src/Harness.Server/
+COPY src/Harness.CloakAdapter/bridge.mjs src/Harness.CloakAdapter/bridge.mjs
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore
+
+FROM node:24.13.1-bookworm-slim AS cloak-adapter
+WORKDIR /cloak
+COPY src/Harness.CloakAdapter/package.json src/Harness.CloakAdapter/package-lock.json ./
+RUN npm ci --omit=optional --ignore-scripts \
+    && npm cache clean --force
+COPY src/Harness.CloakAdapter/bridge.mjs ./bridge.mjs
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS codex
 ARG CODEX_VERSION=0.149.0
@@ -91,6 +99,8 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
 COPY --from=build /app .
 COPY --from=codex /usr/local/bin/codex /usr/local/bin/codex
+COPY --from=cloak-adapter /usr/local/bin/node /usr/local/bin/node
+COPY --from=cloak-adapter /cloak /app/CloakAdapter
 USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -110,9 +120,9 @@ RUN apt-get update \
         zip \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
-RUN mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex \
+RUN mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness/channels/cloak \
     && chown -R $APP_UID:$APP_UID /var/lib/harness \
-    && chmod 0700 /var/lib/harness/codex
+    && chmod 0700 /var/lib/harness/codex /var/lib/harness/channels/cloak
 ENV CODEX_HOME=/var/lib/harness/codex
 USER $APP_UID
 EXPOSE 8080
