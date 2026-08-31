@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import {
   attributeRejection,
+  fatalEnvelope,
   inboundEnvelope,
   parseStartup,
   splitForSend,
@@ -20,6 +21,16 @@ test('startup rejects insecure gateways unless explicitly enabled', () => {
   assert.equal(parseStartup({ mode: 'runtime', token: 'a.b.secret',
     keystorePath: '/state/keys.json', gatewayUrl: 'ws://cloak.local:2001',
     allowInsecure: true }).gatewayUrl, 'ws://cloak.local:2001')
+})
+
+test('fatal startup classifies terminal login rejections', () => {
+  const rejected = Object.assign(new Error('Bot login failed (code -2)'), { loginCode: -2 })
+  assert.deepEqual(fatalEnvelope(rejected), {
+    type: 'fatal', category: 'credentials_rejected', error: 'Bot login failed (code -2)',
+  })
+  const outdated = Object.assign(new Error('SDK below backend minimum'), { loginCode: -12 })
+  assert.equal(fatalEnvelope(outdated).category, 'sdk_outdated')
+  assert.equal(fatalEnvelope(new Error('socket unavailable')).category, 'unavailable')
 })
 
 test('outbound commands enforce Cloak DM and server-channel topology', () => {

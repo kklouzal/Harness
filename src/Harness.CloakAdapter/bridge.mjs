@@ -23,6 +23,17 @@ function safeError(reason) {
   return message.replace(/(?:[0-9a-f-]{8,}\.){2}[A-Za-z0-9_-]{8,}/gi, '[credential]').slice(0, 1_000)
 }
 
+export function fatalEnvelope(reason) {
+  const loginCode = reason && typeof reason === 'object' && Number.isInteger(reason.loginCode)
+    ? reason.loginCode : null
+  return {
+    type: 'fatal',
+    category: loginCode === -2 ? 'credentials_rejected'
+      : loginCode === -12 ? 'sdk_outdated' : 'unavailable',
+    error: safeError(reason),
+  }
+}
+
 function validString(value, maximum = 500) {
   return typeof value === 'string' && value.length > 0 && value.length <= maximum
 }
@@ -223,7 +234,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     if (!inputStarted) {
       inputStarted = true
       void start(value).catch((reason) => {
-        emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1)
+        emit(fatalEnvelope(reason)); void shutdown(1)
       })
     } else if (value?.type === 'stop') void shutdown(0)
     else if (value?.type === 'send') {
@@ -236,9 +247,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   process.on('SIGTERM', () => void shutdown(0))
   process.on('SIGINT', () => void shutdown(0))
   process.on('uncaughtException', (reason) => {
-    emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1)
+    emit(fatalEnvelope(reason)); void shutdown(1)
   })
   process.on('unhandledRejection', (reason) => {
-    emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1)
+    emit(fatalEnvelope(reason)); void shutdown(1)
   })
 }

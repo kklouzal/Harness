@@ -129,6 +129,8 @@ Composite foreign keys preserve owner scope; account/binding deletion cascades r
 5. Select one Harness agent and enter every allowed native user ID. No wildcard exists.
 6. Confirm runtime is `ready`; test a normal message and `/new`; inspect failed/unknown counters rather than assuming remote delivery.
 
+Cloak login code `-2` is treated as a credential rejection and returns a validation error; transport, runtime, and SDK-version failures remain temporary service errors. Authentication tokens are write-only and are never included in API reads or diagnostic logs.
+
 Configuration keys:
 
 - `Channels:Cloak:StatePath` (default `/var/lib/harness/channels/cloak`)

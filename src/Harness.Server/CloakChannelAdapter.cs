@@ -33,6 +33,9 @@ internal sealed record CloakAccountConfiguration(
 
 internal sealed record CloakBridgeIdentity(string BotId, string DisplayName);
 
+internal sealed class CloakAuthenticationRejectedException(string message)
+    : Exception(message);
+
 internal sealed class CloakAdapterSettings
 {
     internal string StatePath { get; }
@@ -341,9 +344,17 @@ internal sealed class CloakChannelAdapter(
                 NormalizeId(token.Split('.')[0]), StringComparison.Ordinal))
             throw IdentityMismatch();
         await runtime.StopAccountAsync(account.Id, cancellationToken);
-        var identity = await bridge.VerifyAsync(
-            account, configuration, token, credentials.PrepareKeystorePath(account),
-            cancellationToken);
+        CloakBridgeIdentity identity;
+        try
+        {
+            identity = await bridge.VerifyAsync(
+                account, configuration, token, credentials.PrepareKeystorePath(account),
+                cancellationToken);
+        }
+        catch (CloakAuthenticationRejectedException)
+        {
+            return new(false);
+        }
         if (existing is not null
             && !string.Equals(NormalizeId(existing.BotId),
                 NormalizeId(identity.BotId), StringComparison.Ordinal))
@@ -452,8 +463,23 @@ internal sealed class CloakBridgeLauncher(
                 if (type == "ready")
                     ready.TrySetResult(ReadIdentity(value));
                 else if (type == "fatal")
-                    ready.TrySetException(new ChannelAuthenticationUnavailableException(
-                        ReadError(value)));
+                {
+                    var error = ReadError(value);
+                    if (ReadFatalCategory(value) == "credentials_rejected")
+                    {
+                        logger.LogInformation(
+                            "Cloak rejected authentication for account {AccountId}",
+                            account.Id);
+                        ready.TrySetException(new CloakAuthenticationRejectedException(error));
+                    }
+                    else
+                    {
+                        logger.LogWarning(
+                            "Cloak authentication failed for account {AccountId}: {Error}",
+                            account.Id, error);
+                        ready.TrySetException(new ChannelAuthenticationUnavailableException(error));
+                    }
+                }
                 return Task.CompletedTask;
             }, timeout.Token);
         try
@@ -545,6 +571,13 @@ internal sealed class CloakBridgeLauncher(
         value.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String
             ? Bound(error.GetString()!, 1_000)
             : "The Cloak adapter bridge failed.";
+
+    internal static string? ReadFatalCategory(JsonElement value) =>
+        value.TryGetProperty("category", out var category)
+        && category.ValueKind == JsonValueKind.String
+        && category.GetString() is "credentials_rejected" or "sdk_outdated" or "unavailable"
+            ? category.GetString()
+            : null;
 
     internal static string Bound(string value, int maximum) =>
         value.Length <= maximum ? value : value[..maximum];

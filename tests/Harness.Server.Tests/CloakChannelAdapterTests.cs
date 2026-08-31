@@ -162,6 +162,29 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void BridgeFatalCategoryRecognizesOnlyProtocolValues()
+    {
+        Assert.Equal("credentials_rejected", CloakBridgeLauncher.ReadFatalCategory(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "fatal",
+                category = "credentials_rejected"
+            })));
+        Assert.Equal("sdk_outdated", CloakBridgeLauncher.ReadFatalCategory(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "fatal",
+                category = "sdk_outdated"
+            })));
+        Assert.Null(CloakBridgeLauncher.ReadFatalCategory(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "fatal",
+                category = "invented"
+            })));
+    }
+
+    [Fact]
     public void CloakBindingTopologyRequiresServerChannelsAndUnscopedDms()
     {
         Assert.Equal(new ChannelNativeAddress("server", "channel", null),
