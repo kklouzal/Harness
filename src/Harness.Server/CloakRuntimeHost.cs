@@ -147,6 +147,7 @@ internal sealed class CloakRuntimeHost(
     private readonly Dictionary<Guid, RunningAccount> _running = [];
     private readonly Dictionary<Guid, RetryState> _retries = [];
     private readonly Dictionary<Guid, Dictionary<string, string>> _permissionWarnings = [];
+    private readonly Dictionary<Guid, Dictionary<string, string>> _forumWarnings = [];
 
     public string ChannelType => CloakChannelAdapter.Type;
 
@@ -161,6 +162,7 @@ internal sealed class CloakRuntimeHost(
             if (_running.Remove(accountId, out var found)) running = found;
             _retries.Remove(accountId);
             _permissionWarnings.Remove(accountId);
+            _forumWarnings.Remove(accountId);
         }
         finally { _gate.Release(); }
         if (running is not null) await running.Process.DisposeAsync();
@@ -321,6 +323,7 @@ internal sealed class CloakRuntimeHost(
                     {
                         _retries.Remove(id);
                         _permissionWarnings.Remove(id);
+                        _forumWarnings.Remove(id);
                     }
                 }
             }
@@ -366,7 +369,11 @@ internal sealed class CloakRuntimeHost(
         await WriteStatusAsync(account.Context, "starting", null, null, null,
             cancellationToken);
         await _gate.WaitAsync(cancellationToken);
-        try { _permissionWarnings.Remove(account.Context.Id); }
+        try
+        {
+            _permissionWarnings.Remove(account.Context.Id);
+            _forumWarnings.Remove(account.Context.Id);
+        }
         finally { _gate.Release(); }
         try
         {
@@ -426,7 +433,7 @@ internal sealed class CloakRuntimeHost(
                         if (_running.TryGetValue(account.Id, out var running))
                             _running[account.Id] = running with { Ready = true };
                         _retries.Remove(account.Id);
-                        warning = PermissionWarningLocked(account.Id);
+                        warning = RuntimeWarningLocked(account.Id);
                     }
                     finally { _gate.Release(); }
                     await WriteStatusAsync(account, "ready", identity.BotId,
@@ -466,7 +473,7 @@ internal sealed class CloakRuntimeHost(
                             warnings[serverId!] =
                                 $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
                         }
-                        warning = PermissionWarningLocked(account.Id);
+                        warning = RuntimeWarningLocked(account.Id);
                         ready = _running.TryGetValue(account.Id, out var running)
                                 && running.Ready;
                     }
@@ -520,7 +527,32 @@ internal sealed class CloakRuntimeHost(
                                          && conversationValue.ValueKind == JsonValueKind.String
                         ? CloakBridgeLauncher.Bound(conversationValue.GetString()!, 500)
                         : "(unknown)";
-                    if (ReadOptionalError(value) is { } pollError)
+                    var targetKey = $"{scopeId}\n{conversationId}";
+                    var pollError = ReadOptionalError(value);
+                    var unsupported = value.TryGetProperty("unsupported", out var unsupportedValue)
+                                      && unsupportedValue.ValueKind == JsonValueKind.True;
+                    string? warning;
+                    bool ready;
+                    await _gate.WaitAsync();
+                    try
+                    {
+                        if (!_forumWarnings.TryGetValue(account.Id, out var warnings))
+                            _forumWarnings[account.Id] = warnings = [];
+                        if (pollError is null) warnings.Remove(targetKey);
+                        else warnings[targetKey] = unsupported
+                            ? "Cloak Bot SDK 0.3.1 does not support forum-channel " +
+                              "messages: its thread-list API rejects a forum parent as " +
+                              "'not a text channel'. Forum posts cannot reach Harness " +
+                              "until Cloak adds bot forum delivery/history support."
+                            : $"Cloak forum recovery failed: {pollError}";
+                        warning = RuntimeWarningLocked(account.Id);
+                        ready = _running.TryGetValue(account.Id, out var running)
+                                && running.Ready;
+                    }
+                    finally { _gate.Release(); }
+                    await WriteStatusAsync(account, ready ? "ready" : "error",
+                        null, null, warning, CancellationToken.None);
+                    if (pollError is not null)
                         logger.LogWarning(
                             "Cloak forum polling failed for {ScopeId}/{ConversationId} " +
                             "on account {AccountId}: {Error}",
@@ -576,7 +608,7 @@ internal sealed class CloakRuntimeHost(
                         {
                             if (_running.TryGetValue(account.Id, out var running))
                                 _running[account.Id] = running with { Ready = true };
-                            warning = PermissionWarningLocked(account.Id);
+                            warning = RuntimeWarningLocked(account.Id);
                         }
                         finally { _gate.Release(); }
                         await WriteStatusAsync(account, "ready", null, null, warning,
@@ -807,11 +839,18 @@ internal sealed class CloakRuntimeHost(
         return true;
     }
 
-    private string? PermissionWarningLocked(Guid accountId) =>
-        _permissionWarnings.TryGetValue(accountId, out var warnings)
-        && warnings.Count > 0
-            ? warnings.OrderBy(item => item.Key, StringComparer.Ordinal).First().Value
+    private string? RuntimeWarningLocked(Guid accountId)
+    {
+        if (_permissionWarnings.TryGetValue(accountId, out var permissionWarnings)
+            && permissionWarnings.Count > 0)
+            return permissionWarnings.OrderBy(
+                item => item.Key, StringComparer.Ordinal).First().Value;
+        return _forumWarnings.TryGetValue(accountId, out var forumWarnings)
+               && forumWarnings.Count > 0
+            ? forumWarnings.OrderBy(
+                item => item.Key, StringComparer.Ordinal).First().Value
             : null;
+    }
 
     private async Task MarkStoppedAsync(Guid accountId, CancellationToken cancellationToken)
     {

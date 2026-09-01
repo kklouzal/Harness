@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { CloakActionError, Op } from '@cloak-software/bot-sdk'
 import {
   attributeRejection,
   activityReactions,
@@ -12,6 +13,7 @@ import {
   describeUnavailableAttachments,
   fatalEnvelope,
   forumRecoveryBatch,
+  forumPollingUnsupported,
   groupSendOptions,
   inboundEnvelope,
   isRegisteredControlText,
@@ -205,6 +207,14 @@ test('forum polling advances only through history rows actually observed', () =>
   assert.deepEqual(batch.messages, [first, second])
   assert.equal(batch.newest, previous + 2)
   assert.deepEqual(forumRecoveryBatch([], previous), { messages: [], newest: previous })
+})
+
+test('forum polling stops only on the SDK exact unsupported-channel verdict', () => {
+  assert.equal(forumPollingUnsupported(new CloakActionError(
+    Op.REQUEST_THREADS, -3, 'not a text channel')), true)
+  assert.equal(forumPollingUnsupported(new CloakActionError(
+    Op.REQUEST_THREADS, -2, 'not visible')), false)
+  assert.equal(forumPollingUnsupported(new Error('not a text channel')), false)
 })
 
 test('activity history recovery scopes thread targets to their parent channel', () => {

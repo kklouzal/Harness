@@ -3,7 +3,8 @@ import { fileURLToPath } from 'node:url'
 import { lstat } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
 import {
-  ChannelType, Client, VoiceMediaSession, channelTypeName, ffmpegResource,
+  ChannelType, Client, CloakActionError, Op, VoiceMediaSession,
+  channelTypeName, ffmpegResource,
   parseFileRefs, probeVoiceRuntime,
 } from '@cloak-software/bot-sdk'
 
@@ -444,6 +445,11 @@ export function forumRecoveryBatch(messages, previous) {
     selected.push(message)
   }
   return { messages: selected, newest }
+}
+
+export function forumPollingUnsupported(reason) {
+  return reason instanceof CloakActionError
+    && reason.opcode === Op.REQUEST_THREADS && reason.code === -3
 }
 
 // Cloak's first-party clients encode attachments in message text, but this
@@ -949,6 +955,7 @@ async function start(raw) {
     forumPollRunning = true
     try {
       for (const target of forumTargets.values()) {
+        if (target.unsupported) continue
         let recovered = 0
         try {
           const page = await activeClient.fetchThreads(
@@ -989,11 +996,13 @@ async function start(raw) {
           target.lastError = null
         } catch (reason) {
           const error = safeError(reason)
+          const unsupported = forumPollingUnsupported(reason)
           if (target.lastError !== error) emit({
             type: 'forum_poll', scopeId: target.scopeId,
-            conversationId: target.conversationId, error,
+            conversationId: target.conversationId, error, unsupported,
           })
           target.lastError = error
+          target.unsupported = unsupported
         }
       }
     } finally {
@@ -1013,6 +1022,7 @@ async function start(raw) {
         ...target,
         initialFloor: Date.now() - FORUM_INITIAL_LOOKBACK_MS,
         threadCursors: new Map(), reported: false, lastError: null,
+        unsupported: false,
       })
     }
     if (forumPollTimer) clearTimeout(forumPollTimer)

@@ -332,7 +332,7 @@ internal sealed class CloakChannelAdapter(
                 MaximumLength: MaxTokenLength)
         ],
         new(
-            "Cloak routes by opaque IDs, not names. For a server channel, use the serverId and channelId; Harness discovers whether it is text, forum, or voice. Native thread IDs are discovered from messages. For a direct message, use its dmId (the same value as channelId). Authorize senders with their authorId values.",
+            "Cloak routes by opaque IDs, not names. For a server channel, use the serverId and channelId; Harness discovers whether it is text, forum, or voice. Cloak Bot SDK 0.3.1 identifies forum channels but does not expose their posts to bots, so configured forums remain unavailable until the SDK adds forum delivery/history support. For a direct message, use its dmId (the same value as channelId). Authorize senders with their authorId values.",
             new("Harness display name",
                 "A Harness-only label for this route, such as “Team / #support”. It appears in Channels and Web Chat, is never sent to Cloak, and does not affect matching.",
                 "Team / #support"),
@@ -353,7 +353,7 @@ internal sealed class CloakChannelAdapter(
                     "Enter the non-null serverId carried by a message in this channel. Do not enter the server name.",
                     "serverId"),
                 Subconversations: new("Forum — one conversation per post",
-                    "A Cloak forum is detected automatically. Each observed native thread ID is isolated in its own durable Harness conversation. The binding's provider, model, and thinking selection are defaults for newly observed posts; /new rotates only the post where it was invoked.")),
+                    "Harness's per-post routing is ready, but Cloak Bot SDK 0.3.1 currently emits no forum posts and rejects forum history reads. The binding is retained for a future SDK with forum delivery; until then the adapter runtime shows an explicit warning.")),
             DiscoverTopology: true));
 
     public async Task<ChannelBindingTopology> ResolveBindingTopologyAsync(
