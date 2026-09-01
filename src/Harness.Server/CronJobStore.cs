@@ -793,7 +793,8 @@ internal sealed class CronJobStore(IConfiguration configuration)
                        r.completed_at, r.error, cr.scheduled_for,
                        cr.cancellation_requested_at, cr.timed_out_at
                 FROM cron_job_runs cr
-                INNER JOIN runs r ON r.id=cr.run_id
+                INNER JOIN runs r
+                    ON r.id=cr.run_id AND r.owner_user_id=cr.owner_user_id
                 WHERE cr.cron_job_id=j.id
                 ORDER BY cr.created_at DESC, cr.run_id DESC
                 LIMIT 1

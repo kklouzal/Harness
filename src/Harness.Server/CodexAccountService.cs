@@ -212,6 +212,7 @@ internal sealed class CodexAccountService(
 
         CodexAppServerConnectionLease? lease = null;
         CodexAppServerNotificationCollector? notifications = null;
+        CancellationTokenSource? lifetime = null;
         try
         {
             lease = await connectionHost.AcquireAsync(
@@ -225,7 +226,7 @@ internal sealed class CodexAccountService(
             ValidateDeviceCodeLogin(response);
 
             var expiresAt = timeProvider.GetUtcNow() + LoginSessionLifetime;
-            var lifetime = new CancellationTokenSource(LoginSessionLifetime, timeProvider);
+            lifetime = new CancellationTokenSource(LoginSessionLifetime, timeProvider);
             var session = new LoginSession(
                 response.LoginId,
                 expiresAt,
@@ -242,6 +243,7 @@ internal sealed class CodexAccountService(
                 } while (!_loginSessions.TryAdd(publicLoginId, session));
             }
 
+            lifetime = null;
             session.ObserverTask = ObserveLoginSessionAsync(publicLoginId, session);
             lease = null;
             notifications = null;
@@ -251,6 +253,7 @@ internal sealed class CodexAccountService(
         {
             try
             {
+                lifetime?.Dispose();
                 notifications?.Dispose();
             }
             finally

@@ -30,7 +30,8 @@ internal static class ApiErrors
 
     private static void CustomizeProblemDetails(ProblemDetailsContext context)
     {
-        if (!context.HttpContext.Request.Path.StartsWithSegments("/api")) return;
+        if (!context.HttpContext.Request.Path.StartsWithSegments(
+                "/api", StringComparison.Ordinal)) return;
 
         var statusCode = context.HttpContext.Response.StatusCode;
         context.ProblemDetails.Status = null;
