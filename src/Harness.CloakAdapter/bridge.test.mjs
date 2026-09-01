@@ -14,12 +14,14 @@ import {
   controlEnvelope,
   createActivityReactionState,
   cloakAttachmentKind,
-  describeUnavailableAttachments,
+  attachmentMessageContent,
   fatalEnvelope,
   forumRecoveryBatch,
   forumPollingUnsupported,
   groupSendOptions,
+  inboundAttachments,
   inboundEnvelope,
+  nativeSendProjection,
   isRegisteredControlText,
   matchesActivityMessage,
   parseStartup,
@@ -39,6 +41,8 @@ import {
   splitForSend,
   shouldStopAfterStartupFailure,
   terminalDisconnectEnvelope,
+  topologyEnvelope,
+  validateAttachmentCommand,
   validateSendCommand,
   validateChannelResolveCommand,
   validateForumTargetsCommand,
@@ -64,19 +68,12 @@ function activityEmojiCatalog({ stripVariationSelectors = false } = {}) {
   }
 }
 
-test('Cloak file tokens degrade explicitly until attachment streams are wired', () => {
-  assert.equal(
-    describeUnavailableAttachments(
-      'See [file:123e4567-e89b-12d3-a456-426614174000:report.pdf] please'),
-    'See [Cloak file attachment “report.pdf” is not available to Harness yet.] please',
-  )
+test('Cloak attachment kinds use a conservative safe fallback', () => {
   assert.equal(cloakAttachmentKind('photo.webp'), 'image')
   assert.equal(cloakAttachmentKind('movie.MP4'), 'video')
   assert.equal(cloakAttachmentKind('voice.opus'), 'audio')
   assert.equal(cloakAttachmentKind('active.svg'), 'file')
-  assert.equal(describeUnavailableAttachments('ordinary text'), 'ordinary text')
-  assert.equal(describeUnavailableAttachments('[file:not-a-file:notes.txt]'),
-    '[file:not-a-file:notes.txt]')
+  assert.equal(cloakAttachmentKind('notes'), 'file')
 })
 
 test('startup rejects insecure gateways unless explicitly enabled', () => {
@@ -96,7 +93,7 @@ test('startup rejects insecure gateways unless explicitly enabled', () => {
 test('permission manifest covers every enabled Cloak capability', () => {
   assert.deepEqual([...REQUIRED_PERMISSIONS], [
     'view_text', 'message_send', 'send_in_thread', 'reaction_add',
-    'message_read_history', 'commands', 'voice_connect', 'voice_listen',
+    'message_read_history', 'commands', 'voice_connect', 'voice_speak',
   ])
 })
 
@@ -168,7 +165,7 @@ test('administrator grants satisfy every required effective permission', () => {
     message_send: false, send_in_thread: false, reaction_add: false,
     message_read_history: false, commands: false,
     voice_connect: false,
-    voice_listen: false,
+    voice_speak: false,
   })
   assert.equal(permissions.viewText, true)
   assert.equal(permissions.messageSend, true)
@@ -177,12 +174,12 @@ test('administrator grants satisfy every required effective permission', () => {
   assert.equal(permissions.messageReadHistory, true)
   assert.equal(permissions.commands, true)
   assert.equal(permissions.voiceConnect, true)
-  assert.equal(permissions.voiceListen, true)
+  assert.equal(permissions.voiceSpeak, true)
 })
 
 test('outbound commands enforce Cloak DM and server-channel topology', () => {
   const base = { deliveryId: 'delivery', content: 'hello', conversationId: 'conversation',
-    threadId: null, groupId: null }
+    threadId: null, groupId: null, replyTo: null, mentions: [] }
   assert.equal(validateSendCommand({ ...base, conversationKind: 'direct',
     scopeId: null, targetUserId: 'user' }).targetUserId, 'user')
   assert.equal(validateSendCommand({ ...base, conversationKind: 'group',
@@ -832,7 +829,8 @@ test('inbound envelope preserves opaque ids and direct-message topology', () => 
   assert.deepEqual(event, { type: 'inbound', eventKey: 'message:message', kind: 'message',
     messageId: 'message', scopeId: null, conversationId: 'dm', threadId: null,
     conversationKind: 'direct', userId: 'user', userDisplayName: 'User', content: 'hello',
-    occurredAt: '2026-01-02T03:04:05.000Z', groupId: null })
+    occurredAt: '2026-01-02T03:04:05.000Z', groupId: null,
+    repliedTo: null, mentions: [], attachments: [] })
   assert.throws(() => inboundEnvelope({ content: ' ', authorId: 'user', authorName: '',
     messageId: 'message', serverId: null, channelId: 'dm', isDM: true,
     createdAt: null }), /content is empty/)
@@ -869,7 +867,7 @@ test('native Cloak threads map to one bounded parent and child address', () => {
   }
 })
 
-test('inbound content is bounded after attachment placeholders are normalized', () => {
+test('inbound content is bounded after native attachment references are removed', () => {
   const base = {
     authorId: 'user', authorName: 'User', messageId: 'message', serverId: 'server',
     channelId: 'channel', isDM: false, threadId: null, threadParentId: null,
@@ -885,9 +883,14 @@ test('inbound content is bounded after attachment placeholders are normalized', 
   }
   assert.equal(inboundEnvelope({ ...base, content: 'x'.repeat(20_000) }, null).content.length,
     20_000)
-  assert.throws(() => inboundEnvelope({ ...base,
-    content: `[file:123e4567-e89b-12d3-a456-426614174000:${'x'.repeat(19_950)}.pdf]`,
-  }, null), /ingress limit/)
+  const attachment = { fileId: '123e4567-e89b-12d3-a456-426614174000', name: 'report.pdf' }
+  const event = inboundEnvelope({ ...base,
+    content: `please inspect [file:${attachment.fileId}:${attachment.name}]`,
+    attachments: [attachment],
+  }, null)
+  assert.equal(event.content, 'please inspect')
+  assert.deepEqual(event.attachments, [{ nativeId: attachment.fileId,
+    fileName: 'report.pdf', kind: 'file', mediaType: null }])
 })
 
 test('native Cloak thread parents use the SDK index fallback and still fail closed', () => {
@@ -931,6 +934,74 @@ test('outbound Cloak threads use the SDK thread target on the parent channel', (
   assert.equal(groupSendOptions({ groupId: null, threadId: null }), undefined)
 })
 
+test('native replies and mentions are emitted only on the first outbound part', () => {
+  const userId = '123e4567-e89b-12d3-a456-426614174000'
+  const command = {
+    deliveryId: 'delivery', content: 'answer', conversationKind: 'group',
+    scopeId: 'server', conversationId: 'channel', threadId: null,
+    targetUserId: null, groupId: 'group',
+    replyTo: { messageId: 'message', userId,
+      occurredAt: '2026-09-01T12:00:00.000Z' },
+    mentions: [{ kind: 'user', nativeId: userId }],
+  }
+  const native = nativeSendProjection(command)
+  assert.equal(native.content, `&lt;@${userId.replaceAll('-', '')}&gt; answer`)
+  assert.deepEqual(native.mentions, [{ userId }])
+  assert.equal(native.replyTo.messageId, 'message')
+  assert.equal(native.replyTo.authorId, userId)
+  assert.deepEqual(groupSendOptions(command, native), {
+    groupId: 'group', mentions: [{ userId }], replyTo: native.replyTo,
+  })
+  assert.deepEqual(groupSendOptions(command, null), { groupId: 'group' })
+})
+
+test('inbound native reply, mention, and attachment metadata stay structured', () => {
+  const fileId = '123e4567-e89b-12d3-a456-426614174000'
+  const event = inboundEnvelope({
+    content: `look <@bot> [file:${fileId}:image.png]`,
+    authorId: 'user', authorName: 'User', messageId: 'message',
+    serverId: 'server', channelId: 'channel', isDM: false,
+    threadId: null, threadParentId: null,
+    createdAt: new Date('2026-09-01T12:01:00Z'),
+    repliedTo: { messageId: 'prior', authorId: 'other', content: 'context',
+      createdAt: new Date('2026-09-01T12:00:00Z') },
+    mentions: { userIds: ['bot'], names: [], everyone: false, here: true },
+    attachments: [{ fileId, name: 'image.png' }],
+  }, 'group')
+  assert.equal(event.content, 'look <@bot>')
+  assert.deepEqual(event.repliedTo, { messageId: 'prior', userId: 'other',
+    occurredAt: '2026-09-01T12:00:00.000Z', content: 'context' })
+  assert.deepEqual(event.mentions, [
+    { kind: 'user', nativeId: 'bot' }, { kind: 'here', nativeId: null },
+  ])
+  assert.equal(event.attachments[0].kind, 'image')
+  assert.equal(attachmentMessageContent(`[file:${fileId}:image.png]`,
+    inboundAttachments({ content: '', attachments: [{ fileId, name: 'image.png' }] })),
+  '[User sent attachment(s) without accompanying text.]')
+})
+
+test('attachment commands and topology events fail closed on malformed identity', () => {
+  const operationId = '123e4567-e89b-42d3-a456-426614174000'
+  assert.equal(validateAttachmentCommand({ operationId,
+    nativeId: 'file', scopeId: null }).nativeId, 'file')
+  assert.throws(() => validateAttachmentCommand({ operationId,
+    nativeId: '', scopeId: null }), /attachment command/)
+  assert.throws(() => validateAttachmentCommand({ operationId: '../escape',
+    nativeId: 'file', scopeId: null }), /attachment command/)
+  assert.throws(() => inboundAttachments({ content: '', attachments: [
+    { fileId: '', name: 'broken.txt' },
+  ] }), /invalid attachment metadata/)
+  const event = topologyEnvelope('conversation_unavailable', {
+    serverId: 'server', channelId: 'channel',
+  }, Date.parse('2026-09-01T12:00:00Z'))
+  assert.equal(event.scopeId, 'server')
+  assert.equal(event.conversationId, 'channel')
+  assert.match(event.eventKey, /^topology:conversation_unavailable:/)
+  assert.throws(() => topologyEnvelope('subconversation_changed', {
+    serverId: 'server', parentChannelId: 'channel',
+  }), /topology event identity/)
+})
+
 test('channel controls translate Cloak syntax into provider-neutral operations', () => {
   assert.deepEqual(parseDirectControl('/new'), { kind: 'start_fresh', argument: null })
   assert.deepEqual(parseDirectControl('/STOP'), { kind: 'cancel', argument: null })
@@ -963,6 +1034,7 @@ test('channel controls translate Cloak syntax into provider-neutral operations',
     scopeId: null, conversationId: 'dm', threadId: null, conversationKind: 'direct',
     userId: 'user', userDisplayName: 'User', content: 'next',
     occurredAt: '2026-01-02T03:04:05.000Z', groupId: null,
+    repliedTo: null, mentions: [], attachments: [],
   })
 })
 

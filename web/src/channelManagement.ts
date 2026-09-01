@@ -90,6 +90,8 @@ export type ChannelRuntime = {
   queuedOutbound: number
   failedOutbound: number
   indeterminateOutbound: number
+  pendingMaintenance: number
+  failedMaintenance: number
 }
 
 export type ChannelBinding = {
@@ -112,6 +114,9 @@ export type ChannelBinding = {
   routingMode: 'single' | 'subconversation'
   channelMode: 'text' | 'voice'
   enabled: boolean
+  nativeAvailable: boolean
+  nativeAvailabilityReason: string | null
+  nativeObservedAt: string | null
   revision: number
   createdAt: string
   updatedAt: string
@@ -367,7 +372,8 @@ export function decodeChannelRuntime(value: unknown): ChannelRuntime {
       || !(item.updatedAt === null || timestamp(item.updatedAt))
       || !integer(item.pendingInbound) || !integer(item.failedInbound)
       || !integer(item.queuedOutbound) || !integer(item.failedOutbound)
-      || !integer(item.indeterminateOutbound)) {
+      || !integer(item.indeterminateOutbound)
+      || !integer(item.pendingMaintenance) || !integer(item.failedMaintenance)) {
     throw new Error('Channel runtime response is invalid.')
   }
   return {
@@ -383,6 +389,8 @@ export function decodeChannelRuntime(value: unknown): ChannelRuntime {
     queuedOutbound: item.queuedOutbound,
     failedOutbound: item.failedOutbound,
     indeterminateOutbound: item.indeterminateOutbound,
+    pendingMaintenance: item.pendingMaintenance,
+    failedMaintenance: item.failedMaintenance,
   }
 }
 
@@ -402,6 +410,9 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || !['single', 'subconversation'].includes(String(item.routingMode))
         || !['text', 'voice'].includes(String(item.channelMode))
         || typeof item.enabled !== 'boolean'
+        || typeof item.nativeAvailable !== 'boolean'
+        || !nullableString(item.nativeAvailabilityReason, 100)
+        || item.nativeObservedAt !== null && !timestamp(item.nativeObservedAt)
         || !integer(item.revision) || !timestamp(item.createdAt)
         || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)) {
       throw new Error('Channel bindings response is invalid.')
@@ -445,6 +456,9 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       routingMode: item.routingMode as ChannelBinding['routingMode'],
       channelMode: item.channelMode as ChannelBinding['channelMode'],
       enabled: item.enabled,
+      nativeAvailable: item.nativeAvailable,
+      nativeAvailabilityReason: item.nativeAvailabilityReason,
+      nativeObservedAt: item.nativeObservedAt,
       revision: item.revision,
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,

@@ -292,6 +292,11 @@ internal sealed class CloakChannelAdapter(
       IChannelOutboundGroupMessagesCapability,
       IChannelInboundThreadsCapability,
       IChannelOutboundThreadsCapability,
+      IChannelInboundRepliesCapability,
+      IChannelOutboundRepliesCapability,
+      IChannelInboundMentionsCapability,
+      IChannelOutboundMentionsCapability,
+      IChannelInboundAttachmentsCapability,
       IChannelOutboundReactionsCapability,
       IChannelOutboundTypingIndicatorsCapability,
       IChannelOutboundPresenceCapability,
@@ -316,6 +321,11 @@ internal sealed class CloakChannelAdapter(
         ChannelCapabilities.OutboundGroupMessages |
         ChannelCapabilities.InboundThreads |
         ChannelCapabilities.OutboundThreads |
+        ChannelCapabilities.InboundReplies |
+        ChannelCapabilities.OutboundReplies |
+        ChannelCapabilities.InboundMentions |
+        ChannelCapabilities.OutboundMentions |
+        ChannelCapabilities.InboundAttachments |
         ChannelCapabilities.OutboundReactions |
         ChannelCapabilities.OutboundTypingIndicators |
         ChannelCapabilities.OutboundPresence |
@@ -490,6 +500,14 @@ internal sealed class CloakChannelAdapter(
             : Task.CompletedTask;
     }
 
+    public Task DownloadAsync(
+        ChannelAccountContext account,
+        ChannelAttachmentReference attachment,
+        Stream destination,
+        CancellationToken cancellationToken) =>
+        runtime.DownloadAttachmentAsync(
+            account.Id, attachment, destination, cancellationToken);
+
     internal static ChannelNativeAddress ValidateAddress(
         string conversationKind,
         ChannelNativeAddress address)
@@ -631,6 +649,15 @@ internal sealed class CloakBridgeLauncher(
                     "Could not remove orphaned Cloak voice audio {AudioPath}", orphan);
             }
         }
+        foreach (var orphan in Directory.EnumerateFiles(mediaRoot, "*.attachment"))
+        {
+            try { File.Delete(orphan); }
+            catch (IOException exception)
+            {
+                logger.LogWarning(exception,
+                    "Could not remove orphaned Cloak attachment {AttachmentPath}", orphan);
+            }
+        }
         var start = new ProcessStartInfo
         {
             FileName = settings.NodeExecutablePath,
@@ -655,7 +682,7 @@ internal sealed class CloakBridgeLauncher(
             throw new ChannelAuthenticationUnavailableException(
                 "The Cloak adapter bridge could not be started.", exception);
         }
-        var bridgeProcess = new CloakBridgeProcess(process, onEvent, logger);
+        var bridgeProcess = new CloakBridgeProcess(process, mediaRoot, onEvent, logger);
         bridgeProcess.StartReading();
         try
         {
@@ -712,6 +739,7 @@ internal sealed class CloakBridgeLauncher(
 
 internal sealed class CloakBridgeProcess(
     Process process,
+    string mediaRoot,
     Func<JsonElement, Task> onEvent,
     ILogger logger) : IAsyncDisposable
 {
@@ -730,6 +758,8 @@ internal sealed class CloakBridgeProcess(
         _pendingVoice = [];
     private readonly Dictionary<Guid, TaskCompletionSource<CloakChannelResolutionResult>>
         _pendingChannelResolution = [];
+    private readonly Dictionary<Guid, TaskCompletionSource<AttachmentOperationResult>>
+        _pendingAttachments = [];
     private readonly object _gate = new();
     private Task? _reader;
     private bool _disposed;
@@ -762,7 +792,19 @@ internal sealed class CloakBridgeProcess(
                 threadId = delivery.Address.ThreadId,
                 targetUserId = delivery.TargetUserId,
                 groupId = delivery.GroupId,
-                content = delivery.Content
+                content = delivery.Content,
+                replyTo = delivery.ReplyTo?.OccurredAt is null ? null : new
+                {
+                    messageId = delivery.ReplyTo.NativeMessageId,
+                    userId = delivery.ReplyTo.NativeUserId,
+                    occurredAt = delivery.ReplyTo.OccurredAt
+                },
+                mentions = (delivery.Mentions ?? Array.Empty<ChannelMentionTarget>())
+                    .Select(mention => new
+                    {
+                        kind = mention.Kind,
+                        nativeId = mention.NativeId
+                    })
             }, cancellationToken);
             return await completion.Task.WaitAsync(TimeSpan.FromMinutes(2), cancellationToken);
         }
@@ -939,6 +981,71 @@ internal sealed class CloakBridgeProcess(
         }
     }
 
+    internal async Task DownloadAttachmentAsync(
+        ChannelAttachmentReference attachment,
+        Stream destination,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        if (!destination.CanWrite)
+            throw new ArgumentException("Attachment destination must be writable.",
+                nameof(destination));
+        var operationId = Guid.NewGuid();
+        var completion = new TaskCompletionSource<AttachmentOperationResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate) _pendingAttachments.Add(operationId, completion);
+        var path = Path.Combine(mediaRoot, $"{operationId:D}.attachment");
+        try
+        {
+            await WriteAsync(new
+            {
+                type = "attachment_download",
+                operationId,
+                nativeId = attachment.NativeId,
+                scopeId = attachment.Address.ScopeId
+            }, cancellationToken);
+            var result = await completion.Task.WaitAsync(
+                TimeSpan.FromMinutes(2), cancellationToken);
+            if (!result.Succeeded)
+                throw new ChannelAttachmentUnavailableException(
+                    result.Error ?? "Cloak could not download the attachment.",
+                    result.Retryable);
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length != result.ByteLength
+                || info.Length > AttachmentLimits.MaxFileBytes)
+                throw new ChannelAttachmentUnavailableException(
+                    "Cloak returned an invalid attachment spool.", retryable: false);
+            await using var source = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.None,
+                64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await source.CopyToAsync(destination, cancellationToken);
+        }
+        catch (TimeoutException exception)
+        {
+            throw new ChannelAttachmentUnavailableException(
+                "Cloak did not report an attachment outcome before the timeout.",
+                retryable: true, exception);
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException)
+        {
+            throw new ChannelAttachmentUnavailableException(
+                "The Cloak attachment spool is unavailable.", retryable: true,
+                exception);
+        }
+        finally
+        {
+            lock (_gate) _pendingAttachments.Remove(operationId);
+            try { if (File.Exists(path)) File.Delete(path); }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException)
+            {
+                logger.LogWarning(exception,
+                    "Could not remove Cloak attachment spool {AttachmentPath}", path);
+            }
+        }
+    }
+
     internal Task<ChannelVoiceSession> ReadVoiceSessionAsync(
         CancellationToken cancellationToken) =>
         VoiceOperationAsync("voice_status", null, cancellationToken);
@@ -1079,6 +1186,15 @@ internal sealed class CloakBridgeProcess(
                         channelOperationId, out completion);
                     completion?.TrySetResult(channelResult!);
                 }
+                else if (type == "attachment_result"
+                         && TryReadAttachmentResult(value,
+                             out var attachmentOperationId, out var attachmentResult))
+                {
+                    TaskCompletionSource<AttachmentOperationResult>? completion;
+                    lock (_gate) _pendingAttachments.TryGetValue(
+                        attachmentOperationId, out completion);
+                    completion?.TrySetResult(attachmentResult!);
+                }
                 await onEvent(value);
             }
         }
@@ -1114,8 +1230,43 @@ internal sealed class CloakBridgeProcess(
                 foreach (var completion in _pendingChannelResolution.Values)
                     completion.TrySetResult(new(null, true,
                         "The Cloak bridge stopped before inspecting the channel."));
+                foreach (var completion in _pendingAttachments.Values)
+                    completion.TrySetResult(new(false, true, null,
+                        "The Cloak bridge stopped before downloading the attachment."));
             }
         }
+    }
+
+    internal static bool TryReadAttachmentResult(
+        JsonElement value,
+        out Guid operationId,
+        out AttachmentOperationResult? result)
+    {
+        operationId = Guid.Empty;
+        result = null;
+        if (!value.TryGetProperty("operationId", out var id)
+            || id.ValueKind != JsonValueKind.String
+            || !Guid.TryParse(id.GetString(), out operationId)
+            || !value.TryGetProperty("succeeded", out var succeeded)
+            || succeeded.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("retryable", out var retryable)
+            || retryable.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return false;
+        long? byteLength = null;
+        if (value.TryGetProperty("byteLength", out var length)
+            && length.ValueKind != JsonValueKind.Null)
+        {
+            if (!length.TryGetInt64(out var parsed) || parsed < 0
+                || parsed > AttachmentLimits.MaxFileBytes) return false;
+            byteLength = parsed;
+        }
+        var didSucceed = succeeded.GetBoolean();
+        if (didSucceed != byteLength.HasValue) return false;
+        result = new(didSucceed, retryable.GetBoolean(), byteLength,
+            value.TryGetProperty("error", out var error)
+            && error.ValueKind == JsonValueKind.String
+                ? CloakBridgeLauncher.Bound(error.GetString()!, 1_000) : null);
+        return true;
     }
 
     internal static bool TryReadChannelResolutionResult(
@@ -1375,6 +1526,12 @@ internal sealed class CloakBridgeProcess(
 internal sealed record VoiceOperationResult(
     bool Succeeded,
     ChannelVoiceSession? Session,
+    string? Error);
+
+internal sealed record AttachmentOperationResult(
+    bool Succeeded,
+    bool Retryable,
+    long? ByteLength,
     string? Error);
 
 internal sealed record CloakChannelResolution(

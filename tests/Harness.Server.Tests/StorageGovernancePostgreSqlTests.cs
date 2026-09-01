@@ -108,6 +108,9 @@ public sealed class StorageGovernancePostgreSqlTests
         var attached = Guid.NewGuid();
         var account = Guid.NewGuid();
         var inbound = Guid.NewGuid();
+        var oldTopology = Guid.NewGuid();
+        var recentTopology = Guid.NewGuid();
+        var failedTopology = Guid.NewGuid();
         var workspaceRoot = Path.Combine(Path.GetTempPath(), $"harness-governance-{Guid.NewGuid():N}");
         try
         {
@@ -136,10 +139,25 @@ public sealed class StorageGovernancePostgreSqlTests
                     INSERT INTO channel_inbound_events (
                         id, owner_user_id, account_id, event_key, kind, conversation_kind,
                         native_conversation_id, native_user_id, native_message_id,
-                        content, status, disposition, created_at)
+                        content, native_reply_message_id, native_reply_user_id,
+                        native_reply_content, native_mentions, native_attachments,
+                        status, disposition, created_at)
                     VALUES (@inbound, @owner, @account, 'old-denied', 'message', 'group',
-                        'room', 'user', 'message', 'duplicate denied payload', 'ignored',
-                        'not_authorized', @old);
+                        'room', 'user', 'message', 'duplicate denied payload',
+                        'reply-message', 'reply-user', 'duplicate reply payload',
+                        '[{"Kind":"user","NativeId":"mentioned-user"}]'::jsonb,
+                        '[{"NativeId":"file","FileName":"private.txt","Kind":"file","MediaType":null,"ByteLength":null,"Address":{"ScopeId":null,"ConversationId":"room","ThreadId":null}}]'::jsonb,
+                        'ignored', 'not_authorized', @old);
+                    INSERT INTO channel_topology_events (
+                        id, owner_user_id, account_id, event_key, kind,
+                        native_scope_id, status, created_at, updated_at)
+                    VALUES
+                      (@old_topology, @owner, @account, 'old-topology',
+                       'scope_changed', 'server', 'applied', @old, @old),
+                      (@recent_topology, @owner, @account, 'recent-topology',
+                       'scope_changed', 'server', 'applied', @recent, @recent),
+                      (@failed_topology, @owner, @account, 'failed-topology',
+                       'scope_changed', 'server', 'failed', @old, @old);
                     INSERT INTO message_attachments (
                         id, owner_user_id, agent_id, conversation_id, message_id, ordinal,
                         original_file_name, kind, media_type, byte_length, sha256, content,
@@ -169,6 +187,9 @@ public sealed class StorageGovernancePostgreSqlTests
                 command.Parameters.AddWithValue("attached", attached);
                 command.Parameters.AddWithValue("account", account);
                 command.Parameters.AddWithValue("inbound", inbound);
+                command.Parameters.AddWithValue("old_topology", oldTopology);
+                command.Parameters.AddWithValue("recent_topology", recentTopology);
+                command.Parameters.AddWithValue("failed_topology", failedTopology);
                 command.Parameters.AddWithValue("old_path", $"inbox/{oldStaged:D}/old.txt");
                 command.Parameters.AddWithValue("unmanaged_path",
                     $"not-inbox/{unmanagedStaged:D}/unmanaged.txt");
@@ -183,6 +204,7 @@ public sealed class StorageGovernancePostgreSqlTests
                 connectionString, new WorkspaceSettings(workspaceRoot), TimeProvider.System);
             Assert.Equal(1, await store.RemoveAbandonedStagedFilesAsync());
             Assert.Equal(1, await store.PruneDuplicateChannelPayloadsAsync());
+            Assert.Equal(1, await store.RemoveAppliedChannelTopologyEventsAsync());
 
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync();
@@ -195,8 +217,14 @@ public sealed class StorageGovernancePostgreSqlTests
             Assert.Equal(1L, await ScalarAsync(verify,
                 "SELECT count(*) FROM message_attachments WHERE id=@id", attached));
             Assert.Equal(1L, await ScalarAsync(verify,
-                "SELECT count(*) FROM channel_inbound_events WHERE id=@id AND content IS NULL AND payload_pruned_at IS NOT NULL",
+                "SELECT count(*) FROM channel_inbound_events WHERE id=@id AND content IS NULL AND native_reply_content IS NULL AND native_mentions='[]'::jsonb AND native_attachments='[]'::jsonb AND payload_pruned_at IS NOT NULL",
                 inbound));
+            Assert.Equal(0L, await ScalarAsync(verify,
+                "SELECT count(*) FROM channel_topology_events WHERE id=@id", oldTopology));
+            Assert.Equal(1L, await ScalarAsync(verify,
+                "SELECT count(*) FROM channel_topology_events WHERE id=@id", recentTopology));
+            Assert.Equal(1L, await ScalarAsync(verify,
+                "SELECT count(*) FROM channel_topology_events WHERE id=@id", failedTopology));
             Assert.False(File.Exists(Path.Combine(workspaceRoot, agent.ToString("D"),
                 "inbox", oldStaged.ToString("D"), "old.txt")));
             Assert.True(File.Exists(Path.Combine(workspaceRoot, agent.ToString("D"),

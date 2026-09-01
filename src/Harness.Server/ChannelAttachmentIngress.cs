@@ -1,0 +1,193 @@
+using System.Security.Cryptography;
+using Npgsql;
+
+internal sealed class ChannelAttachmentIngressService(
+    IConfiguration configuration,
+    IServiceProvider services,
+    ChannelAdapterCatalog adapters)
+{
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException(
+            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    internal async Task<IReadOnlyList<Guid>> StageAsync(
+        ChannelInboundReceipt receipt,
+        Guid conversationId,
+        Guid agentId,
+        CancellationToken cancellationToken)
+    {
+        if (receipt.Attachments.Count == 0) return Array.Empty<Guid>();
+        var account = await ReadAccountAsync(receipt, cancellationToken);
+        var capability = adapters.ResolveCapability<IChannelInboundAttachmentsCapability>(
+            account.Type);
+        var result = new List<Guid>(receipt.Attachments.Count);
+        long totalBytes = 0;
+        foreach (var reference in receipt.Attachments)
+        {
+            if (await ReadExistingAsync(receipt, reference.NativeId,
+                    cancellationToken) is { } existing)
+            {
+                if (existing.ConversationId != conversationId)
+                    throw new ChannelAttachmentUnavailableException(
+                        "The channel route changed while its attachment was being staged.",
+                        retryable: false);
+                totalBytes = checked(totalBytes + existing.ByteLength);
+                if (totalBytes > AttachmentLimits.MaxTurnBytes)
+                    throw new ChannelProtocolException(
+                        "Channel attachments exceed the per-turn size limit.");
+                result.Add(existing.Id);
+                continue;
+            }
+
+            await using var buffer = new MemoryStream();
+            await using (var bounded = new BoundedAttachmentWriteStream(
+                             buffer, AttachmentLimits.MaxFileBytes))
+                await capability.DownloadAsync(
+                    account, reference, bounded, cancellationToken);
+            var bytes = buffer.ToArray();
+            totalBytes = checked(totalBytes + bytes.LongLength);
+            if (totalBytes > AttachmentLimits.MaxTurnBytes)
+                throw new ChannelProtocolException(
+                    "Channel attachments exceed the per-turn size limit.");
+            result.Add(await InsertAsync(receipt, reference, conversationId, agentId,
+                bytes, cancellationToken));
+        }
+        return result.AsReadOnly();
+    }
+
+    private async Task<ChannelAccountContext> ReadAccountAsync(
+        ChannelInboundReceipt receipt,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT type, configuration::text
+            FROM channel_accounts
+            WHERE id=@account AND owner_user_id=@owner AND enabled
+              AND authentication_state IN ('not_required','authenticated');
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("account", receipt.AccountId);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            throw new ChannelAuthenticationUnavailableException(
+                "The channel account became unavailable while downloading an attachment.");
+        return new(receipt.AccountId, receipt.OwnerUserId, reader.GetString(0),
+            ChannelConfiguration.Parse(reader.GetString(1)));
+    }
+
+    private async Task<(Guid Id, long ByteLength, Guid ConversationId)?> ReadExistingAsync(
+        ChannelInboundReceipt receipt,
+        string nativeId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT id, byte_length, conversation_id
+            FROM message_attachments
+            WHERE owner_user_id=@owner AND source_channel_event_id=@event
+              AND native_source_attachment_id=@native_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        command.Parameters.AddWithValue("event", receipt.Id);
+        command.Parameters.AddWithValue("native_id", nativeId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? (reader.GetGuid(0), reader.GetInt64(1), reader.GetGuid(2))
+            : null;
+    }
+
+    private async Task<Guid> InsertAsync(
+        ChannelInboundReceipt receipt,
+        ChannelAttachmentReference reference,
+        Guid conversationId,
+        Guid agentId,
+        byte[] bytes,
+        CancellationToken cancellationToken)
+    {
+        var (kind, mediaType) = AttachmentMedia.Classify(
+            reference.MediaType, reference.FileName);
+        var id = Guid.NewGuid();
+        var relative = Path.Combine(
+            "inbox", id.ToString("D"), reference.FileName)
+            .Replace(Path.DirectorySeparatorChar, '/');
+        var workspace = services.GetRequiredService<WorkspaceSettings>()
+            .EnsureAgentWorkspace(agentId);
+        using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
+            relative, workspace, bytes, cancellationToken);
+        const string sql = """
+            INSERT INTO message_attachments
+                (id, owner_user_id, agent_id, conversation_id,
+                 original_file_name, kind, media_type, byte_length, sha256,
+                 content, workspace_relative_path, source_channel_event_id,
+                 native_source_attachment_id)
+            VALUES (@id, @owner, @agent, @conversation, @name, @kind, @media,
+                    @length, @sha256, @content, @path, @event, @native_id);
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("name", reference.FileName);
+        command.Parameters.AddWithValue("kind", kind);
+        command.Parameters.AddWithValue("media", (object?)mediaType ?? DBNull.Value);
+        command.Parameters.AddWithValue("length", bytes.LongLength);
+        command.Parameters.AddWithValue("sha256", SHA256.HashData(bytes));
+        command.Parameters.AddWithValue("content", bytes);
+        command.Parameters.AddWithValue("path", relative);
+        command.Parameters.AddWithValue("event", receipt.Id);
+        command.Parameters.AddWithValue("native_id", reference.NativeId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        createdFile.Commit();
+        return id;
+    }
+
+    private sealed class BoundedAttachmentWriteStream(Stream destination, long maximum)
+        : Stream
+    {
+        private long _length;
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _length;
+        public override long Position
+        {
+            get => _length;
+            set => throw new NotSupportedException();
+        }
+        public override void Flush() => destination.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) =>
+            destination.FlushAsync(cancellationToken);
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Check(count);
+            destination.Write(buffer, offset, count);
+        }
+        public override async ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            Check(buffer.Length);
+            await destination.WriteAsync(buffer, cancellationToken);
+        }
+        private void Check(int count)
+        {
+            if (count < 0 || _length > maximum - count)
+                throw new ChannelProtocolException(
+                    "A channel attachment exceeds the per-file size limit.");
+            _length += count;
+        }
+        public override int Read(byte[] buffer, int offset, int count) =>
+            throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) =>
+            throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+}

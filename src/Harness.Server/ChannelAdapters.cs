@@ -96,6 +96,10 @@ internal sealed class ChannelAdapterCatalog
             plugin, descriptor, ChannelCapabilities.InboundReplies);
         ValidateCapability<IChannelOutboundRepliesCapability>(
             plugin, descriptor, ChannelCapabilities.OutboundReplies);
+        ValidateCapability<IChannelInboundMentionsCapability>(
+            plugin, descriptor, ChannelCapabilities.InboundMentions);
+        ValidateCapability<IChannelOutboundMentionsCapability>(
+            plugin, descriptor, ChannelCapabilities.OutboundMentions);
         ValidateCapability<IChannelInboundAttachmentsCapability>(
             plugin, descriptor, ChannelCapabilities.InboundAttachments);
         ValidateCapability<IChannelOutboundAttachmentsCapability>(

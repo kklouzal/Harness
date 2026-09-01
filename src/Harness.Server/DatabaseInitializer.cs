@@ -3318,6 +3318,20 @@ internal sealed class DatabaseInitializer(
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_bindings
             ADD COLUMN IF NOT EXISTS channel_mode text NOT NULL DEFAULT 'text';
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS native_available boolean NOT NULL DEFAULT TRUE;
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS native_availability_reason text;
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS native_observed_at timestamp with time zone;
+        DO $$ BEGIN
+            ALTER TABLE channel_bindings
+                ADD CONSTRAINT channel_bindings_native_availability_check CHECK (
+                    (native_available AND native_availability_reason IS NULL)
+                    OR (NOT native_available
+                        AND native_availability_reason IS NOT NULL
+                        AND char_length(native_availability_reason) BETWEEN 1 AND 100));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         DO $$ BEGIN
             ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_channel_mode_check
                 CHECK (channel_mode IN ('text', 'voice'));
@@ -3358,6 +3372,21 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_binding_subconversations_binding_idx
             ON channel_binding_subconversations (
                 owner_user_id, binding_id, updated_at DESC, id);
+        ALTER TABLE channel_binding_subconversations
+            ADD COLUMN IF NOT EXISTS native_available boolean NOT NULL DEFAULT TRUE;
+        ALTER TABLE channel_binding_subconversations
+            ADD COLUMN IF NOT EXISTS native_availability_reason text;
+        ALTER TABLE channel_binding_subconversations
+            ADD COLUMN IF NOT EXISTS native_observed_at timestamp with time zone;
+        DO $$ BEGIN
+            ALTER TABLE channel_binding_subconversations
+                ADD CONSTRAINT channel_binding_subconversations_native_availability_check
+                CHECK ((native_available AND native_availability_reason IS NULL)
+                       OR (NOT native_available
+                           AND native_availability_reason IS NOT NULL
+                           AND char_length(native_availability_reason)
+                               BETWEEN 1 AND 100));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
         CREATE TABLE IF NOT EXISTS channel_allowed_users (
             id uuid PRIMARY KEY,
@@ -3516,6 +3545,39 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS activity_reaction_cleanup_required boolean
                 NOT NULL DEFAULT FALSE;
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_reply_message_id text;
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_reply_user_id text;
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_reply_occurred_at timestamp with time zone;
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_reply_content text;
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_mentions jsonb NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_attachments jsonb NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE channel_inbound_events
+            DROP CONSTRAINT IF EXISTS channel_inbound_events_native_metadata_check;
+        ALTER TABLE channel_inbound_events
+            ADD CONSTRAINT channel_inbound_events_native_metadata_check CHECK (
+                jsonb_typeof(native_mentions)='array'
+                AND jsonb_array_length(native_mentions) <= 100
+                AND octet_length(native_mentions::text) <= 65536
+                AND jsonb_typeof(native_attachments)='array'
+                AND jsonb_array_length(native_attachments) <= 8
+                AND octet_length(native_attachments::text) <= 65536
+                AND ((native_reply_message_id IS NULL
+                      AND native_reply_user_id IS NULL
+                      AND native_reply_occurred_at IS NULL
+                      AND native_reply_content IS NULL)
+                     OR (kind='message'
+                         AND native_reply_message_id IS NOT NULL
+                         AND native_reply_user_id IS NOT NULL
+                         AND char_length(native_reply_message_id) BETWEEN 1 AND 500
+                         AND char_length(native_reply_user_id) BETWEEN 1 AND 500
+                         AND (native_reply_content IS NULL
+                              OR char_length(native_reply_content) BETWEEN 1 AND 4000))));
 
         CREATE INDEX IF NOT EXISTS channel_inbound_events_work_idx
             ON channel_inbound_events (available_at, created_at, id)
@@ -3644,6 +3706,72 @@ internal sealed class DatabaseInitializer(
                 REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE
         );
 
+        -- Provider topology firehoses are normalized into a small durable queue.
+        -- Applying one event only changes native route availability; configured
+        -- bindings and canonical conversations remain recoverable.
+        CREATE TABLE IF NOT EXISTS channel_topology_events (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            account_id uuid NOT NULL,
+            event_key text NOT NULL CHECK (
+                event_key=btrim(event_key) AND char_length(event_key) BETWEEN 1 AND 500),
+            kind text NOT NULL CHECK (kind IN (
+                'scope_available','scope_changed','scope_unavailable',
+                'conversation_available','conversation_changed','conversation_unavailable',
+                'subconversation_available','subconversation_changed',
+                'subconversation_unavailable','group_changed')),
+            native_scope_id text CHECK (
+                native_scope_id IS NULL OR char_length(native_scope_id) BETWEEN 1 AND 500),
+            native_conversation_id text CHECK (
+                native_conversation_id IS NULL
+                OR char_length(native_conversation_id) BETWEEN 1 AND 500),
+            native_subconversation_id text CHECK (
+                native_subconversation_id IS NULL
+                OR char_length(native_subconversation_id) BETWEEN 1 AND 500),
+            native_group_id text CHECK (
+                native_group_id IS NULL OR char_length(native_group_id) BETWEEN 1 AND 500),
+            status text NOT NULL DEFAULT 'received' CHECK (
+                status IN ('received','processing','applied','failed')),
+            attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+            available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            lease_until timestamp with time zone,
+            error text CHECK (error IS NULL OR char_length(error) <= 1000),
+            occurred_at timestamp with time zone,
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (account_id, owner_user_id)
+                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (owner_user_id, account_id, event_key),
+            CHECK (updated_at >= created_at)
+        );
+        DO $$ BEGIN
+            ALTER TABLE channel_topology_events
+                ADD CONSTRAINT channel_topology_events_shape_check CHECK (
+                    (kind LIKE 'scope\_%' ESCAPE '\'
+                     AND native_scope_id IS NOT NULL
+                     AND native_conversation_id IS NULL
+                     AND native_subconversation_id IS NULL
+                     AND native_group_id IS NULL)
+                    OR (kind LIKE 'conversation\_%' ESCAPE '\'
+                        AND native_scope_id IS NOT NULL
+                        AND native_conversation_id IS NOT NULL
+                        AND native_subconversation_id IS NULL
+                        AND native_group_id IS NULL)
+                    OR (kind LIKE 'subconversation\_%' ESCAPE '\'
+                        AND native_scope_id IS NOT NULL
+                        AND native_conversation_id IS NOT NULL
+                        AND native_subconversation_id IS NOT NULL
+                        AND native_group_id IS NULL)
+                    OR (kind='group_changed'
+                        AND native_scope_id IS NOT NULL
+                        AND native_conversation_id IS NULL
+                        AND native_subconversation_id IS NULL
+                        AND native_group_id IS NOT NULL));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        CREATE INDEX IF NOT EXISTS channel_topology_events_work_idx
+            ON channel_topology_events (available_at, created_at, id)
+            WHERE status IN ('received','processing');
+
         CREATE TABLE IF NOT EXISTS message_attachments (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -3705,6 +3833,29 @@ internal sealed class DatabaseInitializer(
             ON message_attachments (owner_user_id, conversation_id, created_at, id);
         CREATE INDEX IF NOT EXISTS message_attachments_staged_cleanup_idx
             ON message_attachments (created_at, id) WHERE message_id IS NULL;
+        ALTER TABLE message_attachments
+            ADD COLUMN IF NOT EXISTS source_channel_event_id uuid;
+        ALTER TABLE message_attachments
+            ADD COLUMN IF NOT EXISTS native_source_attachment_id text;
+        DO $$ BEGIN
+            ALTER TABLE message_attachments
+                ADD CONSTRAINT message_attachments_channel_source_fkey
+                FOREIGN KEY (source_channel_event_id)
+                REFERENCES channel_inbound_events (id) ON DELETE SET NULL;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        ALTER TABLE message_attachments
+            DROP CONSTRAINT IF EXISTS message_attachments_channel_source_check;
+        ALTER TABLE message_attachments
+            ADD CONSTRAINT message_attachments_channel_source_check CHECK (
+                (source_channel_event_id IS NULL
+                 AND native_source_attachment_id IS NULL)
+                OR (source_channel_event_id IS NOT NULL
+                    AND native_source_attachment_id IS NOT NULL
+                    AND char_length(native_source_attachment_id) BETWEEN 1 AND 500));
+        CREATE UNIQUE INDEX IF NOT EXISTS message_attachments_channel_source_idx
+            ON message_attachments (
+                owner_user_id, source_channel_event_id, native_source_attachment_id)
+            WHERE source_channel_event_id IS NOT NULL;
 
         -- Receipts created before attachment-aware dreaming only certified the
         -- message body. Reprocess attached messages exactly once; receipts

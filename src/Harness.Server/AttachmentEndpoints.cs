@@ -341,7 +341,7 @@ internal static class AttachmentEndpoints
         reader.GetInt64(offset + 4), reader.GetString(offset + 5),
         reader.GetString(offset + 6), reader.GetDateTime(offset + 7));
 
-    private static bool TryFileName(string input, out string result)
+    internal static bool TryFileName(string input, out string result)
     {
         result = Path.GetFileName(input).Trim();
         if (result.Length is < 1 or > 255 || result is "." or ".."

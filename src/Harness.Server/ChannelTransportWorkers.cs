@@ -21,6 +21,9 @@ internal sealed record ChannelInboundReceipt(
     string? Content,
     DateTime? OccurredAt,
     string ChannelMode,
+    ChannelNativeReply? RepliedTo,
+    IReadOnlyList<ChannelMentionTarget> Mentions,
+    IReadOnlyList<ChannelAttachmentReference> Attachments,
     int AttemptCount);
 
 internal sealed class ChannelInboxStore(
@@ -42,12 +45,16 @@ internal sealed class ChannelInboxStore(
                 id, owner_user_id, account_id, event_key, kind, conversation_kind,
                 native_scope_id, native_conversation_id, native_thread_id,
                 native_user_id, native_user_display_name, native_message_id,
-                native_group_id, content, occurred_at, channel_mode)
+                native_group_id, content, occurred_at, channel_mode,
+                native_reply_message_id, native_reply_user_id,
+                native_reply_occurred_at, native_reply_content,
+                native_mentions, native_attachments)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
                 @user_id, @user_display_name, @message_id, @group_id, @content,
-                @occurred_at, @channel_mode)
+                @occurred_at, @channel_mode, @reply_message_id, @reply_user_id,
+                @reply_occurred_at, @reply_content, @mentions, @attachments)
             ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -70,6 +77,15 @@ internal sealed class ChannelInboxStore(
         command.Parameters.Add("occurred_at", NpgsqlDbType.TimestampTz).Value =
             (object?)input.OccurredAt ?? DBNull.Value;
         command.Parameters.AddWithValue("channel_mode", input.ChannelMode);
+        AddNullableText(command, "reply_message_id", input.RepliedTo?.NativeMessageId);
+        AddNullableText(command, "reply_user_id", input.RepliedTo?.NativeUserId);
+        command.Parameters.Add("reply_occurred_at", NpgsqlDbType.TimestampTz).Value =
+            (object?)input.RepliedTo?.OccurredAt ?? DBNull.Value;
+        AddNullableText(command, "reply_content", input.RepliedTo?.Content);
+        command.Parameters.Add("mentions", NpgsqlDbType.Jsonb).Value =
+            JsonSerializer.Serialize(input.Mentions);
+        command.Parameters.Add("attachments", NpgsqlDbType.Jsonb).Value =
+            JsonSerializer.Serialize(input.Attachments);
         if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
     }
 
@@ -98,7 +114,11 @@ internal sealed class ChannelInboxStore(
                       e.native_conversation_id, e.native_thread_id,
                       e.native_user_id, e.native_user_display_name,
                       e.native_message_id, e.native_group_id, e.content,
-                      e.occurred_at, e.channel_mode, e.attempt_count;
+                      e.occurred_at, e.channel_mode,
+                      e.native_reply_message_id, e.native_reply_user_id,
+                      e.native_reply_occurred_at, e.native_reply_content,
+                      e.native_mentions::text, e.native_attachments::text,
+                      e.attempt_count;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -114,7 +134,13 @@ internal sealed class ChannelInboxStore(
             reader.GetString(11), reader.IsDBNull(12) ? null : reader.GetString(12),
             reader.IsDBNull(13) ? null : reader.GetString(13),
             reader.IsDBNull(14) ? null : reader.GetDateTime(14), reader.GetString(15),
-            reader.GetInt32(16));
+            reader.IsDBNull(16) ? null : new ChannelNativeReply(
+                reader.GetString(16), reader.GetString(17),
+                reader.IsDBNull(18) ? null : reader.GetDateTime(18),
+                reader.IsDBNull(19) ? null : reader.GetString(19)),
+            DeserializeList<ChannelMentionTarget>(reader.GetString(20)),
+            DeserializeList<ChannelAttachmentReference>(reader.GetString(21)),
+            reader.GetInt32(22));
     }
 
     internal async Task FinishAsync(
@@ -208,6 +234,11 @@ internal sealed class ChannelInboxStore(
 
     internal static string Bound(string value, int maximum) =>
         value.Length <= maximum ? value : value[..maximum];
+
+    private static IReadOnlyList<T> DeserializeList<T>(string json) =>
+        JsonSerializer.Deserialize<List<T>>(json)
+        ?? throw new ChannelProtocolException(
+            "Stored channel metadata could not be decoded.");
 }
 
 internal sealed class ChannelInboxWorker(
@@ -215,6 +246,7 @@ internal sealed class ChannelInboxWorker(
     ChannelSubconversationRouter subconversationRouter,
     IChannelConversationControl conversationControl,
     ChannelCommandService commandService,
+    ChannelAttachmentIngressService attachmentIngress,
     ConversationTurnAdmissionService turnAdmission,
     RunWorkerWakeSignal runWakeSignal,
     AssistantDeltaBroadcaster broadcaster,
@@ -283,13 +315,13 @@ internal sealed class ChannelInboxWorker(
         CancellationToken cancellationToken)
     {
         var prepared = await subconversationRouter.EnsureAsync(receipt, cancellationToken);
-        if (prepared == ChannelRoutePreparationStatus.DeniedOrNotFound)
+        if (prepared.Status == ChannelRoutePreparationStatus.DeniedOrNotFound)
         {
             await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
                 null, cancellationToken);
             return;
         }
-        if (prepared == ChannelRoutePreparationStatus.ProviderUnavailable)
+        if (prepared.Status == ChannelRoutePreparationStatus.ProviderUnavailable)
         {
             await store.FinishWithResponseAsync(receipt.Id, "failed",
                 "provider_unavailable",
@@ -353,7 +385,29 @@ internal sealed class ChannelInboxWorker(
             return;
         }
 
-        var admission = await AdmitTurnAsync(receipt, cancellationToken);
+        IReadOnlyList<Guid> attachmentIds;
+        try
+        {
+            attachmentIds = await attachmentIngress.StageAsync(
+                receipt, prepared.ConversationId!.Value, prepared.AgentId!.Value,
+                cancellationToken);
+        }
+        catch (ChannelAttachmentUnavailableException exception)
+        {
+            if (exception.Retryable && receipt.AttemptCount < 5)
+            {
+                await store.RequeueAsync(receipt.Id,
+                    TimeSpan.FromSeconds(1 << receipt.AttemptCount),
+                    "attachment_retry", cancellationToken);
+                return;
+            }
+            await store.FinishWithResponseAsync(receipt.Id, "failed",
+                "attachment_unavailable",
+                "Harness could not securely download one or more attached files.",
+                cancellationToken);
+            return;
+        }
+        var admission = await AdmitTurnAsync(receipt, attachmentIds, cancellationToken);
         switch (admission.Status)
         {
             case ConversationTurnAdmissionStatus.Admitted:
@@ -379,6 +433,12 @@ internal sealed class ChannelInboxWorker(
                     "Harness could not accept that message because the bound agent has no available chat provider.",
                     cancellationToken);
                 break;
+            case ConversationTurnAdmissionStatus.AttachmentConflict:
+                await store.FinishWithResponseAsync(receipt.Id, "failed",
+                    "attachment_route_changed",
+                    "Harness could not attach those files because the bound conversation changed while they were downloading.",
+                    cancellationToken);
+                break;
             default:
                 throw new InvalidOperationException(
                     $"Unexpected channel turn admission outcome '{admission.Status}'.");
@@ -387,6 +447,7 @@ internal sealed class ChannelInboxWorker(
 
     private async Task<ConversationTurnAdmissionOutcome> AdmitTurnAsync(
         ChannelInboundReceipt receipt,
+        IReadOnlyList<Guid> attachmentIds,
         CancellationToken cancellationToken)
     {
         const string routeSql = """
@@ -405,7 +466,7 @@ internal sealed class ChannelInboxWorker(
              AND c.owner_user_id = b.owner_user_id
             WHERE a.id = @account_id AND a.owner_user_id = @owner_user_id
               AND a.enabled AND a.authentication_state IN ('not_required', 'authenticated')
-              AND b.enabled AND b.channel_mode=@channel_mode
+              AND b.enabled AND b.native_available AND b.channel_mode=@channel_mode
               AND b.conversation_kind = @conversation_kind
               AND b.native_scope_id IS NOT DISTINCT FROM @scope_id
               AND b.native_conversation_id = @conversation_id
@@ -413,7 +474,7 @@ internal sealed class ChannelInboxWorker(
                     AND b.native_thread_id IS NOT DISTINCT FROM @thread_id)
                    OR (b.routing_mode='subconversation'
                        AND b.native_thread_id IS NULL AND @thread_id IS NOT NULL
-                       AND sc.id IS NOT NULL))
+                       AND sc.id IS NOT NULL AND sc.native_available))
               AND u.native_user_id = @user_id AND u.enabled
             FOR UPDATE OF b, c;
             """;
@@ -448,7 +509,8 @@ internal sealed class ChannelInboxWorker(
         }
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId,
-            receipt.Content!, $"channel:{receipt.Id:N}", null, cancellationToken);
+            ProjectContent(receipt), $"channel:{receipt.Id:N}", attachmentIds,
+            cancellationToken);
         if (outcome.Status is not (
                 ConversationTurnAdmissionStatus.Admitted or
                 ConversationTurnAdmissionStatus.Replayed))
@@ -464,6 +526,15 @@ internal sealed class ChannelInboxWorker(
         }
         await transaction.CommitAsync(cancellationToken);
         return outcome;
+    }
+
+    private static string ProjectContent(ChannelInboundReceipt receipt)
+    {
+        if (receipt.RepliedTo?.Content is not { } repliedContent)
+            return receipt.Content!;
+        return $"[Native reply to message {receipt.RepliedTo.NativeMessageId} " +
+               $"from user {receipt.RepliedTo.NativeUserId}]\n" +
+               $"{repliedContent}\n\n{receipt.Content}";
     }
 }
 
@@ -708,12 +779,15 @@ internal sealed class ChannelOutboxStore(
                 SELECT gen_random_uuid(), id, attempt_count, 'sending' FROM claimed
             )
             SELECT claimed.id, claimed.account_id, a.type, claimed.attempt_count,
-                   conversation_kind,
-                   native_scope_id, native_conversation_id, native_thread_id,
-                   native_target_user_id, native_group_id, content
+                   claimed.conversation_kind,
+                   claimed.native_scope_id, claimed.native_conversation_id,
+                   claimed.native_thread_id, claimed.native_target_user_id,
+                   claimed.native_group_id, claimed.content,
+                   e.native_message_id, e.native_user_id, e.occurred_at
             FROM claimed
             INNER JOIN channel_accounts a
-              ON a.id=claimed.account_id AND a.owner_user_id=claimed.owner_user_id;
+              ON a.id=claimed.account_id AND a.owner_user_id=claimed.owner_user_id
+            INNER JOIN channel_inbound_events e ON e.id=claimed.source_event_id;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -725,7 +799,12 @@ internal sealed class ChannelOutboxStore(
             new(reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetString(6),
                 reader.IsDBNull(7) ? null : reader.GetString(7)),
             reader.IsDBNull(8) ? null : reader.GetString(8),
-            reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetString(10));
+            reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetString(10),
+            new(reader.GetString(11), reader.GetString(12),
+                reader.IsDBNull(13) ? null : reader.GetDateTime(13)),
+            reader.GetString(4) == "group"
+                ? [new ChannelMentionTarget("user", reader.GetString(12))]
+                : Array.Empty<ChannelMentionTarget>());
         return new(id, reader.GetGuid(1), reader.GetString(2), reader.GetInt32(3), delivery);
     }
 

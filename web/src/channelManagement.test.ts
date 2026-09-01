@@ -76,17 +76,20 @@ test('runtime diagnostics distinguish unknown delivery from failures', () => {
     lastError: null, connectedAt: timestamp, updatedAt: timestamp,
     pendingInbound: 1, failedInbound: 2, queuedOutbound: 3,
     failedOutbound: 4, indeterminateOutbound: 5,
+    pendingMaintenance: 6, failedMaintenance: 7,
   }), {
     accountId: 'account', status: 'ready', botId: 'bot-id', botDisplayName: 'Bot',
     lastError: null, connectedAt: timestamp, updatedAt: timestamp,
     pendingInbound: 1, failedInbound: 2, queuedOutbound: 3,
     failedOutbound: 4, indeterminateOutbound: 5,
+    pendingMaintenance: 6, failedMaintenance: 7,
   })
   assert.throws(() => decodeChannelRuntime({
     accountId: 'account', status: 'delivered', botId: null, botDisplayName: null,
     lastError: null, connectedAt: null, updatedAt: null,
     pendingInbound: 0, failedInbound: 0, queuedOutbound: 0,
     failedOutbound: 0, indeterminateOutbound: 0,
+    pendingMaintenance: 0, failedMaintenance: 0,
   }))
 })
 
@@ -116,6 +119,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     nativeConversationId: 'channel', nativeThreadId: 'thread', routingMode: 'single',
     channelMode: 'text',
     enabled: true,
+    nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: timestamp,
     revision: 1, createdAt: timestamp, updatedAt: timestamp,
     allowedUsers: [{ id: 'allowed', nativeUserId: 'user', displayName: 'User', enabled: true, createdAt: timestamp, updatedAt: timestamp }],
   }])

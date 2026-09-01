@@ -95,7 +95,9 @@ internal enum ChannelCapabilities : long
     Authentication = 1L << 23,
     InteractiveAuthentication = 1L << 24,
     VoiceControl = 1L << 25,
-    OutboundPresence = 1L << 26
+    OutboundPresence = 1L << 26,
+    InboundMentions = 1L << 27,
+    OutboundMentions = 1L << 28
 }
 
 internal sealed record ChannelPluginDescriptor(
@@ -132,7 +134,9 @@ internal sealed record ChannelPluginDescriptor(
         ChannelCapabilities.Authentication |
         ChannelCapabilities.InteractiveAuthentication |
         ChannelCapabilities.VoiceControl |
-        ChannelCapabilities.OutboundPresence;
+        ChannelCapabilities.OutboundPresence |
+        ChannelCapabilities.InboundMentions |
+        ChannelCapabilities.OutboundMentions;
 
     public IReadOnlyList<string> CapabilityNames => Enum.GetValues<ChannelCapabilities>()
         .Where(capability => capability != ChannelCapabilities.None
@@ -163,6 +167,18 @@ internal interface IChannelInboundThreadsCapability;
 internal interface IChannelOutboundThreadsCapability;
 internal interface IChannelInboundRepliesCapability;
 internal interface IChannelOutboundRepliesCapability;
+internal interface IChannelInboundMentionsCapability;
+internal interface IChannelOutboundMentionsCapability;
+
+internal sealed record ChannelNativeReply(
+    string NativeMessageId,
+    string NativeUserId,
+    DateTime? OccurredAt,
+    string? Content = null);
+
+internal sealed record ChannelMentionTarget(
+    string Kind,
+    string? NativeId = null);
 // Adapters that advertise the attachment flags translate only transport details.
 // Core remains responsible for durable bytes, ownership, limits, and workspace
 // materialization. Streams avoid imposing a provider-specific URL or payload shape.
@@ -171,7 +187,8 @@ internal sealed record ChannelAttachmentReference(
     string FileName,
     string Kind,
     string? MediaType,
-    long? ByteLength);
+    long? ByteLength,
+    ChannelNativeAddress Address);
 
 internal sealed record ChannelAttachmentUpload(
     string FileName,
@@ -416,7 +433,10 @@ internal sealed record ChannelInboundEnvelope(
     string? NativeGroupId,
     string? Content,
     DateTime? OccurredAt,
-    string ChannelMode = "text");
+    string ChannelMode = "text",
+    ChannelNativeReply? RepliedTo = null,
+    IReadOnlyList<ChannelMentionTarget>? Mentions = null,
+    IReadOnlyList<ChannelAttachmentReference>? Attachments = null);
 
 internal static class ChannelInboundContract
 {
@@ -458,6 +478,26 @@ internal static class ChannelInboundContract
         if (input.OccurredAt?.Kind == DateTimeKind.Unspecified)
             throw new ChannelProtocolException(
                 "Channel adapter returned an ambiguous event timestamp.");
+        ChannelNativeReply? repliedTo = null;
+        if (input.RepliedTo is { } reply)
+        {
+            if (input.Kind != "message")
+                throw new ChannelProtocolException(
+                    "Channel adapter attached reply metadata to a non-message event.");
+            repliedTo = new(
+                ChannelManagementValidation.ValidateNativeIdentifier(
+                    reply.NativeMessageId, "Native reply message ID"),
+                ChannelManagementValidation.ValidateNativeIdentifier(
+                    reply.NativeUserId, "Native reply user ID"),
+                reply.OccurredAt?.Kind == DateTimeKind.Unspecified
+                    ? throw new ChannelProtocolException(
+                        "Channel adapter returned an ambiguous reply timestamp.")
+                    : reply.OccurredAt?.ToUniversalTime(),
+                ChannelManagementValidation.ValidateOptionalText(
+                    reply.Content, "Native reply content", 4_000));
+        }
+        var mentions = ValidateMentions(input.Mentions, input.Kind);
+        var attachments = ValidateAttachments(input.Attachments, input.Kind, address);
         return input with
         {
             EventKey = eventKey,
@@ -466,8 +506,66 @@ internal static class ChannelInboundContract
             NativeUserDisplayName = displayName,
             NativeMessageId = nativeMessageId,
             NativeGroupId = groupId,
-            OccurredAt = input.OccurredAt?.ToUniversalTime()
+            OccurredAt = input.OccurredAt?.ToUniversalTime(),
+            RepliedTo = repliedTo,
+            Mentions = mentions,
+            Attachments = attachments
         };
+    }
+
+    private static IReadOnlyList<ChannelMentionTarget> ValidateMentions(
+        IReadOnlyList<ChannelMentionTarget>? values,
+        string kind)
+    {
+        if (values is null or { Count: 0 }) return Array.Empty<ChannelMentionTarget>();
+        if (kind != "message" || values.Count > 100)
+            throw new ChannelProtocolException("Channel adapter returned invalid mentions.");
+        var result = new List<ChannelMentionTarget>(values.Count);
+        foreach (var value in values)
+        {
+            if (value.Kind is not ("user" or "role" or "everyone" or "here"))
+                throw new ChannelProtocolException(
+                    "Channel adapter returned an unknown mention kind.");
+            var needsId = value.Kind is "user" or "role";
+            var nativeId = needsId
+                ? ChannelManagementValidation.ValidateNativeIdentifier(
+                    value.NativeId, "Native mention ID")
+                : value.NativeId is null ? null
+                : throw new ChannelProtocolException(
+                    "Channel adapter returned an ID for a broadcast mention.");
+            result.Add(new(value.Kind, nativeId));
+        }
+        return result.AsReadOnly();
+    }
+
+    private static IReadOnlyList<ChannelAttachmentReference> ValidateAttachments(
+        IReadOnlyList<ChannelAttachmentReference>? values,
+        string kind,
+        ChannelNativeAddress address)
+    {
+        if (values is null or { Count: 0 }) return Array.Empty<ChannelAttachmentReference>();
+        if (kind != "message" || values.Count > AttachmentLimits.MaxFilesPerTurn)
+            throw new ChannelProtocolException("Channel adapter returned invalid attachments.");
+        var result = new List<ChannelAttachmentReference>(values.Count);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var value in values)
+        {
+            var nativeId = ChannelManagementValidation.ValidateNativeIdentifier(
+                value.NativeId, "Native attachment ID");
+            if (!ids.Add(nativeId))
+                throw new ChannelProtocolException(
+                    "Channel adapter returned a duplicate attachment ID.");
+            if (!AttachmentEndpoints.TryFileName(value.FileName, out var fileName)
+                || value.Kind is not ("file" or "image" or "video" or "audio")
+                || value.MediaType is { Length: > 200 }
+                || value.MediaType?.Any(char.IsControl) == true
+                || value.ByteLength is < 0 or > AttachmentLimits.MaxFileBytes
+                || ChannelManagementValidation.ValidateNativeAddress(value.Address) != address)
+                throw new ChannelProtocolException(
+                    "Channel adapter returned invalid attachment metadata.");
+            result.Add(value with { NativeId = nativeId, FileName = fileName, Address = address });
+        }
+        return result.AsReadOnly();
     }
 }
 
@@ -477,7 +575,9 @@ internal sealed record ChannelDelivery(
     ChannelNativeAddress Address,
     string? TargetUserId,
     string? GroupId,
-    string Content);
+    string Content,
+    ChannelNativeReply? ReplyTo = null,
+    IReadOnlyList<ChannelMentionTarget>? Mentions = null);
 
 internal enum ChannelSendOutcome
 {

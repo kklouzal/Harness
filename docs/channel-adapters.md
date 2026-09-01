@@ -8,7 +8,7 @@ Harness ships Cloak as its first external channel adapter. The same boundary is 
 
 Web Chat is not an adapter. It reads the canonical PostgreSQL records and remains the lossless source of truth. A channel is a deliberately lossy external ingress/projection: reasoning, tools, live deltas, and Web-only turns are not mirrored merely because they exist in the canonical transcript.
 
-The installed `cloak` descriptor advertises inbound/outbound text for direct and server-channel conversations, outbound account presence, outbound top-level server-channel typing and server-message activity reactions, voice-session control, authentication, and runtime health. Its voice control reports media readiness separately because received and published audio are runtime properties, not generic message capabilities. It does not claim replies, history import, message edits/deletes, inbound or agent-selected reactions, file transfer, read receipts, streaming, webhooks, or administrative actions. Cloak SDK 0.3.1 routes messages and reactions through native threads, rejects reactions on direct messages, and exposes typing only for the selected top-level server channel. Harness therefore skips typing for direct messages and threaded turns rather than leaking a thread's activity into its parent.
+The installed `cloak` descriptor advertises inbound/outbound text, replies, and mentions for direct and server-channel conversations; inbound attachments; outbound account presence; outbound top-level server-channel typing and server-message activity reactions; voice-session control; authentication; and runtime health. Its voice control reports media readiness separately because received and published audio are runtime properties, not generic message capabilities. It does not claim history import, message edits/deletes, inbound or agent-selected reactions, outbound file selection, read receipts, streaming, webhooks, or administrative actions. Cloak SDK 0.3.1 routes messages and reactions through native threads, rejects reactions on direct messages, and exposes typing only for the selected top-level server channel. Harness therefore skips typing for direct messages and threaded turns rather than leaking a thread's activity into its parent.
 
 ## Attachment boundary
 
@@ -16,7 +16,7 @@ Core now owns durable message attachments independently of any channel provider.
 
 The channel contract deliberately separates that storage policy from native transport. The directional `IChannelInboundAttachmentsCapability` and `IChannelOutboundAttachmentsCapability` contracts move typed `file`/`image`/`video`/`audio` streams to or from opaque `ChannelAttachmentReference`/`ChannelAttachmentReceipt` values and are validated against the corresponding advertised flags at startup. Encryption, wrapped keys, permission grants, native token syntax, media presentation, and remote retention remain adapter responsibilities.
 
-Cloak intentionally does not advertise either attachment flag today. SDK 0.3.1 exposes attachment transfer, but Harness has not yet connected those streams to its provider-neutral attachment seam. The bridge uses the SDK's canonical parser for first-party `[file:<id>:<name>]` message tokens, infers a conservative media kind from the untrusted display filename's extension, and replaces the token with an explicit unavailable notice; it never pretends the bytes were received. A later adapter change can supply authoritative MIME/kind metadata and implement the existing neutral stream seam without changing Core attachment ownership or the Web contract.
+Cloak advertises the inbound attachment flag. The bridge uses the SDK's canonical parser for first-party `[file:<id>:<name>]` message tokens, normalizes opaque native IDs and safe display names, and downloads only after Core has matched an enabled binding and authorized the exact sender. Each file then enters the same owner/agent/conversation-scoped canonical store, workspace materialization, atomic turn-admission, replay-deduplication, and size limits used by Web uploads. The adapter never exposes a Cloak file token or REST credential to Core. SDK 0.3.1's bot REST credential lane can still be disabled by the Cloak server, so every ready bridge performs a bounded capability probe and surfaces an operational warning; unavailable downloads retry finitely and fail the ingress honestly rather than admitting a turn with imaginary bytes. Outbound attachment transport remains unadvertised because Core has no explicit agent artifact-selection contract and the SDK's file send does not provide the native delivery receipt required by Harness's outbox truth model.
 
 ## Core vocabulary and authority
 
@@ -42,8 +42,9 @@ Adapters whose provider can authoritatively enumerate channel types expose `ICha
 
 Transport execution is separate from discovery:
 
-- `ChannelInboundEnvelope` carries a bounded event key/kind, direct-or-group kind, opaque address, sender/message/group IDs, text, and optional native time.
-- `IChannelRuntimeTransport.SendAsync` receives a stable Core delivery ID and normalized target.
+- `ChannelInboundEnvelope` carries a bounded event key/kind, direct-or-group kind, opaque address, sender/message/group IDs, text, optional native time, optional replied-to metadata, normalized mentions, and opaque attachment references.
+- `IChannelRuntimeTransport.SendAsync` receives a stable Core delivery ID, normalized target, optional native reply target, and normalized mention targets.
+- `IChannelInboundAttachmentsCapability.DownloadAsync` transfers one authorized native attachment into a caller-owned bounded stream; Core owns storage and admission while the adapter owns native access and decryption.
 - `IChannelOutboundTypingIndicatorsCapability.SetTypingAsync` receives a stable processing indicator and desired boolean state; Core owns when an authorized turn is active while each adapter translates provider TTL, throttling, and routing semantics.
 - `IChannelOutboundPresenceCapability` declares that an adapter publishes account availability from its connection lifecycle. Presence is deliberately account-wide and never overloaded with per-conversation turn phases.
 - `IChannelOutboundReactionsCapability.SetTurnActivityAsync` receives the exact source-message target plus a semantic phase, provider-delay flag, and active-subagent count. Core never chooses provider emoji or reaction APIs; each adapter owns that translation and reconciliation.
@@ -55,13 +56,13 @@ Webhook, long-poll, gateway, and SDK-sidecar lifecycle APIs intentionally do not
 
 ## Cloak protocol boundary
 
-Harness pins the official ESM `@cloak-software/bot-sdk` package at `0.3.1` under Node 24.13.1. A narrow JSON-lines bridge runs as a child process per enabled account. The token is written once over redirected stdin; it is not an argument, environment variable, database value, or log field. The bridge accepts only startup, channel-discovery, send, typing, activity, voice-control, and stop messages and emits only bounded normalized lifecycle, inbound, operation-result, participant-state, and rejection messages. Voice results omit the LiveKit URL, token, group ID, and encryption material.
+Harness pins the official ESM `@cloak-software/bot-sdk` package at `0.3.1` under Node 24.13.1. A narrow JSON-lines bridge runs as a child process per enabled account. The token is written once over redirected stdin; it is not an argument, environment variable, database value, or log field. The bridge accepts only startup, channel-discovery, send, attachment-download, typing, activity, voice-control, and stop messages and emits only bounded normalized lifecycle, topology, attachment-capability, inbound, operation-result, participant-state, and rejection messages. Attachment results omit file listings and credentials; voice results omit the LiveKit URL, token, group ID, and encryption material.
 
 The SDK—not Harness—implements Cloak authentication, AES-256-GCM/HPKE encryption, server key epochs, DM keys, reconnect, and wire framing. Harness never handles ciphertext or reimplements crypto. An undecryptable SDK message has empty content and is dropped; ciphertext is never substituted as user text.
 
 The default hosted endpoint is the SDK default (`wss://cloak.expatiate.net:2001`). A self-hosted `wss://` gateway can be configured. Plain `ws://` is rejected unless `allowInsecure` is explicitly enabled for local development, because the bot token crosses that connection.
 
-The bridge declares `view_text`, `message_send`, `send_in_thread`, `reaction_add`, `message_read_history`, `commands`, `voice_connect`, and the future-facing `voice_listen`. A declaration is not a grant: a Cloak administrator still approves permissions per server, and the server remains authoritative if permissions change. SDK permission updates are tracked per observed server and the first missing grant is surfaced as a runtime warning without pretending that other servers are unusable. History permission is used for exact source-message reaction reconciliation and bounded delivery recovery in explicitly configured forum parents; Harness does not expose ambient channel history to the agent or enumerate members. Until the SDK exposes received participant audio, the bridge joins deafened and does not claim listening readiness despite requesting that permission.
+The bridge declares `view_text`, `message_send`, `send_in_thread`, `reaction_add`, `message_read_history`, `commands`, `voice_connect`, and `voice_speak`. A declaration is not a grant: a Cloak administrator still approves permissions per server, and the server remains authoritative if permissions change. SDK permission updates are tracked per observed server and the first missing grant is surfaced as a runtime warning without pretending that other servers are unusable. History permission is used for exact source-message reaction reconciliation and bounded delivery recovery in explicitly configured forum parents; Harness does not expose ambient channel history to the agent or enumerate members. Harness requests only its implemented publish-side voice permission; it remains deafened and does not request or claim receive-audio readiness until the SDK exposes a supported participant-audio hook.
 
 For Cloak bindings, a top-level server channel uses its exact `serverId` and `channelId`; on every create or edit Harness calls the SDK's server-authoritative `fetchChannels()`, requires that exact channel to be visible, and derives text, forum, or voice topology from `ChannelType`. Calendar, board, ticket, and unknown numeric types are rejected explicitly. The remote lookup occurs before the database transaction and the account revision is rechecked under lock before saving. A direct message has no server and uses `dmId`, which Cloak also exposes as `channelId`. A threaded message carries its child ID in both `channelId` and `threadId`, while `threadParentId` identifies the parent channel stored in the binding. Individual thread/post IDs are discovered from messages and must not be entered into the binding form. Allowed senders use exact `authorId` values. Channel, server, and user names remain display-only and never authorize or route traffic; a channel `groupId` is not the channel ID and is not part of a Harness binding.
 
@@ -96,6 +97,10 @@ Cloak login codes `-2` (revoked token) and `-12` (SDK below the backend minimum)
 
 The current deployment intentionally has one Harness server replica. Before enabling multiple replicas, add a database-backed exclusive runtime lease per account; SDK reconnect alone is not a cross-instance ownership mechanism.
 
+### Native topology maintenance
+
+Cloak `guildCreate`/`guildDelete`, `serverUpdate`/`serverDelete`, `channelCreate`/`channelUpdate`/`channelDelete`, `groupCreate`/`groupUpdate`/`groupDelete`, and `threadUpdate`/`threadDelete` events are normalized into a small provider-neutral topology vocabulary and inserted into `channel_topology_events`. A leased worker applies them idempotently. Channel or scope disappearance marks matching bindings and child routes natively unavailable without deleting configuration, canonical conversations, or transcripts; a later create/update observation restores availability. Ingress and routing require current native availability, while management keeps the route visible with the last reason and observation time. Group events are durably acknowledged for upkeep without inventing a route mapping from Cloak's independent group identity. Unknown or malformed lifecycle events fail closed at the adapter boundary.
+
 ## Inbound behavior
 
 The SDK's `messageCreate` event is a firehose for visible server channels and DMs; there is no per-channel subscription. The bridge:
@@ -105,13 +110,15 @@ The SDK's `messageCreate` event is a firehose for visible server channels and DM
 3. prevents a registered command from also becoming a user turn;
 4. maps the stable native message UUID to `eventKey = message:<messageId>`;
 5. preserves server/channel/DM/user/message/group IDs as opaque strings;
-6. drops content that exceeds Core's 20,000-character ingress contract after attachment placeholders are normalized; and
-7. drops and safely logs malformed identity, timestamp, or thread topology for that event without terminating the account bridge; and
-8. durably inserts the normalized event before Core processes it.
+6. preserves bounded replied-to identity/content and normalized user/role/everyone/here mentions;
+7. extracts bounded first-party attachment references while keeping remote bytes outside Core until authorization;
+8. drops content that exceeds Core's 20,000-character ingress contract after attachment tokens are normalized;
+9. drops and safely logs malformed identity, timestamp, reply, mention, attachment, or thread topology for that event without terminating the account bridge; and
+10. durably inserts the normalized event before Core processes it.
 
 The inbox uniqueness key `(owner, account, eventKey)` is the final deduplication authority. A leased worker rechecks, in one transaction, that the account is enabled/authenticated, the exact address has one enabled binding, the binding kind matches, the attached conversation still exists, and the exact native user is enabled. Default deny is absolute: an empty allowlist admits nobody; names do not match IDs. A single-conversation binding requires an exact thread match. A sub-conversation binding requires a non-null native child ID beneath the exact configured container and never admits a parent-level message by accident.
 
-Denied events retain their deduplication/audit metadata but their message body and sender display label are redacted after the decision. Admitted messages call the same `ConversationTurnAdmissionService` as the Web turn endpoint, so ownership, provider eligibility/snapshotting, request idempotency, one-active-run locking, run wakeup, and UI notification cannot drift. If a run is already active, the event remains pending and is retried instead of being dropped.
+Denied events remain bounded audit records until the storage-governance safety floor, but attachments are never downloaded for denied senders. After that floor, duplicate plaintext, reply context, mention targets, attachment names, display labels, and errors are pruned while the minimal native event/address tombstone remains for replay protection. After authorization, referenced files are deduplicated by source event plus native file ID, streamed through Core's per-file and aggregate bounds, persisted canonically, and admitted atomically with the same turn. Admitted messages call the same `ConversationTurnAdmissionService` as the Web turn endpoint, so ownership, provider eligibility/snapshotting, request idempotency, one-active-run locking, run wakeup, attachment claiming, and UI notification cannot drift. If a run is already active, the event remains pending and is retried instead of being dropped. A bounded native-reply quote is included in the canonical user content so a provider-neutral agent can understand what the sender answered; the structured native identity remains on the inbox receipt rather than becoming a provider SDK object.
 
 Harness does not import Cloak history as agent context. Its forum reconciliation reads only a short delivery window under explicitly configured forum parents and submits each recovered row through the identical binding, sender-allowlist, and durable deduplication gates as a live event. The agent receives only admitted channel messages as normal canonical user turns and therefore sees prior canonical Harness conversation context, including earlier admitted channel turns and Web Chat activity. It does not gain ambient access to unobserved or denied Cloak messages.
 
@@ -174,7 +181,7 @@ The local Codex adapter understands the app-server's typed subagent and collabor
 
 Only terminal results of turns that originated from a channel inbox event are projected back to that address. A turn started in Web Chat is canonical and visible there but does not unexpectedly broadcast to Cloak. Successful runs project their final durable assistant message and failed runs project a bounded generic failure. Cancelled runs produce no terminal answer because the explicit cancellation command already receives confirmation. Reasoning, tool arguments/results, provider errors, and transient deltas are never sent.
 
-Projection is asynchronous and idempotent in PostgreSQL: one source inbox event can produce one outbox row. A worker records an attempt before invoking the account's runtime. Only failures explicitly known not to have crossed the wire retry, at most eight times with bounded exponential backoff and jitter; unexpected transport exceptions become indeterminate. Responses too large for Cloak's 1 MiB wire frame are split on Unicode boundaries into chunks of at most 512 KiB of plaintext; one Core delivery still covers the ordered sequence.
+Projection is asynchronous and idempotent in PostgreSQL: one source inbox event can produce one outbox row. The outbox derives its native reply target and group-user mention from that immutable source receipt. Cloak sends the first response chunk as a true reply and prepends the SDK's native user-mention pill; later chunks remain in the same native destination without repeating the reply notification or ping. Direct-message responses use the reply target without a redundant mention. A worker records an attempt before invoking the account's runtime. Only failures explicitly known not to have crossed the wire retry, at most eight times with bounded exponential backoff and jitter; unexpected transport exceptions become indeterminate. Responses too large for Cloak's 1 MiB wire frame are split on Unicode boundaries into chunks of at most 512 KiB of plaintext; one Core delivery still covers the ordered sequence.
 
 Cloak `send()`/`sendDM()` resolves when the frame is written, not when accepted or delivered. Harness therefore records a successful local dispatch as `indeterminate`, never `delivered`. A later `sendRejected` is correlated only when recent routing evidence identifies exactly one Harness delivery; ambiguous attribution fails closed and does not alter another item. Silence is not an acknowledgement.
 
@@ -185,15 +192,16 @@ An expired `sending` lease is converted to `indeterminate` rather than retransmi
 - `channel_accounts`: owner, type, non-secret configuration, authentication metadata, enabled state, revision.
 - `channel_bindings`: exact native address, kind, one agent, one active canonical conversation, enabled state, revision.
 - `channel_binding_subconversations`: exact native child ID and its current ordinary Harness conversation; deletion of a mapping never deletes that conversation.
+- `channel_topology_events`: durable normalized provider lifecycle observations, leases, retries, and terminal upkeep state.
 - `channel_allowed_users`: exact native user ID, optional label, enabled state.
 - `channel_conversation_rotations`: idempotent old/new conversation receipts.
-- `channel_inbound_events`: normalized durable receipt, lease/disposition, binding/conversation/run linkage, and activity-reaction cleanup intent.
+- `channel_inbound_events`: normalized durable receipt, native reply/mention/attachment metadata, lease/disposition, binding/conversation/run linkage, and activity-reaction cleanup intent.
 - `channel_outbox`: exact target/content and queued/sending/indeterminate/rejected/failed lifecycle.
 - `channel_voice_outbox`: voice-turn response text and queued/playing/played/skipped/indeterminate playback lifecycle.
 - `channel_delivery_attempts`: one bounded outcome per attempt.
 - `channel_account_runtime`: current process/identity/error timestamps for operations.
 
-Composite foreign keys preserve owner scope; account/binding deletion cascades routing/transport records but not canonical conversations. A currently bound canonical conversation cannot be deleted accidentally.
+Composite foreign keys preserve owner scope; account/binding deletion cascades routing/transport records but not canonical conversations. A currently bound canonical conversation cannot be deleted accidentally. Applied topology observations are housekeeping receipts rather than transcript evidence and are deleted in bounded batches only after the 120-day safety floor; failed observations retain their diagnostics.
 
 ## Setup and operations
 
@@ -202,7 +210,7 @@ Composite foreign keys preserve owner scope; account/binding deletion cascades r
 3. Submit the token through Authenticate, then enable the account.
 4. Add a direct or group binding using exact IDs observed/provided by Cloak. A text channel uses server ID + channel ID; a forum/thread parent uses server ID + parent channel ID and **Forum / threads — one conversation per post**; a voice channel uses server ID + voice channel ID and **Voice channel — media foundation**; a DM uses the DM conversation ID and no scope.
 5. Select one Harness agent and enter every allowed native user ID. No wildcard exists.
-6. Confirm runtime is `ready`; test a normal message plus `/status`, `/new`, and `/cancel`; inspect failed/unknown counters rather than assuming remote delivery.
+6. Confirm runtime is `ready` with no attachment-capability warning; test a normal message, reply, mention, bounded attachment, `/status`, `/new`, and `/cancel`; inspect unavailable routes plus maintenance/failed/unknown counters rather than assuming remote delivery.
 
 Cloak login code `-2` is treated as a credential rejection during verification and as durable invalid authentication at runtime. Code `-12` remains an operational deployment error, while transport failures remain retryable. Authentication tokens are write-only and are never included in API reads or diagnostic logs.
 
@@ -221,7 +229,7 @@ Compose mounts `channel-data` at `/var/lib/harness/channels`. Kubernetes uses th
 
 Voice is an independent `channel_mode`, not a text routing mode, and never reuses forum-post rows. A voice binding is a scoped group channel with one canonical Harness conversation for its admitted transcript. Text ingress and outbox routing explicitly exclude voice bindings, so ordinary channel messages cannot masquerade as audio or accidentally project text into a voice room.
 
-Channels can create a voice binding, manually join or leave it, and inspect the sanitized eventually-consistent participant roster. There is at most one active voice membership per channel account; joining another binding leaves the prior room first. Changing, disabling, or deleting the binding that owns the live membership leaves it before committing the mutation, so direct API clients cannot orphan the bot in an unrepresented room. Harness joins unmuted but deafened, requests `voice_connect` and the future-facing `voice_listen`, attaches Cloak's encrypted LiveKit publisher, and never returns or logs the SDK's short-lived LiveKit credential. Membership is process-local and is not automatically restored after a bridge restart or moderator disconnect.
+Channels can create a voice binding, manually join or leave it, and inspect the sanitized eventually-consistent participant roster. There is at most one active voice membership per channel account; joining another binding leaves the prior room first. Changing, disabling, or deleting the binding that owns the live membership leaves it before committing the mutation, so direct API clients cannot orphan the bot in an unrepresented room. Harness joins unmuted but deafened, requests `voice_connect` and `voice_speak`, attaches Cloak's encrypted LiveKit publisher, and never returns or logs the SDK's short-lived LiveKit credential. Membership is process-local and is not automatically restored after a bridge restart or moderator disconnect.
 
 Provider registration has neutral `speechToText` and `textToSpeech` purposes, independent owner defaults, bounded stream contracts, and a single provider orchestration service. The installed `openai-speech-to-text` plugin sends bounded multipart `file`, `model`, optional `language`, and JSON response-format fields to `POST /v1/audio/transcriptions`. The installed `openai-text-to-speech` plugin sends bounded JSON `model`, `input`, `voice`, and `response_format: "wav"` fields to `POST /v1/audio/speech`, then streams at most 25 MiB of audio to a caller-owned destination. Both accept a descriptor-validated `baseUrl`; TTS additionally requires `defaultVoice`. Their transport shapes follow OpenAI's official [transcription](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create/) and [speech](https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create/) contracts while keeping provider SDK types out of Core.
 
@@ -231,9 +239,9 @@ Inbound media is intentionally one SDK hook short. Harness already has a bounded
 
 ## Deliberately unsupported today
 
-- Cloak history import/search, attachment transfer, embeds, webhooks, REST, inbound voice capture/barge-in, server member enumeration, and moderation
-- channel edits/deletes, inbound or agent-selected reactions, true native reply metadata/notifications, read receipts, and live text streaming
-- mention-only invocation and finer per-user tool permissions
+- Cloak history import/search, outbound agent-selected attachment transfer, embeds, webhooks, general-purpose REST, inbound voice capture/barge-in, server member enumeration, and moderation
+- channel message edits/deletes, inbound or agent-selected reactions, read receipts, and live text streaming
+- mention-only invocation and finer per-user tool permissions (native inbound/outbound mention metadata is supported)
 - fan-out of Web-originated turns or one canonical turn to multiple bindings
 - automatic channel/user discovery and cross-channel identity linking
 - multiple active Harness server replicas for persistent gateway accounts

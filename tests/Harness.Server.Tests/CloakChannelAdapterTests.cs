@@ -62,6 +62,71 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void InboundMapperPreservesNativeRepliesMentionsAndAttachments()
+    {
+        var value = JsonSerializer.SerializeToElement(new
+        {
+            eventKey = "message:m1",
+            kind = "message",
+            conversationKind = "group",
+            scopeId = "server",
+            conversationId = "channel",
+            userId = "user",
+            messageId = "m1",
+            content = "inspect this",
+            repliedTo = new
+            {
+                messageId = "prior",
+                userId = "other",
+                occurredAt = "2026-09-01T12:00:00Z",
+                content = "context"
+            },
+            mentions = new[] { new { kind = "user", nativeId = "bot" } },
+            attachments = new[]
+            {
+                new
+                {
+                    nativeId = "file-id",
+                    fileName = "report.pdf",
+                    kind = "file",
+                    mediaType = (string?)null
+                }
+            }
+        });
+        var message = CloakInboundMapper.Parse(value);
+        Assert.Equal("prior", message.RepliedTo!.NativeMessageId);
+        Assert.Equal("context", message.RepliedTo.Content);
+        Assert.Equal(new ChannelMentionTarget("user", "bot"),
+            Assert.Single(message.Mentions!));
+        var attachment = Assert.Single(message.Attachments!);
+        Assert.Equal("file-id", attachment.NativeId);
+        Assert.Equal(message.Address, attachment.Address);
+    }
+
+    [Fact]
+    public void TopologyMapperRequiresProviderNeutralExactShapes()
+    {
+        var item = CloakTopologyMapper.Parse(JsonSerializer.SerializeToElement(new
+        {
+            eventKey = "topology:one",
+            kind = "subconversation_unavailable",
+            scopeId = "server",
+            conversationId = "channel",
+            subconversationId = "thread",
+            groupId = (string?)null,
+            occurredAt = "2026-09-01T12:00:00Z"
+        }));
+        Assert.Equal("thread", item.NativeSubconversationId);
+        Assert.Throws<ChannelProtocolException>(() => CloakTopologyMapper.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                eventKey = "topology:bad",
+                kind = "conversation_unavailable",
+                scopeId = "server"
+            })));
+    }
+
+    [Fact]
     public void CoreIngressContractRejectsBlankMessagesAndAmbiguousTimes()
     {
         var input = new ChannelInboundEnvelope(
@@ -269,12 +334,12 @@ public sealed class CloakChannelAdapterTests
             messageReadHistory = true,
             commands = true,
             voiceConnect = true,
-            voiceListen = false
+            voiceSpeak = false
         });
         Assert.True(CloakRuntimeHost.TryReadPermissions(
             value, out var serverId, out var viewText, out var messageSend,
             out var sendInThread, out var reactionAdd, out var messageReadHistory,
-            out var commands, out var voiceConnect, out var voiceListen));
+            out var commands, out var voiceConnect, out var voiceSpeak));
         Assert.Equal("server-1", serverId);
         Assert.True(viewText);
         Assert.False(messageSend);
@@ -283,7 +348,7 @@ public sealed class CloakChannelAdapterTests
         Assert.True(messageReadHistory);
         Assert.True(commands);
         Assert.True(voiceConnect);
-        Assert.False(voiceListen);
+        Assert.False(voiceSpeak);
         Assert.False(CloakRuntimeHost.TryReadPermissions(
             JsonSerializer.SerializeToElement(new
             {

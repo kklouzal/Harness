@@ -8,6 +8,11 @@ internal enum ChannelRoutePreparationStatus
     ProviderUnavailable
 }
 
+internal sealed record ChannelRoutePreparation(
+    ChannelRoutePreparationStatus Status,
+    Guid? ConversationId = null,
+    Guid? AgentId = null);
+
 // Creates only the durable Harness-side child mapping. Provider-specific code
 // decides which native identifier is a post/topic and emits it as ThreadId.
 internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
@@ -16,7 +21,7 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    internal async Task<ChannelRoutePreparationStatus> EnsureAsync(
+    internal async Task<ChannelRoutePreparation> EnsureAsync(
         ChannelInboundReceipt receipt,
         CancellationToken cancellationToken)
     {
@@ -34,7 +39,7 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
             WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
               AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated')
-              AND b.enabled AND b.channel_mode=@channel_mode
+              AND b.enabled AND b.native_available AND b.channel_mode=@channel_mode
               AND b.conversation_kind=@conversation_kind
               AND b.native_scope_id IS NOT DISTINCT FROM @scope_id
               AND b.native_conversation_id=@conversation_id
@@ -65,7 +70,7 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
             command.Parameters.AddWithValue("channel_mode", receipt.ChannelMode);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
-                return ChannelRoutePreparationStatus.DeniedOrNotFound;
+                return new(ChannelRoutePreparationStatus.DeniedOrNotFound);
             bindingId = reader.GetGuid(0);
             ownerUserId = reader.GetGuid(1);
             agentId = reader.GetGuid(2);
@@ -77,12 +82,14 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
         if (routingMode == "single")
         {
             await transaction.CommitAsync(cancellationToken);
-            return ChannelRoutePreparationStatus.Ready;
+            return new(ChannelRoutePreparationStatus.Ready,
+                templateConversationId, agentId);
         }
 
         var nativeId = receipt.Address.ThreadId!;
         await using (var existing = new NpgsqlCommand("""
-            SELECT 1 FROM channel_binding_subconversations
+            SELECT conversation_id, native_available
+            FROM channel_binding_subconversations
             WHERE owner_user_id=@owner_user_id AND binding_id=@binding_id
               AND native_subconversation_id=@native_id;
             """, connection, transaction))
@@ -90,10 +97,17 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
             existing.Parameters.AddWithValue("owner_user_id", ownerUserId);
             existing.Parameters.AddWithValue("binding_id", bindingId);
             existing.Parameters.AddWithValue("native_id", nativeId);
-            if (await existing.ExecuteScalarAsync(cancellationToken) is not null)
+            await using var reader = await existing.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
             {
+                var existingConversationId = reader.GetGuid(0);
+                var available = reader.GetBoolean(1);
+                await reader.CloseAsync();
+                if (!available)
+                    return new(ChannelRoutePreparationStatus.DeniedOrNotFound);
                 await transaction.CommitAsync(cancellationToken);
-                return ChannelRoutePreparationStatus.Ready;
+                return new(ChannelRoutePreparationStatus.Ready,
+                    existingConversationId, agentId);
             }
         }
 
@@ -104,7 +118,7 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
                 ChannelConversationControl.SubconversationTitle(
                     displayName, nativeId, conversationId),
                 cancellationToken))
-            return ChannelRoutePreparationStatus.ProviderUnavailable;
+            return new(ChannelRoutePreparationStatus.ProviderUnavailable);
 
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO channel_binding_subconversations (
@@ -124,7 +138,7 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
-        return ChannelRoutePreparationStatus.Ready;
+        return new(ChannelRoutePreparationStatus.Ready, conversationId, agentId);
     }
 
     private static void AddNullable(NpgsqlCommand command, string name, string? value) =>

@@ -295,9 +295,33 @@ internal sealed class StorageGovernanceStore
             )
             UPDATE channel_inbound_events event
             SET content=NULL, native_user_display_name=NULL, error=NULL,
+                native_reply_message_id=NULL, native_reply_user_id=NULL,
+                native_reply_occurred_at=NULL, native_reply_content=NULL,
+                native_mentions='[]'::jsonb, native_attachments='[]'::jsonb,
                 payload_pruned_at=clock_timestamp(), updated_at=clock_timestamp()
             FROM candidates
             WHERE event.id=candidates.id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("cutoff", Cutoff());
+        command.Parameters.AddWithValue("limit", CleanupBatchSize);
+        return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task<int> RemoveAppliedChannelTopologyEventsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            DELETE FROM channel_topology_events event
+            WHERE event.id IN (
+                SELECT candidate.id
+                FROM channel_topology_events candidate
+                WHERE candidate.status='applied' AND candidate.created_at < @cutoff
+                ORDER BY candidate.created_at, candidate.id
+                FOR UPDATE SKIP LOCKED
+                LIMIT @limit);
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -356,10 +380,12 @@ internal sealed class StorageGovernanceWorker(
                     "staged-file", store.RemoveAbandonedStagedFilesAsync);
                 var channel = await RunClassAsync(
                     "channel-payload", store.PruneDuplicateChannelPayloadsAsync);
-                if (retired > 0 || staged > 0 || channel > 0)
+                var topology = await RunClassAsync(
+                    "channel-topology", store.RemoveAppliedChannelTopologyEventsAsync);
+                if (retired > 0 || staged > 0 || channel > 0 || topology > 0)
                     logger.LogInformation(
-                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, and pruned {PrunedChannelPayloads} duplicate channel payloads",
-                        retired, staged, channel);
+                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, and removed {RemovedTopologyEvents} applied channel topology events",
+                        retired, staged, channel, topology);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

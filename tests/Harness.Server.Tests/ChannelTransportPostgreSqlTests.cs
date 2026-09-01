@@ -31,6 +31,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
                 factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
+                factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
@@ -98,6 +99,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
                 factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
+                factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
@@ -176,6 +178,10 @@ public sealed class ChannelTransportPostgreSqlTests
             await activityWorker.ReconcileOnceAsync(CancellationToken.None);
             Assert.Equal(new(ChannelTurnPhase.Responding), recorder.Updates[3].Activity);
             var delivery = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("activity", delivery.Delivery.ReplyTo!.NativeMessageId);
+            Assert.Equal("allowed", delivery.Delivery.ReplyTo.NativeUserId);
+            Assert.Equal(new ChannelMentionTarget("user", "allowed"),
+                Assert.Single(delivery.Delivery.Mentions!));
             await outbox.CompleteAsync(delivery,
                 new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
             recorder.FailuresRemaining = 1;
@@ -219,6 +225,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
                 factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
+                factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
@@ -300,6 +307,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
                 factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
+                factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
@@ -455,6 +463,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
                 factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
+                factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
@@ -516,6 +525,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
                 factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
+                factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
@@ -614,6 +624,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
                 factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
+                factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
@@ -678,6 +689,157 @@ public sealed class ChannelTransportPostgreSqlTests
             using var preservedDelete = await client.DeleteAsync(
                 $"/api/conversations/{postA.ConversationId}");
             Assert.Equal(HttpStatusCode.NoContent, preservedDelete.StatusCode);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task AuthorizedNativeAttachmentsEnterCanonicalTurnStorageExactlyOnce()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-attachment-{Guid.NewGuid():N}",
+            "Channel Attachment"));
+        var workspaceRoot = Path.Combine(
+            Path.GetTempPath(), $"harness-channel-attachments-{Guid.NewGuid():N}");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(
+                connectionString, owner, workspaceRoot);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id, AttachmentPlugin.Type);
+            var plugin = new AttachmentPlugin("native bytes"u8.ToArray());
+            var attachmentIngress = new ChannelAttachmentIngressService(
+                factory.Services.GetRequiredService<IConfiguration>(),
+                factory.Services,
+                new ChannelAdapterCatalog([plugin]));
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var worker = new ChannelInboxWorker(
+                inbox,
+                factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
+                factory.Services.GetRequiredService<IChannelConversationControl>(),
+                factory.Services.GetRequiredService<ChannelCommandService>(),
+                attachmentIngress,
+                factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
+                factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
+                factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
+                factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
+                factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
+                NullLogger<ChannelInboxWorker>.Instance);
+            var account = new ChannelAccountContext(
+                accountId, owner.Id, AttachmentPlugin.Type,
+                System.Text.Json.JsonSerializer.SerializeToElement(new { }));
+            var envelope = Envelope("attachment-message", "allowed", "inspect") with
+            {
+                Attachments =
+                [
+                    new("native-file", "note.txt", "file", "text/plain", null,
+                        new("server", "channel", null))
+                ]
+            };
+            await inbox.ReceiveAsync(account, envelope, CancellationToken.None);
+            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await worker.ProcessAsync(receipt, CancellationToken.None);
+
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT attachment.content, attachment.message_id,
+                       attachment.native_source_attachment_id,
+                       attachment.workspace_relative_path
+                FROM message_attachments attachment
+                WHERE attachment.source_channel_event_id=@event;
+                """, connection);
+            command.Parameters.AddWithValue("event", receipt.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(plugin.Bytes, reader.GetFieldValue<byte[]>(0));
+            Assert.False(reader.IsDBNull(1));
+            Assert.Equal("native-file", reader.GetString(2));
+            var relative = reader.GetString(3);
+            Assert.False(await reader.ReadAsync());
+            Assert.Equal(1, plugin.DownloadCount);
+            Assert.Equal(plugin.Bytes, await File.ReadAllBytesAsync(Path.Combine(
+                factory.Services.GetRequiredService<WorkspaceSettings>()
+                    .EnsureAgentWorkspace(conversation.AgentId),
+                relative.Replace('/', Path.DirectorySeparatorChar))));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            if (Directory.Exists(workspaceRoot))
+                Directory.Delete(workspaceRoot, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task TopologyMaintenanceRetainsConfigurationWhileGatingDeletedRoutes()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-topology-{Guid.NewGuid():N}",
+            "Channel Topology"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            var bindingId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId,
+                conversation.AgentId, conversation.Id);
+            var account = new ChannelAccountContext(
+                accountId, owner.Id, CloakChannelAdapter.Type,
+                System.Text.Json.JsonSerializer.SerializeToElement(new { }));
+            var store = factory.Services.GetRequiredService<ChannelTopologyStore>();
+            var unavailable = new ChannelTopologyEvent(
+                "topology:delete", "conversation_unavailable", "server", "channel",
+                null, null, DateTime.UtcNow);
+            await store.ReceiveAsync(account, unavailable, CancellationToken.None);
+            await store.ReceiveAsync(account, unavailable, CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.False(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.Equal("conversation_unavailable", await ScalarAsync<string>(
+                connectionString,
+                "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
+                bindingId));
+            Assert.Equal(1L, await ScalarAsync<long>(connectionString,
+                "SELECT count(*) FROM channel_topology_events WHERE account_id=@id",
+                accountId));
+
+            await store.ReceiveAsync(account, new(
+                "topology:return", "conversation_available", "server", "channel",
+                null, null, DateTime.UtcNow), CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.True(await IsNullAsync(connectionString,
+                "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
+                bindingId));
+            await store.ApplyAsync(new(Guid.NewGuid(), owner.Id, accountId,
+                    unavailable with
+                    {
+                        EventKey = "topology:late-delete",
+                        OccurredAt = unavailable.OccurredAt!.Value.AddMinutes(-1)
+                    }, 1),
+                CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.Equal(conversation.Id, await ScalarAsync<Guid>(connectionString,
+                "SELECT conversation_id FROM channel_bindings WHERE id=@id", bindingId));
         }
         finally
         {
@@ -827,6 +989,34 @@ public sealed class ChannelTransportPostgreSqlTests
     {
         Assert.NotNull(value);
         return value!;
+    }
+
+    private sealed class AttachmentPlugin(byte[] bytes) :
+        IChannelPlugin,
+        IChannelInboundTextCapability,
+        IChannelInboundGroupMessagesCapability,
+        IChannelInboundAttachmentsCapability
+    {
+        internal const string Type = "attachment-test";
+        internal byte[] Bytes { get; } = bytes;
+        internal int DownloadCount { get; private set; }
+
+        public ChannelPluginDescriptor Descriptor { get; } = new(
+            Type, "Attachment test",
+            ChannelCapabilities.InboundText |
+            ChannelCapabilities.InboundGroupMessages |
+            ChannelCapabilities.InboundAttachments, [],
+            ChannelBindingPresentationDescriptor.Generic);
+
+        public async Task DownloadAsync(
+            ChannelAccountContext account,
+            ChannelAttachmentReference attachment,
+            Stream destination,
+            CancellationToken cancellationToken)
+        {
+            DownloadCount++;
+            await destination.WriteAsync(Bytes, cancellationToken);
+        }
     }
 
     private sealed class RecordingTypingPlugin :

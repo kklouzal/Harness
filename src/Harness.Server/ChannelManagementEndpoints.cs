@@ -58,7 +58,13 @@ internal static class ChannelManagementEndpoints
                       AND o.status IN ('rejected','failed')),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=a.owner_user_id
-                      AND o.status='indeterminate')
+                      AND o.status='indeterminate'),
+                   (SELECT count(*)::integer FROM channel_topology_events t
+                    WHERE t.account_id=a.id AND t.owner_user_id=a.owner_user_id
+                      AND t.status IN ('received','processing')),
+                   (SELECT count(*)::integer FROM channel_topology_events t
+                    WHERE t.account_id=a.id AND t.owner_user_id=a.owner_user_id
+                      AND t.status='failed')
             FROM channel_accounts a
             LEFT JOIN channel_account_runtime r
               ON r.account_id=a.id AND r.owner_user_id=a.owner_user_id
@@ -87,7 +93,9 @@ internal static class ChannelManagementEndpoints
             failedInbound = reader.GetInt32(8),
             queuedOutbound = reader.GetInt32(9),
             failedOutbound = reader.GetInt32(10),
-            indeterminateOutbound = reader.GetInt32(11)
+            indeterminateOutbound = reader.GetInt32(11),
+            pendingMaintenance = reader.GetInt32(12),
+            failedMaintenance = reader.GetInt32(13)
         });
     }
 
@@ -796,6 +804,9 @@ internal static class ChannelManagementEndpoints
                 routing_mode = @routing_mode,
                 channel_mode = @channel_mode,
                 enabled = @enabled,
+                native_available = TRUE,
+                native_availability_reason = NULL,
+                native_observed_at = clock_timestamp(),
                 revision = revision + 1,
                 updated_at = clock_timestamp()
             WHERE id = @id AND owner_user_id = @owner_user_id;
@@ -1624,7 +1635,9 @@ internal static class ChannelManagementEndpoints
                    b.native_scope_id, b.native_conversation_id, b.native_thread_id,
                    b.routing_mode, b.channel_mode, b.enabled, b.revision,
                    b.created_at, b.updated_at,
-                   c.provider_id, p.name, c.selected_model, c.reasoning_effort
+                   c.provider_id, p.name, c.selected_model, c.reasoning_effort,
+                   b.native_available, b.native_availability_reason,
+                   b.native_observed_at
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -1664,7 +1677,10 @@ internal static class ChannelManagementEndpoints
                 reader.GetString(12), reader.GetString(13), reader.GetBoolean(14),
                 reader.GetInt64(15), reader.GetDateTime(16), reader.GetDateTime(17),
                 reader.GetGuid(18), reader.GetString(19), reader.GetString(20),
-                reader.IsDBNull(21) ? null : reader.GetString(21)));
+                reader.IsDBNull(21) ? null : reader.GetString(21),
+                reader.GetBoolean(22),
+                reader.IsDBNull(23) ? null : reader.GetString(23),
+                reader.IsDBNull(24) ? null : reader.GetDateTime(24)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -1684,6 +1700,8 @@ internal static class ChannelManagementEndpoints
             row.Revision, row.CreatedAt, row.UpdatedAt, row.ProviderId,
             row.ProviderName, row.SelectedModel,
             row.ReasoningEffort,
+            row.NativeAvailable, row.NativeAvailabilityReason,
+            row.NativeObservedAt,
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
                 : Array.Empty<ChannelAllowedUserResponse>())).ToArray();
@@ -1941,6 +1959,9 @@ internal static class ChannelManagementEndpoints
         string ProviderName,
         string SelectedModel,
         string? ReasoningEffort,
+        bool NativeAvailable,
+        string? NativeAvailabilityReason,
+        DateTime? NativeObservedAt,
         IReadOnlyList<ChannelAllowedUserResponse> AllowedUsers);
 
     private static object RotationResponse(
@@ -1986,7 +2007,10 @@ internal static class ChannelManagementEndpoints
         Guid ProviderId,
         string ProviderName,
         string SelectedModel,
-        string? ReasoningEffort);
+        string? ReasoningEffort,
+        bool NativeAvailable,
+        string? NativeAvailabilityReason,
+        DateTime? NativeObservedAt);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,

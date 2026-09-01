@@ -37,6 +37,15 @@ internal sealed class CloakRuntimeControl(
         services.GetRequiredService<CloakRuntimeHost>()
             .SetActivityAsync(accountId, target, activity, cancellationToken);
 
+    internal Task DownloadAttachmentAsync(
+        Guid accountId,
+        ChannelAttachmentReference attachment,
+        Stream destination,
+        CancellationToken cancellationToken) =>
+        services.GetRequiredService<CloakRuntimeHost>()
+            .DownloadAttachmentAsync(
+                accountId, attachment, destination, cancellationToken);
+
     internal Task<CloakChannelResolution> ResolveChannelAsync(
         Guid accountId,
         ChannelNativeAddress address,
@@ -106,7 +115,63 @@ internal static class CloakInboundMapper
             Required(value, "eventKey", 500), kind, conversationKind, address,
             Required(value, "userId", 500), Optional(value, "userDisplayName", 500),
             Required(value, "messageId", 500), Optional(value, "groupId", 500),
-            content, occurredAt);
+            content, occurredAt, RepliedTo: ReadReply(value),
+            Mentions: ReadMentions(value),
+            Attachments: ReadAttachments(value, address));
+    }
+
+    private static ChannelNativeReply? ReadReply(JsonElement value)
+    {
+        if (!value.TryGetProperty("repliedTo", out var reply)
+            || reply.ValueKind == JsonValueKind.Null) return null;
+        if (reply.ValueKind != JsonValueKind.Object)
+            throw new ChannelProtocolException(
+                "Cloak bridge returned invalid reply metadata.");
+        DateTime? occurredAt = null;
+        if (Optional(reply, "occurredAt", 100) is { } occurredText)
+        {
+            if (!DateTime.TryParse(occurredText, null,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed)
+                || parsed.Kind == DateTimeKind.Unspecified)
+                throw new ChannelProtocolException(
+                    "Cloak bridge returned an invalid reply timestamp.");
+            occurredAt = parsed.ToUniversalTime();
+        }
+        return new(Required(reply, "messageId", 500),
+            Required(reply, "userId", 500), occurredAt,
+            Optional(reply, "content", 4_000));
+    }
+
+    private static IReadOnlyList<ChannelMentionTarget> ReadMentions(JsonElement value)
+    {
+        if (!value.TryGetProperty("mentions", out var mentions)
+            || mentions.ValueKind == JsonValueKind.Null)
+            return Array.Empty<ChannelMentionTarget>();
+        if (mentions.ValueKind != JsonValueKind.Array || mentions.GetArrayLength() > 100)
+            throw new ChannelProtocolException(
+                "Cloak bridge returned invalid mentions.");
+        return mentions.EnumerateArray().Select(mention =>
+            new ChannelMentionTarget(Required(mention, "kind", 20),
+                Optional(mention, "nativeId", 500))).ToArray();
+    }
+
+    private static IReadOnlyList<ChannelAttachmentReference> ReadAttachments(
+        JsonElement value,
+        ChannelNativeAddress address)
+    {
+        if (!value.TryGetProperty("attachments", out var attachments)
+            || attachments.ValueKind == JsonValueKind.Null)
+            return Array.Empty<ChannelAttachmentReference>();
+        if (attachments.ValueKind != JsonValueKind.Array
+            || attachments.GetArrayLength() > AttachmentLimits.MaxFilesPerTurn)
+            throw new ChannelProtocolException(
+                "Cloak bridge returned invalid attachments.");
+        return attachments.EnumerateArray().Select(attachment =>
+            new ChannelAttachmentReference(
+                Required(attachment, "nativeId", 500),
+                Required(attachment, "fileName", 255),
+                Required(attachment, "kind", 20),
+                Optional(attachment, "mediaType", 200), null, address)).ToArray();
     }
 
     private static string Required(JsonElement value, string name, int maximum) =>
@@ -129,6 +194,46 @@ internal static class CloakInboundMapper
     }
 }
 
+internal static class CloakTopologyMapper
+{
+    internal static ChannelTopologyEvent Parse(JsonElement value)
+    {
+        DateTime? occurredAt = null;
+        if (Read(value, "occurredAt", 100) is { } occurredText)
+        {
+            if (!DateTime.TryParse(occurredText, null,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed)
+                || parsed.Kind == DateTimeKind.Unspecified)
+                throw new ChannelProtocolException(
+                    "Cloak bridge returned an invalid topology timestamp.");
+            occurredAt = parsed.ToUniversalTime();
+        }
+        return ChannelTopologyContract.Validate(new(
+            Read(value, "eventKey", 500)
+            ?? throw new ChannelProtocolException(
+                "Cloak bridge returned no topology event key."),
+            Read(value, "kind", 100)
+            ?? throw new ChannelProtocolException(
+                "Cloak bridge returned no topology event kind."),
+            Read(value, "scopeId", 500),
+            Read(value, "conversationId", 500),
+            Read(value, "subconversationId", 500),
+            Read(value, "groupId", 500), occurredAt));
+    }
+
+    private static string? Read(JsonElement value, string name, int maximum)
+    {
+        if (!value.TryGetProperty(name, out var property)
+            || property.ValueKind == JsonValueKind.Null) return null;
+        if (property.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(property.GetString())
+            || property.GetString()!.Length > maximum)
+            throw new ChannelProtocolException(
+                $"Cloak bridge returned an invalid topology {name} field.");
+        return property.GetString();
+    }
+}
+
 internal sealed class CloakRuntimeHost(
     IConfiguration configuration,
     DatabaseInitializationReadiness readiness,
@@ -136,6 +241,7 @@ internal sealed class CloakRuntimeHost(
     ICloakBridgeLauncher bridge,
     ChannelInboxStore inbox,
     ChannelOutboxStore outbox,
+    ChannelTopologyStore topology,
     ChannelVoiceIngressQueue voiceIngress,
     ChannelRuntimeWakeSignal wakeSignal,
     ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport
@@ -148,6 +254,7 @@ internal sealed class CloakRuntimeHost(
     private readonly Dictionary<Guid, RetryState> _retries = [];
     private readonly Dictionary<Guid, Dictionary<string, string>> _permissionWarnings = [];
     private readonly Dictionary<Guid, Dictionary<string, string>> _forumWarnings = [];
+    private readonly Dictionary<Guid, string> _attachmentWarnings = [];
 
     public string ChannelType => CloakChannelAdapter.Type;
 
@@ -163,6 +270,7 @@ internal sealed class CloakRuntimeHost(
             _retries.Remove(accountId);
             _permissionWarnings.Remove(accountId);
             _forumWarnings.Remove(accountId);
+            _attachmentWarnings.Remove(accountId);
         }
         finally { _gate.Release(); }
         if (running is not null) await running.Process.DisposeAsync();
@@ -203,6 +311,18 @@ internal sealed class CloakRuntimeHost(
             throw new ChannelAuthenticationUnavailableException(
                 "The Cloak account is not connected.");
         await process.SetActivityAsync(target, activity, cancellationToken);
+    }
+
+    internal async Task DownloadAttachmentAsync(
+        Guid accountId,
+        ChannelAttachmentReference attachment,
+        Stream destination,
+        CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken)
+            ?? throw new ChannelAttachmentUnavailableException(
+                "The Cloak account is not connected.", retryable: true);
+        await process.DownloadAttachmentAsync(attachment, destination, cancellationToken);
     }
 
     internal async Task<CloakChannelResolution> ResolveChannelAsync(
@@ -324,6 +444,7 @@ internal sealed class CloakRuntimeHost(
                         _retries.Remove(id);
                         _permissionWarnings.Remove(id);
                         _forumWarnings.Remove(id);
+                        _attachmentWarnings.Remove(id);
                     }
                 }
             }
@@ -373,6 +494,7 @@ internal sealed class CloakRuntimeHost(
         {
             _permissionWarnings.Remove(account.Context.Id);
             _forumWarnings.Remove(account.Context.Id);
+            _attachmentWarnings.Remove(account.Context.Id);
         }
         finally { _gate.Release(); }
         try
@@ -449,7 +571,7 @@ internal sealed class CloakRuntimeHost(
                         out var messageReadHistory,
                         out var commands,
                         out var voiceConnect,
-                        out var voiceListen)) break;
+                        out var voiceSpeak)) break;
                     string? warning;
                     bool ready;
                     await _gate.WaitAsync();
@@ -458,7 +580,7 @@ internal sealed class CloakRuntimeHost(
                         if (!_permissionWarnings.TryGetValue(account.Id, out var warnings))
                             _permissionWarnings[account.Id] = warnings = [];
                         if (viewText && messageSend && sendInThread && reactionAdd
-                            && messageReadHistory && commands && voiceConnect && voiceListen)
+                            && messageReadHistory && commands && voiceConnect && voiceSpeak)
                             warnings.Remove(serverId!);
                         else
                         {
@@ -470,7 +592,7 @@ internal sealed class CloakRuntimeHost(
                             if (!messageReadHistory) missing.Add("message_read_history");
                             if (!commands) missing.Add("commands");
                             if (!voiceConnect) missing.Add("voice_connect");
-                            if (!voiceListen) missing.Add("voice_listen");
+                            if (!voiceSpeak) missing.Add("voice_speak");
                             warnings[serverId!] =
                                 $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
                         }
@@ -487,6 +609,36 @@ internal sealed class CloakRuntimeHost(
                 await inbox.ReceiveAsync(
                     account, CloakInboundMapper.Parse(value), CancellationToken.None);
                 break;
+            case "topology":
+                await topology.ReceiveAsync(
+                    account, CloakTopologyMapper.Parse(value), CancellationToken.None);
+                break;
+            case "attachment_capability":
+                {
+                    if (!value.TryGetProperty("available", out var availableValue)
+                        || availableValue.ValueKind is not (
+                            JsonValueKind.True or JsonValueKind.False)) break;
+                    string? warning;
+                    bool ready;
+                    await _gate.WaitAsync();
+                    try
+                    {
+                        if (availableValue.GetBoolean())
+                            _attachmentWarnings.Remove(account.Id);
+                        else
+                            _attachmentWarnings[account.Id] =
+                                "Cloak encrypted attachments are unavailable: " +
+                                (ReadOptionalError(value)
+                                 ?? "the bot REST lane could not be opened.");
+                        warning = RuntimeWarningLocked(account.Id);
+                        ready = _running.TryGetValue(account.Id, out var running)
+                                && running.Ready;
+                    }
+                    finally { _gate.Release(); }
+                    await WriteStatusAsync(account, ready ? "ready" : "starting",
+                        null, null, warning, CancellationToken.None);
+                    break;
+                }
             case "voice_utterance":
                 try
                 {
@@ -695,7 +847,7 @@ internal sealed class CloakRuntimeHost(
               ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
             WHERE a.type='cloak' AND a.enabled
               AND a.authentication_state='authenticated'
-              AND b.enabled AND b.channel_mode='text'
+              AND b.enabled AND b.native_available AND b.channel_mode='text'
               AND b.conversation_kind='group'
               AND b.routing_mode='subconversation'
               AND b.native_scope_id IS NOT NULL
@@ -796,7 +948,7 @@ internal sealed class CloakRuntimeHost(
         out bool messageReadHistory,
         out bool commands,
         out bool voiceConnect,
-        out bool voiceListen)
+        out bool voiceSpeak)
     {
         serverId = null;
         viewText = false;
@@ -806,7 +958,7 @@ internal sealed class CloakRuntimeHost(
         messageReadHistory = false;
         commands = false;
         voiceConnect = false;
-        voiceListen = false;
+        voiceSpeak = false;
         if (!value.TryGetProperty("serverId", out var server)
             || server.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(server.GetString())
@@ -825,8 +977,8 @@ internal sealed class CloakRuntimeHost(
             || commandUse.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("voiceConnect", out var voice)
             || voice.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
-            || !value.TryGetProperty("voiceListen", out var listen)
-            || listen.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            || !value.TryGetProperty("voiceSpeak", out var speak)
+            || speak.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return false;
         serverId = server.GetString();
         viewText = view.GetBoolean();
@@ -836,7 +988,7 @@ internal sealed class CloakRuntimeHost(
         messageReadHistory = history.GetBoolean();
         commands = commandUse.GetBoolean();
         voiceConnect = voice.GetBoolean();
-        voiceListen = listen.GetBoolean();
+        voiceSpeak = speak.GetBoolean();
         return true;
     }
 
@@ -846,6 +998,8 @@ internal sealed class CloakRuntimeHost(
             && permissionWarnings.Count > 0)
             return permissionWarnings.OrderBy(
                 item => item.Key, StringComparer.Ordinal).First().Value;
+        if (_attachmentWarnings.TryGetValue(accountId, out var attachmentWarning))
+            return attachmentWarning;
         return _forumWarnings.TryGetValue(accountId, out var forumWarnings)
                && forumWarnings.Count > 0
             ? forumWarnings.OrderBy(
