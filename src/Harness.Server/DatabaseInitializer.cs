@@ -3265,6 +3265,8 @@ internal sealed class DatabaseInitializer(
                     AND char_length(native_thread_id) BETWEEN 1 AND 500)),
             routing_mode text NOT NULL DEFAULT 'single' CHECK (
                 routing_mode IN ('single', 'subconversation')),
+            channel_mode text NOT NULL DEFAULT 'text' CHECK (
+                channel_mode IN ('text', 'voice')),
             enabled boolean NOT NULL DEFAULT TRUE,
             revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
@@ -3291,6 +3293,20 @@ internal sealed class DatabaseInitializer(
         DO $$ BEGIN
             ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_routing_mode_check
                 CHECK (routing_mode IN ('single', 'subconversation'));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS channel_mode text NOT NULL DEFAULT 'text';
+        DO $$ BEGIN
+            ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_channel_mode_check
+                CHECK (channel_mode IN ('text', 'voice'));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_voice_shape_check
+                CHECK (channel_mode <> 'voice' OR (
+                    conversation_kind = 'group'
+                    AND routing_mode = 'single'
+                    AND native_scope_id IS NOT NULL
+                    AND native_thread_id IS NULL));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
         -- Dynamic child routes are used by forum posts, topics, and equivalent

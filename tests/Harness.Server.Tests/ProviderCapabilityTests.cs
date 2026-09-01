@@ -46,6 +46,16 @@ public sealed class ProviderCapabilityTests
         Assert.False(textOnly.Supports(ProviderPurpose.MemoryCurator));
         Assert.False(textOnly.Supports(ProviderPurpose.Compaction));
 
+        var speech = new ProviderPluginDescriptor(
+            "speech", "Speech",
+            ProviderCapabilities.SpeechToText | ProviderCapabilities.TextToSpeech,
+            []);
+        Assert.True(speech.Supports(ProviderPurpose.SpeechToText));
+        Assert.True(speech.Supports(ProviderPurpose.TextToSpeech));
+        Assert.False(speech.Supports(ProviderPurpose.Chat));
+        Assert.Contains("speechToText", speech.CapabilityNames);
+        Assert.Contains("textToSpeech", speech.SupportedPurposes);
+
         var inlineWithoutContinuation = incompleteChat with
         {
             Type = "inline-chat",

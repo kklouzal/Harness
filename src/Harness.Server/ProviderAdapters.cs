@@ -395,6 +395,10 @@ internal sealed class ProviderAdapterCatalog
         ValidateCapability<IProviderAuthenticationCapability>(plugin, descriptor, ProviderCapabilities.Authentication);
         ValidateCapability<IProviderInteractiveAuthenticationCapability>(
             plugin, descriptor, ProviderCapabilities.InteractiveAuthentication);
+        ValidateCapability<IProviderSpeechToTextCapability>(
+            plugin, descriptor, ProviderCapabilities.SpeechToText);
+        ValidateCapability<IProviderTextToSpeechCapability>(
+            plugin, descriptor, ProviderCapabilities.TextToSpeech);
 
         if (plugin is IProviderChatCapability chat)
         {

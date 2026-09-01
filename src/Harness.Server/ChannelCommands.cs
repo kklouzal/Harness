@@ -38,7 +38,8 @@ internal sealed class ChannelCommandService(
           ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
         WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
           AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
-          AND b.enabled AND b.conversation_kind=@conversation_kind
+          AND b.enabled AND b.channel_mode='text'
+          AND b.conversation_kind=@conversation_kind
           AND b.native_scope_id IS NOT DISTINCT FROM @scope_id
           AND b.native_conversation_id=@conversation_id
           AND ((b.routing_mode='single'

@@ -8,7 +8,6 @@ const MAX_CONTENT_CHARS = 1_048_576
 const MAX_SEND_CHUNK_BYTES = 524_288
 const RECENT_SEND_MS = 30_000
 const MAX_RECENT_MESSAGES = 1_000
-const FORUM_POST_ENTER = 751
 const ACTIVITY_PHASE_REACTIONS = Object.freeze({
   seen: '👀', thinking: '🧠', using_tools: '🛠️', compacting: '🗜️', responding: '✍️',
 })
@@ -27,14 +26,16 @@ let sendChain = Promise.resolve()
 let credentialToRedact = null
 const recentSends = []
 const recentMessages = new Map()
-const messageSubconversations = new Map()
 
 function emit(value) { process.stdout.write(`${JSON.stringify(value)}\n`) }
 
 function safeError(reason) {
   let message = reason instanceof Error ? reason.message : String(reason ?? 'Unknown Cloak error')
   if (credentialToRedact) message = message.replaceAll(credentialToRedact, '[credential]')
-  return message.replace(/(?:[0-9a-f-]{8,}\.){2}[A-Za-z0-9_-]{8,}/gi, '[credential]').slice(0, 1_000)
+  return message
+    .replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[credential]')
+    .replace(/(?:[0-9a-f-]{8,}\.){2}[A-Za-z0-9_-]{8,}/gi, '[credential]')
+    .slice(0, 1_000)
 }
 
 export function fatalEnvelope(reason) {
@@ -56,12 +57,23 @@ export function readyEnvelope(user) {
   }
 }
 
+export function permissionsEnvelope(permissions) {
+  const granted = (value) => permissions.administrator === true || value === true
+  return {
+    type: 'permissions',
+    serverId: permissions.serverId,
+    viewText: granted(permissions.view_text),
+    messageSend: granted(permissions.message_send),
+    sendInThread: granted(permissions.send_in_thread),
+    reactionAdd: granted(permissions.reaction_add),
+    messageReadHistory: granted(permissions.message_read_history),
+    voiceConnect: granted(permissions.voice_connect),
+  }
+}
+
 function validString(value, maximum = 500) {
   return typeof value === 'string' && value.length > 0 && value.length <= maximum
 }
-
-const sameCloakId = (left, right) => String(left).replaceAll('-', '').toLowerCase()
-  === String(right).replaceAll('-', '').toLowerCase()
 
 export function parseStartup(value) {
   const tokenParts = typeof value?.token === 'string' ? value.token.split('.') : []
@@ -139,6 +151,40 @@ export function validateActivityCommand(command) {
   return command
 }
 
+export function validateVoiceCommand(command) {
+  if (!command || typeof command !== 'object'
+      || !validString(command.operationId, 100)
+      || !['voice_status', 'voice_join', 'voice_leave'].includes(command.type)) {
+    throw new Error('Invalid Cloak voice command.')
+  }
+  if (command.type === 'voice_join') {
+    if (!validString(command.scopeId) || !validString(command.conversationId))
+      throw new Error('Invalid Cloak voice target.')
+  } else if (command.scopeId != null || command.conversationId != null) {
+    throw new Error('Unexpected Cloak voice target.')
+  }
+  return command
+}
+
+export function voiceSessionEnvelope(activeClient) {
+  const connection = activeClient.voiceConnection()
+  if (!connection) return { status: 'disconnected' }
+  return {
+    status: 'connected',
+    scopeId: connection.serverId,
+    conversationId: connection.channelId,
+    joinedAt: connection.joinedAt.toISOString(),
+    participants: activeClient.voiceRoster(connection.channelId).map((participant) => ({
+      nativeUserId: participant.userId,
+      muted: participant.muted,
+      deafened: participant.deafened,
+      serverMuted: participant.serverMuted,
+      serverDeafened: participant.serverDeafened,
+      reconnecting: participant.reconnecting,
+    })),
+  }
+}
+
 export function activityReactions(command) {
   validateActivityCommand(command)
   const desired = []
@@ -151,10 +197,14 @@ export function activityReactions(command) {
   return desired
 }
 
-export function inboundEnvelope(msg, groupId, threadId = null) {
+export function inboundEnvelope(msg, groupId) {
+  const threadId = msg.isDM ? null : msg.threadId ?? null
+  const conversationId = threadId === null ? msg.channelId : msg.threadParentId
+  if (!validString(conversationId) || threadId !== null && !validString(threadId))
+    throw new Error('Cloak did not provide a complete native message address.')
   return {
     type: 'inbound', eventKey: `message:${msg.messageId}`, kind: 'message',
-    messageId: msg.messageId, scopeId: msg.serverId, conversationId: msg.channelId,
+    messageId: msg.messageId, scopeId: msg.serverId, conversationId,
     threadId, conversationKind: msg.isDM ? 'direct' : 'group',
     userId: msg.authorId, userDisplayName: msg.authorName || null,
     content: describeUnavailableAttachments(msg.content),
@@ -163,16 +213,22 @@ export function inboundEnvelope(msg, groupId, threadId = null) {
   }
 }
 
-// Cloak's first-party clients encode attachments in message text, but the public
-// bot SDK cannot fetch their encrypted bytes yet. Keep the provider-specific token
-// out of Core and tell the agent exactly what is unavailable. When Cloak exposes
-// bot file transfer this parser feeds the neutral attachment transport seam.
+export function resolveThreadParent(msg, activeClient) {
+  if (msg.isDM || msg.threadId == null || validString(msg.threadParentId)) return msg
+  const parentId = activeClient.threadParent(msg.threadId)
+  return validString(parentId) ? { ...msg, threadParentId: parentId } : msg
+}
+
+// Cloak's first-party clients encode attachments in message text, but this
+// adapter does not transfer their encrypted bytes yet. Keep the provider-specific
+// token out of Core and tell the agent exactly what is unavailable. A later adapter
+// slice can feed the SDK's stream into the neutral attachment transport seam.
 export function describeUnavailableAttachments(content) {
   if (typeof content !== 'string') return content
   return content.replace(/\[file:([^:\]\s]+):([^\]\r\n]+)\]/g,
     (_token, _nativeId, fileName) => {
       const kind = cloakAttachmentKind(fileName)
-      return `[Cloak ${kind} attachment “${fileName}” is not available to bots with the current Cloak SDK.]`
+      return `[Cloak ${kind} attachment “${fileName}” is not available to Harness yet.]`
     })
 }
 
@@ -187,39 +243,8 @@ export function cloakAttachmentKind(fileName) {
   return 'file'
 }
 
-export function controlEnvelope(msg, groupId, kind, argument = null, threadId = null) {
-  return { ...inboundEnvelope(msg, groupId, threadId), kind, content: argument }
-}
-
-export function observeRawMessage(frame, locations = messageSubconversations) {
-  if (!Array.isArray(frame) || frame[0] !== 1
-      || !validString(frame[5]) || !validString(frame[24])) return null
-  const messageId = String(frame[5])
-  const parentId = validString(frame[11]) ? String(frame[11]) : null
-  const nativeId = String(frame[24])
-  if (parentId != null && sameCloakId(nativeId, parentId)) return null
-  if (locations.has(messageId)) locations.delete(messageId)
-  else if (locations.size >= MAX_RECENT_MESSAGES)
-    locations.delete(locations.keys().next().value)
-  locations.set(messageId, nativeId)
-  return { messageId, nativeSubconversationId: nativeId }
-}
-
-export async function enterSubconversation(activeClient, command) {
-  if (!validString(command.threadId)) return
-  const reply = await activeClient.raw.request(
-    [FORUM_POST_ENTER, command.scopeId, command.conversationId, command.threadId],
-    FORUM_POST_ENTER,
-    { serverId: command.scopeId, channelId: command.conversationId,
-      ...(validString(command.groupId) ? { groupId: command.groupId } : {}),
-      timeoutMs: 8_000 },
-  )
-  const values = Array.isArray(reply) ? reply : [reply]
-  const code = Number(values[0])
-  if (!Number.isFinite(code) || code < 0)
-    throw new Error(`Cloak rejected forum post selection (code ${values[0]}).`)
-  if (values[1] != null && !sameCloakId(values[1], command.threadId))
-    throw new Error('Cloak selected a different forum post than requested.')
+export function controlEnvelope(msg, groupId, kind, argument = null) {
+  return { ...inboundEnvelope(msg, groupId), kind, content: argument }
 }
 
 export function parseDirectControl(content) {
@@ -269,6 +294,15 @@ export function splitForSend(content, maximumBytes = MAX_SEND_CHUNK_BYTES) {
   return chunks
 }
 
+export function groupSendOptions(command) {
+  const groupId = validString(command.groupId) ? command.groupId : null
+  const threadId = validString(command.threadId) ? command.threadId : null
+  return groupId === null && threadId === null ? undefined : {
+    ...(groupId === null ? {} : { groupId }),
+    ...(threadId === null ? {} : { threadId }),
+  }
+}
+
 function classifySendError(reason) {
   const error = safeError(reason)
   if (/no conversation key|key.*not.*available|key acquisition/i.test(error))
@@ -289,9 +323,8 @@ async function handleSend(command) {
       if (command.conversationKind === 'direct') {
         await client.sendDM(command.targetUserId, chunk)
       } else {
-        await enterSubconversation(client, command)
         await client.send(command.scopeId, command.conversationId, chunk,
-          validString(command.groupId) ? { groupId: command.groupId } : undefined)
+          groupSendOptions(command))
       }
       dispatched = true
     }
@@ -308,7 +341,8 @@ async function handleTyping(command) {
   try {
     if (!client?.user) throw new Error('Cloak client is not ready.')
     validateTypingCommand(command)
-    await enterSubconversation(client, command)
+    if (command.threadId != null)
+      throw new Error('Cloak does not expose thread-scoped typing indicators.')
     await client.sendTyping(command.scopeId, command.conversationId,
       command.isTyping, validString(command.groupId) ? command.groupId : undefined)
     emit({ type: 'typing_result', indicatorId: command.indicatorId, succeeded: true })
@@ -318,7 +352,7 @@ async function handleTyping(command) {
   }
 }
 
-function rememberMessage(msg, threadId = null) {
+function rememberMessage(msg) {
   const previous = recentMessages.get(msg.messageId)
   if (previous) recentMessages.delete(msg.messageId)
   else if (recentMessages.size >= MAX_RECENT_MESSAGES)
@@ -326,37 +360,40 @@ function rememberMessage(msg, threadId = null) {
   // Reconnect/redelivery refreshes the actionable SDK Message but retains the
   // bot-owned reaction set already applied by this bridge process.
   recentMessages.set(msg.messageId, {
-    message: msg, threadId, applied: previous?.applied ?? new Set(),
+    message: msg, applied: previous?.applied ?? new Set(),
   })
 }
 
 async function resolveActivityMessage(command) {
   const cached = recentMessages.get(command.messageId)
   if (cached) {
-    if (!matchesActivityMessage(command, cached.message, cached.threadId))
+    if (!matchesActivityMessage(command, cached.message))
       throw new Error('Cloak activity target does not match the observed source message.')
     return cached
   }
+  if (command.threadId != null)
+    throw new Error('Cloak cannot recover a thread activity target after adapter restart.')
   const messages = await client.fetchMessages(
     command.scopeId, command.conversationId,
     { ...(command.occurredAt == null
         ? {} : { around: new Date(command.occurredAt) }), limit: 100,
       ...(validString(command.groupId) ? { groupId: command.groupId } : {}) })
-  const message = messages.find((candidate) =>
-    matchesActivityMessage(command, candidate, command.threadId ?? null))
+  const message = messages.find((candidate) => matchesActivityMessage(command, candidate))
   if (!message) throw new Error('Cloak could not find the activity message in channel history.')
-  const recovered = { message, threadId: command.threadId ?? null, applied: null }
+  const recovered = { message, applied: null }
   if (recentMessages.size >= MAX_RECENT_MESSAGES)
     recentMessages.delete(recentMessages.keys().next().value)
   recentMessages.set(command.messageId, recovered)
   return recovered
 }
 
-export function matchesActivityMessage(command, message, threadId = null) {
+export function matchesActivityMessage(command, message) {
+  const threadId = message?.threadId ?? null
+  const conversationId = threadId === null ? message?.channelId : message?.threadParentId
   return message != null && message.isDM === false
     && message.messageId === command.messageId
     && message.serverId === command.scopeId
-    && message.channelId === command.conversationId
+    && conversationId === command.conversationId
     && (command.threadId ?? null) === threadId
     && message.authorId === command.userId
 }
@@ -386,13 +423,36 @@ async function handleActivity(command) {
   try {
     if (!client?.user) throw new Error('Cloak client is not ready.')
     const desired = activityReactions(command)
-    await enterSubconversation(client, command)
     const recovered = await resolveActivityMessage(command)
     recovered.applied = await reconcileActivityReactions(
       recovered.message, recovered.applied, desired)
     emit({ type: 'activity_result', activityId: command.activityId, succeeded: true })
   } catch (reason) {
     emit({ type: 'activity_result', activityId: command?.activityId ?? null,
+      succeeded: false, error: safeError(reason) })
+  }
+}
+
+async function handleVoice(command) {
+  try {
+    if (!client?.user) throw new Error('Cloak client is not ready.')
+    validateVoiceCommand(command)
+    if (command.type === 'voice_join') {
+      const current = client.voiceConnection()
+      if (current && (current.serverId !== command.scopeId
+          || current.channelId !== command.conversationId)) await client.leaveVoice()
+      if (!client.voiceConnection()) {
+        // No media providers are connected yet. Join muted and deafened so the
+        // control-plane foundation cannot capture or publish audio accidentally.
+        await client.joinVoice(command.scopeId, command.conversationId,
+          { muted: true, deafened: true })
+      } else await client.setVoiceSelfState({ muted: true, deafened: true })
+      await client.refreshVoiceRoster(command.scopeId)
+    } else if (command.type === 'voice_leave') await client.leaveVoice()
+    emit({ type: 'voice_result', operationId: command.operationId,
+      succeeded: true, session: voiceSessionEnvelope(client) })
+  } catch (reason) {
+    emit({ type: 'voice_result', operationId: command?.operationId ?? null,
       succeeded: false, error: safeError(reason) })
   }
 }
@@ -416,12 +476,16 @@ async function start(raw) {
     token: config.token, keystorePath: config.keystorePath,
     ...(config.gatewayUrl ? { url: config.gatewayUrl } : {}),
     ...(config.allowInsecure ? { allowInsecure: true } : {}),
-    requiredPermissions: ['view_text', 'message_send', 'reaction_add', 'message_read_history'],
+    requiredPermissions: [
+      'view_text', 'message_send', 'send_in_thread', 'reaction_add',
+      'message_read_history', 'voice_connect',
+    ],
   })
   const emitControl = (msg, kind, argument = null) => {
     if (msg.authorId === client.user?.id) return
+    msg = resolveThreadParent(msg, client)
     emit(controlEnvelope(msg, client.messageLocation(msg.messageId)?.groupId,
-      kind, argument, messageSubconversations.get(msg.messageId) ?? null))
+      kind, argument))
   }
   const register = (name, description, kind = name, option = null) =>
     client.commands.register({ name, description, ...(option ? { options: [option] } : {}) },
@@ -438,17 +502,12 @@ async function start(raw) {
   register('status', 'Show the current Harness conversation status')
   register('help', 'Show available Harness commands')
   client.on('error', (reason) => emit({ type: 'error', error: safeError(reason) }))
-  client.on('raw', (frame) => { observeRawMessage(frame) })
   client.on('reconnecting', ({ attempt, delayMs }) =>
     emit({ type: 'lifecycle', status: 'reconnecting', attempt, delayMs }))
   client.on('reconnected', () => emit({ type: 'lifecycle', status: 'ready' }))
   client.on('disconnect', (reason) =>
     emit({ type: 'lifecycle', status: 'disconnected', error: safeError(reason) }))
-  client.on('permissionsUpdate', ({ serverId, view_text, message_send,
-    reaction_add, message_read_history }) => emit({
-    type: 'permissions', serverId, viewText: view_text, messageSend: message_send,
-    reactionAdd: reaction_add, messageReadHistory: message_read_history,
-  }))
+  client.on('permissionsUpdate', (permissions) => emit(permissionsEnvelope(permissions)))
   client.on('sendRejected', (rejection) => emit({
     type: 'send_rejected', deliveryId: attributeRejection(rejection),
     attribution: 'best_effort', code: rejection.code,
@@ -457,18 +516,18 @@ async function start(raw) {
   }))
   client.on('messageCreate', (msg) => {
     if (msg.authorId === client.user?.id || msg.command || !msg.content) return
-    const threadId = msg.isDM ? null : messageSubconversations.get(msg.messageId) ?? null
-    if (!msg.isDM) rememberMessage(msg, threadId)
+    msg = resolveThreadParent(msg, client)
+    if (!msg.isDM) rememberMessage(msg)
     const groupId = client.messageLocation(msg.messageId)?.groupId
     const directControl = msg.isDM ? parseDirectControl(msg.content) : null
     if (directControl) {
       emit(controlEnvelope(msg, groupId, directControl.kind,
-        directControl.argument, threadId)); return
+        directControl.argument)); return
     }
     if (msg.content.length > MAX_CONTENT_CHARS) {
       emit({ type: 'dropped', reason: 'content_too_large', eventKey: `message:${msg.messageId}` }); return
     }
-    emit(inboundEnvelope(msg, groupId, threadId))
+    emit(inboundEnvelope(msg, groupId))
   })
   client.once('ready', async () => {
     emit(readyEnvelope(client.user))
@@ -499,8 +558,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         outcome: 'failed', error: safeError(reason),
       }))
     } else if (value?.type === 'typing') {
-      // Both operations move Cloak's selection cursor, so keep their
-      // select-then-action sequences ordered through one local chain.
       sendChain = sendChain.then(() => handleTyping(value)).catch((reason) => emit({
         type: 'typing_result', indicatorId: value?.indicatorId ?? null,
         succeeded: false, error: safeError(reason),
@@ -508,6 +565,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     } else if (value?.type === 'activity') {
       sendChain = sendChain.then(() => handleActivity(value)).catch((reason) => emit({
         type: 'activity_result', activityId: value?.activityId ?? null,
+        succeeded: false, error: safeError(reason),
+      }))
+    } else if (['voice_status', 'voice_join', 'voice_leave'].includes(value?.type)) {
+      sendChain = sendChain.then(() => handleVoice(value)).catch((reason) => emit({
+        type: 'voice_result', operationId: value?.operationId ?? null,
         succeeded: false, error: safeError(reason),
       }))
     }

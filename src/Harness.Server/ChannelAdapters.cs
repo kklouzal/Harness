@@ -126,6 +126,8 @@ internal sealed class ChannelAdapterCatalog
             plugin, descriptor, ChannelCapabilities.Authentication);
         ValidateCapability<IChannelInteractiveAuthenticationCapability>(
             plugin, descriptor, ChannelCapabilities.InteractiveAuthentication);
+        ValidateCapability<IChannelVoiceControlCapability>(
+            plugin, descriptor, ChannelCapabilities.VoiceControl);
     }
 
     private static void ValidateCapability<TCapability>(

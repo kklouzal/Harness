@@ -8,25 +8,28 @@ import {
   controlEnvelope,
   cloakAttachmentKind,
   describeUnavailableAttachments,
-  enterSubconversation,
   fatalEnvelope,
+  groupSendOptions,
   inboundEnvelope,
   matchesActivityMessage,
-  observeRawMessage,
   parseStartup,
   parseDirectControl,
+  permissionsEnvelope,
   readyEnvelope,
   reconcileActivityReactions,
+  resolveThreadParent,
   splitForSend,
   validateSendCommand,
   validateActivityCommand,
   validateTypingCommand,
+  validateVoiceCommand,
+  voiceSessionEnvelope,
 } from './bridge.mjs'
 
-test('Cloak file tokens degrade explicitly until bot file transfer is available', () => {
+test('Cloak file tokens degrade explicitly until attachment streams are wired', () => {
   assert.equal(
     describeUnavailableAttachments('See [file:file-id:report.pdf] please'),
-    'See [Cloak file attachment “report.pdf” is not available to bots with the current Cloak SDK.] please',
+    'See [Cloak file attachment “report.pdf” is not available to Harness yet.] please',
   )
   assert.equal(cloakAttachmentKind('photo.webp'), 'image')
   assert.equal(cloakAttachmentKind('movie.MP4'), 'video')
@@ -59,11 +62,33 @@ test('fatal startup classifies terminal login rejections', () => {
   assert.equal(fatalEnvelope(new Error('socket unavailable')).category, 'unavailable')
 })
 
+test('bridge errors redact JWT-shaped media credentials', () => {
+  const envelope = fatalEnvelope(
+    new Error('media rejected eyJheader.payload.signature by gateway'))
+  assert.equal(envelope.error.includes('eyJheader'), false)
+  assert.equal(envelope.error.includes('[credential]'), true)
+})
+
 test('ready identity falls back to the bot id when Cloak omits its username', () => {
   assert.deepEqual(readyEnvelope({ id: 'bot-id', username: '' }), {
     type: 'ready', botId: 'bot-id', displayName: 'bot-id',
   })
   assert.equal(readyEnvelope({ id: 'bot-id', username: 'Harness' }).displayName, 'Harness')
+})
+
+test('administrator grants satisfy every required effective permission', () => {
+  const permissions = permissionsEnvelope({
+    serverId: 'server', administrator: true, view_text: false,
+    message_send: false, send_in_thread: false, reaction_add: false,
+    message_read_history: false,
+    voice_connect: false,
+  })
+  assert.equal(permissions.viewText, true)
+  assert.equal(permissions.messageSend, true)
+  assert.equal(permissions.sendInThread, true)
+  assert.equal(permissions.reactionAdd, true)
+  assert.equal(permissions.messageReadHistory, true)
+  assert.equal(permissions.voiceConnect, true)
 })
 
 test('outbound commands enforce Cloak DM and server-channel topology', () => {
@@ -95,6 +120,35 @@ test('typing commands require an exact server-channel target and boolean state',
     /Invalid Cloak typing/)
 })
 
+test('voice control validates exact targets and exposes no media credentials', () => {
+  assert.equal(validateVoiceCommand({
+    type: 'voice_join', operationId: 'operation', scopeId: 'server',
+    conversationId: 'voice-channel',
+  }).conversationId, 'voice-channel')
+  assert.throws(() => validateVoiceCommand({
+    type: 'voice_join', operationId: 'operation', scopeId: 'server',
+  }), /voice target/)
+  assert.throws(() => validateVoiceCommand({
+    type: 'voice_leave', operationId: 'operation', scopeId: 'server',
+  }), /Unexpected/)
+  const session = voiceSessionEnvelope({
+    voiceConnection: () => ({
+      serverId: 'server', channelId: 'voice-channel', groupId: 'group',
+      token: 'must-not-escape', url: 'wss://media.example',
+      joinedAt: new Date('2026-08-31T00:00:00Z'),
+    }),
+    voiceRoster: () => [{
+      userId: 'speaker', muted: false, deafened: false,
+      serverMuted: false, serverDeafened: false, reconnecting: false,
+    }],
+  })
+  assert.equal(session.status, 'connected')
+  assert.equal(session.participants[0].nativeUserId, 'speaker')
+  assert.equal('token' in session, false)
+  assert.equal('url' in session, false)
+  assert.equal(JSON.stringify(session).includes('must-not-escape'), false)
+})
+
 test('activity commands map phases, delay, digits, and overflow exactly', () => {
   const command = { activityId: 'activity', scopeId: 'server', conversationId: 'channel',
     groupId: 'group', messageId: 'message', userId: 'user',
@@ -117,6 +171,12 @@ test('activity commands map phases, delay, digits, and overflow exactly', () => 
   assert.equal(matchesActivityMessage(command, message), true)
   assert.equal(matchesActivityMessage(command, { ...message, authorId: 'other' }), false)
   assert.equal(matchesActivityMessage(command, { ...message, channelId: 'other' }), false)
+  const threadCommand = { ...command, conversationId: 'parent', threadId: 'thread' }
+  const threadMessage = { ...message, channelId: 'thread', threadId: 'thread',
+    threadParentId: 'parent' }
+  assert.equal(matchesActivityMessage(threadCommand, threadMessage), true)
+  assert.equal(matchesActivityMessage(threadCommand,
+    { ...threadMessage, threadParentId: 'other' }), false)
 })
 
 test('activity reconciliation edits only the bot-owned activity set and converges duplicates', async () => {
@@ -166,38 +226,44 @@ test('inbound envelope preserves opaque ids and direct-message topology', () => 
     occurredAt: '2026-01-02T03:04:05.000Z', groupId: null })
 })
 
-test('raw live-message container ids become bounded native sub-conversations', () => {
-  const locations = new Map()
-  const frame = Array(25).fill(null)
-  frame[0] = 1
-  frame[5] = 'message'
-  frame[11] = 'forum'
-  frame[24] = 'post'
-  assert.deepEqual(observeRawMessage(frame, locations), {
-    messageId: 'message', nativeSubconversationId: 'post',
-  })
-  assert.equal(locations.get('message'), 'post')
-  assert.equal(observeRawMessage([1, null], locations), null)
-  assert.equal(inboundEnvelope({ content: 'hello', authorId: 'user', authorName: 'User',
-    messageId: 'message', serverId: 'server', channelId: 'forum', isDM: false,
-    createdAt: new Date('2026-01-02T03:04:05Z') }, 'group', 'post').threadId, 'post')
+test('native Cloak threads map to one bounded parent and child address', () => {
+  const event = inboundEnvelope({
+    content: 'hello', authorId: 'user', authorName: 'User', messageId: 'message',
+    serverId: 'server', channelId: 'thread', isDM: false, threadId: 'thread',
+    threadParentId: 'parent', createdAt: new Date('2026-01-02T03:04:05Z'),
+  }, 'group')
+  assert.equal(event.conversationId, 'parent')
+  assert.equal(event.threadId, 'thread')
+  assert.throws(() => inboundEnvelope({
+    content: 'hello', authorId: 'user', authorName: 'User', messageId: 'message',
+    serverId: 'server', channelId: 'thread', isDM: false, threadId: 'thread',
+    threadParentId: null,
+  }, 'group'), /complete native message address/)
 })
 
-test('forum targeting uses the documented raw post-entry operation and parent cursor', async () => {
-  const calls = []
-  const activeClient = { raw: { request: async (...args) => {
-    calls.push(args)
-    return [1, 'post-id']
-  } } }
-  const command = { scopeId: 'server-id', conversationId: 'forum-id',
-    threadId: 'post-id', groupId: 'group-id' }
-  await enterSubconversation(activeClient, command)
-  assert.deepEqual(calls, [[
-    [751, 'server-id', 'forum-id', 'post-id'], 751,
-    { serverId: 'server-id', channelId: 'forum-id', groupId: 'group-id', timeoutMs: 8_000 },
-  ]])
-  await assert.rejects(() => enterSubconversation(activeClient,
-    { ...command, threadId: 'other-post' }), /different forum post/)
+test('native Cloak thread parents use the SDK index fallback and still fail closed', () => {
+  const message = {
+    content: 'hello', authorId: 'user', authorName: 'User', messageId: 'message',
+    serverId: 'server', channelId: 'thread', isDM: false, threadId: 'thread',
+    threadParentId: null, createdAt: null,
+  }
+  const resolved = resolveThreadParent(message, {
+    threadParent: (threadId) => threadId === 'thread' ? 'parent' : undefined,
+  })
+  assert.equal(inboundEnvelope(resolved, null).conversationId, 'parent')
+  assert.throws(() => inboundEnvelope(resolveThreadParent(message, {
+    threadParent: () => undefined,
+  }), null), /complete native message address/)
+})
+
+test('outbound Cloak threads use the SDK thread target on the parent channel', () => {
+  assert.deepEqual(groupSendOptions({ groupId: 'group-id', threadId: 'thread-id' }), {
+    groupId: 'group-id', threadId: 'thread-id',
+  })
+  assert.deepEqual(groupSendOptions({ groupId: null, threadId: 'thread-id' }), {
+    threadId: 'thread-id',
+  })
+  assert.equal(groupSendOptions({ groupId: null, threadId: null }), undefined)
 })
 
 test('channel controls translate Cloak syntax into provider-neutral operations', () => {

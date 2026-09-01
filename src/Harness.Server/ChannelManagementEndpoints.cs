@@ -26,6 +26,12 @@ internal static class ChannelManagementEndpoints
         endpoints.MapPost(
             "/api/channel-bindings/{bindingId:guid}/conversation",
             StartFreshConversationAsync);
+        endpoints.MapGet(
+            "/api/channel-bindings/{bindingId:guid}/voice", ReadVoiceSessionAsync);
+        endpoints.MapPost(
+            "/api/channel-bindings/{bindingId:guid}/voice/join", JoinVoiceSessionAsync);
+        endpoints.MapPost(
+            "/api/channel-bindings/{bindingId:guid}/voice/leave", LeaveVoiceSessionAsync);
         endpoints.MapDelete("/api/channel-bindings/{bindingId:guid}", DeleteBindingAsync);
         return endpoints;
     }
@@ -513,9 +519,11 @@ internal static class ChannelManagementEndpoints
             return Conflict("Enable and authenticate the channel account before adding a binding.");
         if (!adapters.TryGetDescriptor(account.Type, out var descriptor))
             return Conflict("The channel adapter for this account is not installed.");
-        if (!SupportsInboundKind(descriptor, input!.ConversationKind))
-            return Invalid("This channel adapter does not support inbound text for that conversation kind.");
-        if (!TryValidateAdapterAddress(adapters, descriptor, input, out input, out error))
+        if (!SupportsBinding(descriptor, input!))
+            return Invalid(input!.ChannelMode == "voice"
+                ? "This channel adapter does not support voice channels."
+                : "This channel adapter does not support inbound text for that conversation kind.");
+        if (!TryValidateAdapterAddress(adapters, descriptor, input!, out input, out error))
             return Invalid(error!);
         if (!await AgentExistsAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken))
@@ -578,7 +586,8 @@ internal static class ChannelManagementEndpoints
             SELECT b.account_id, b.agent_id, b.conversation_id, b.revision,
                    a.type, a.enabled, a.authentication_state,
                    b.conversation_kind, b.native_scope_id,
-                   b.native_conversation_id, b.native_thread_id, b.routing_mode
+                   b.native_conversation_id, b.native_thread_id, b.routing_mode,
+                   b.channel_mode
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -593,6 +602,7 @@ internal static class ChannelManagementEndpoints
         string currentNativeConversationId;
         string? currentThreadId;
         string currentRoutingMode;
+        string currentChannelMode;
         await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
         {
             command.Parameters.AddWithValue("id", bindingId);
@@ -614,12 +624,15 @@ internal static class ChannelManagementEndpoints
             currentNativeConversationId = reader.GetString(9);
             currentThreadId = reader.IsDBNull(10) ? null : reader.GetString(10);
             currentRoutingMode = reader.GetString(11);
+            currentChannelMode = reader.GetString(12);
         }
         if (!adapters.TryGetDescriptor(accountType, out var descriptor))
             return Conflict("The channel adapter for this account is not installed.");
-        if (!SupportsInboundKind(descriptor, input!.ConversationKind))
-            return Invalid("This channel adapter does not support inbound text for that conversation kind.");
-        if (!TryValidateAdapterAddress(adapters, descriptor, input, out input, out error))
+        if (!SupportsBinding(descriptor, input!))
+            return Invalid(input!.ChannelMode == "voice"
+                ? "This channel adapter does not support voice channels."
+                : "This channel adapter does not support inbound text for that conversation kind.");
+        if (!TryValidateAdapterAddress(adapters, descriptor, input!, out input, out error))
             return Invalid(error!);
         if (!await AgentExistsAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken))
@@ -630,7 +643,8 @@ internal static class ChannelManagementEndpoints
             || currentScopeId != input.Address.ScopeId
             || currentNativeConversationId != input.Address.ConversationId
             || currentThreadId != input.Address.ThreadId
-            || currentRoutingMode != input.RoutingMode;
+            || currentRoutingMode != input.RoutingMode
+            || currentChannelMode != input.ChannelMode;
         if (resetsSubconversations
             && await HasActiveSubconversationWorkAsync(
                 connection, transaction, identity.User.Id, bindingId,
@@ -697,6 +711,7 @@ internal static class ChannelManagementEndpoints
                 native_conversation_id = @native_conversation_id,
                 native_thread_id = @native_thread_id,
                 routing_mode = @routing_mode,
+                channel_mode = @channel_mode,
                 enabled = @enabled,
                 revision = revision + 1,
                 updated_at = clock_timestamp()
@@ -793,12 +808,150 @@ internal static class ChannelManagementEndpoints
         };
     }
 
+    private static Task<IResult> ReadVoiceSessionAsync(
+        Guid bindingId,
+        HttpContext httpContext,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken)
+    {
+        PreventCaching(httpContext);
+        return ControlVoiceSessionAsync(
+            bindingId, "read", configuration, identity, adapters, cancellationToken);
+    }
+
+    private static Task<IResult> JoinVoiceSessionAsync(
+        Guid bindingId,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken) =>
+        ControlVoiceSessionAsync(
+            bindingId, "join", configuration, identity, adapters, cancellationToken);
+
+    private static Task<IResult> LeaveVoiceSessionAsync(
+        Guid bindingId,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken) =>
+        ControlVoiceSessionAsync(
+            bindingId, "leave", configuration, identity, adapters, cancellationToken);
+
+    private static async Task<IResult> ControlVoiceSessionAsync(
+        Guid bindingId,
+        string operation,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken)
+    {
+        var binding = await ReadVoiceBindingAsync(
+            configuration, identity.User.Id, bindingId, cancellationToken);
+        if (binding is null) return Results.NotFound();
+        if (binding.ChannelMode != "voice")
+            return Invalid("This binding is not a voice channel.");
+        if (!adapters.TryResolveCapability<IChannelVoiceControlCapability>(
+                binding.Account.Type, out var capability))
+            return Conflict("The channel adapter does not provide voice control.");
+        if (operation == "join"
+            && (!binding.BindingEnabled || !binding.AccountEnabled
+                || !binding.AuthenticationState.IsReady()))
+            return Conflict(
+                "Enable the voice binding and its authenticated channel account before joining.");
+        try
+        {
+            var session = ChannelVoiceContract.Validate(operation switch
+            {
+                "read" => await capability!.ReadVoiceSessionAsync(
+                    binding.Account, cancellationToken),
+                "join" => await capability!.JoinVoiceAsync(
+                    binding.Account,
+                    new(binding.ScopeId!, binding.ConversationId), cancellationToken),
+                "leave" => await capability!.LeaveVoiceAsync(
+                    binding.Account, cancellationToken),
+                _ => throw new ArgumentOutOfRangeException(nameof(operation))
+            });
+            return Results.Ok(session);
+        }
+        catch (Exception exception) when (
+            exception is ChannelAuthenticationUnavailableException
+                or ChannelProtocolException
+                or ChannelManagementValidationException
+            || exception is OperationCanceledException
+                && !cancellationToken.IsCancellationRequested)
+        {
+            return Results.Json(new { error = exception.Message },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+
+    private static async Task<VoiceBindingControl?> ReadVoiceBindingAsync(
+        IConfiguration configuration,
+        Guid ownerUserId,
+        Guid bindingId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT a.id, a.owner_user_id, a.type, a.configuration::text,
+                   a.enabled, a.authentication_state, b.enabled, b.channel_mode,
+                   b.native_scope_id, b.native_conversation_id
+            FROM channel_bindings b
+            INNER JOIN channel_accounts a
+              ON a.id=b.account_id AND a.owner_user_id=b.owner_user_id
+            WHERE b.id=@binding_id AND b.owner_user_id=@owner_user_id;
+            """, connection);
+        command.Parameters.AddWithValue("binding_id", bindingId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var account = new ChannelAccountContext(
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
+            ChannelConfiguration.Parse(reader.GetString(3)));
+        return new(account, reader.GetBoolean(4),
+            ChannelAuthenticationStates.Parse(reader.GetString(5)), reader.GetBoolean(6),
+            reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
+            reader.GetString(9));
+    }
+
     private static async Task<IResult> DeleteBindingAsync(
         Guid bindingId,
         IConfiguration configuration,
         CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
         CancellationToken cancellationToken)
     {
+        var binding = await ReadVoiceBindingAsync(
+            configuration, identity.User.Id, bindingId, cancellationToken);
+        if (binding is null) return Results.NotFound();
+        if (binding.ChannelMode == "voice"
+            && adapters.TryResolveCapability<IChannelVoiceControlCapability>(
+                binding.Account.Type, out var voice))
+        {
+            try
+            {
+                var session = ChannelVoiceContract.Validate(
+                    await voice!.ReadVoiceSessionAsync(
+                        binding.Account, cancellationToken));
+                if (session.Status == "connected"
+                    && session.ScopeId == binding.ScopeId
+                    && session.ConversationId == binding.ConversationId)
+                    await voice.LeaveVoiceAsync(binding.Account, cancellationToken);
+            }
+            catch (Exception exception) when (
+                exception is ChannelAuthenticationUnavailableException
+                    or ChannelProtocolException
+                || exception is OperationCanceledException
+                    && !cancellationToken.IsCancellationRequested)
+            {
+                return Results.Json(new
+                {
+                    error = "The active voice session could not be left; the binding was preserved."
+                }, statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+        }
         await using var connection = await OpenAsync(configuration, cancellationToken);
         await using var command = new NpgsqlCommand("""
             DELETE FROM channel_bindings
@@ -836,12 +989,24 @@ internal static class ChannelManagementEndpoints
                 _ => throw new ChannelManagementValidationException(
                     "Routing mode must be 'single' or 'subconversation'.")
             };
+            var channelMode = request.ChannelMode switch
+            {
+                null or "text" => "text",
+                "voice" => "voice",
+                _ => throw new ChannelManagementValidationException(
+                    "Channel mode must be 'text' or 'voice'.")
+            };
             var address = ChannelManagementValidation.ValidateNativeAddress(new(
                 request.NativeScopeId, request.NativeConversationId!, request.NativeThreadId));
             if (routingMode == "subconversation"
                 && (kind != "group" || address.ThreadId is not null))
                 throw new ChannelManagementValidationException(
                     "Sub-conversation routing requires a group container without a fixed thread ID.");
+            if (channelMode == "voice"
+                && (kind != "group" || routingMode != "single"
+                    || address.ScopeId is null || address.ThreadId is not null))
+                throw new ChannelManagementValidationException(
+                    "Voice channels require one group channel with a scope ID and no thread ID.");
             if (request.AllowedUsers is null
                 || request.AllowedUsers.Count > ChannelManagementValidation.MaxAllowedUsers)
                 throw new ChannelManagementValidationException(
@@ -866,7 +1031,7 @@ internal static class ChannelManagementEndpoints
                     user.Enabled));
             }
             input = new(
-                displayName, kind, routingMode, address, request.Enabled,
+                displayName, kind, routingMode, channelMode, address, request.Enabled,
                 users.AsReadOnly());
             error = null;
             return true;
@@ -885,6 +1050,13 @@ internal static class ChannelManagementEndpoints
             ? ChannelCapabilities.InboundDirectMessages
             : ChannelCapabilities.InboundGroupMessages);
 
+    private static bool SupportsBinding(
+        ChannelPluginDescriptor descriptor,
+        NormalizedBinding input) => input.ChannelMode == "voice"
+        ? input.ConversationKind == "group"
+          && descriptor.Supports(ChannelCapabilities.VoiceControl)
+        : SupportsInboundKind(descriptor, input.ConversationKind);
+
     private static bool TryValidateAdapterAddress(
         ChannelAdapterCatalog adapters,
         ChannelPluginDescriptor descriptor,
@@ -893,13 +1065,13 @@ internal static class ChannelManagementEndpoints
         out string? error)
     {
         normalized = input;
-        if (input.Address.ThreadId is not null
+        if (input.ChannelMode == "text" && input.Address.ThreadId is not null
             && !descriptor.Supports(ChannelCapabilities.InboundThreads))
         {
             error = "This channel adapter does not support inbound threads.";
             return false;
         }
-        if (input.RoutingMode == "subconversation"
+        if (input.ChannelMode == "text" && input.RoutingMode == "subconversation"
             && (!descriptor.Supports(ChannelCapabilities.InboundThreads)
                 || descriptor.BindingPresentation?.Group?.Subconversations is null))
         {
@@ -1208,11 +1380,13 @@ internal static class ChannelManagementEndpoints
             INSERT INTO channel_bindings (
                 id, owner_user_id, account_id, agent_id, conversation_id,
                 display_name, conversation_kind, native_scope_id,
-                native_conversation_id, native_thread_id, routing_mode, enabled)
+                native_conversation_id, native_thread_id, routing_mode,
+                channel_mode, enabled)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
-                @native_conversation_id, @native_thread_id, @routing_mode, @enabled);
+                @native_conversation_id, @native_thread_id, @routing_mode,
+                @channel_mode, @enabled);
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
         AddBindingParameters(
@@ -1241,6 +1415,7 @@ internal static class ChannelManagementEndpoints
         command.Parameters.AddWithValue(
             "native_thread_id", (object?)input.Address.ThreadId ?? DBNull.Value);
         command.Parameters.AddWithValue("routing_mode", input.RoutingMode);
+        command.Parameters.AddWithValue("channel_mode", input.ChannelMode);
         command.Parameters.AddWithValue("enabled", input.Enabled);
     }
 
@@ -1292,7 +1467,8 @@ internal static class ChannelManagementEndpoints
             SELECT b.id, b.account_id, a.name, a.type, b.agent_id, g.name,
                    b.conversation_id, b.display_name, b.conversation_kind,
                    b.native_scope_id, b.native_conversation_id, b.native_thread_id,
-                   b.routing_mode, b.enabled, b.revision, b.created_at, b.updated_at,
+                   b.routing_mode, b.channel_mode, b.enabled, b.revision,
+                   b.created_at, b.updated_at,
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort
             FROM channel_bindings b
             INNER JOIN channel_accounts a
@@ -1330,10 +1506,10 @@ internal static class ChannelManagementEndpoints
                 reader.GetGuid(4), reader.GetString(5), reader.GetGuid(6), reader.GetString(7),
                 reader.GetString(8), reader.IsDBNull(9) ? null : reader.GetString(9),
                 reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11),
-                reader.GetString(12), reader.GetBoolean(13), reader.GetInt64(14),
-                reader.GetDateTime(15), reader.GetDateTime(16), reader.GetGuid(17),
-                reader.GetString(18), reader.GetString(19),
-                reader.IsDBNull(20) ? null : reader.GetString(20)));
+                reader.GetString(12), reader.GetString(13), reader.GetBoolean(14),
+                reader.GetInt64(15), reader.GetDateTime(16), reader.GetDateTime(17),
+                reader.GetGuid(18), reader.GetString(19), reader.GetString(20),
+                reader.IsDBNull(21) ? null : reader.GetString(21)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -1349,8 +1525,9 @@ internal static class ChannelManagementEndpoints
             row.Id, row.AccountId, row.AccountName, row.ChannelType,
             row.AgentId, row.AgentName, row.ConversationId, row.DisplayName,
             row.ConversationKind, row.NativeScopeId, row.NativeConversationId,
-            row.NativeThreadId, row.RoutingMode, row.Enabled, row.Revision, row.CreatedAt,
-            row.UpdatedAt, row.ProviderId, row.ProviderName, row.SelectedModel,
+            row.NativeThreadId, row.RoutingMode, row.ChannelMode, row.Enabled,
+            row.Revision, row.CreatedAt, row.UpdatedAt, row.ProviderId,
+            row.ProviderName, row.SelectedModel,
             row.ReasoningEffort,
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
@@ -1532,6 +1709,7 @@ internal static class ChannelManagementEndpoints
         string? NativeConversationId,
         string? NativeThreadId,
         string? RoutingMode,
+        string? ChannelMode,
         bool Enabled,
         IReadOnlyList<SaveAllowedUserRequest?>? AllowedUsers,
         long? ExpectedRevision = null,
@@ -1548,6 +1726,7 @@ internal static class ChannelManagementEndpoints
         string DisplayName,
         string ConversationKind,
         string RoutingMode,
+        string ChannelMode,
         ChannelNativeAddress Address,
         bool Enabled,
         IReadOnlyList<NormalizedAllowedUser> AllowedUsers);
@@ -1598,6 +1777,7 @@ internal static class ChannelManagementEndpoints
         string NativeConversationId,
         string? NativeThreadId,
         string RoutingMode,
+        string ChannelMode,
         bool Enabled,
         long Revision,
         DateTime CreatedAt,
@@ -1643,6 +1823,7 @@ internal static class ChannelManagementEndpoints
         string NativeConversationId,
         string? NativeThreadId,
         string RoutingMode,
+        string ChannelMode,
         bool Enabled,
         long Revision,
         DateTime CreatedAt,
@@ -1651,6 +1832,15 @@ internal static class ChannelManagementEndpoints
         string ProviderName,
         string SelectedModel,
         string? ReasoningEffort);
+
+    private sealed record VoiceBindingControl(
+        ChannelAccountContext Account,
+        bool AccountEnabled,
+        ChannelAuthenticationState AuthenticationState,
+        bool BindingEnabled,
+        string ChannelMode,
+        string? ScopeId,
+        string ConversationId);
 
     private sealed record ValidatedProviderSelection(
         ProviderConfig Provider,

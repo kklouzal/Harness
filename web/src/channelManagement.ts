@@ -109,11 +109,31 @@ export type ChannelBinding = {
   nativeConversationId: string
   nativeThreadId: string | null
   routingMode: 'single' | 'subconversation'
+  channelMode: 'text' | 'voice'
   enabled: boolean
   revision: number
   createdAt: string
   updatedAt: string
   allowedUsers: ChannelAllowedUser[]
+}
+
+export type ChannelVoiceSession = {
+  status: 'connected' | 'disconnected'
+  scopeId: string | null
+  conversationId: string | null
+  joinedAt: string | null
+  participants: {
+    nativeUserId: string
+    muted: boolean
+    deafened: boolean
+    serverMuted: boolean
+    serverDeafened: boolean
+    reconnecting: boolean
+  }[]
+  mediaReady: false
+  mediaState: 'awaitingProviders'
+  canListen: false
+  canSpeak: false
 }
 
 type ChannelConversationRotation = {
@@ -377,6 +397,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || !nullableString(item.nativeScopeId) || !string(item.nativeConversationId)
         || !nullableString(item.nativeThreadId)
         || !['single', 'subconversation'].includes(String(item.routingMode))
+        || !['text', 'voice'].includes(String(item.channelMode))
         || typeof item.enabled !== 'boolean'
         || !integer(item.revision) || !timestamp(item.createdAt)
         || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)) {
@@ -419,6 +440,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       nativeConversationId: item.nativeConversationId,
       nativeThreadId: item.nativeThreadId,
       routingMode: item.routingMode as ChannelBinding['routingMode'],
+      channelMode: item.channelMode as ChannelBinding['channelMode'],
       enabled: item.enabled,
       revision: item.revision,
       createdAt: item.createdAt,
@@ -426,6 +448,53 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       allowedUsers,
     }
   })
+}
+
+export function decodeChannelVoiceSession(value: unknown): ChannelVoiceSession {
+  const item = object(value)
+  if (!item || !['connected', 'disconnected'].includes(String(item.status))
+      || !nullableString(item.scopeId) || !nullableString(item.conversationId)
+      || !(item.joinedAt === null || timestamp(item.joinedAt))
+      || !(item.participants === null || Array.isArray(item.participants))
+      || Array.isArray(item.participants) && item.participants.length > 10_000
+      || item.mediaReady !== false || item.mediaState !== 'awaitingProviders'
+      || item.canListen !== false || item.canSpeak !== false) {
+    throw new Error('Channel voice-session response is invalid.')
+  }
+  const participants = (item.participants ?? []).map((candidate: unknown) => {
+    const participant = object(candidate)
+    if (!participant || !string(participant.nativeUserId)
+        || typeof participant.muted !== 'boolean'
+        || typeof participant.deafened !== 'boolean'
+        || typeof participant.serverMuted !== 'boolean'
+        || typeof participant.serverDeafened !== 'boolean'
+        || typeof participant.reconnecting !== 'boolean') {
+      throw new Error('Channel voice-session response is invalid.')
+    }
+    return {
+      nativeUserId: participant.nativeUserId,
+      muted: participant.muted,
+      deafened: participant.deafened,
+      serverMuted: participant.serverMuted,
+      serverDeafened: participant.serverDeafened,
+      reconnecting: participant.reconnecting,
+    }
+  })
+  if (item.status === 'connected'
+      && (item.scopeId === null || item.conversationId === null || item.joinedAt === null)) {
+    throw new Error('Channel voice-session response is invalid.')
+  }
+  return {
+    status: item.status as ChannelVoiceSession['status'],
+    scopeId: item.scopeId,
+    conversationId: item.conversationId,
+    joinedAt: item.joinedAt,
+    participants,
+    mediaReady: false,
+    mediaState: 'awaitingProviders',
+    canListen: false,
+    canSpeak: false,
+  }
 }
 
 export function decodeChannelConversationRotation(

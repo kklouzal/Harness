@@ -92,7 +92,8 @@ internal enum ChannelCapabilities : long
     OutboundStreaming = 1L << 21,
     Health = 1L << 22,
     Authentication = 1L << 23,
-    InteractiveAuthentication = 1L << 24
+    InteractiveAuthentication = 1L << 24,
+    VoiceControl = 1L << 25
 }
 
 internal sealed record ChannelPluginDescriptor(
@@ -127,7 +128,8 @@ internal sealed record ChannelPluginDescriptor(
         ChannelCapabilities.OutboundStreaming |
         ChannelCapabilities.Health |
         ChannelCapabilities.Authentication |
-        ChannelCapabilities.InteractiveAuthentication;
+        ChannelCapabilities.InteractiveAuthentication |
+        ChannelCapabilities.VoiceControl;
 
     public IReadOnlyList<string> CapabilityNames => Enum.GetValues<ChannelCapabilities>()
         .Where(capability => capability != ChannelCapabilities.None
@@ -255,6 +257,105 @@ internal interface IChannelOutboundTypingIndicatorsCapability
 }
 internal interface IChannelOutboundStreamingCapability;
 internal interface IChannelHealthCapability;
+internal sealed record ChannelVoiceTarget(
+    string ScopeId,
+    string ConversationId);
+
+internal sealed record ChannelVoiceParticipant(
+    string NativeUserId,
+    bool Muted,
+    bool Deafened,
+    bool ServerMuted,
+    bool ServerDeafened,
+    bool Reconnecting);
+
+internal sealed record ChannelVoiceSession(
+    string Status,
+    string? ScopeId = null,
+    string? ConversationId = null,
+    DateTime? JoinedAt = null,
+    IReadOnlyList<ChannelVoiceParticipant>? Participants = null)
+{
+    public bool MediaReady => false;
+    public string MediaState => "awaitingProviders";
+    public bool CanListen => false;
+    public bool CanSpeak => false;
+}
+
+internal static class ChannelVoiceContract
+{
+    internal const int MaxParticipants = 10_000;
+
+    internal static ChannelVoiceSession Validate(ChannelVoiceSession session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (session.Status == "disconnected")
+        {
+            if (session.ScopeId is not null || session.ConversationId is not null
+                || session.JoinedAt is not null || session.Participants?.Count > 0)
+                throw new ChannelProtocolException(
+                    "Channel adapter returned inconsistent disconnected voice state.");
+            return session with { Participants = Array.Empty<ChannelVoiceParticipant>() };
+        }
+        if (session.Status != "connected" || session.JoinedAt is null
+            || session.JoinedAt.Value.Kind == DateTimeKind.Unspecified
+            || session.Participants is null
+            || session.Participants.Count > MaxParticipants)
+            throw new ChannelProtocolException(
+                "Channel adapter returned invalid voice-session state.");
+        var scopeId = ValidateIdentifier(session.ScopeId, "Voice scope ID");
+        var conversationId = ValidateIdentifier(
+            session.ConversationId, "Voice conversation ID");
+        var participants = new List<ChannelVoiceParticipant>(session.Participants.Count);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var participant in session.Participants)
+        {
+            if (participant is null)
+                throw new ChannelProtocolException(
+                    "Channel adapter returned a null voice participant.");
+            var userId = ValidateIdentifier(
+                participant.NativeUserId, "Voice participant ID");
+            if (!ids.Add(userId))
+                throw new ChannelProtocolException(
+                    "Channel adapter returned a duplicate voice participant.");
+            participants.Add(participant with { NativeUserId = userId });
+        }
+        return session with
+        {
+            ScopeId = scopeId,
+            ConversationId = conversationId,
+            JoinedAt = session.JoinedAt.Value.ToUniversalTime(),
+            Participants = participants.AsReadOnly()
+        };
+    }
+
+    private static string ValidateIdentifier(string? value, string label)
+    {
+        try
+        {
+            return ChannelManagementValidation.ValidateNativeIdentifier(value, label);
+        }
+        catch (ChannelManagementValidationException exception)
+        {
+            throw new ChannelProtocolException(
+                "Channel adapter returned invalid voice-session metadata.", exception);
+        }
+    }
+}
+
+internal interface IChannelVoiceControlCapability
+{
+    Task<ChannelVoiceSession> ReadVoiceSessionAsync(
+        ChannelAccountContext account,
+        CancellationToken cancellationToken);
+    Task<ChannelVoiceSession> JoinVoiceAsync(
+        ChannelAccountContext account,
+        ChannelVoiceTarget target,
+        CancellationToken cancellationToken);
+    Task<ChannelVoiceSession> LeaveVoiceAsync(
+        ChannelAccountContext account,
+        CancellationToken cancellationToken);
+}
 internal interface IChannelAuthenticationCapability
 {
     Task<ChannelAuthenticationStatus> GetAuthenticationStatusAsync(

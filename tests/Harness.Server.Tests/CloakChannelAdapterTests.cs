@@ -83,6 +83,25 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void VoiceContractNormalizesSafeStateAndRejectsContradictions()
+    {
+        var joined = ChannelVoiceContract.Validate(new(
+            "connected", "server", "voice", DateTime.UtcNow,
+            [new("user", false, false, false, false, false)]));
+        Assert.Equal("voice", joined.ConversationId);
+        Assert.Single(joined.Participants!);
+        Assert.Empty(ChannelVoiceContract.Validate(new("disconnected")).Participants!);
+        Assert.Throws<ChannelProtocolException>(() => ChannelVoiceContract.Validate(
+            new("disconnected", "server")));
+        Assert.Throws<ChannelProtocolException>(() => ChannelVoiceContract.Validate(new(
+            "connected", "server", "voice", DateTime.UtcNow,
+            [
+                new("user", false, false, false, false, false),
+                new("user", true, false, false, false, false)
+            ])));
+    }
+
+    [Fact]
     public async Task CredentialStoreIsWriteOnlyPreservesKeysOnClearAndPurgesOnDelete()
     {
         var root = Path.Combine(Path.GetTempPath(), $"harness-cloak-{Guid.NewGuid():N}");
@@ -164,23 +183,28 @@ public sealed class CloakChannelAdapterTests
             serverId = "server-1",
             viewText = true,
             messageSend = false,
+            sendInThread = true,
             reactionAdd = true,
-            messageReadHistory = true
+            messageReadHistory = true,
+            voiceConnect = true
         });
         Assert.True(CloakRuntimeHost.TryReadPermissions(
             value, out var serverId, out var viewText, out var messageSend,
-            out var reactionAdd, out var messageReadHistory));
+            out var sendInThread, out var reactionAdd, out var messageReadHistory,
+            out var voiceConnect));
         Assert.Equal("server-1", serverId);
         Assert.True(viewText);
         Assert.False(messageSend);
+        Assert.True(sendInThread);
         Assert.True(reactionAdd);
         Assert.True(messageReadHistory);
+        Assert.True(voiceConnect);
         Assert.False(CloakRuntimeHost.TryReadPermissions(
             JsonSerializer.SerializeToElement(new
             {
                 serverId = "server-1",
                 viewText = true
-            }), out _, out _, out _, out _, out _));
+            }), out _, out _, out _, out _, out _, out _, out _));
     }
 
     [Fact]
@@ -255,6 +279,59 @@ public sealed class CloakChannelAdapterTests
             {
                 activityId = "not-a-guid",
                 succeeded = true
+            }), out _, out _));
+    }
+
+    [Fact]
+    public void BridgeVoiceResultsExposeOnlyBoundedSanitizedSessionState()
+    {
+        var id = Guid.NewGuid();
+        Assert.True(CloakBridgeProcess.TryReadVoiceResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "voice_result",
+                operationId = id,
+                succeeded = true,
+                session = new
+                {
+                    status = "connected",
+                    scopeId = "server",
+                    conversationId = "voice",
+                    joinedAt = "2026-09-01T00:00:00Z",
+                    participants = new[]
+                    {
+                        new
+                        {
+                            nativeUserId = "user",
+                            muted = false,
+                            deafened = false,
+                            serverMuted = false,
+                            serverDeafened = false,
+                            reconnecting = false
+                        }
+                    },
+                    token = "must-not-be-read",
+                    url = "wss://must-not-be-read.example"
+                }
+            }), out var parsedId, out var result));
+        Assert.Equal(id, parsedId);
+        Assert.True(result!.Succeeded);
+        Assert.Equal("voice", result.Session!.ConversationId);
+        Assert.Equal("user", Assert.Single(result.Session.Participants!).NativeUserId);
+
+        Assert.False(CloakBridgeProcess.TryReadVoiceResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                operationId = id,
+                succeeded = true,
+                session = new
+                {
+                    status = "connected",
+                    scopeId = "server",
+                    conversationId = "voice",
+                    joinedAt = "not-a-time",
+                    participants = Array.Empty<object>()
+                }
             }), out _, out _));
     }
 

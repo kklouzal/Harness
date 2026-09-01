@@ -291,6 +291,7 @@ internal sealed class CloakChannelAdapter(
       IChannelOutboundThreadsCapability,
       IChannelOutboundReactionsCapability,
       IChannelOutboundTypingIndicatorsCapability,
+      IChannelVoiceControlCapability,
       IChannelHealthCapability,
       IChannelAuthenticationCapability,
       IChannelAccountDeletionCapability,
@@ -312,6 +313,7 @@ internal sealed class CloakChannelAdapter(
         ChannelCapabilities.OutboundThreads |
         ChannelCapabilities.OutboundReactions |
         ChannelCapabilities.OutboundTypingIndicators |
+        ChannelCapabilities.VoiceControl |
         ChannelCapabilities.Health |
         ChannelCapabilities.Authentication,
         [
@@ -326,7 +328,7 @@ internal sealed class CloakChannelAdapter(
                 MaximumLength: MaxTokenLength)
         ],
         new(
-            "Cloak routes by opaque IDs, not names. For a server channel, use the serverId and channelId carried by a message in that channel. For a direct message, use its dmId (the same value as channelId). Authorize senders with their authorId values.",
+            "Cloak routes by opaque IDs, not names. For a server channel, use the serverId and parent channelId; native thread IDs are discovered from messages. For a direct message, use its dmId (the same value as channelId). Authorize senders with their authorId values.",
             new("Harness display name",
                 "A Harness-only label for this route, such as “Team / #support”. It appears in Channels and Web Chat, is never sent to Cloak, and does not affect matching.",
                 "Team / #support"),
@@ -339,15 +341,31 @@ internal sealed class CloakChannelAdapter(
                     "Enter the dmId carried by a message in this 1:1 DM. Cloak exposes the same value as that message's channelId.",
                     "dmId")),
             new("Server channel",
-                "Routes either one text channel or one forum container in a Cloak server. The bot must belong to that server and have view/send access; reaction_add and message_read_history enable live activity reactions and restart cleanup.",
+                "Routes one text, forum/thread parent, or voice channel in a Cloak server. Voice bindings currently provide safe join/leave/roster control only; STT and TTS providers are not installed yet.",
                 new("Cloak channel ID",
-                    "For text, enter the channelId carried by a message. For forum, enter the parent forum channelId, not an individual post ID, channel name, or groupId.",
+                    "For text, enter the channelId carried by a message. For forum/thread routing, enter the parent channel ID, not an individual thread ID, channel name, or groupId.",
                     "channelId"),
                 new("Cloak server ID",
                     "Enter the non-null serverId carried by a message in this channel. Do not enter the server name.",
                     "serverId"),
-                Subconversations: new("Forum — one conversation per post",
-                    "Use this for a Cloak forum channel. Each observed post ID is isolated in its own durable Harness conversation. The binding's provider, model, and thinking selection are defaults for newly observed posts; /new rotates only the post where it was invoked."))));
+                Subconversations: new("Forum / threads — one conversation per post",
+                    "Use this for a Cloak forum or thread-enabled parent channel. Each observed native thread ID is isolated in its own durable Harness conversation. The binding's provider, model, and thinking selection are defaults for newly observed posts; /new rotates only the post where it was invoked."))));
+
+    public Task<ChannelVoiceSession> ReadVoiceSessionAsync(
+        ChannelAccountContext account,
+        CancellationToken cancellationToken) =>
+        runtime.ReadVoiceSessionAsync(account.Id, cancellationToken);
+
+    public Task<ChannelVoiceSession> JoinVoiceAsync(
+        ChannelAccountContext account,
+        ChannelVoiceTarget target,
+        CancellationToken cancellationToken) =>
+        runtime.JoinVoiceAsync(account.Id, target, cancellationToken);
+
+    public Task<ChannelVoiceSession> LeaveVoiceAsync(
+        ChannelAccountContext account,
+        CancellationToken cancellationToken) =>
+        runtime.LeaveVoiceAsync(account.Id, cancellationToken);
 
     public async Task<ChannelAuthenticationStatus> GetAuthenticationStatusAsync(
         ChannelAccountContext account,
@@ -424,9 +442,10 @@ internal sealed class CloakChannelAdapter(
         ChannelTypingIndicator indicator,
         bool isTyping,
         CancellationToken cancellationToken) =>
-        // Cloak SDK 0.2.1 exposes channel typing through a required server cursor;
-        // it has no direct-message typing operation.
-        indicator.ConversationKind == "group"
+        // Cloak SDK 0.3.0 exposes parent-channel typing only. It has no direct-
+        // message or thread-scoped typing operation, so never leak a child turn's
+        // activity into its parent channel.
+        indicator.ConversationKind == "group" && indicator.Address.ThreadId is null
             ? runtime.SetTypingAsync(account.Id, indicator, isTyping, cancellationToken)
             : Task.CompletedTask;
 
@@ -453,7 +472,7 @@ internal sealed class CloakChannelAdapter(
         address = ChannelManagementValidation.ValidateNativeAddress(address);
         if (address.ThreadId is not null)
             throw new ChannelManagementValidationException(
-                "Cloak bindings accept parent channel IDs only. Choose the Forum channel format to discover post IDs automatically.");
+                "Cloak bindings accept parent channel IDs only. Choose the Forum / threads channel format to discover native thread IDs automatically.");
         if (conversationKind == "direct" && address.ScopeId is not null)
             throw new ChannelManagementValidationException(
                 "A Cloak direct-message binding must not include a server ID.");
@@ -666,6 +685,8 @@ internal sealed class CloakBridgeProcess(
         _pendingTyping = [];
     private readonly Dictionary<Guid, TaskCompletionSource<(bool Succeeded, string? Error)>>
         _pendingActivity = [];
+    private readonly Dictionary<Guid, TaskCompletionSource<VoiceOperationResult>>
+        _pendingVoice = [];
     private readonly object _gate = new();
     private Task? _reader;
     private bool _disposed;
@@ -812,6 +833,58 @@ internal sealed class CloakBridgeProcess(
         }
     }
 
+    internal Task<ChannelVoiceSession> ReadVoiceSessionAsync(
+        CancellationToken cancellationToken) =>
+        VoiceOperationAsync("voice_status", null, cancellationToken);
+
+    internal Task<ChannelVoiceSession> JoinVoiceAsync(
+        ChannelVoiceTarget target,
+        CancellationToken cancellationToken) =>
+        VoiceOperationAsync("voice_join", target, cancellationToken);
+
+    internal Task<ChannelVoiceSession> LeaveVoiceAsync(
+        CancellationToken cancellationToken) =>
+        VoiceOperationAsync("voice_leave", null, cancellationToken);
+
+    private async Task<ChannelVoiceSession> VoiceOperationAsync(
+        string type,
+        ChannelVoiceTarget? target,
+        CancellationToken cancellationToken)
+    {
+        var operationId = Guid.NewGuid();
+        var completion = new TaskCompletionSource<VoiceOperationResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate) _pendingVoice.Add(operationId, completion);
+        try
+        {
+            await WriteAsync(new
+            {
+                type,
+                operationId,
+                scopeId = target?.ScopeId,
+                conversationId = target?.ConversationId
+            }, cancellationToken);
+            var result = await completion.Task.WaitAsync(
+                TimeSpan.FromSeconds(30), cancellationToken);
+            if (!result.Succeeded)
+                throw new ChannelProtocolException(
+                    result.Error ?? "Cloak could not update its voice session.");
+            return result.Session
+                ?? throw new ChannelProtocolException(
+                    "Cloak returned no voice-session state.");
+        }
+        catch (TimeoutException exception)
+        {
+            throw new ChannelAuthenticationUnavailableException(
+                "Cloak did not report a voice-session outcome before the timeout.",
+                exception);
+        }
+        finally
+        {
+            lock (_gate) _pendingVoice.Remove(operationId);
+        }
+    }
+
     internal async Task WriteAsync(object value, CancellationToken cancellationToken)
     {
         var json = JsonSerializer.Serialize(value);
@@ -874,6 +947,14 @@ internal sealed class CloakBridgeProcess(
                     lock (_gate) _pendingActivity.TryGetValue(activityId, out completion);
                     completion?.TrySetResult(activityResult);
                 }
+                else if (type == "voice_result"
+                         && TryReadVoiceResult(value, out var voiceOperationId,
+                             out var voiceResult))
+                {
+                    TaskCompletionSource<VoiceOperationResult>? completion;
+                    lock (_gate) _pendingVoice.TryGetValue(voiceOperationId, out completion);
+                    completion?.TrySetResult(voiceResult!);
+                }
                 await onEvent(value);
             }
         }
@@ -903,6 +984,9 @@ internal sealed class CloakBridgeProcess(
                 foreach (var completion in _pendingActivity.Values)
                     completion.TrySetResult((false,
                         "The Cloak bridge stopped before updating its activity reactions."));
+                foreach (var completion in _pendingVoice.Values)
+                    completion.TrySetResult(new(false, null,
+                        "The Cloak bridge stopped before updating its voice session."));
             }
         }
     }
@@ -942,6 +1026,105 @@ internal sealed class CloakBridgeProcess(
                     && errorValue.ValueKind == JsonValueKind.String
             ? CloakBridgeLauncher.Bound(errorValue.GetString()!, 1_000) : null;
         result = (succeeded.GetBoolean(), error);
+        return true;
+    }
+
+    internal static bool TryReadVoiceResult(
+        JsonElement value,
+        out Guid operationId,
+        out VoiceOperationResult? result)
+    {
+        operationId = Guid.Empty;
+        result = null;
+        if (!value.TryGetProperty("operationId", out var id)
+            || !Guid.TryParse(id.GetString(), out operationId)
+            || !value.TryGetProperty("succeeded", out var succeeded)
+            || succeeded.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return false;
+        var error = value.TryGetProperty("error", out var errorValue)
+                    && errorValue.ValueKind == JsonValueKind.String
+            ? CloakBridgeLauncher.Bound(errorValue.GetString()!, 1_000) : null;
+        if (!succeeded.GetBoolean())
+        {
+            result = new(false, null, error);
+            return true;
+        }
+        if (!value.TryGetProperty("session", out var session)
+            || session.ValueKind != JsonValueKind.Object
+            || !session.TryGetProperty("status", out var statusValue)
+            || statusValue.GetString() is not ("connected" or "disconnected"))
+            return false;
+        var status = statusValue.GetString()!;
+        string? scopeId = null;
+        string? conversationId = null;
+        DateTime? joinedAt = null;
+        var participants = new List<ChannelVoiceParticipant>();
+        if (status == "connected")
+        {
+            if (!TryReadBoundString(session, "scopeId", out scopeId)
+                || !TryReadBoundString(session, "conversationId", out conversationId)
+                || !session.TryGetProperty("joinedAt", out var joinedValue)
+                || joinedValue.ValueKind != JsonValueKind.String
+                || !DateTime.TryParse(joinedValue.GetString(), null,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed)
+                || parsed.Kind == DateTimeKind.Unspecified
+                || !session.TryGetProperty("participants", out var participantValues)
+                || participantValues.ValueKind != JsonValueKind.Array
+                || participantValues.GetArrayLength() > ChannelVoiceContract.MaxParticipants)
+                return false;
+            joinedAt = parsed.ToUniversalTime();
+            foreach (var participant in participantValues.EnumerateArray())
+            {
+                if (!TryReadVoiceParticipant(participant, out var parsedParticipant))
+                    return false;
+                participants.Add(parsedParticipant!);
+            }
+        }
+        result = new(true, new(status, scopeId, conversationId, joinedAt,
+            participants.AsReadOnly()), null);
+        return true;
+    }
+
+    private static bool TryReadVoiceParticipant(
+        JsonElement value,
+        out ChannelVoiceParticipant? participant)
+    {
+        participant = null;
+        if (value.ValueKind != JsonValueKind.Object
+            || !TryReadBoundString(value, "nativeUserId", out var userId)
+            || !TryReadBoolean(value, "muted", out var muted)
+            || !TryReadBoolean(value, "deafened", out var deafened)
+            || !TryReadBoolean(value, "serverMuted", out var serverMuted)
+            || !TryReadBoolean(value, "serverDeafened", out var serverDeafened)
+            || !TryReadBoolean(value, "reconnecting", out var reconnecting))
+            return false;
+        participant = new(userId!, muted, deafened, serverMuted, serverDeafened,
+            reconnecting);
+        return true;
+    }
+
+    private static bool TryReadBoundString(
+        JsonElement value,
+        string name,
+        out string? result)
+    {
+        result = null;
+        if (!value.TryGetProperty(name, out var property)
+            || property.ValueKind != JsonValueKind.String) return false;
+        result = property.GetString();
+        return !string.IsNullOrWhiteSpace(result) && result.Length <= 500;
+    }
+
+    private static bool TryReadBoolean(
+        JsonElement value,
+        string name,
+        out bool result)
+    {
+        result = false;
+        if (!value.TryGetProperty(name, out var property)
+            || property.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return false;
+        result = property.GetBoolean();
         return true;
     }
 
@@ -1001,3 +1184,8 @@ internal sealed class CloakBridgeProcess(
         }
     }
 }
+
+internal sealed record VoiceOperationResult(
+    bool Succeeded,
+    ChannelVoiceSession? Session,
+    string? Error);

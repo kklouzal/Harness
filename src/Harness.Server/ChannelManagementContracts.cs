@@ -116,6 +116,7 @@ internal sealed class ChannelIngressRouteResolver(IConfiguration configuration)
               AND a.enabled
               AND a.authentication_state IN ('not_required', 'authenticated')
               AND b.enabled
+              AND b.channel_mode='text'
               AND b.native_scope_id IS NOT DISTINCT FROM @native_scope_id
               AND b.native_conversation_id = @native_conversation_id
               AND ((b.routing_mode='single'

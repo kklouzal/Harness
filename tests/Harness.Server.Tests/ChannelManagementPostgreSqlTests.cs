@@ -159,6 +159,7 @@ public sealed class ChannelManagementPostgreSqlTests
             Assert.Equal(provider.Model, binding.GetProperty("selectedModel").GetString());
             Assert.Equal(JsonValueKind.Null,
                 binding.GetProperty("reasoningEffort").ValueKind);
+            Assert.Equal("text", binding.GetProperty("channelMode").GetString());
             Assert.StartsWith("Guild / support / triage · ",
                 await ConversationTitle(connectionString, owner.Id, firstConversation));
 
@@ -484,6 +485,62 @@ public sealed class ChannelManagementPostgreSqlTests
                 });
             Assert.Equal(HttpStatusCode.Conflict, ambiguousForumRotation.StatusCode);
 
+            using var createVoiceBinding = await client.PostAsJsonAsync(
+                "/api/channel-bindings", new
+                {
+                    accountId,
+                    agentId = firstAgent,
+                    displayName = "Guild / voice",
+                    conversationKind = "group",
+                    channelMode = "voice",
+                    routingMode = "single",
+                    nativeScopeId = "guild-1",
+                    nativeConversationId = "voice-1",
+                    nativeThreadId = (string?)null,
+                    providerId = provider.Id,
+                    model = provider.Model,
+                    reasoningEffort = (string?)null,
+                    enabled = true,
+                    allowedUsers = new[]
+                    {
+                        new { nativeUserId = "voice-user", displayName = "Future speaker", enabled = true }
+                    }
+                });
+            Assert.Equal(HttpStatusCode.Created, createVoiceBinding.StatusCode);
+            var voiceBinding = await Json(createVoiceBinding);
+            var voiceBindingId = voiceBinding.GetProperty("id").GetGuid();
+            Assert.Equal("voice", voiceBinding.GetProperty("channelMode").GetString());
+            Assert.Null(await resolver.ResolveAsync(
+                accountId, new("guild-1", "voice-1", null), "voice-user",
+                CancellationToken.None));
+            var disconnectedVoice = await client.GetFromJsonAsync<JsonElement>(
+                $"/api/channel-bindings/{voiceBindingId}/voice");
+            Assert.Equal("disconnected",
+                disconnectedVoice.GetProperty("status").GetString());
+            using var joinVoice = await client.PostAsync(
+                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+            Assert.Equal(HttpStatusCode.OK, joinVoice.StatusCode);
+            var joinedVoice = await Json(joinVoice);
+            Assert.Equal("connected", joinedVoice.GetProperty("status").GetString());
+            Assert.Equal("guild-1", joinedVoice.GetProperty("scopeId").GetString());
+            Assert.Equal("voice-1", joinedVoice.GetProperty("conversationId").GetString());
+            Assert.False(joinedVoice.GetProperty("mediaReady").GetBoolean());
+            Assert.Equal("awaitingProviders",
+                joinedVoice.GetProperty("mediaState").GetString());
+            using var leaveVoice = await client.PostAsync(
+                $"/api/channel-bindings/{voiceBindingId}/voice/leave", null);
+            Assert.Equal(HttpStatusCode.OK, leaveVoice.StatusCode);
+            Assert.Equal("disconnected",
+                (await Json(leaveVoice)).GetProperty("status").GetString());
+            using var rejoinVoice = await client.PostAsync(
+                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+            Assert.Equal(HttpStatusCode.OK, rejoinVoice.StatusCode);
+            Assert.True(plugin.IsVoiceConnected(accountId));
+            using var deleteVoice = await client.DeleteAsync(
+                $"/api/channel-bindings/{voiceBindingId}");
+            Assert.Equal(HttpStatusCode.NoContent, deleteVoice.StatusCode);
+            Assert.False(plugin.IsVoiceConnected(accountId));
+
             using var createUnscopedBinding = await client.PostAsJsonAsync(
                 "/api/channel-bindings", new
                 {
@@ -668,11 +725,13 @@ public sealed class ChannelManagementPostgreSqlTests
         IChannelAuthenticationCapability,
         IChannelInboundTextCapability,
         IChannelInboundGroupMessagesCapability,
-        IChannelInboundThreadsCapability
+        IChannelInboundThreadsCapability,
+        IChannelVoiceControlCapability
     {
         internal const string Type = "test-managed-channel";
         private readonly ConcurrentDictionary<Guid, string> _credentials = new();
         private readonly ConcurrentDictionary<Guid, byte> _cleared = new();
+        private readonly ConcurrentDictionary<Guid, ChannelVoiceSession> _voice = new();
         internal bool FailClear { get; set; }
 
         public ChannelPluginDescriptor Descriptor { get; } = new(
@@ -681,7 +740,8 @@ public sealed class ChannelManagementPostgreSqlTests
             ChannelCapabilities.Authentication |
             ChannelCapabilities.InboundText |
             ChannelCapabilities.InboundGroupMessages |
-            ChannelCapabilities.InboundThreads,
+            ChannelCapabilities.InboundThreads |
+            ChannelCapabilities.VoiceControl,
             [
                 new("endpoint", "Endpoint", ChannelConfigurationFieldType.HttpUrl,
                     Required: true, MaximumLength: 2_048),
@@ -733,5 +793,32 @@ public sealed class ChannelManagementPostgreSqlTests
         }
 
         internal bool WasCleared(Guid accountId) => _cleared.ContainsKey(accountId);
+        internal bool IsVoiceConnected(Guid accountId) => _voice.ContainsKey(accountId);
+
+        public Task<ChannelVoiceSession> ReadVoiceSessionAsync(
+            ChannelAccountContext account,
+            CancellationToken cancellationToken) => Task.FromResult(
+                _voice.TryGetValue(account.Id, out var session)
+                    ? session : new ChannelVoiceSession("disconnected"));
+
+        public Task<ChannelVoiceSession> JoinVoiceAsync(
+            ChannelAccountContext account,
+            ChannelVoiceTarget target,
+            CancellationToken cancellationToken)
+        {
+            var session = new ChannelVoiceSession(
+                "connected", target.ScopeId, target.ConversationId, DateTime.UtcNow,
+                Array.Empty<ChannelVoiceParticipant>());
+            _voice[account.Id] = session;
+            return Task.FromResult(session);
+        }
+
+        public Task<ChannelVoiceSession> LeaveVoiceAsync(
+            ChannelAccountContext account,
+            CancellationToken cancellationToken)
+        {
+            _voice.TryRemove(account.Id, out _);
+            return Task.FromResult(new ChannelVoiceSession("disconnected"));
+        }
     }
 }

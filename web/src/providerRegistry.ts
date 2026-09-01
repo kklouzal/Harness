@@ -52,6 +52,7 @@ export type ProviderPluginDescriptor = {
 }
 
 type ProviderPurpose = 'chat' | 'compaction' | 'memoryCurator' | 'embedding'
+  | 'speechToText' | 'textToSpeech'
 type ProviderCapabilityName =
   | 'health'
   | 'authentication'
@@ -435,7 +436,9 @@ function uniqueBoundedStrings(value: unknown[], label: string): string[] {
 }
 
 function decodePurposes(value: unknown[]): ProviderPurpose[] {
-  const allowed = new Set<ProviderPurpose>(['chat', 'compaction', 'memoryCurator', 'embedding'])
+  const allowed = new Set<ProviderPurpose>([
+    'chat', 'compaction', 'memoryCurator', 'embedding', 'speechToText', 'textToSpeech',
+  ])
   const purposes = uniqueBoundedStrings(value, 'supported purpose')
   if (purposes.some((purpose) => !allowed.has(purpose as ProviderPurpose))) {
     throw new Error('Provider plugin catalog returned an invalid supported purpose.')

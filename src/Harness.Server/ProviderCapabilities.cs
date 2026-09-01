@@ -5,7 +5,9 @@ internal enum ProviderPurpose
     Chat,
     Compaction,
     MemoryCurator,
-    Embedding
+    Embedding,
+    SpeechToText,
+    TextToSpeech
 }
 
 [Flags]
@@ -27,7 +29,9 @@ internal enum ProviderCapabilities
     DeferredToolExecution = 1 << 12,
     InlineToolExecution = 1 << 13,
     InteractiveAuthentication = 1 << 14,
-    PromptCaching = 1 << 15
+    PromptCaching = 1 << 15,
+    SpeechToText = 1 << 16,
+    TextToSpeech = 1 << 17
 }
 
 internal sealed record ProviderPluginDescriptor(
@@ -52,7 +56,9 @@ internal sealed record ProviderPluginDescriptor(
         ProviderCapabilities.DeferredToolExecution |
         ProviderCapabilities.InlineToolExecution |
         ProviderCapabilities.InteractiveAuthentication |
-        ProviderCapabilities.PromptCaching;
+        ProviderCapabilities.PromptCaching |
+        ProviderCapabilities.SpeechToText |
+        ProviderCapabilities.TextToSpeech;
 
     public IReadOnlyList<string> CapabilityNames => CapabilityNamesFor(Capabilities);
 
@@ -85,6 +91,8 @@ internal sealed record ProviderPluginDescriptor(
             Supports(ProviderCapabilities.PromptMetrics |
                      ProviderCapabilities.TextCompletion),
         ProviderPurpose.Embedding => Supports(ProviderCapabilities.Embeddings),
+        ProviderPurpose.SpeechToText => Supports(ProviderCapabilities.SpeechToText),
+        ProviderPurpose.TextToSpeech => Supports(ProviderCapabilities.TextToSpeech),
         _ => false
     };
 
@@ -127,6 +135,44 @@ internal sealed record ProviderConfigurationFieldDescriptor(
 internal interface IProviderPlugin
 {
     ProviderPluginDescriptor Descriptor { get; }
+}
+
+// Speech transports deliberately use streams and media types rather than a
+// provider SDK's file, tensor, or PCM classes. Channel media can therefore be
+// connected later without making Core or channel adapters provider-specific.
+internal sealed record ProviderSpeechToTextRequest(
+    Stream Audio,
+    string MediaType,
+    string? Language = null);
+
+internal sealed record ProviderSpeechToTextResult(
+    string Text,
+    string? Language = null);
+
+internal interface IProviderSpeechToTextCapability
+{
+    Task<ProviderSpeechToTextResult> TranscribeAsync(
+        ProviderConfig provider,
+        ProviderSpeechToTextRequest request,
+        CancellationToken cancellationToken);
+}
+
+internal sealed record ProviderTextToSpeechRequest(
+    string Text,
+    string? Voice = null);
+
+internal sealed record ProviderSpeechAudio(
+    string MediaType,
+    int? SampleRate = null,
+    int? ChannelCount = null);
+
+internal interface IProviderTextToSpeechCapability
+{
+    Task<ProviderSpeechAudio> SynthesizeAsync(
+        ProviderConfig provider,
+        ProviderTextToSpeechRequest request,
+        Stream destination,
+        CancellationToken cancellationToken);
 }
 
 internal interface IProviderChatCapability

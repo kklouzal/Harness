@@ -9,6 +9,7 @@ import {
   decodeChannelConversationRotation,
   decodeChannelPlugins,
   decodeChannelRuntime,
+  decodeChannelVoiceSession,
   formatAllowedUsers,
   parseAllowedUsers,
   pluginSupportsInboundKind,
@@ -111,6 +112,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     reasoningEffort: 'high',
     displayName: 'support / triage', conversationKind: 'group', nativeScopeId: 'guild',
     nativeConversationId: 'channel', nativeThreadId: 'thread', routingMode: 'single',
+    channelMode: 'text',
     enabled: true,
     revision: 1, createdAt: timestamp, updatedAt: timestamp,
     allowedUsers: [{ id: 'allowed', nativeUserId: 'user', displayName: 'User', enabled: true, createdAt: timestamp, updatedAt: timestamp }],
@@ -124,6 +126,22 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
   assert.throws(() => decodeChannelBindings([{ ...binding, allowedUsers: [
     binding.allowedUsers[0], binding.allowedUsers[0],
   ] }]))
+})
+
+test('voice sessions expose control state while media remains unavailable', () => {
+  assert.deepEqual(decodeChannelVoiceSession({
+    status: 'connected', scopeId: 'server', conversationId: 'voice',
+    joinedAt: timestamp, participants: [{ nativeUserId: 'speaker', muted: false,
+      deafened: false, serverMuted: false, serverDeafened: false,
+      reconnecting: false }],
+    mediaReady: false, mediaState: 'awaitingProviders',
+    canListen: false, canSpeak: false,
+  }).participants[0]?.nativeUserId, 'speaker')
+  assert.throws(() => decodeChannelVoiceSession({
+    status: 'connected', scopeId: 'server', conversationId: 'voice',
+    joinedAt: timestamp, participants: [], mediaReady: true,
+    mediaState: 'awaitingProviders', canListen: false, canSpeak: false,
+  }))
 })
 
 test('conversation rotations retain the active and preserved conversation identities', () => {

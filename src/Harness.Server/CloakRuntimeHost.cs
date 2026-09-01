@@ -34,6 +34,25 @@ internal sealed class CloakRuntimeControl(
         CancellationToken cancellationToken) =>
         services.GetRequiredService<CloakRuntimeHost>()
             .SetActivityAsync(accountId, target, activity, cancellationToken);
+
+    internal Task<ChannelVoiceSession> ReadVoiceSessionAsync(
+        Guid accountId,
+        CancellationToken cancellationToken) =>
+        services.GetRequiredService<CloakRuntimeHost>()
+            .ReadVoiceSessionAsync(accountId, cancellationToken);
+
+    internal Task<ChannelVoiceSession> JoinVoiceAsync(
+        Guid accountId,
+        ChannelVoiceTarget target,
+        CancellationToken cancellationToken) =>
+        services.GetRequiredService<CloakRuntimeHost>()
+            .JoinVoiceAsync(accountId, target, cancellationToken);
+
+    internal Task<ChannelVoiceSession> LeaveVoiceAsync(
+        Guid accountId,
+        CancellationToken cancellationToken) =>
+        services.GetRequiredService<CloakRuntimeHost>()
+            .LeaveVoiceAsync(accountId, cancellationToken);
 }
 
 internal static class CloakInboundMapper
@@ -144,15 +163,7 @@ internal sealed class CloakRuntimeHost(
         ChannelDelivery delivery,
         CancellationToken cancellationToken)
     {
-        CloakBridgeProcess? process;
-        await _gate.WaitAsync(cancellationToken);
-        try
-        {
-            process = _running.TryGetValue(accountId, out var running)
-                      && running.Ready && !running.Process.HasExited
-                ? running.Process : null;
-        }
-        finally { _gate.Release(); }
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken);
         return process is null
             ? new(ChannelSendOutcome.Retryable, "Cloak account is not connected.")
             : await process.SendAsync(delivery, cancellationToken);
@@ -164,15 +175,7 @@ internal sealed class CloakRuntimeHost(
         bool isTyping,
         CancellationToken cancellationToken)
     {
-        CloakBridgeProcess? process;
-        await _gate.WaitAsync(cancellationToken);
-        try
-        {
-            process = _running.TryGetValue(accountId, out var running)
-                      && running.Ready && !running.Process.HasExited
-                ? running.Process : null;
-        }
-        finally { _gate.Release(); }
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken);
         if (process is not null)
             await process.SetTypingAsync(indicator, isTyping, cancellationToken);
     }
@@ -183,19 +186,56 @@ internal sealed class CloakRuntimeHost(
         ChannelTurnActivity activity,
         CancellationToken cancellationToken)
     {
-        CloakBridgeProcess? process;
-        await _gate.WaitAsync(cancellationToken);
-        try
-        {
-            process = _running.TryGetValue(accountId, out var running)
-                      && running.Ready && !running.Process.HasExited
-                ? running.Process : null;
-        }
-        finally { _gate.Release(); }
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken);
         if (process is null)
             throw new ChannelAuthenticationUnavailableException(
                 "The Cloak account is not connected.");
         await process.SetActivityAsync(target, activity, cancellationToken);
+    }
+
+    internal async Task<ChannelVoiceSession> ReadVoiceSessionAsync(
+        Guid accountId,
+        CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken);
+        return process is null
+            ? new("disconnected")
+            : await process.ReadVoiceSessionAsync(cancellationToken);
+    }
+
+    internal async Task<ChannelVoiceSession> JoinVoiceAsync(
+        Guid accountId,
+        ChannelVoiceTarget target,
+        CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken)
+            ?? throw new ChannelAuthenticationUnavailableException(
+                "The Cloak account is not connected.");
+        return await process.JoinVoiceAsync(target, cancellationToken);
+    }
+
+    internal async Task<ChannelVoiceSession> LeaveVoiceAsync(
+        Guid accountId,
+        CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken);
+        return process is null
+            ? new("disconnected")
+            : await process.LeaveVoiceAsync(cancellationToken);
+    }
+
+    private async Task<CloakBridgeProcess?> ReadReadyProcessAsync(
+        Guid accountId,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            return _running.TryGetValue(accountId, out var running)
+                   && running.Ready && !running.Process.HasExited
+                ? running.Process : null;
+        }
+        finally { _gate.Release(); }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -351,8 +391,10 @@ internal sealed class CloakRuntimeHost(
             case "permissions":
                 {
                     if (!TryReadPermissions(value, out var serverId,
-                            out var viewText, out var messageSend,
-                            out var reactionAdd, out var messageReadHistory)) break;
+                        out var viewText, out var messageSend,
+                        out var sendInThread, out var reactionAdd,
+                        out var messageReadHistory,
+                        out var voiceConnect)) break;
                     string? warning;
                     bool ready;
                     await _gate.WaitAsync();
@@ -360,15 +402,18 @@ internal sealed class CloakRuntimeHost(
                     {
                         if (!_permissionWarnings.TryGetValue(account.Id, out var warnings))
                             _permissionWarnings[account.Id] = warnings = [];
-                        if (viewText && messageSend && reactionAdd && messageReadHistory)
+                        if (viewText && messageSend && sendInThread && reactionAdd
+                            && messageReadHistory && voiceConnect)
                             warnings.Remove(serverId!);
                         else
                         {
-                            var missing = new List<string>(4);
+                            var missing = new List<string>(6);
                             if (!viewText) missing.Add("view_text");
                             if (!messageSend) missing.Add("message_send");
+                            if (!sendInThread) missing.Add("send_in_thread");
                             if (!reactionAdd) missing.Add("reaction_add");
                             if (!messageReadHistory) missing.Add("message_read_history");
+                            if (!voiceConnect) missing.Add("voice_connect");
                             warnings[serverId!] =
                                 $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
                         }
@@ -546,14 +591,18 @@ internal sealed class CloakRuntimeHost(
         out string? serverId,
         out bool viewText,
         out bool messageSend,
+        out bool sendInThread,
         out bool reactionAdd,
-        out bool messageReadHistory)
+        out bool messageReadHistory,
+        out bool voiceConnect)
     {
         serverId = null;
         viewText = false;
         messageSend = false;
+        sendInThread = false;
         reactionAdd = false;
         messageReadHistory = false;
+        voiceConnect = false;
         if (!value.TryGetProperty("serverId", out var server)
             || server.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(server.GetString())
@@ -562,16 +611,22 @@ internal sealed class CloakRuntimeHost(
             || view.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("messageSend", out var send)
             || send.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("sendInThread", out var threadSend)
+            || threadSend.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("reactionAdd", out var react)
             || react.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("messageReadHistory", out var history)
-            || history.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            || history.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("voiceConnect", out var voice)
+            || voice.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return false;
         serverId = server.GetString();
         viewText = view.GetBoolean();
         messageSend = send.GetBoolean();
+        sendInThread = threadSend.GetBoolean();
         reactionAdd = react.GetBoolean();
         messageReadHistory = history.GetBoolean();
+        voiceConnect = voice.GetBoolean();
         return true;
     }
 
