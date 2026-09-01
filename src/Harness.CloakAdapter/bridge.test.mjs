@@ -337,22 +337,32 @@ test('activity commands map phases, delay, digits, and overflow exactly', () => 
     { ...threadMessage, threadParentId: 'other' }), false)
 })
 
-test('activity reactions resolve to opaque numeric Cloak catalog IDs', () => {
+test('activity reactions canonicalize numeric Cloak catalog IDs to wire strings', () => {
   const ids = resolveActivityReactionIds(activityEmojiCatalog())
   const command = { activityId: 'activity', scopeId: 'server', conversationId: 'channel',
     groupId: 'group', messageId: 'message', userId: 'user', phase: 'using_tools',
     isProviderDelayed: true, activeSubagentCount: 3 }
-  assert.deepEqual(activityReactions(command, ids), [102, 105, 108])
+  assert.deepEqual(activityReactions(command, ids), ['102', '105', '108'])
+  assert.equal(typeof ids['👀'], 'string')
   assert.equal(Object.isFrozen(ids), true)
+})
+
+test('activity catalog preserves valid string IDs and compares canonical forms', () => {
+  const catalog = activityEmojiCatalog()
+  catalog.emojis[0].id = 'eyes'
+  catalog.emojis.push({ character: '🧠', id: '101' })
+  const ids = resolveActivityReactionIds(catalog)
+  assert.equal(ids['👀'], 'eyes')
+  assert.equal(ids['🧠'], '101')
 })
 
 test('activity catalog matching normalizes Unicode variation selectors', () => {
   const ids = resolveActivityReactionIds(activityEmojiCatalog({
     stripVariationSelectors: true,
   }))
-  assert.equal(ids['🛠️'], 102)
-  assert.equal(ids['1️⃣'], 106)
-  assert.equal(ids['✍️'], 104)
+  assert.equal(ids['🛠️'], '102')
+  assert.equal(ids['1️⃣'], '106')
+  assert.equal(ids['✍️'], '104')
 })
 
 test('activity catalog resolution rejects malformed and incomplete payloads', () => {
@@ -382,9 +392,10 @@ test('activity reconciliation uses resolved IDs and converges duplicates', async
   const applied = await reconcileActivityReactions(
     message, new Set([ids['👀'], ids['1️⃣']]), [ids['🧠'], ids['2️⃣']])
   assert.deepEqual(operations, [
-    ['remove', 100], ['remove', 106], ['add', 101], ['add', 107],
+    ['remove', '100'], ['remove', '106'], ['add', '101'], ['add', '107'],
   ])
-  assert.deepEqual([...applied], [101, 107])
+  assert.equal(operations.every(([, reaction]) => typeof reaction === 'string'), true)
+  assert.deepEqual([...applied], ['101', '107'])
 })
 
 test('unknown recovered activity state removes catalog IDs and legacy Unicode artifacts', async () => {
@@ -403,8 +414,9 @@ test('unknown recovered activity state removes catalog IDs and legacy Unicode ar
   assert.equal(removed.includes('✍️'), true)
   assert.equal(removed.includes('1️⃣'), true)
   assert.equal(removed.includes('➕'), true)
-  assert.deepEqual(added, [101, 107])
-  assert.deepEqual([...applied], [101, 107])
+  assert.equal([...removed, ...added].every((reaction) => typeof reaction === 'string'), true)
+  assert.deepEqual(added, ['101', '107'])
+  assert.deepEqual([...applied], ['101', '107'])
 })
 
 test('inbound envelope preserves opaque ids and direct-message topology', () => {

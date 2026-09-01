@@ -368,8 +368,9 @@ function normalizedEmojiCharacter(value) {
   return value.replaceAll('\uFE0F', '')
 }
 
-function validReactionId(value) {
-  return Number.isSafeInteger(value) && value >= 0 || validString(value)
+function canonicalReactionId(value) {
+  if (Number.isSafeInteger(value) && value >= 0) return String(value)
+  return validString(value) ? value : null
 }
 
 export function resolveActivityReactionIds(catalog) {
@@ -381,16 +382,17 @@ export function resolveActivityReactionIds(catalog) {
     (reaction) => [normalizedEmojiCharacter(reaction), reaction]))
   const resolved = {}
   for (const entry of catalog.emojis) {
+    const reactionId = canonicalReactionId(entry?.id)
     if (!entry || typeof entry !== 'object' || !validString(entry.character)
-        || !validReactionId(entry.id)) {
+        || reactionId === null) {
       throw new Error('Cloak returned a malformed emoji catalog entry.')
     }
     const reaction = required.get(normalizedEmojiCharacter(entry.character))
     if (reaction === undefined) continue
-    if (Object.hasOwn(resolved, reaction) && resolved[reaction] !== entry.id) {
+    if (Object.hasOwn(resolved, reaction) && resolved[reaction] !== reactionId) {
       throw new Error(`Cloak returned ambiguous catalog IDs for activity reaction ${reaction}.`)
     }
-    resolved[reaction] = entry.id
+    resolved[reaction] = reactionId
   }
   const missing = ALL_ACTIVITY_REACTIONS.filter(
     (reaction) => !Object.hasOwn(resolved, reaction))
