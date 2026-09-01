@@ -34,7 +34,7 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
             WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
               AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated')
-              AND b.enabled AND b.channel_mode='text'
+              AND b.enabled AND b.channel_mode=@channel_mode
               AND b.conversation_kind=@conversation_kind
               AND b.native_scope_id IS NOT DISTINCT FROM @scope_id
               AND b.native_conversation_id=@conversation_id
@@ -62,6 +62,7 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
             command.Parameters.AddWithValue("conversation_id", receipt.Address.ConversationId);
             AddNullable(command, "thread_id", receipt.Address.ThreadId);
             command.Parameters.AddWithValue("user_id", receipt.NativeUserId);
+            command.Parameters.AddWithValue("channel_mode", receipt.ChannelMode);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
                 return ChannelRoutePreparationStatus.DeniedOrNotFound;

@@ -41,6 +41,7 @@ internal sealed class CloakAdapterSettings
     internal string StatePath { get; }
     internal string NodeExecutablePath { get; }
     internal string BridgeScriptPath { get; }
+    internal string MediaRootPath { get; }
     internal TimeSpan AuthenticationTimeout { get; }
 
     public CloakAdapterSettings(IConfiguration configuration)
@@ -51,6 +52,8 @@ internal sealed class CloakAdapterSettings
         BridgeScriptPath = FullPath(configuration["Channels:Cloak:BridgeScriptPath"]
                                     ?? Path.Combine(AppContext.BaseDirectory,
                                         "CloakAdapter", "bridge.mjs"), "bridge script path");
+        MediaRootPath = FullPath(configuration["Channels:Cloak:MediaRootPath"]
+                                 ?? "/tmp/harness-cloak-voice", "media root path");
         AuthenticationTimeout = TimeSpan.FromSeconds(ReadInt(
             configuration["Channels:Cloak:AuthenticationTimeoutSeconds"], 45, 5, 300));
     }
@@ -592,6 +595,20 @@ internal sealed class CloakBridgeLauncher(
             throw new ChannelAuthenticationUnavailableException(
                 "The Cloak adapter bridge is not installed.");
         Directory.CreateDirectory(Path.GetDirectoryName(keystorePath)!);
+        var mediaRoot = Path.Combine(settings.MediaRootPath, account.Id.ToString("N"));
+        Directory.CreateDirectory(mediaRoot);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(mediaRoot,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        foreach (var orphan in Directory.EnumerateFiles(mediaRoot, "*.audio"))
+        {
+            try { File.Delete(orphan); }
+            catch (IOException exception)
+            {
+                logger.LogWarning(exception,
+                    "Could not remove orphaned Cloak voice audio {AudioPath}", orphan);
+            }
+        }
         var start = new ProcessStartInfo
         {
             FileName = settings.NodeExecutablePath,
@@ -625,6 +642,7 @@ internal sealed class CloakBridgeLauncher(
                 mode = verification ? "verify" : "runtime",
                 token,
                 keystorePath,
+                mediaRoot,
                 gatewayUrl = configuration.GatewayUrl,
                 allowInsecure = configuration.AllowInsecure
             }, cancellationToken);
@@ -851,10 +869,16 @@ internal sealed class CloakBridgeProcess(
         CancellationToken cancellationToken) =>
         VoiceOperationAsync("voice_leave", null, cancellationToken);
 
+    internal Task<ChannelVoiceSession> PlayVoiceAsync(
+        string audioPath,
+        CancellationToken cancellationToken) =>
+        VoiceOperationAsync("voice_play", null, cancellationToken, audioPath);
+
     private async Task<ChannelVoiceSession> VoiceOperationAsync(
         string type,
         ChannelVoiceTarget? target,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? audioPath = null)
     {
         var operationId = Guid.NewGuid();
         var completion = new TaskCompletionSource<VoiceOperationResult>(
@@ -867,10 +891,12 @@ internal sealed class CloakBridgeProcess(
                 type,
                 operationId,
                 scopeId = target?.ScopeId,
-                conversationId = target?.ConversationId
+                conversationId = target?.ConversationId,
+                audioPath
             }, cancellationToken);
             var result = await completion.Task.WaitAsync(
-                TimeSpan.FromSeconds(30), cancellationToken);
+                type == "voice_play" ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(30),
+                cancellationToken);
             if (!result.Succeeded)
                 throw new ChannelProtocolException(
                     result.Error ?? "Cloak could not update its voice session.");
@@ -1067,6 +1093,10 @@ internal sealed class CloakBridgeProcess(
         string? conversationId = null;
         DateTime? joinedAt = null;
         var participants = new List<ChannelVoiceParticipant>();
+        var mediaReady = false;
+        var mediaState = "disconnected";
+        var canListen = false;
+        var canSpeak = false;
         if (status == "connected")
         {
             if (!TryReadBoundString(session, "scopeId", out scopeId)
@@ -1078,7 +1108,11 @@ internal sealed class CloakBridgeProcess(
                 || parsed.Kind == DateTimeKind.Unspecified
                 || !session.TryGetProperty("participants", out var participantValues)
                 || participantValues.ValueKind != JsonValueKind.Array
-                || participantValues.GetArrayLength() > ChannelVoiceContract.MaxParticipants)
+                || participantValues.GetArrayLength() > ChannelVoiceContract.MaxParticipants
+                || !TryReadBoolean(session, "mediaReady", out mediaReady)
+                || !TryReadBoundString(session, "mediaState", out mediaState)
+                || !TryReadBoolean(session, "canListen", out canListen)
+                || !TryReadBoolean(session, "canSpeak", out canSpeak))
                 return false;
             joinedAt = parsed.ToUniversalTime();
             foreach (var participant in participantValues.EnumerateArray())
@@ -1089,7 +1123,7 @@ internal sealed class CloakBridgeProcess(
             }
         }
         result = new(true, new(status, scopeId, conversationId, joinedAt,
-            participants.AsReadOnly()), null);
+            participants.AsReadOnly(), mediaReady, mediaState!, canListen, canSpeak), null);
         return true;
     }
 

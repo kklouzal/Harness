@@ -20,6 +20,7 @@ internal sealed record ChannelInboundReceipt(
     string? NativeGroupId,
     string? Content,
     DateTime? OccurredAt,
+    string ChannelMode,
     int AttemptCount);
 
 internal sealed class ChannelInboxStore(
@@ -41,12 +42,12 @@ internal sealed class ChannelInboxStore(
                 id, owner_user_id, account_id, event_key, kind, conversation_kind,
                 native_scope_id, native_conversation_id, native_thread_id,
                 native_user_id, native_user_display_name, native_message_id,
-                native_group_id, content, occurred_at)
+                native_group_id, content, occurred_at, channel_mode)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
                 @user_id, @user_display_name, @message_id, @group_id, @content,
-                @occurred_at)
+                @occurred_at, @channel_mode)
             ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -68,6 +69,7 @@ internal sealed class ChannelInboxStore(
         AddNullableText(command, "content", input.Content);
         command.Parameters.Add("occurred_at", NpgsqlDbType.TimestampTz).Value =
             (object?)input.OccurredAt ?? DBNull.Value;
+        command.Parameters.AddWithValue("channel_mode", input.ChannelMode);
         if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
     }
 
@@ -96,7 +98,7 @@ internal sealed class ChannelInboxStore(
                       e.native_conversation_id, e.native_thread_id,
                       e.native_user_id, e.native_user_display_name,
                       e.native_message_id, e.native_group_id, e.content,
-                      e.occurred_at, e.attempt_count;
+                      e.occurred_at, e.channel_mode, e.attempt_count;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -111,7 +113,8 @@ internal sealed class ChannelInboxStore(
             reader.GetString(9), reader.IsDBNull(10) ? null : reader.GetString(10),
             reader.GetString(11), reader.IsDBNull(12) ? null : reader.GetString(12),
             reader.IsDBNull(13) ? null : reader.GetString(13),
-            reader.IsDBNull(14) ? null : reader.GetDateTime(14), reader.GetInt32(15));
+            reader.IsDBNull(14) ? null : reader.GetDateTime(14), reader.GetString(15),
+            reader.GetInt32(16));
     }
 
     internal async Task FinishAsync(
@@ -402,7 +405,7 @@ internal sealed class ChannelInboxWorker(
              AND c.owner_user_id = b.owner_user_id
             WHERE a.id = @account_id AND a.owner_user_id = @owner_user_id
               AND a.enabled AND a.authentication_state IN ('not_required', 'authenticated')
-              AND b.enabled AND b.channel_mode='text'
+              AND b.enabled AND b.channel_mode=@channel_mode
               AND b.conversation_kind = @conversation_kind
               AND b.native_scope_id IS NOT DISTINCT FROM @scope_id
               AND b.native_conversation_id = @conversation_id
@@ -436,6 +439,7 @@ internal sealed class ChannelInboxWorker(
             route.Parameters.AddWithValue("conversation_id", receipt.Address.ConversationId);
             ChannelInboxStore.AddNullableText(route, "thread_id", receipt.Address.ThreadId);
             route.Parameters.AddWithValue("user_id", receipt.NativeUserId);
+            route.Parameters.AddWithValue("channel_mode", receipt.ChannelMode);
             await using var reader = await route.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
                 return new(ConversationTurnAdmissionStatus.NotFound);
@@ -527,7 +531,7 @@ internal sealed class ChannelTypingWorker(
               ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
             INNER JOIN channel_accounts a
               ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
-            WHERE e.status='admitted' AND e.kind='message'
+            WHERE e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
               AND r.status IN ('queued','running')
               AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated')
@@ -646,7 +650,7 @@ internal sealed class ChannelOutboxStore(
                 WHERE run_id=r.id AND owner_user_id=r.owner_user_id AND role='assistant'
                 ORDER BY run_sequence DESC, created_at DESC, id DESC LIMIT 1
             ) terminal ON TRUE
-            WHERE e.status='admitted' AND e.kind='message'
+            WHERE e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
               AND r.status IN ('succeeded','failed')
               AND (r.status <> 'succeeded' OR terminal.content IS NOT NULL)
             ON CONFLICT (source_event_id) DO NOTHING;

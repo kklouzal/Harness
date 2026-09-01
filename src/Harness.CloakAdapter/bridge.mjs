@@ -1,14 +1,21 @@
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { resolve } from 'node:path'
-import { Client, parseFileRefs } from '@cloak-software/bot-sdk'
+import { lstat } from 'node:fs/promises'
+import { dirname, relative, resolve } from 'node:path'
+import {
+  Client, VoiceMediaSession, ffmpegResource, parseFileRefs, probeVoiceRuntime,
+} from '@cloak-software/bot-sdk'
 
 const MAX_LINE_BYTES = 8_388_608
 const MAX_CONTENT_CHARS = 1_048_576
 const MAX_INBOUND_CONTENT_CHARS = 20_000
 const MAX_CONTROL_ARGUMENT_CHARS = 500
 const MAX_VOICE_PARTICIPANTS = 10_000
+const MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024
 const MAX_SEND_CHUNK_BYTES = 524_288
+// The current SDK deliberately hides remote tracks. Flip this only when its
+// supported receive callback is wired to the voice_utterance spool contract.
+const VOICE_INPUT_AVAILABLE = false
 const RECENT_SEND_MS = 30_000
 const MAX_RECENT_SENDS = 10_000
 const MAX_RECENT_MESSAGES = 1_000
@@ -25,7 +32,7 @@ const ALL_ACTIVITY_REACTIONS = Object.freeze([
 
 export const REQUIRED_PERMISSIONS = Object.freeze([
   'view_text', 'message_send', 'send_in_thread', 'reaction_add',
-  'message_read_history', 'commands', 'voice_connect',
+  'message_read_history', 'commands', 'voice_connect', 'voice_listen',
 ])
 
 let client = null
@@ -34,6 +41,8 @@ let terminalFailure = false
 let inputStarted = false
 let sendChain = Promise.resolve()
 let credentialToRedact = null
+let mediaRoot = null
+let voiceMedia = null
 const recentSends = []
 const recentMessages = new Map()
 
@@ -90,6 +99,7 @@ export function permissionsEnvelope(permissions) {
     messageReadHistory: granted(permissions.message_read_history),
     commands: granted(permissions.commands),
     voiceConnect: granted(permissions.voice_connect),
+    voiceListen: granted(permissions.voice_listen),
   }
 }
 
@@ -106,7 +116,8 @@ export function parseStartup(value) {
   if (!value || typeof value !== 'object' || !['runtime', 'verify'].includes(value.mode)
       || !validString(value.token, 8_192) || tokenParts.length !== 3
       || tokenParts.some((part) => !validString(part, 4_096))
-      || /\s/.test(value.token) || !validString(value.keystorePath, 4_096)) {
+      || /\s/.test(value.token) || !validString(value.keystorePath, 4_096)
+      || !validString(value.mediaRoot, 4_096)) {
     throw new Error('Invalid Cloak bridge startup message.')
   }
   if (value.gatewayUrl != null
@@ -119,6 +130,7 @@ export function parseStartup(value) {
     mode: value.mode,
     token: value.token,
     keystorePath: value.keystorePath,
+    mediaRoot: resolve(value.mediaRoot),
     gatewayUrl: value.gatewayUrl ?? undefined,
     allowInsecure: value.allowInsecure === true,
   }
@@ -180,13 +192,18 @@ export function validateActivityCommand(command) {
 export function validateVoiceCommand(command) {
   if (!command || typeof command !== 'object'
       || !validString(command.operationId, 100)
-      || !['voice_status', 'voice_join', 'voice_leave'].includes(command.type)) {
+      || !['voice_status', 'voice_join', 'voice_leave', 'voice_play'].includes(command.type)) {
     throw new Error('Invalid Cloak voice command.')
   }
   if (command.type === 'voice_join') {
     if (!validString(command.scopeId) || !validString(command.conversationId))
       throw new Error('Invalid Cloak voice target.')
-  } else if (command.scopeId != null || command.conversationId != null) {
+  } else if (command.type === 'voice_play') {
+    if (!validString(command.audioPath, 4_096)
+        || command.scopeId != null || command.conversationId != null)
+      throw new Error('Invalid Cloak voice playback command.')
+  } else if (command.scopeId != null || command.conversationId != null
+      || command.audioPath != null) {
     throw new Error('Unexpected Cloak voice target.')
   }
   return command
@@ -211,6 +228,7 @@ export function voiceSessionEnvelope(activeClient) {
       throw new Error('Cloak returned an invalid voice participant.')
     participantIds.add(participant.userId)
   }
+  const canListen = voiceMedia?.scope === 'room' && VOICE_INPUT_AVAILABLE
   return {
     status: 'connected',
     scopeId: connection.serverId,
@@ -224,7 +242,67 @@ export function voiceSessionEnvelope(activeClient) {
       serverDeafened: participant.serverDeafened,
       reconnecting: participant.reconnecting,
     })),
+    mediaReady: voiceMedia !== null,
+    mediaState: voiceMedia === null ? 'unavailable'
+      : canListen ? 'duplexReady' : 'publishReady',
+    canListen,
+    canSpeak: voiceMedia !== null,
   }
+}
+
+async function detachVoiceMedia() {
+  const session = voiceMedia
+  voiceMedia = null
+  if (session) await session.detach()
+}
+
+async function attachVoiceMedia(connection) {
+  await detachVoiceMedia()
+  const runtime = await probeVoiceRuntime()
+  if (!runtime?.available) throw new Error(runtime?.error ?? 'Cloak voice runtime is unavailable.')
+  const voiceKey = await client.voiceKeys.acquireVoiceKey(connection.serverId)
+  voiceMedia = await VoiceMediaSession.attach({
+    url: connection.url,
+    token: connection.token,
+    botId: client.user.id,
+    serverId: connection.serverId,
+    voiceKey,
+    keys: client.voiceKeys,
+    deafened: connection.selfDeafened,
+    sampleRate: 48_000,
+    channels: 1,
+  })
+}
+
+export async function validateVoiceAudioPath(path, root = mediaRoot) {
+  if (!validString(path, 4_096) || !validString(root, 4_096))
+    throw new Error('Invalid Cloak voice audio path.')
+  const absolute = resolve(path)
+  const rel = relative(resolve(root), absolute)
+  if (!rel || rel.startsWith('..') || resolve(dirname(absolute)) !== resolve(root))
+    throw new Error('Cloak voice audio must be an immediate child of its media spool.')
+  const info = await lstat(absolute)
+  if (!info.isFile() || info.isSymbolicLink() || info.size <= 0
+      || info.size > MAX_VOICE_AUDIO_BYTES)
+    throw new Error('Cloak voice audio file is invalid.')
+  return absolute
+}
+
+// Stable handoff for the SDK's forthcoming receive/utterance hook. The media
+// callback owns VAD and WAV spooling; Core owns authorization, STT, admission,
+// transcript durability, response generation, and deletion of this file.
+export function voiceUtteranceEnvelope(input) {
+  if (!input || typeof input !== 'object'
+      || !validString(input.eventKey) || !validString(input.messageId)
+      || !validString(input.scopeId) || !validString(input.conversationId)
+      || !validString(input.userId)
+      || input.userDisplayName != null && !validString(input.userDisplayName)
+      || !validString(input.audioPath, 4_096)
+      || !validString(input.mediaType, 100) || !input.mediaType.startsWith('audio/')
+      || input.occurredAt != null && (!validString(input.occurredAt, 100)
+          || !Number.isFinite(Date.parse(input.occurredAt))))
+    throw new Error('Invalid Cloak voice utterance.')
+  return { ...input, type: 'voice_utterance' }
 }
 
 export function activityReactions(command) {
@@ -516,15 +594,27 @@ async function handleVoice(command) {
     if (command.type === 'voice_join') {
       const current = client.voiceConnection()
       if (current && (current.serverId !== command.scopeId
-          || current.channelId !== command.conversationId)) await client.leaveVoice()
+          || current.channelId !== command.conversationId)) {
+        await detachVoiceMedia(); await client.leaveVoice()
+      }
       if (!client.voiceConnection()) {
-        // No media providers are connected yet. Join muted and deafened so the
-        // control-plane foundation cannot capture or publish audio accidentally.
         await client.joinVoice(command.scopeId, command.conversationId,
-          { muted: true, deafened: true })
-      } else await client.setVoiceSelfState({ muted: true, deafened: true })
+          { muted: false, deafened: !VOICE_INPUT_AVAILABLE })
+      } else await client.setVoiceSelfState({
+        muted: false, deafened: !VOICE_INPUT_AVAILABLE,
+      })
+      try { await attachVoiceMedia(client.voiceConnection()) }
+      catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
       await client.refreshVoiceRoster(command.scopeId)
-    } else if (command.type === 'voice_leave') await client.leaveVoice()
+    } else if (command.type === 'voice_leave') {
+      await detachVoiceMedia(); await client.leaveVoice()
+    } else if (command.type === 'voice_play') {
+      if (!voiceMedia) throw new Error('Cloak voice media is not attached.')
+      const audioPath = await validateVoiceAudioPath(command.audioPath)
+      await voiceMedia.player.play(ffmpegResource(audioPath, {
+        sampleRate: 48_000, channels: 1,
+      }))
+    }
     emit({ type: 'voice_result', operationId: command.operationId,
       succeeded: true, session: voiceSessionEnvelope(client) })
   } catch (reason) {
@@ -538,6 +628,9 @@ async function shutdown(exitCode = 0) {
   stopping = true
   const activeClient = client
   client = null
+  try { await detachVoiceMedia() } catch (reason) {
+    emit({ type: 'error', error: safeError(reason) }); exitCode = 1
+  }
   if (activeClient?.voiceConnection()) {
     try { await activeClient.leaveVoice() } catch (reason) {
       emit({ type: 'error', error: safeError(reason) }); exitCode = 1
@@ -555,6 +648,9 @@ async function shutdown(exitCode = 0) {
 async function quiesce() {
   const activeClient = client
   client = null
+  try { await detachVoiceMedia() } catch (reason) {
+    emit({ type: 'error', error: safeError(reason) })
+  }
   try { if (activeClient) await activeClient.destroy() } catch (reason) {
     emit({ type: 'error', error: safeError(reason) })
   }
@@ -563,6 +659,7 @@ async function quiesce() {
 async function start(raw) {
   const config = parseStartup(raw)
   credentialToRedact = config.token
+  mediaRoot = config.mediaRoot
   const activeClient = new Client({
     token: config.token, keystorePath: config.keystorePath,
     ...(config.gatewayUrl ? { url: config.gatewayUrl } : {}),
@@ -625,6 +722,23 @@ async function start(raw) {
     } else emit({ type: 'lifecycle', status: 'disconnected', error: safeError(reason) })
   })
   activeClient.on('permissionsUpdate', (permissions) => emit(permissionsEnvelope(permissions)))
+  activeClient.on('voiceKeyUpdate', ({ serverId }) => {
+    const connection = activeClient.voiceConnection()
+    if (!voiceMedia || !connection || connection.serverId !== serverId) return
+    sendChain = sendChain.then(async () => {
+      try { await voiceMedia.setVoiceKey(activeClient.voiceKeys.getVoiceKey(serverId)) }
+      catch (reason) {
+        emit({ type: 'error', error: safeError(reason) })
+        const channelId = connection.channelId
+        await detachVoiceMedia()
+        await activeClient.leaveVoice()
+        const replacement = await activeClient.joinVoice(serverId, channelId, {
+          muted: false, deafened: !VOICE_INPUT_AVAILABLE,
+        })
+        await attachVoiceMedia(replacement)
+      }
+    }).catch((reason) => emit({ type: 'error', error: safeError(reason) }))
+  })
   activeClient.on('sendRejected', (rejection) => emit({
     type: 'send_rejected', deliveryId: attributeRejection(rejection),
     attribution: 'best_effort', code: rejection.code,
@@ -700,7 +814,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         type: 'activity_result', activityId: value?.activityId ?? null,
         succeeded: false, retryable: true, error: safeError(reason),
       }))
-    } else if (['voice_status', 'voice_join', 'voice_leave'].includes(value?.type)) {
+    } else if (['voice_status', 'voice_join', 'voice_leave', 'voice_play'].includes(value?.type)) {
       sendChain = sendChain.then(() => handleVoice(value)).catch((reason) => emit({
         type: 'voice_result', operationId: value?.operationId ?? null,
         succeeded: false, error: safeError(reason),

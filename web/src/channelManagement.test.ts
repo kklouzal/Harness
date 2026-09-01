@@ -128,19 +128,19 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
   ] }]))
 })
 
-test('voice sessions expose control state while media remains unavailable', () => {
+test('voice sessions expose media readiness without leaking transport details', () => {
   assert.deepEqual(decodeChannelVoiceSession({
     status: 'connected', scopeId: 'server', conversationId: 'voice',
     joinedAt: timestamp, participants: [{ nativeUserId: 'speaker', muted: false,
       deafened: false, serverMuted: false, serverDeafened: false,
       reconnecting: false }],
-    mediaReady: false, mediaState: 'awaitingMediaIntegration',
-    canListen: false, canSpeak: false,
+    mediaReady: true, mediaState: 'publishReady',
+    canListen: false, canSpeak: true,
   }).participants[0]?.nativeUserId, 'speaker')
   assert.throws(() => decodeChannelVoiceSession({
     status: 'connected', scopeId: 'server', conversationId: 'voice',
-    joinedAt: timestamp, participants: [], mediaReady: true,
-    mediaState: 'awaitingMediaIntegration', canListen: false, canSpeak: false,
+    joinedAt: timestamp, participants: [], mediaReady: false,
+    mediaState: 'publishReady', canListen: false, canSpeak: true,
   }))
 })
 

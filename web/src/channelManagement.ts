@@ -130,10 +130,10 @@ export type ChannelVoiceSession = {
     serverDeafened: boolean
     reconnecting: boolean
   }[]
-  mediaReady: false
-  mediaState: 'awaitingMediaIntegration'
-  canListen: false
-  canSpeak: false
+  mediaReady: boolean
+  mediaState: 'disconnected' | 'unavailable' | 'publishReady' | 'duplexReady'
+  canListen: boolean
+  canSpeak: boolean
 }
 
 type ChannelConversationRotation = {
@@ -457,8 +457,10 @@ export function decodeChannelVoiceSession(value: unknown): ChannelVoiceSession {
       || !(item.joinedAt === null || timestamp(item.joinedAt))
       || !(item.participants === null || Array.isArray(item.participants))
       || Array.isArray(item.participants) && item.participants.length > 10_000
-      || item.mediaReady !== false || item.mediaState !== 'awaitingMediaIntegration'
-      || item.canListen !== false || item.canSpeak !== false) {
+      || typeof item.mediaReady !== 'boolean'
+      || !['disconnected', 'unavailable', 'publishReady', 'duplexReady']
+        .includes(String(item.mediaState))
+      || typeof item.canListen !== 'boolean' || typeof item.canSpeak !== 'boolean') {
     throw new Error('Channel voice-session response is invalid.')
   }
   const participants = (item.participants ?? []).map((candidate: unknown) => {
@@ -484,16 +486,30 @@ export function decodeChannelVoiceSession(value: unknown): ChannelVoiceSession {
       && (item.scopeId === null || item.conversationId === null || item.joinedAt === null)) {
     throw new Error('Channel voice-session response is invalid.')
   }
+  if (item.status === 'connected'
+      && (item.mediaReady !== (item.canListen || item.canSpeak)
+          || item.mediaState === 'unavailable' && (item.canListen || item.canSpeak)
+          || item.mediaState === 'publishReady' && (!item.canSpeak || item.canListen)
+          || item.mediaState === 'duplexReady' && (!item.canListen || !item.canSpeak)
+          || item.mediaState === 'disconnected')) {
+    throw new Error('Channel voice-session response is invalid.')
+  }
+  if (item.status === 'disconnected'
+      && (item.scopeId !== null || item.conversationId !== null || item.joinedAt !== null
+          || item.mediaReady || item.mediaState !== 'disconnected'
+          || item.canListen || item.canSpeak)) {
+    throw new Error('Channel voice-session response is invalid.')
+  }
   return {
     status: item.status as ChannelVoiceSession['status'],
     scopeId: item.scopeId,
     conversationId: item.conversationId,
     joinedAt: item.joinedAt,
     participants,
-    mediaReady: false,
-    mediaState: 'awaitingMediaIntegration',
-    canListen: false,
-    canSpeak: false,
+    mediaReady: item.mediaReady,
+    mediaState: item.mediaState as ChannelVoiceSession['mediaState'],
+    canListen: item.canListen,
+    canSpeak: item.canSpeak,
   }
 }
 

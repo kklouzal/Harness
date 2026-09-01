@@ -274,13 +274,11 @@ internal sealed record ChannelVoiceSession(
     string? ScopeId = null,
     string? ConversationId = null,
     DateTime? JoinedAt = null,
-    IReadOnlyList<ChannelVoiceParticipant>? Participants = null)
-{
-    public bool MediaReady => false;
-    public string MediaState => "awaitingMediaIntegration";
-    public bool CanListen => false;
-    public bool CanSpeak => false;
-}
+    IReadOnlyList<ChannelVoiceParticipant>? Participants = null,
+    bool MediaReady = false,
+    string MediaState = "disconnected",
+    bool CanListen = false,
+    bool CanSpeak = false);
 
 internal static class ChannelVoiceContract
 {
@@ -292,7 +290,9 @@ internal static class ChannelVoiceContract
         if (session.Status == "disconnected")
         {
             if (session.ScopeId is not null || session.ConversationId is not null
-                || session.JoinedAt is not null || session.Participants?.Count > 0)
+                || session.JoinedAt is not null || session.Participants?.Count > 0
+                || session.MediaReady || session.CanListen || session.CanSpeak
+                || session.MediaState != "disconnected")
                 throw new ChannelProtocolException(
                     "Channel adapter returned inconsistent disconnected voice state.");
             return session with { Participants = Array.Empty<ChannelVoiceParticipant>() };
@@ -303,6 +303,16 @@ internal static class ChannelVoiceContract
             || session.Participants.Count > MaxParticipants)
             throw new ChannelProtocolException(
                 "Channel adapter returned invalid voice-session state.");
+        if (session.MediaReady != (session.CanListen || session.CanSpeak)
+            || session.MediaState switch
+            {
+                "unavailable" => session.CanListen || session.CanSpeak,
+                "publishReady" => !session.CanSpeak || session.CanListen,
+                "duplexReady" => !session.CanListen || !session.CanSpeak,
+                _ => true
+            })
+            throw new ChannelProtocolException(
+                "Channel adapter returned inconsistent voice-media state.");
         var scopeId = ValidateIdentifier(session.ScopeId, "Voice scope ID");
         var conversationId = ValidateIdentifier(
             session.ConversationId, "Voice conversation ID");
@@ -387,7 +397,8 @@ internal sealed record ChannelInboundEnvelope(
     string NativeMessageId,
     string? NativeGroupId,
     string? Content,
-    DateTime? OccurredAt);
+    DateTime? OccurredAt,
+    string ChannelMode = "text");
 
 internal static class ChannelInboundContract
 {
@@ -402,6 +413,12 @@ internal static class ChannelInboundContract
         if (input.ConversationKind is not ("direct" or "group"))
             throw new ChannelProtocolException(
                 "Channel adapter returned an unknown conversation kind.");
+        if (input.ChannelMode is not ("text" or "voice")
+            || input.ChannelMode == "voice" && (input.Kind != "message"
+                || input.ConversationKind != "group" || input.Address.ScopeId is null
+                || input.Address.ThreadId is not null))
+            throw new ChannelProtocolException(
+                "Channel adapter returned an invalid channel mode.");
         var address = ChannelManagementValidation.ValidateNativeAddress(input.Address);
         var nativeUserId = ChannelManagementValidation.ValidateNativeIdentifier(
             input.NativeUserId, "Native user ID");

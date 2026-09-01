@@ -10,6 +10,70 @@ namespace Harness.Server.Tests;
 public sealed class ChannelTransportPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task VoiceTurnsUseTheirOwnAdmissionAndPlaybackLedger()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-voice-{Guid.NewGuid():N}", "Channel Voice"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id, channelMode: "voice");
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var textOutbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+            var voiceOutbox = factory.Services.GetRequiredService<ChannelVoiceOutboxStore>();
+            var worker = new ChannelInboxWorker(
+                inbox,
+                factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
+                factory.Services.GetRequiredService<IChannelConversationControl>(),
+                factory.Services.GetRequiredService<ChannelCommandService>(),
+                factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
+                factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
+                factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
+                factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
+                factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
+                NullLogger<ChannelInboxWorker>.Instance);
+            var account = new ChannelAccountContext(accountId, owner.Id,
+                CloakChannelAdapter.Type,
+                System.Text.Json.JsonSerializer.SerializeToElement(new { }));
+            await inbox.ReceiveAsync(account,
+                Envelope("utterance", "allowed", "hello from voice") with
+                {
+                    ChannelMode = "voice"
+                }, CancellationToken.None);
+            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await worker.ProcessAsync(receipt, CancellationToken.None);
+            var runId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+            Assert.Equal("voice", await ScalarAsync<string>(connectionString,
+                "SELECT channel_mode FROM channel_inbound_events WHERE id=@id", receipt.Id));
+
+            await CompleteRunAsync(connectionString, runId, owner.Id, conversation.Id,
+                "voice response");
+            await textOutbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            Assert.Null(await textOutbox.ClaimAsync(CancellationToken.None));
+            await voiceOutbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            var delivery = Require(await voiceOutbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("voice response", delivery.Content);
+            Assert.Equal(new ChannelVoiceTarget("server", "channel"), delivery.Target);
+            await voiceOutbox.CompleteAsync(delivery, "played", null,
+                CancellationToken.None);
+            Assert.Equal("played", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_voice_outbox WHERE id=@id", delivery.Id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ActivityReactionsTrackAuthorizedTurnAndCleanAfterDelivery()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -628,7 +692,8 @@ public sealed class ChannelTransportPostgreSqlTests
         Guid agentId,
         Guid conversationId,
         string accountType = CloakChannelAdapter.Type,
-        string routingMode = "single")
+        string routingMode = "single",
+        string channelMode = "text")
     {
         const string sql = """
             INSERT INTO channel_accounts (
@@ -639,9 +704,10 @@ public sealed class ChannelTransportPostgreSqlTests
             INSERT INTO channel_bindings (
                 id, owner_user_id, account_id, agent_id, conversation_id,
                 display_name, conversation_kind, native_scope_id,
-                native_conversation_id, routing_mode, enabled)
+                native_conversation_id, routing_mode, channel_mode, enabled)
             VALUES (@binding, @owner, @account, @agent, @conversation,
-                    'Cloak channel', 'group', 'server', 'channel', @routing_mode, TRUE);
+                    'Cloak channel', 'group', 'server', 'channel', @routing_mode,
+                    @channel_mode, TRUE);
             INSERT INTO channel_allowed_users (
                 id, owner_user_id, binding_id, native_user_id, display_name, enabled)
             VALUES (gen_random_uuid(), @owner, @binding, 'allowed', 'Allowed', TRUE);
@@ -656,6 +722,7 @@ public sealed class ChannelTransportPostgreSqlTests
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("type", accountType);
         command.Parameters.AddWithValue("routing_mode", routingMode);
+        command.Parameters.AddWithValue("channel_mode", channelMode);
         await command.ExecuteNonQueryAsync();
     }
 

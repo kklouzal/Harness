@@ -1,0 +1,91 @@
+diff --git a/node_modules/@livekit/rtc-node/dist/e2ee.cjs b/node_modules/@livekit/rtc-node/dist/e2ee.cjs
+index e3c059b..60367fb 100644
+--- a/node_modules/@livekit/rtc-node/dist/e2ee.cjs
++++ b/node_modules/@livekit/rtc-node/dist/e2ee.cjs
+@@ -99,14 +99,15 @@ class KeyProvider {
+     });
+     return res.message.value.newKey;
+   }
+-  setKey(participantIdentity, keyIndex) {
++  setKey(participantIdentity, key, keyIndex) {
+     const req = new import_rtc_ffi_bindings.E2eeRequest({
+       roomHandle: this.roomHandle,
+       message: {
+         case: "setKey",
+         value: new import_rtc_ffi_bindings.SetKeyRequest({
+           keyIndex,
+-          participantIdentity
++          participantIdentity,
++          key
+         })
+       }
+     });
+diff --git a/node_modules/@livekit/rtc-node/dist/e2ee.d.cts b/node_modules/@livekit/rtc-node/dist/e2ee.d.cts
+index 909dc9e..f8a7297 100644
+--- a/node_modules/@livekit/rtc-node/dist/e2ee.d.cts
++++ b/node_modules/@livekit/rtc-node/dist/e2ee.d.cts
+@@ -20,7 +20,7 @@ declare class KeyProvider {
+     setSharedKey(sharedKey: Uint8Array, keyIndex: number): void;
+     exportSharedKey(keyIndex: number): Uint8Array;
+     ratchetSharedKey(keyIndex: number): Uint8Array;
+-    setKey(participantIdentity: string, keyIndex: number): void;
++    setKey(participantIdentity: string, key: Uint8Array, keyIndex: number): void;
+     exportKey(participantIdentity: string, keyIndex: number): Uint8Array;
+     ratchetKey(participantIdentity: string, keyIndex: number): Uint8Array;
+ }
+diff --git a/node_modules/@livekit/rtc-node/dist/e2ee.d.ts b/node_modules/@livekit/rtc-node/dist/e2ee.d.ts
+index 909dc9e..f8a7297 100644
+--- a/node_modules/@livekit/rtc-node/dist/e2ee.d.ts
++++ b/node_modules/@livekit/rtc-node/dist/e2ee.d.ts
+@@ -20,7 +20,7 @@ declare class KeyProvider {
+     setSharedKey(sharedKey: Uint8Array, keyIndex: number): void;
+     exportSharedKey(keyIndex: number): Uint8Array;
+     ratchetSharedKey(keyIndex: number): Uint8Array;
+-    setKey(participantIdentity: string, keyIndex: number): void;
++    setKey(participantIdentity: string, key: Uint8Array, keyIndex: number): void;
+     exportKey(participantIdentity: string, keyIndex: number): Uint8Array;
+     ratchetKey(participantIdentity: string, keyIndex: number): Uint8Array;
+ }
+diff --git a/node_modules/@livekit/rtc-node/dist/e2ee.js b/node_modules/@livekit/rtc-node/dist/e2ee.js
+index f3257a2..43322b3 100644
+--- a/node_modules/@livekit/rtc-node/dist/e2ee.js
++++ b/node_modules/@livekit/rtc-node/dist/e2ee.js
+@@ -84,14 +84,15 @@ class KeyProvider {
+     });
+     return res.message.value.newKey;
+   }
+-  setKey(participantIdentity, keyIndex) {
++  setKey(participantIdentity, key, keyIndex) {
+     const req = new E2eeRequest({
+       roomHandle: this.roomHandle,
+       message: {
+         case: "setKey",
+         value: new SetKeyRequest({
+           keyIndex,
+-          participantIdentity
++          participantIdentity,
++          key
+         })
+       }
+     });
+diff --git a/node_modules/@livekit/rtc-node/src/e2ee.ts b/node_modules/@livekit/rtc-node/src/e2ee.ts
+index b1d0bf4..19486f3 100644
+--- a/node_modules/@livekit/rtc-node/src/e2ee.ts
++++ b/node_modules/@livekit/rtc-node/src/e2ee.ts
+@@ -123,7 +123,7 @@ export class KeyProvider {
+     return (res.message.value as RatchetSharedKeyResponse).newKey!;
+   }
+ 
+-  setKey(participantIdentity: string, keyIndex: number) {
++  setKey(participantIdentity: string, key: Uint8Array, keyIndex: number) {
+     const req = new E2eeRequest({
+       roomHandle: this.roomHandle,
+       message: {
+@@ -131,6 +131,7 @@ export class KeyProvider {
+         value: new SetKeyRequest({
+           keyIndex: keyIndex,
+           participantIdentity: participantIdentity,
++          key: key,
+         }),
+       },
+     });

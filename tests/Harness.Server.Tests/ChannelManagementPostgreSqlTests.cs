@@ -525,7 +525,7 @@ public sealed class ChannelManagementPostgreSqlTests
             Assert.Equal("guild-1", joinedVoice.GetProperty("scopeId").GetString());
             Assert.Equal("voice-1", joinedVoice.GetProperty("conversationId").GetString());
             Assert.False(joinedVoice.GetProperty("mediaReady").GetBoolean());
-            Assert.Equal("awaitingMediaIntegration",
+            Assert.Equal("unavailable",
                 joinedVoice.GetProperty("mediaState").GetString());
             using var leaveVoice = await client.PostAsync(
                 $"/api/channel-bindings/{voiceBindingId}/voice/leave", null);
@@ -837,7 +837,7 @@ public sealed class ChannelManagementPostgreSqlTests
         {
             var session = new ChannelVoiceSession(
                 "connected", target.ScopeId, target.ConversationId, DateTime.UtcNow,
-                Array.Empty<ChannelVoiceParticipant>());
+                Array.Empty<ChannelVoiceParticipant>(), MediaState: "unavailable");
             _voice[account.Id] = session;
             return Task.FromResult(session);
         }

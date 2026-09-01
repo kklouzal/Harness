@@ -292,7 +292,7 @@ internal sealed class ChannelActivityWorker(
             INNER JOIN channel_accounts a
               ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
             LEFT JOIN channel_outbox o ON o.source_event_id=e.id
-            WHERE e.status='admitted' AND e.kind='message'
+            WHERE e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
               AND (r.status IN ('queued','running')
                    OR e.activity_reaction_cleanup_required
                    OR o.status IN ('queued','sending'))

@@ -9,7 +9,8 @@ RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app -
 FROM node:24.13.1-bookworm-slim AS cloak-adapter
 WORKDIR /cloak
 COPY src/Harness.CloakAdapter/package.json src/Harness.CloakAdapter/package-lock.json ./
-RUN npm ci --omit=optional --ignore-scripts \
+COPY src/Harness.CloakAdapter/patches ./patches
+RUN npm ci \
     && npm cache clean --force
 COPY src/Harness.CloakAdapter/bridge.mjs ./bridge.mjs
 
@@ -107,6 +108,7 @@ RUN apt-get update \
         bash \
         curl \
         fd-find \
+        ffmpeg \
         file \
         git \
         jq \

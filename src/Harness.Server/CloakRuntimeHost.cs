@@ -127,6 +127,7 @@ internal sealed class CloakRuntimeHost(
     ICloakBridgeLauncher bridge,
     ChannelInboxStore inbox,
     ChannelOutboxStore outbox,
+    ChannelVoiceIngressQueue voiceIngress,
     ChannelRuntimeWakeSignal wakeSignal,
     ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport
 {
@@ -222,6 +223,17 @@ internal sealed class CloakRuntimeHost(
         return process is null
             ? new("disconnected")
             : await process.LeaveVoiceAsync(cancellationToken);
+    }
+
+    internal async Task<ChannelVoiceSession> PlayVoiceAsync(
+        Guid accountId,
+        string audioPath,
+        CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken)
+            ?? throw new ChannelAuthenticationUnavailableException(
+                "The Cloak account is not connected.");
+        return await process.PlayVoiceAsync(audioPath, cancellationToken);
     }
 
     private async Task<CloakBridgeProcess?> ReadReadyProcessAsync(
@@ -398,7 +410,8 @@ internal sealed class CloakRuntimeHost(
                         out var sendInThread, out var reactionAdd,
                         out var messageReadHistory,
                         out var commands,
-                        out var voiceConnect)) break;
+                        out var voiceConnect,
+                        out var voiceListen)) break;
                     string? warning;
                     bool ready;
                     await _gate.WaitAsync();
@@ -407,11 +420,11 @@ internal sealed class CloakRuntimeHost(
                         if (!_permissionWarnings.TryGetValue(account.Id, out var warnings))
                             _permissionWarnings[account.Id] = warnings = [];
                         if (viewText && messageSend && sendInThread && reactionAdd
-                            && messageReadHistory && commands && voiceConnect)
+                            && messageReadHistory && commands && voiceConnect && voiceListen)
                             warnings.Remove(serverId!);
                         else
                         {
-                            var missing = new List<string>(7);
+                            var missing = new List<string>(8);
                             if (!viewText) missing.Add("view_text");
                             if (!messageSend) missing.Add("message_send");
                             if (!sendInThread) missing.Add("send_in_thread");
@@ -419,6 +432,7 @@ internal sealed class CloakRuntimeHost(
                             if (!messageReadHistory) missing.Add("message_read_history");
                             if (!commands) missing.Add("commands");
                             if (!voiceConnect) missing.Add("voice_connect");
+                            if (!voiceListen) missing.Add("voice_listen");
                             warnings[serverId!] =
                                 $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
                         }
@@ -434,6 +448,21 @@ internal sealed class CloakRuntimeHost(
             case "inbound":
                 await inbox.ReceiveAsync(
                     account, CloakInboundMapper.Parse(value), CancellationToken.None);
+                break;
+            case "voice_utterance":
+                try
+                {
+                    if (!voiceIngress.TryEnqueue(account, CloakVoiceUtterance.Parse(value)))
+                        logger.LogWarning(
+                            "Cloak voice ingress is full; dropped utterance for account {AccountId}",
+                            account.Id);
+                }
+                catch (ChannelProtocolException exception)
+                {
+                    logger.LogWarning(exception,
+                        "Cloak returned an invalid voice utterance for account {AccountId}",
+                        account.Id);
+                }
                 break;
             case "dropped":
                 {
@@ -635,7 +664,8 @@ internal sealed class CloakRuntimeHost(
         out bool reactionAdd,
         out bool messageReadHistory,
         out bool commands,
-        out bool voiceConnect)
+        out bool voiceConnect,
+        out bool voiceListen)
     {
         serverId = null;
         viewText = false;
@@ -645,6 +675,7 @@ internal sealed class CloakRuntimeHost(
         messageReadHistory = false;
         commands = false;
         voiceConnect = false;
+        voiceListen = false;
         if (!value.TryGetProperty("serverId", out var server)
             || server.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(server.GetString())
@@ -662,7 +693,9 @@ internal sealed class CloakRuntimeHost(
             || !value.TryGetProperty("commands", out var commandUse)
             || commandUse.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("voiceConnect", out var voice)
-            || voice.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            || voice.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("voiceListen", out var listen)
+            || listen.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return false;
         serverId = server.GetString();
         viewText = view.GetBoolean();
@@ -672,6 +705,7 @@ internal sealed class CloakRuntimeHost(
         messageReadHistory = history.GetBoolean();
         commands = commandUse.GetBoolean();
         voiceConnect = voice.GetBoolean();
+        voiceListen = listen.GetBoolean();
         return true;
     }
 

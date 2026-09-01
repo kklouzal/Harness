@@ -101,7 +101,8 @@ public sealed class CloakChannelAdapterTests
     {
         var joined = ChannelVoiceContract.Validate(new(
             "connected", "server", "voice", DateTime.UtcNow,
-            [new("user", false, false, false, false, false)]));
+            [new("user", false, false, false, false, false)],
+            MediaState: "unavailable"));
         Assert.Equal("voice", joined.ConversationId);
         Assert.Single(joined.Participants!);
         Assert.Empty(ChannelVoiceContract.Validate(new("disconnected")).Participants!);
@@ -113,6 +114,64 @@ public sealed class CloakChannelAdapterTests
                 new("user", false, false, false, false, false),
                 new("user", true, false, false, false, false)
             ])));
+    }
+
+    [Fact]
+    public void VoiceIngressAndSpeechChunkContractsStayBounded()
+    {
+        var voice = new ChannelInboundEnvelope(
+            "voice:event", "message", "group", new("server", "channel", null),
+            "speaker", "Speaker", "utterance", null, "hello", DateTime.UtcNow,
+            "voice");
+        Assert.Equal("voice", ChannelInboundContract.Validate(voice).ChannelMode);
+        Assert.Throws<ChannelProtocolException>(() =>
+            ChannelInboundContract.Validate(voice with { Kind = "status" }));
+        Assert.Throws<ChannelProtocolException>(() =>
+            ChannelInboundContract.Validate(voice with
+            {
+                Address = new("server", "channel", "thread")
+            }));
+
+        var chunks = ChannelVoiceOutboxWorker.SpeechChunks(
+            new string('a', ProviderSpeechContract.MaxTextCharacters) + "😀tail");
+        Assert.Equal(2, chunks.Count);
+        Assert.All(chunks, chunk => Assert.InRange(chunk.Length, 1,
+            ProviderSpeechContract.MaxTextCharacters));
+        Assert.Equal("😀tail", chunks[1]);
+    }
+
+    [Fact]
+    public void VoiceUtteranceParserRejectsNonAudioAndAmbiguousTimes()
+    {
+        var value = JsonSerializer.SerializeToElement(new
+        {
+            type = "voice_utterance",
+            eventKey = "voice:one",
+            messageId = "one",
+            scopeId = "server",
+            conversationId = "voice",
+            userId = "speaker",
+            userDisplayName = "Speaker",
+            audioPath = "/tmp/one.wav",
+            mediaType = "audio/wav",
+            occurredAt = "2026-09-01T00:00:00Z"
+        });
+        Assert.Equal("speaker", CloakVoiceUtterance.Parse(value).NativeUserId);
+        Assert.Throws<ChannelProtocolException>(() => CloakVoiceUtterance.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                eventKey = "voice:one", messageId = "one", scopeId = "server",
+                conversationId = "voice", userId = "speaker",
+                audioPath = "/tmp/one.wav", mediaType = "text/plain"
+            })));
+        Assert.Throws<ChannelProtocolException>(() => CloakVoiceUtterance.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                eventKey = "voice:one", messageId = "one", scopeId = "server",
+                conversationId = "voice", userId = "speaker",
+                audioPath = "/tmp/one.wav", mediaType = "audio/wav",
+                occurredAt = "2026-09-01T00:00:00"
+            })));
     }
 
     [Fact]
@@ -201,12 +260,13 @@ public sealed class CloakChannelAdapterTests
             reactionAdd = true,
             messageReadHistory = true,
             commands = true,
-            voiceConnect = true
+            voiceConnect = true,
+            voiceListen = false
         });
         Assert.True(CloakRuntimeHost.TryReadPermissions(
             value, out var serverId, out var viewText, out var messageSend,
             out var sendInThread, out var reactionAdd, out var messageReadHistory,
-            out var commands, out var voiceConnect));
+            out var commands, out var voiceConnect, out var voiceListen));
         Assert.Equal("server-1", serverId);
         Assert.True(viewText);
         Assert.False(messageSend);
@@ -215,12 +275,13 @@ public sealed class CloakChannelAdapterTests
         Assert.True(messageReadHistory);
         Assert.True(commands);
         Assert.True(voiceConnect);
+        Assert.False(voiceListen);
         Assert.False(CloakRuntimeHost.TryReadPermissions(
             JsonSerializer.SerializeToElement(new
             {
                 serverId = "server-1",
                 viewText = true
-            }), out _, out _, out _, out _, out _, out _, out _, out _));
+            }), out _, out _, out _, out _, out _, out _, out _, out _, out _));
     }
 
     [Fact]
@@ -329,6 +390,10 @@ public sealed class CloakChannelAdapterTests
                             reconnecting = false
                         }
                     },
+                    mediaReady = true,
+                    mediaState = "publishReady",
+                    canListen = false,
+                    canSpeak = true,
                     token = "must-not-be-read",
                     url = "wss://must-not-be-read.example"
                 }
@@ -349,7 +414,11 @@ public sealed class CloakChannelAdapterTests
                     scopeId = "server",
                     conversationId = "voice",
                     joinedAt = "not-a-time",
-                    participants = Array.Empty<object>()
+                    participants = Array.Empty<object>(),
+                    mediaReady = false,
+                    mediaState = "unavailable",
+                    canListen = false,
+                    canSpeak = false
                 }
             }), out _, out _));
     }

@@ -28,6 +28,7 @@ import {
   validateTypingCommand,
   validateVoiceCommand,
   voiceSessionEnvelope,
+  voiceUtteranceEnvelope,
 } from './bridge.mjs'
 
 test('Cloak file tokens degrade explicitly until attachment streams are wired', () => {
@@ -47,22 +48,22 @@ test('Cloak file tokens degrade explicitly until attachment streams are wired', 
 
 test('startup rejects insecure gateways unless explicitly enabled', () => {
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'not-a-token',
-    keystorePath: '/state/keys.json' }), /Invalid Cloak bridge startup/)
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media' }), /Invalid Cloak bridge startup/)
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'a..secret',
-    keystorePath: '/state/keys.json' }), /Invalid Cloak bridge startup/)
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media' }), /Invalid Cloak bridge startup/)
   assert.equal(parseStartup({ mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', gatewayUrl: null }).gatewayUrl, undefined)
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', gatewayUrl: null }).gatewayUrl, undefined)
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', gatewayUrl: 'ws://cloak.local:2001' }), /must use wss/)
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', gatewayUrl: 'ws://cloak.local:2001' }), /must use wss/)
   assert.equal(parseStartup({ mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', gatewayUrl: 'ws://cloak.local:2001',
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', gatewayUrl: 'ws://cloak.local:2001',
     allowInsecure: true }).gatewayUrl, 'ws://cloak.local:2001')
 })
 
 test('permission manifest covers every enabled Cloak capability', () => {
   assert.deepEqual([...REQUIRED_PERMISSIONS], [
     'view_text', 'message_send', 'send_in_thread', 'reaction_add',
-    'message_read_history', 'commands', 'voice_connect',
+    'message_read_history', 'commands', 'voice_connect', 'voice_listen',
   ])
 })
 
@@ -104,6 +105,7 @@ test('administrator grants satisfy every required effective permission', () => {
     message_send: false, send_in_thread: false, reaction_add: false,
     message_read_history: false, commands: false,
     voice_connect: false,
+    voice_listen: false,
   })
   assert.equal(permissions.viewText, true)
   assert.equal(permissions.messageSend, true)
@@ -112,6 +114,7 @@ test('administrator grants satisfy every required effective permission', () => {
   assert.equal(permissions.messageReadHistory, true)
   assert.equal(permissions.commands, true)
   assert.equal(permissions.voiceConnect, true)
+  assert.equal(permissions.voiceListen, true)
 })
 
 test('outbound commands enforce Cloak DM and server-channel topology', () => {
@@ -154,6 +157,9 @@ test('voice control validates exact targets and exposes no media credentials', (
   assert.throws(() => validateVoiceCommand({
     type: 'voice_leave', operationId: 'operation', scopeId: 'server',
   }), /Unexpected/)
+  assert.equal(validateVoiceCommand({
+    type: 'voice_play', operationId: 'operation', audioPath: '/tmp/media/a.wav',
+  }).audioPath, '/tmp/media/a.wav')
   const session = voiceSessionEnvelope({
     voiceConnection: () => ({
       serverId: 'server', channelId: 'voice-channel', groupId: 'group',
@@ -185,6 +191,19 @@ test('voice control validates exact targets and exposes no media credentials', (
       serverMuted: false, serverDeafened: false,
     }],
   }), /invalid voice participant/)
+})
+
+test('future voice receive hook has one bounded provider-neutral handoff', () => {
+  const utterance = voiceUtteranceEnvelope({
+    eventKey: 'voice:one', messageId: 'one', scopeId: 'server',
+    conversationId: 'voice', userId: 'speaker', userDisplayName: 'Speaker',
+    audioPath: '/tmp/media/one.wav', mediaType: 'audio/wav',
+    occurredAt: '2026-09-01T00:00:00Z',
+  })
+  assert.equal(utterance.type, 'voice_utterance')
+  assert.throws(() => voiceUtteranceEnvelope({
+    ...utterance, mediaType: 'text/plain',
+  }), /Invalid Cloak voice utterance/)
 })
 
 test('activity commands map phases, delay, digits, and overflow exactly', () => {

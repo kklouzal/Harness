@@ -3455,6 +3455,8 @@ internal sealed class DatabaseInitializer(
             content text CHECK (
                 content IS NULL OR char_length(content) BETWEEN 1 AND 20000),
             occurred_at timestamp with time zone,
+            channel_mode text NOT NULL DEFAULT 'text' CHECK (
+                channel_mode IN ('text', 'voice')),
             status text NOT NULL DEFAULT 'received' CHECK (
                 status IN ('received', 'processing', 'admitted', 'ignored', 'failed')),
             disposition text CHECK (
@@ -3488,6 +3490,13 @@ internal sealed class DatabaseInitializer(
             DROP CONSTRAINT IF EXISTS channel_inbound_events_content_by_kind_check;
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS payload_pruned_at timestamp with time zone;
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS channel_mode text NOT NULL DEFAULT 'text';
+        DO $$ BEGIN
+            ALTER TABLE channel_inbound_events
+                ADD CONSTRAINT channel_inbound_events_channel_mode_check CHECK (
+                    channel_mode IN ('text', 'voice'));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_inbound_events
             ADD CONSTRAINT channel_inbound_events_kind_check CHECK (kind IN (
                 'message', 'start_fresh', 'cancel', 'status', 'model', 'think', 'help'));
@@ -3573,6 +3582,38 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_outbox_work_idx
             ON channel_outbox (available_at, created_at, id)
             WHERE status IN ('queued', 'sending');
+
+        -- Voice responses use a separate delivery ledger: text sends and audible
+        -- playback have different topology and indeterminate-delivery semantics.
+        CREATE TABLE IF NOT EXISTS channel_voice_outbox (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            account_id uuid NOT NULL,
+            binding_id uuid NOT NULL,
+            source_event_id uuid NOT NULL UNIQUE
+                REFERENCES channel_inbound_events (id) ON DELETE CASCADE,
+            native_scope_id text NOT NULL,
+            native_conversation_id text NOT NULL,
+            content text NOT NULL CHECK (char_length(content) BETWEEN 1 AND 1048576),
+            status text NOT NULL DEFAULT 'queued' CHECK (
+                status IN ('queued','playing','played','skipped','indeterminate')),
+            attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+            lease_until timestamp with time zone,
+            last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 1000),
+            completed_at timestamp with time zone,
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (account_id, owner_user_id)
+                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (binding_id, owner_user_id)
+                REFERENCES channel_bindings (id, owner_user_id) ON DELETE CASCADE,
+            CHECK (updated_at >= created_at),
+            CHECK (completed_at IS NULL OR completed_at >= created_at)
+        );
+
+        CREATE INDEX IF NOT EXISTS channel_voice_outbox_work_idx
+            ON channel_voice_outbox (created_at, id)
+            WHERE status IN ('queued','playing');
 
         CREATE TABLE IF NOT EXISTS channel_delivery_attempts (
             id uuid PRIMARY KEY,
