@@ -138,4 +138,60 @@ public sealed class AttachmentMediaTests
             Directory.Delete(testRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task ManagedCopyCreationRejectsSymlinkedInboxDirectory()
+    {
+        var testRoot = Path.Combine(
+            Path.GetTempPath(), "harness-attachment-write-links", Guid.NewGuid().ToString("N"));
+        var workspace = Path.Combine(testRoot, "workspace");
+        var outside = Path.Combine(testRoot, "outside");
+        Directory.CreateDirectory(workspace);
+        Directory.CreateDirectory(outside);
+        Directory.CreateSymbolicLink(Path.Combine(workspace, "inbox"), outside);
+        var relativePath = Path.Combine("inbox", Guid.NewGuid().ToString("D"), "notes.txt");
+
+        try
+        {
+            await Assert.ThrowsAnyAsync<IOException>(() => WorkspaceFileSystem.CreateNewFileAsync(
+                relativePath, workspace, "private"u8.ToArray(), CancellationToken.None));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
+        }
+        finally
+        {
+            Directory.Delete(testRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ManagedCopyRollbackUsesTheOriginallyOpenedDirectory()
+    {
+        var testRoot = Path.Combine(
+            Path.GetTempPath(), "harness-attachment-write-race", Guid.NewGuid().ToString("N"));
+        var workspace = Path.Combine(testRoot, "workspace");
+        var attachmentId = Guid.NewGuid().ToString("D");
+        var relativePath = Path.Combine("inbox", attachmentId, "notes.txt");
+        var originalDirectory = Path.Combine(workspace, "inbox", attachmentId);
+        var movedDirectory = Path.Combine(workspace, "inbox", attachmentId + "-moved");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
+                relativePath, workspace, "private"u8.ToArray(), CancellationToken.None);
+            Directory.Move(originalDirectory, movedDirectory);
+            Directory.CreateDirectory(originalDirectory);
+            await File.WriteAllTextAsync(Path.Combine(originalDirectory, "notes.txt"), "decoy");
+
+            createdFile.Dispose();
+
+            Assert.False(File.Exists(Path.Combine(movedDirectory, "notes.txt")));
+            Assert.Equal("decoy", await File.ReadAllTextAsync(
+                Path.Combine(originalDirectory, "notes.txt")));
+        }
+        finally
+        {
+            Directory.Delete(testRoot, recursive: true);
+        }
+    }
 }

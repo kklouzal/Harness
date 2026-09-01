@@ -272,8 +272,11 @@ internal static class ExecTool
 
             var processGroupId = process.Id;
             process.StandardInput.Close();
-            var stdoutTask = stdout.CopyFromAsync(process.StandardOutput.BaseStream);
-            var stderrTask = stderr.CopyFromAsync(process.StandardError.BaseStream);
+            using var readerShutdown = new CancellationTokenSource();
+            var stdoutTask = stdout.CopyFromAsync(
+                process.StandardOutput.BaseStream, readerShutdown.Token);
+            var stderrTask = stderr.CopyFromAsync(
+                process.StandardError.BaseStream, readerShutdown.Token);
             using var timeoutSource = new CancellationTokenSource(timeout ?? Timeout);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken,
@@ -284,7 +287,8 @@ internal static class ExecTool
                 await process.WaitForExitAsync(linked.Token);
                 if (await TerminateRemainingProcessGroupAsync(processGroupId))
                 {
-                    await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+                    await FinishReadersBestEffortAsync(
+                        process, readerShutdown, stdoutTask, stderrTask);
                     return Result(
                         "execution_failed", null,
                         Bound(
@@ -298,7 +302,8 @@ internal static class ExecTool
                                                      && !cancellationToken.IsCancellationRequested)
             {
                 await TerminateExecutionAsync(process, processGroupId);
-                await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+                await FinishReadersBestEffortAsync(
+                    process, readerShutdown, stdoutTask, stderrTask);
                 var appliedTimeout = timeout ?? Timeout;
                 return Result(
                     "timed_out", null,
@@ -308,13 +313,15 @@ internal static class ExecTool
             catch (OperationCanceledException)
             {
                 await TerminateExecutionAsync(process, processGroupId);
-                await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+                await FinishReadersBestEffortAsync(
+                    process, readerShutdown, stdoutTask, stderrTask);
                 throw;
             }
             catch
             {
                 await TerminateExecutionAsync(process, processGroupId);
-                await FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+                await FinishReadersBestEffortAsync(
+                    process, readerShutdown, stdoutTask, stderrTask);
                 throw;
             }
 
@@ -540,7 +547,11 @@ internal static class ExecTool
         return GetLiveProcessGroupMembers(processGroupId).Count == 0;
     }
 
-    internal static async Task FinishReadersBestEffortAsync(Process process, Task stdoutTask, Task stderrTask)
+    internal static async Task FinishReadersBestEffortAsync(
+        Process process,
+        CancellationTokenSource readerShutdown,
+        Task stdoutTask,
+        Task stderrTask)
     {
         var readers = Task.WhenAll(stdoutTask, stderrTask);
         if (await Task.WhenAny(readers, Task.Delay(ReaderShutdownGrace)) == readers)
@@ -549,8 +560,8 @@ internal static class ExecTool
             return;
         }
 
+        readerShutdown.Cancel();
         CloseRedirectedStreams(process);
-        await Task.WhenAny(readers, Task.Delay(ReaderShutdownGrace));
         await ObserveAsync(readers);
     }
 
@@ -562,13 +573,11 @@ internal static class ExecTool
 
     private static async Task ObserveAsync(Task task)
     {
-        if (!task.IsCompleted)
-        {
-            return;
-        }
-
         try { await task; }
-        catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
+        catch (Exception exception) when (exception is IOException
+                                          or ObjectDisposedException
+                                          or OperationCanceledException)
+        { }
     }
 
     internal static List<int> GetLiveProcessGroupMembers(int processGroupId)
@@ -628,6 +637,7 @@ internal static class ExecTool
         _ = kill(-processGroupId, signal);
     }
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", SetLastError = true)]
     private static extern int kill(int pid, int sig);
 
@@ -675,14 +685,16 @@ internal static class ExecTool
 
         private string RelativePath => $"{outputDirectory}/{fileName}";
 
-        internal async Task CopyFromAsync(Stream source)
+        internal async Task CopyFromAsync(
+            Stream source,
+            CancellationToken cancellationToken = default)
         {
             var buffer = new byte[8_192];
             try
             {
                 while (true)
                 {
-                    var read = await source.ReadAsync(buffer);
+                    var read = await source.ReadAsync(buffer, cancellationToken);
                     if (read == 0)
                     {
                         return;

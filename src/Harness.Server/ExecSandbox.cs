@@ -280,6 +280,7 @@ internal static class ExecSandbox
         private int _padding;
     }
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
     private static extern long SyscallCreateRuleset(
         long number,
@@ -293,9 +294,11 @@ internal static class ExecSandbox
     private static long SyscallCreateRuleset(IntPtr attribute, nuint size, uint flags) =>
         SyscallCreateRulesetRaw(LandlockCreateRuleset, attribute, size, flags);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
     private static extern long SyscallCreateRulesetRaw(long number, IntPtr attribute, nuint size, uint flags);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
     private static extern long SyscallAddRuleRaw(
         long number,
@@ -311,21 +314,28 @@ internal static class ExecSandbox
         uint flags) =>
         SyscallAddRuleRaw(LandlockAddRule, ruleset, ruleType, ref attribute, flags);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
     private static extern long SyscallRestrictSelfRaw(long number, int ruleset, uint flags);
 
     private static long SyscallRestrictSelf(int ruleset, uint flags) =>
         SyscallRestrictSelfRaw(LandlockRestrictSelf, ruleset, flags);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "prctl", SetLastError = true)]
     private static extern int Prctl(int option, ulong argument2, ulong argument3, ulong argument4, ulong argument5);
 
-    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
-    private static extern int Open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "open", SetLastError = true, CharSet = CharSet.Ansi,
+        BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int Open(string path, int flags);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "close", SetLastError = true)]
     private static extern int Close(int fileDescriptor);
 
-    [DllImport("libc", EntryPoint = "execv", SetLastError = true)]
-    private static extern int Execv([MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr arguments);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "execv", SetLastError = true, CharSet = CharSet.Ansi,
+        BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int Execv(string path, IntPtr arguments);
 }

@@ -1,12 +1,9 @@
 using System.Collections.Concurrent;
-using System.ComponentModel;
 using System.IO.Enumeration;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using Microsoft.Win32.SafeHandles;
 
 internal static class FileTools
 {
@@ -31,15 +28,6 @@ internal static class FileTools
     internal const int MaxCreateContentLength = 30_000;
     internal const int MaxReadContentBytes = 131_072;
     internal const int MaxMutationFileBytes = 16 * 1_024 * 1_024;
-
-    private const long OpenAt2SystemCall = 437;
-    private const int OPath = 0x200000;
-    private const int ODirectory = 0x10000;
-    private const int OCloexec = 0x80000;
-    private const ulong ResolveNoCrossDevice = 0x01;
-    private const ulong ResolveNoMagicLinks = 0x02;
-    private const ulong ResolveNoSymbolicLinks = 0x04;
-    private const ulong ResolveBeneath = 0x08;
 
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly ConcurrentDictionary<string, PathLock> PathLocks =
@@ -763,13 +751,24 @@ internal static class FileTools
             return EditError(arguments, "invalid_path", "Path contains a symbolic link or reparse point.");
 
         await using var editLock = await AcquirePathLockAsync(fullPath!, cancellationToken);
+        WorkspaceFileSystem.DirectoryHandle directory;
+        try
+        {
+            directory = WorkspaceFileSystem.OpenParent(
+                workspace, arguments.Path, createParents: false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return EditError(arguments, "read_failed", Bound(exception.Message));
+        }
+
+        using (directory)
         {
             byte[] currentBytes;
             string currentText;
             try
             {
-                currentBytes = await ReadAllBytesConfinedAsync(
-                    arguments.Path, workspace, cancellationToken);
+                currentBytes = await ReadAllBytesConfinedAsync(directory, cancellationToken);
                 currentText = StrictUtf8.GetString(currentBytes);
                 _ = StrictUtf8.GetBytes(arguments.OldText);
                 _ = StrictUtf8.GetBytes(arguments.NewText);
@@ -828,19 +827,22 @@ internal static class FileTools
                 return EditError(arguments, "invalid_utf8", "Replacement text is not valid UTF-8 text.", currentHash);
             }
 
-            var directory = Path.GetDirectoryName(fullPath!)!;
-            var tempPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+            var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
             try
             {
-                await File.WriteAllBytesAsync(tempPath, newBytes, cancellationToken);
-                PreserveMode(fullPath!, tempPath);
+                await using (var temporary = directory.CreateNewFile(temporaryName))
+                {
+                    await temporary.WriteAsync(newBytes, cancellationToken);
+                    await temporary.FlushAsync(cancellationToken);
+                    await using var source = directory.OpenFileForRead();
+                    WorkspaceFileSystem.DirectoryHandle.PreserveMode(source, temporary);
+                }
                 if (beforeRevalidation is not null) await beforeRevalidation();
 
                 byte[] revalidatedBytes;
                 try
                 {
-                    revalidatedBytes = await ReadAllBytesConfinedAsync(
-                        arguments.Path, workspace, cancellationToken);
+                    revalidatedBytes = await ReadAllBytesConfinedAsync(directory, cancellationToken);
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -860,7 +862,8 @@ internal static class FileTools
                         arguments.Path, workspace, out var revalidatedPath,
                         out var revalidatedCode, out var revalidatedMessage)
                     || !StringComparer.Ordinal.Equals(revalidatedPath, fullPath)
-                    || HasReparsePoint(revalidatedPath!, workspace))
+                    || HasReparsePoint(revalidatedPath!, workspace)
+                    || !directory.IsCurrentParent(workspace, arguments.Path))
                 {
                     return new EditFileResult(
                         "conflict", "race_conflict", arguments.Path, arguments.ExpectedSha256,
@@ -871,7 +874,7 @@ internal static class FileTools
                             : $"File path changed while the edit was being prepared: {revalidatedMessage}");
                 }
 
-                File.Move(tempPath, revalidatedPath!, overwrite: true);
+                directory.Publish(temporaryName, overwrite: true);
                 return new EditFileResult(
                     "success", "edited", arguments.Path, arguments.ExpectedSha256,
                     currentHash, Sha256(newBytes), strategy, true,
@@ -888,7 +891,7 @@ internal static class FileTools
             }
             finally
             {
-                try { if (File.Exists(tempPath)) File.Delete(tempPath); }
+                try { directory.TryDeleteFile(temporaryName); }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
             }
         }
@@ -913,16 +916,40 @@ internal static class FileTools
         }
 
         await using var pathLock = await AcquirePathLockAsync(targetPath, cancellationToken);
+        if (arguments.ExpectedSha256 is not null && !File.Exists(targetPath))
         {
-            var existed = File.Exists(targetPath);
+            return new CreateFileResult(
+                "conflict", "stale_sha", arguments.Path, arguments.ExpectedSha256,
+                null, null, null, null,
+                "expected_sha256 requires an existing file; no file was written.");
+        }
+
+        WorkspaceFileSystem.DirectoryHandle directory;
+        try
+        {
+            directory = WorkspaceFileSystem.OpenParent(
+                workspace, arguments.Path, createParents: arguments.ExpectedSha256 is null);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return CreateError(arguments, "write_failed", Bound(exception.Message));
+        }
+
+        using (directory)
+        {
+            bool existed;
+            try { existed = directory.TargetExists(); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return CreateError(arguments, "invalid_path", Bound(exception.Message));
+            }
             byte[]? currentBytes = null;
             string? currentHash = null;
             if (existed)
             {
                 try
                 {
-                    currentBytes = await ReadAllBytesConfinedAsync(
-                        arguments.Path, workspace, cancellationToken);
+                    currentBytes = await ReadAllBytesConfinedAsync(directory, cancellationToken);
                     currentHash = Sha256(currentBytes);
                     if (arguments.ExpectedSha256 is not null)
                         _ = StrictUtf8.GetString(currentBytes);
@@ -968,25 +995,32 @@ internal static class FileTools
                     "Target already exists; create-only mode does not overwrite files. Read the file and retry with its current SHA-256 to replace it.");
             }
 
-            if (!TryCreateAndValidateParentDirectories(
-                    targetPath, workspace, out code, out message)
-                || !TryResolveWritePath(
+            if (!TryResolveWritePath(
                     arguments.Path, workspace, out var validatedPath, out code, out message)
-                || !StringComparer.Ordinal.Equals(validatedPath, targetPath))
+                || !StringComparer.Ordinal.Equals(validatedPath, targetPath)
+                || !directory.IsCurrentParent(workspace, arguments.Path))
                 return CreateError(arguments, code ?? "race_conflict", message ?? "File path changed.");
 
-            var directory = Path.GetDirectoryName(targetPath)!;
-            var tempPath = Path.Combine(directory, $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
+            var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
             try
             {
-                await File.WriteAllBytesAsync(tempPath, newBytes, cancellationToken);
-                if (existed) PreserveMode(targetPath, tempPath);
+                await using (var temporary = directory.CreateNewFile(temporaryName))
+                {
+                    await temporary.WriteAsync(newBytes, cancellationToken);
+                    await temporary.FlushAsync(cancellationToken);
+                    if (existed)
+                    {
+                        await using var source = directory.OpenFileForRead();
+                        WorkspaceFileSystem.DirectoryHandle.PreserveMode(source, temporary);
+                    }
+                }
                 if (beforePublish is not null) await beforePublish();
 
                 if (!TryResolveWritePath(
                         arguments.Path, workspace, out var revalidatedPath,
                         out var revalidatedCode, out var revalidatedMessage)
-                    || !StringComparer.Ordinal.Equals(revalidatedPath, targetPath))
+                    || !StringComparer.Ordinal.Equals(revalidatedPath, targetPath)
+                    || !directory.IsCurrentParent(workspace, arguments.Path))
                 {
                     return new CreateFileResult(
                         "conflict", "race_conflict", arguments.Path, arguments.ExpectedSha256,
@@ -996,14 +1030,14 @@ internal static class FileTools
                             : $"File path changed while the write was being prepared: {revalidatedMessage}");
                 }
 
-                var existsNow = File.Exists(targetPath);
+                var existsNow = directory.TargetExists();
                 byte[]? revalidatedBytes = null;
                 if (existsNow)
                 {
                     try
                     {
                         revalidatedBytes = await ReadAllBytesConfinedAsync(
-                            arguments.Path, workspace, cancellationToken);
+                            directory, cancellationToken);
                     }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                     {
@@ -1020,7 +1054,7 @@ internal static class FileTools
                         "File changed while the write was being prepared; no replacement was made.");
                 }
 
-                File.Move(tempPath, targetPath, overwrite: existed);
+                directory.Publish(temporaryName, overwrite: existed);
                 return new CreateFileResult(
                     "success", "written", arguments.Path, arguments.ExpectedSha256,
                     currentHash, existed ? "replaced" : "created", newBytes.LongLength,
@@ -1036,7 +1070,7 @@ internal static class FileTools
             }
             finally
             {
-                try { if (File.Exists(tempPath)) File.Delete(tempPath); }
+                try { directory.TryDeleteFile(temporaryName); }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
             }
         }
@@ -1348,13 +1382,13 @@ internal static class FileTools
 
         void AddChildren(string workspaceRelativeDirectory, string matchRelativeDirectory)
         {
-            var descriptor = -1;
             var entries = new List<WorkspaceEntry>();
             try
             {
-                descriptor = OpenWorkspacePathDescriptor(
-                    workspaceRelativeDirectory, workspace, OPath | ODirectory | OCloexec);
-                var children = new DirectoryInfo($"/proc/self/fd/{descriptor}")
+                using var descriptor = WorkspaceFileSystem.OpenDirectory(
+                    workspace, workspaceRelativeDirectory);
+                var children = new DirectoryInfo(
+                        $"/proc/self/fd/{descriptor.DangerousGetHandle().ToInt32()}")
                     .EnumerateFileSystemInfos()
                     .ToArray();
                 entries.Capacity = children.Length;
@@ -1389,10 +1423,6 @@ internal static class FileTools
             {
                 state.SkippedEntries++;
                 return;
-            }
-            finally
-            {
-                if (descriptor >= 0) _ = Close(descriptor);
             }
 
             entries.Sort(static (left, right) =>
@@ -1622,40 +1652,6 @@ internal static class FileTools
         }
     }
 
-    private static bool TryCreateAndValidateParentDirectories(
-        string fullPath,
-        string workspace,
-        out string? code,
-        out string? message)
-    {
-        code = null;
-        message = null;
-        try
-        {
-            var parent = Path.GetDirectoryName(fullPath)!;
-            if (HasReparsePoint(parent, workspace))
-            {
-                code = "invalid_path";
-                message = "Parent path contains a symbolic link or reparse point.";
-                return false;
-            }
-            Directory.CreateDirectory(parent);
-            if (HasReparsePoint(parent, workspace))
-            {
-                code = "invalid_path";
-                message = "Parent path contains a symbolic link or reparse point.";
-                return false;
-            }
-            return true;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            code = "write_failed";
-            message = Bound(exception.Message);
-            return false;
-        }
-    }
-
     private static bool HasReparsePoint(string path, string workspace)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
@@ -1673,51 +1669,8 @@ internal static class FileTools
         return false;
     }
 
-    private static FileStream OpenWorkspaceFileForRead(string relativePath, string workspace)
-    {
-        var descriptor = OpenWorkspacePathDescriptor(relativePath, workspace, OCloexec);
-        return new FileStream(
-            new SafeFileHandle((IntPtr)descriptor, ownsHandle: true), FileAccess.Read);
-    }
-
-    private static int OpenWorkspacePathDescriptor(
-        string relativePath,
-        string workspace,
-        int flags)
-    {
-        if (!OperatingSystem.IsLinux())
-            throw new PlatformNotSupportedException(
-                "Workspace file reads require Linux openat2 path confinement.");
-
-        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
-        var candidate = Path.GetFullPath(Path.Combine(root, relativePath));
-        var normalizedRelativePath = Path.GetRelativePath(root, candidate);
-        var rootDescriptor = Open(root, OPath | ODirectory | OCloexec);
-        if (rootDescriptor < 0)
-            throw NativeIOException("Could not open the agent workspace");
-        try
-        {
-            var how = new OpenHow
-            {
-                Flags = (ulong)flags,
-                Resolve = ResolveNoCrossDevice | ResolveNoMagicLinks |
-                          ResolveNoSymbolicLinks | ResolveBeneath
-            };
-            var descriptor = OpenAt2(
-                OpenAt2SystemCall,
-                rootDescriptor,
-                normalizedRelativePath,
-                ref how,
-                (nuint)Marshal.SizeOf<OpenHow>());
-            if (descriptor < 0)
-                throw NativeIOException("Could not safely open the requested workspace file");
-            return descriptor;
-        }
-        finally
-        {
-            _ = Close(rootDescriptor);
-        }
-    }
+    private static FileStream OpenWorkspaceFileForRead(string relativePath, string workspace) =>
+        WorkspaceFileSystem.OpenFileForRead(relativePath, workspace);
 
     private static async Task<byte[]> ReadAllBytesConfinedAsync(
         string relativePath,
@@ -1725,6 +1678,21 @@ internal static class FileTools
         CancellationToken cancellationToken)
     {
         await using var stream = OpenWorkspaceFileForRead(relativePath, workspace);
+        return await ReadAllBytesAsync(stream, cancellationToken);
+    }
+
+    private static async Task<byte[]> ReadAllBytesConfinedAsync(
+        WorkspaceFileSystem.DirectoryHandle directory,
+        CancellationToken cancellationToken)
+    {
+        await using var stream = directory.OpenFileForRead();
+        return await ReadAllBytesAsync(stream, cancellationToken);
+    }
+
+    private static async Task<byte[]> ReadAllBytesAsync(
+        FileStream stream,
+        CancellationToken cancellationToken)
+    {
         if (stream.Length > MaxMutationFileBytes)
             throw new FileSizeLimitException(
                 $"File exceeds the {MaxMutationFileBytes}-byte mutation limit.");
@@ -1822,34 +1790,6 @@ internal static class FileTools
         return new(metadata, contentStart ?? expectedLength, content.ToArray());
     }
 
-    private static IOException NativeIOException(string operation)
-    {
-        var error = Marshal.GetLastPInvokeError();
-        return new IOException($"{operation}: {new Win32Exception(error).Message} (errno {error}).");
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct OpenHow
-    {
-        internal ulong Flags;
-        internal ulong Mode;
-        internal ulong Resolve;
-    }
-
-    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
-    private static extern int Open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
-
-    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
-    private static extern int Close(int fileDescriptor);
-
-    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
-    private static extern int OpenAt2(
-        long number,
-        int directoryFileDescriptor,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-        ref OpenHow how,
-        nuint size);
-
     private static int CountOccurrences(string content, string value)
     {
         var count = 0;
@@ -1870,12 +1810,6 @@ internal static class FileTools
             character is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
     private static string Sha256(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-
-    private static void PreserveMode(string source, string destination)
-    {
-        if (OperatingSystem.IsWindows()) return;
-        File.SetUnixFileMode(destination, File.GetUnixFileMode(source));
-    }
 
     private static bool TryParseObject(
         string json,

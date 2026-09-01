@@ -349,6 +349,7 @@ public sealed class FileToolsTests : IDisposable
         var result = await FileTools.ReadAsync(
             new FileTools.ReadFileArguments("mixed.txt", 1, null), _workspace);
 
+        Assert.True(result.Outcome == "success", result.Error);
         Assert.Equal("\ufeffone\ntwo\r\nthree", result.Content);
         Assert.True(result.Metadata!.Bom);
         Assert.False(result.Metadata.FinalNewline);
@@ -753,6 +754,18 @@ public sealed class FileToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task CreateSupportsTheLinuxMaximumFileNameLength()
+    {
+        var fileName = new string('f', 255);
+
+        var result = await Create(fileName, "content");
+
+        Assert.Equal(("success", "written"), (result.Outcome, result.Code));
+        Assert.Equal("content", await File.ReadAllTextAsync(Path(fileName)));
+        Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+    }
+
+    [Fact]
     public async Task CreateOnlyRejectsExistingFileAndExactShaReplacementSucceeds()
     {
         await File.WriteAllTextAsync(Path("replace.txt"), "old", new UTF8Encoding(false));
@@ -881,6 +894,29 @@ public sealed class FileToolsTests : IDisposable
         {
             Directory.Delete(privateDirectory, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task CreateRevalidationRejectsAConcurrentParentDirectorySubstitution()
+    {
+        var parent = Path("parent-race");
+        var movedParent = Path("parent-race-moved");
+        Directory.CreateDirectory(parent);
+
+        var result = await FileTools.CreateAsync(
+            new FileTools.CreateFileArguments("parent-race/new.txt", "replacement", null),
+            _workspace,
+            beforePublish: () =>
+            {
+                Directory.Move(parent, movedParent);
+                Directory.CreateDirectory(parent);
+                return Task.CompletedTask;
+            });
+
+        Assert.Equal(("conflict", "race_conflict"), (result.Outcome, result.Code));
+        Assert.False(File.Exists(Path("parent-race/new.txt")));
+        Assert.False(File.Exists(Path("parent-race-moved/new.txt")));
+        Assert.Empty(Directory.EnumerateFiles(movedParent, ".*.tmp"));
     }
 
     [Fact]

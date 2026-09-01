@@ -542,8 +542,11 @@ internal static class ExecFileExecution
             return new ExecFileResult("execution_failed", null, "Process could not be started.", 0, 0);
         var processGroupId = process.Id;
         process.StandardInput.Close();
-        var stdoutTask = process.StandardOutput.BaseStream.CopyToAsync(stdout);
-        var stderrTask = process.StandardError.BaseStream.CopyToAsync(stderr);
+        using var readerShutdown = new CancellationTokenSource();
+        var stdoutTask = process.StandardOutput.BaseStream.CopyToAsync(
+            stdout, readerShutdown.Token);
+        var stderrTask = process.StandardError.BaseStream.CopyToAsync(
+            stderr, readerShutdown.Token);
         using var timeoutSource = timeout is null ? null : new CancellationTokenSource(timeout.Value);
         using var linked = timeoutSource is null
             ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
@@ -554,7 +557,8 @@ internal static class ExecFileExecution
             await process.WaitForExitAsync(linked.Token);
             if (await ExecTool.TerminateRemainingProcessGroupAsync(processGroupId))
             {
-                await ExecTool.FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+                await ExecTool.FinishReadersBestEffortAsync(
+                    process, readerShutdown, stdoutTask, stderrTask);
                 await stdout.FlushAsync(CancellationToken.None);
                 await stderr.FlushAsync(CancellationToken.None);
                 return Result(
@@ -570,7 +574,8 @@ internal static class ExecFileExecution
             timeoutSource?.IsCancellationRequested == true && !cancellationToken.IsCancellationRequested)
         {
             await ExecTool.TerminateExecutionAsync(process, processGroupId);
-            await ExecTool.FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+            await ExecTool.FinishReadersBestEffortAsync(
+                process, readerShutdown, stdoutTask, stderrTask);
             await stdout.FlushAsync(CancellationToken.None);
             await stderr.FlushAsync(CancellationToken.None);
             return Result(
@@ -583,13 +588,15 @@ internal static class ExecFileExecution
         catch (OperationCanceledException)
         {
             await ExecTool.TerminateExecutionAsync(process, processGroupId);
-            await ExecTool.FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+            await ExecTool.FinishReadersBestEffortAsync(
+                process, readerShutdown, stdoutTask, stderrTask);
             throw;
         }
         catch
         {
             await ExecTool.TerminateExecutionAsync(process, processGroupId);
-            await ExecTool.FinishReadersBestEffortAsync(process, stdoutTask, stderrTask);
+            await ExecTool.FinishReadersBestEffortAsync(
+                process, readerShutdown, stdoutTask, stderrTask);
             throw;
         }
 

@@ -204,51 +204,38 @@ internal static class AttachmentEndpoints
         var id = Guid.NewGuid();
         var relative = Path.Combine("inbox", id.ToString("D"), fileName).Replace(Path.DirectorySeparatorChar, '/');
         var workspace = workspaces.EnsureAgentWorkspace(agentId);
-        var inbox = Path.Combine(workspace, "inbox");
-        Directory.CreateDirectory(inbox);
-        if ((File.GetAttributes(inbox) & FileAttributes.ReparsePoint) != 0)
-            throw new InvalidOperationException("Attachment inbox must not be a symbolic link.");
-        var directory = Path.Combine(inbox, id.ToString("D"));
-        Directory.CreateDirectory(directory);
-        if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
-            throw new InvalidOperationException("Attachment workspace directory must not be a symbolic link.");
-        var destination = Path.Combine(directory, fileName);
-        try
+        using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
+            relative, workspace, bytes, cancellationToken);
+        const string insertSql = """
+            INSERT INTO message_attachments
+                (id, owner_user_id, agent_id, conversation_id, original_file_name,
+                 kind, media_type, byte_length, sha256, content, workspace_relative_path)
+            VALUES (@id, @owner, @agent, @conversation, @name, @kind, @media,
+                    @length, @sha256, @content, @path)
+            RETURNING id, original_file_name, kind, media_type, byte_length,
+                      encode(sha256, 'hex'), workspace_relative_path, created_at;
+            """;
+        await using var insert = new NpgsqlCommand(insertSql, connection, transaction);
+        insert.Parameters.AddWithValue("id", id);
+        insert.Parameters.AddWithValue("owner", identity.User.Id);
+        insert.Parameters.AddWithValue("agent", agentId);
+        insert.Parameters.AddWithValue("conversation", conversationId);
+        insert.Parameters.AddWithValue("name", fileName);
+        insert.Parameters.AddWithValue("kind", kind);
+        insert.Parameters.AddWithValue("media", (object?)mediaType ?? DBNull.Value);
+        insert.Parameters.AddWithValue("length", bytes.LongLength);
+        insert.Parameters.AddWithValue("sha256", SHA256.HashData(bytes));
+        insert.Parameters.AddWithValue("content", bytes);
+        insert.Parameters.AddWithValue("path", relative);
+        AttachmentMetadata metadata;
+        await using (var insertedReader = await insert.ExecuteReaderAsync(cancellationToken))
         {
-            await File.WriteAllBytesAsync(destination, bytes, cancellationToken);
-            const string insertSql = """
-                INSERT INTO message_attachments
-                    (id, owner_user_id, agent_id, conversation_id, original_file_name,
-                     kind, media_type, byte_length, sha256, content, workspace_relative_path)
-                VALUES (@id, @owner, @agent, @conversation, @name, @kind, @media,
-                        @length, @sha256, @content, @path)
-                RETURNING id, original_file_name, kind, media_type, byte_length,
-                          encode(sha256, 'hex'), workspace_relative_path, created_at;
-                """;
-            await using var insert = new NpgsqlCommand(insertSql, connection, transaction);
-            insert.Parameters.AddWithValue("id", id);
-            insert.Parameters.AddWithValue("owner", identity.User.Id);
-            insert.Parameters.AddWithValue("agent", agentId);
-            insert.Parameters.AddWithValue("conversation", conversationId);
-            insert.Parameters.AddWithValue("name", fileName);
-            insert.Parameters.AddWithValue("kind", kind);
-            insert.Parameters.AddWithValue("media", (object?)mediaType ?? DBNull.Value);
-            insert.Parameters.AddWithValue("length", bytes.LongLength);
-            insert.Parameters.AddWithValue("sha256", SHA256.HashData(bytes));
-            insert.Parameters.AddWithValue("content", bytes);
-            insert.Parameters.AddWithValue("path", relative);
-            await using var reader = await insert.ExecuteReaderAsync(cancellationToken);
-            await reader.ReadAsync(cancellationToken);
-            var metadata = Read(reader);
-            await reader.DisposeAsync();
-            await transaction.CommitAsync(cancellationToken);
-            return Results.Json(metadata, statusCode: StatusCodes.Status201Created);
+            await insertedReader.ReadAsync(cancellationToken);
+            metadata = Read(insertedReader);
         }
-        catch
-        {
-            TryDeleteWorkspaceCopy(directory, destination);
-            throw;
-        }
+        await transaction.CommitAsync(cancellationToken);
+        createdFile.Commit();
+        return Results.Json(metadata, statusCode: StatusCodes.Status201Created);
     }
 
     private static async Task<IResult> DeleteStagedAsync(
@@ -269,11 +256,14 @@ internal static class AttachmentEndpoints
         command.Parameters.AddWithValue("id", attachmentId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", identity.User.Id);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-        var agentId = reader.GetGuid(0);
-        var relative = reader.GetString(1);
-        await reader.DisposeAsync();
+        Guid agentId;
+        string relative;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            agentId = reader.GetGuid(0);
+            relative = reader.GetString(1);
+        }
         if (!AttachmentWorkspace.TryDeleteManagedCopy(
                 workspaces, attachmentId, agentId, relative))
             return Results.Json(new
@@ -362,18 +352,6 @@ internal static class AttachmentEndpoints
         return result.Length > 0;
     }
 
-    private static void TryDeleteWorkspaceCopy(string directory, string file)
-    {
-        try
-        {
-            File.Delete(file);
-            if (Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any())
-                Directory.Delete(directory);
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-    }
-
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
     private static IResult TooLarge() => Results.Json(
         new { error = "Each file must be no larger than 10 MiB." },
@@ -401,19 +379,9 @@ internal static class AttachmentWorkspace
                     workspace + Path.DirectorySeparatorChar, StringComparison.Ordinal)
                 || !string.Equals(Path.GetFileName(directory), attachmentId.ToString("D"),
                     StringComparison.Ordinal)
-                || !string.Equals(Path.GetFileName(inbox), "inbox", StringComparison.Ordinal)
-                || (Directory.Exists(workspace)
-                    && (File.GetAttributes(workspace) & FileAttributes.ReparsePoint) != 0)
-                || (Directory.Exists(inbox)
-                    && (File.GetAttributes(inbox) & FileAttributes.ReparsePoint) != 0)
-                || (Directory.Exists(directory)
-                    && (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0))
+                || !string.Equals(Path.GetFileName(inbox), "inbox", StringComparison.Ordinal))
                 return false;
-            if (File.Exists(destination)) File.Delete(destination);
-            if (Directory.Exists(directory)
-                && !Directory.EnumerateFileSystemEntries(directory).Any())
-                Directory.Delete(directory);
-            return !File.Exists(destination);
+            return WorkspaceFileSystem.TryDeleteFileAndEmptyParent(relativePath, workspace);
         }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }

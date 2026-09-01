@@ -269,7 +269,24 @@ static int process_is_live(pid_t pid)
     return process_info(pid, &parent_pid, &state) && state != 'Z';
 }
 
-static int signal_session(pid_t session_id, int signal_number)
+static int belongs_to_session(pid_t pid, pid_t session_id)
+{
+    return getsid(pid) == session_id && process_is_live(pid);
+}
+
+static int is_live_child(pid_t pid, pid_t parent_pid)
+{
+    pid_t process_parent;
+    char state;
+    return process_info(pid, &process_parent, &state)
+        && process_parent == parent_pid && state != 'Z';
+}
+
+static int signal_matching_processes(
+    pid_t expected,
+    int signal_number,
+    int (*matches)(pid_t, pid_t),
+    const char *description)
 {
     DIR *directory = opendir("/proc");
     if (directory == NULL)
@@ -283,40 +300,28 @@ static int signal_session(pid_t session_id, int signal_number)
         if (errno != 0 || end == entry->d_name || *end != '\0' || value <= 0)
             continue;
         pid_t pid = (pid_t)value;
-        if (getsid(pid) != session_id || !process_is_live(pid))
+        if (!matches(pid, expected))
             continue;
         live++;
         if (signal_number != 0 && kill(pid, signal_number) != 0 && errno != ESRCH)
-            fprintf(stderr, "Harness interactive cleanup could not signal process %ld.\n", value);
+            fprintf(stderr,
+                "Harness interactive cleanup could not signal %sprocess %ld.\n",
+                description, value);
     }
     closedir(directory);
     return live;
 }
 
+static int signal_session(pid_t session_id, int signal_number)
+{
+    return signal_matching_processes(
+        session_id, signal_number, belongs_to_session, "");
+}
+
 static int signal_children(pid_t parent_pid, int signal_number)
 {
-    DIR *directory = opendir("/proc");
-    if (directory == NULL)
-        return 0;
-    int live = 0;
-    struct dirent *entry;
-    while ((entry = readdir(directory)) != NULL) {
-        char *end = NULL;
-        errno = 0;
-        long value = strtol(entry->d_name, &end, 10);
-        if (errno != 0 || end == entry->d_name || *end != '\0' || value <= 0)
-            continue;
-        pid_t process_parent;
-        char state;
-        if (!process_info((pid_t)value, &process_parent, &state)
-            || process_parent != parent_pid || state == 'Z')
-            continue;
-        live++;
-        if (signal_number != 0 && kill((pid_t)value, signal_number) != 0 && errno != ESRCH)
-            fprintf(stderr, "Harness interactive cleanup could not signal child process %ld.\n", value);
-    }
-    closedir(directory);
-    return live;
+    return signal_matching_processes(
+        parent_pid, signal_number, is_live_child, "child ");
 }
 
 static void terminate_session(pid_t session_id)
