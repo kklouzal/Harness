@@ -34,6 +34,7 @@ type ChannelBindingPresentation = {
   allowedUsers: ChannelBindingFieldPresentation
   direct: ChannelBindingKindPresentation | null
   group: ChannelBindingKindPresentation | null
+  discoverTopology: boolean
 }
 
 export type ChannelPluginDescriptor = {
@@ -246,7 +247,8 @@ const decodeBindingPresentation = (
   const presentation = object(value)
   if (!presentation || !string(presentation.helpText, 1_000)
       || !('displayName' in presentation) || !('allowedUsers' in presentation)
-      || !('direct' in presentation) || !('group' in presentation)) {
+      || !('direct' in presentation) || !('group' in presentation)
+      || typeof presentation.discoverTopology !== 'boolean') {
     throw new Error('Channel adapter catalog is invalid.')
   }
   return {
@@ -255,6 +257,7 @@ const decodeBindingPresentation = (
     allowedUsers: decodeBindingFieldPresentation(presentation.allowedUsers),
     direct: decodeBindingKindPresentation(presentation.direct),
     group: decodeBindingKindPresentation(presentation.group),
+    discoverTopology: presentation.discoverTopology,
   }
 }
 

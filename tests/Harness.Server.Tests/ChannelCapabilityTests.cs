@@ -393,6 +393,7 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
         Assert.Equal("Cloak channel ID", cloak.BindingPresentation.Group.ConversationId.Label);
         Assert.Equal("Cloak DM ID", cloak.BindingPresentation.Direct!.ConversationId.Label);
         Assert.Equal("Allowed Cloak user IDs", cloak.BindingPresentation.AllowedUsers.Label);
+        Assert.True(cloak.BindingPresentation.DiscoverTopology);
         Assert.Contains("outboundTypingIndicators", cloak.CapabilityNames);
         Assert.Contains("outboundReactions", cloak.CapabilityNames);
         Assert.DoesNotContain(descriptors!, descriptor => descriptor.Type == "web");
@@ -482,7 +483,8 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
         ChannelBindingFieldResponse DisplayName,
         ChannelBindingFieldResponse AllowedUsers,
         ChannelBindingKindResponse? Direct,
-        ChannelBindingKindResponse? Group);
+        ChannelBindingKindResponse? Group,
+        bool DiscoverTopology = false);
 
     private sealed record ChannelBindingKindResponse(
         string Label,

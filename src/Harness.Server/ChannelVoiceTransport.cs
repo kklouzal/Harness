@@ -101,7 +101,8 @@ internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings)
     {
         try { File.Delete(ValidateOwnedPath(accountId, path)); }
         catch (Exception exception) when (exception is IOException
-            or UnauthorizedAccessException or ChannelProtocolException) { }
+                or UnauthorizedAccessException or ChannelProtocolException)
+        { }
     }
 }
 

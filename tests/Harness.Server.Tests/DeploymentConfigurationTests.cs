@@ -101,7 +101,7 @@ public sealed class DeploymentConfigurationTests
 
         Assert.Contains("FROM node:24.13.1-bookworm-slim AS cloak-adapter", dockerfile,
             StringComparison.Ordinal);
-        Assert.Contains("\"@cloak-software/bot-sdk\": \"0.3.0\"", package,
+        Assert.Contains("\"@cloak-software/bot-sdk\": \"0.3.1\"", package,
             StringComparison.Ordinal);
         Assert.Contains("channel-data:/var/lib/harness/channels", compose,
             StringComparison.Ordinal);

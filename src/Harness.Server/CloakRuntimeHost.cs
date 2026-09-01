@@ -35,6 +35,13 @@ internal sealed class CloakRuntimeControl(
         services.GetRequiredService<CloakRuntimeHost>()
             .SetActivityAsync(accountId, target, activity, cancellationToken);
 
+    internal Task<CloakChannelResolution> ResolveChannelAsync(
+        Guid accountId,
+        ChannelNativeAddress address,
+        CancellationToken cancellationToken) =>
+        services.GetRequiredService<CloakRuntimeHost>()
+            .ResolveChannelAsync(accountId, address, cancellationToken);
+
     internal Task<ChannelVoiceSession> ReadVoiceSessionAsync(
         Guid accountId,
         CancellationToken cancellationToken) =>
@@ -192,6 +199,17 @@ internal sealed class CloakRuntimeHost(
             throw new ChannelAuthenticationUnavailableException(
                 "The Cloak account is not connected.");
         await process.SetActivityAsync(target, activity, cancellationToken);
+    }
+
+    internal async Task<CloakChannelResolution> ResolveChannelAsync(
+        Guid accountId,
+        ChannelNativeAddress address,
+        CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken)
+            ?? throw new ChannelAuthenticationUnavailableException(
+                "The Cloak account is not connected.");
+        return await process.ResolveChannelAsync(address, cancellationToken);
     }
 
     internal async Task<ChannelVoiceSession> ReadVoiceSessionAsync(

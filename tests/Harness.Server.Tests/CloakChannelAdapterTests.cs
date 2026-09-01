@@ -160,16 +160,24 @@ public sealed class CloakChannelAdapterTests
         Assert.Throws<ChannelProtocolException>(() => CloakVoiceUtterance.Parse(
             JsonSerializer.SerializeToElement(new
             {
-                eventKey = "voice:one", messageId = "one", scopeId = "server",
-                conversationId = "voice", userId = "speaker",
-                audioPath = "/tmp/one.wav", mediaType = "text/plain"
+                eventKey = "voice:one",
+                messageId = "one",
+                scopeId = "server",
+                conversationId = "voice",
+                userId = "speaker",
+                audioPath = "/tmp/one.wav",
+                mediaType = "text/plain"
             })));
         Assert.Throws<ChannelProtocolException>(() => CloakVoiceUtterance.Parse(
             JsonSerializer.SerializeToElement(new
             {
-                eventKey = "voice:one", messageId = "one", scopeId = "server",
-                conversationId = "voice", userId = "speaker",
-                audioPath = "/tmp/one.wav", mediaType = "audio/wav",
+                eventKey = "voice:one",
+                messageId = "one",
+                scopeId = "server",
+                conversationId = "voice",
+                userId = "speaker",
+                audioPath = "/tmp/one.wav",
+                mediaType = "audio/wav",
                 occurredAt = "2026-09-01T00:00:00"
             })));
     }
@@ -360,6 +368,58 @@ public sealed class CloakChannelAdapterTests
                 succeeded = true,
                 retryable = true
             }), out _, out _));
+    }
+
+    [Fact]
+    public void BridgeChannelResultsPreserveAuthoritativeTypeAndRejectMalformedTopology()
+    {
+        var id = Guid.NewGuid();
+        Assert.True(CloakBridgeProcess.TryReadChannelResolutionResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "channel_result",
+                operationId = id,
+                succeeded = true,
+                retryable = false,
+                channel = new
+                {
+                    id = "channel",
+                    name = "Support",
+                    type = 4,
+                    typeName = "FORUM",
+                    topology = "forum"
+                }
+            }), out var parsedId, out var result));
+        Assert.Equal(id, parsedId);
+        Assert.Equal("forum", result!.Channel!.Topology);
+        Assert.Equal(4, result.Channel.Type);
+
+        Assert.False(CloakBridgeProcess.TryReadChannelResolutionResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                operationId = id,
+                succeeded = true,
+                retryable = false,
+                channel = new
+                {
+                    id = "channel",
+                    name = "Support",
+                    type = 4,
+                    typeName = "FORUM",
+                    topology = "invented"
+                }
+            }), out _, out _));
+
+        Assert.True(CloakBridgeProcess.TryReadChannelResolutionResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                operationId = id,
+                succeeded = false,
+                retryable = false,
+                error = "not visible"
+            }), out _, out var failure));
+        Assert.Null(failure!.Channel);
+        Assert.False(failure.Retryable);
     }
 
     [Fact]

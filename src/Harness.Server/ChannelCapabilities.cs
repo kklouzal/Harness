@@ -46,7 +46,8 @@ internal sealed record ChannelBindingPresentationDescriptor(
     ChannelBindingFieldPresentationDescriptor DisplayName,
     ChannelBindingFieldPresentationDescriptor AllowedUsers,
     ChannelBindingKindPresentationDescriptor? Direct = null,
-    ChannelBindingKindPresentationDescriptor? Group = null)
+    ChannelBindingKindPresentationDescriptor? Group = null,
+    bool DiscoverTopology = false)
 {
     internal static ChannelBindingPresentationDescriptor Generic { get; } = new(
         "Use the exact identifiers reported by the channel provider; names and labels do not affect routing.",
@@ -385,6 +386,17 @@ internal interface IChannelBindingValidationCapability
     ChannelNativeAddress ValidateBindingAddress(
         string conversationKind,
         ChannelNativeAddress address);
+}
+internal sealed record ChannelBindingTopology(
+    string RoutingMode,
+    string ChannelMode);
+internal interface IChannelBindingDiscoveryCapability
+{
+    Task<ChannelBindingTopology> ResolveBindingTopologyAsync(
+        ChannelAccountContext account,
+        string conversationKind,
+        ChannelNativeAddress address,
+        CancellationToken cancellationToken);
 }
 
 internal sealed record ChannelInboundEnvelope(

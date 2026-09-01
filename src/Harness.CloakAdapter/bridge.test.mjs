@@ -5,6 +5,8 @@ import { once } from 'node:events'
 import {
   attributeRejection,
   activityReactions,
+  activityHistoryOptions,
+  channelEnvelope,
   controlEnvelope,
   cloakAttachmentKind,
   describeUnavailableAttachments,
@@ -24,6 +26,7 @@ import {
   shouldStopAfterStartupFailure,
   terminalDisconnectEnvelope,
   validateSendCommand,
+  validateChannelResolveCommand,
   validateActivityCommand,
   validateTypingCommand,
   validateVoiceCommand,
@@ -144,6 +147,38 @@ test('typing commands require an exact server-channel target and boolean state',
     /Invalid Cloak typing/)
   assert.throws(() => validateTypingCommand({ ...command, groupId: '' }),
     /Invalid Cloak typing/)
+})
+
+test('channel discovery validates exact IDs and preserves authoritative Cloak types', () => {
+  const command = { operationId: 'operation', scopeId: 'server',
+    conversationId: 'channel' }
+  assert.equal(validateChannelResolveCommand(command), command)
+  assert.throws(() => validateChannelResolveCommand({ ...command, scopeId: null }),
+    /channel-resolution/)
+  assert.deepEqual(channelEnvelope({ id: 'channel', name: 'Forum', groupId: 'group',
+    type: 4 }), {
+    id: 'channel', name: 'Forum', groupId: 'group', type: 4,
+    typeName: 'FORUM', topology: 'forum',
+  })
+  assert.equal(channelEnvelope({ id: 'calendar', name: 'Calendar', groupId: 'group',
+    type: 2 }).topology, 'unsupported')
+  assert.equal(channelEnvelope({ id: 'future', name: 'Future', groupId: 'group',
+    type: 99 }).typeName, 'UNKNOWN_99')
+  assert.throws(() => channelEnvelope({ id: 'bad', name: '', type: 0 }),
+    /invalid channel metadata/)
+})
+
+test('activity history recovery scopes thread targets to their parent channel', () => {
+  const threaded = activityHistoryOptions({
+    occurredAt: '2026-09-01T00:00:00Z', threadId: 'post', groupId: 'group',
+  })
+  assert.equal(threaded.threadId, 'post')
+  assert.equal(threaded.groupId, 'group')
+  assert.equal(threaded.limit, 100)
+  assert.equal(threaded.around.toISOString(), '2026-09-01T00:00:00.000Z')
+  assert.equal('threadId' in activityHistoryOptions({
+    occurredAt: null, threadId: null, groupId: null,
+  }), false)
 })
 
 test('voice control validates exact targets and exposes no media credentials', () => {

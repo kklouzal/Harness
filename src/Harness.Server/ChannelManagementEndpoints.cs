@@ -510,21 +510,32 @@ internal static class ChannelManagementEndpoints
         if (providerValidation.Error is not null) return providerValidation.Error;
 
         await using var connection = await OpenAsync(configuration, cancellationToken);
+        var observedAccount = await ReadAccountContextAsync(
+            connection, null, identity.User.Id, request.AccountId, false,
+            cancellationToken);
+        if (observedAccount is null) return Results.NotFound();
+        if (!observedAccount.Enabled || !observedAccount.AuthenticationState.IsReady())
+            return Conflict("Enable and authenticate the channel account before adding a binding.");
+        if (!adapters.TryGetDescriptor(observedAccount.Type, out var descriptor))
+            return Conflict("The channel adapter for this account is not installed.");
+        if (!TryValidateAdapterAddress(adapters, descriptor, input!, out input, out error))
+            return Invalid(error!);
+        var discovered = await ResolveBindingTopologyAsync(
+            adapters, descriptor, observedAccount.Context, input!, cancellationToken);
+        if (discovered.Error is not null) return discovered.Error;
+        input = discovered.Input;
+        if (!SupportsBinding(descriptor, input!))
+            return Invalid(input!.ChannelMode == "voice"
+                ? "This channel adapter does not support voice channels."
+                : "This channel adapter does not support inbound text for that conversation kind.");
+
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var account = await ReadAccountContextAsync(
             connection, transaction, identity.User.Id, request.AccountId, true,
             cancellationToken);
         if (account is null) return Results.NotFound();
-        if (!account.Enabled || !account.AuthenticationState.IsReady())
-            return Conflict("Enable and authenticate the channel account before adding a binding.");
-        if (!adapters.TryGetDescriptor(account.Type, out var descriptor))
-            return Conflict("The channel adapter for this account is not installed.");
-        if (!SupportsBinding(descriptor, input!))
-            return Invalid(input!.ChannelMode == "voice"
-                ? "This channel adapter does not support voice channels."
-                : "This channel adapter does not support inbound text for that conversation kind.");
-        if (!TryValidateAdapterAddress(adapters, descriptor, input!, out input, out error))
-            return Invalid(error!);
+        if (account.Revision != observedAccount.Revision)
+            return Conflict("Channel account changed while the channel was being inspected. Refresh and try again.");
         if (!await AgentExistsAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken))
             return Results.NotFound();
@@ -581,13 +592,32 @@ internal static class ChannelManagementEndpoints
         if (providerValidation.Error is not null) return providerValidation.Error;
 
         await using var connection = await OpenAsync(configuration, cancellationToken);
+        var observedAccount = await ReadAccountContextAsync(
+            connection, null, identity.User.Id, request.AccountId, false,
+            cancellationToken);
+        if (observedAccount is null) return Results.NotFound();
+        if (!observedAccount.Enabled || !observedAccount.AuthenticationState.IsReady())
+            return Conflict("The channel account is not enabled and authenticated.");
+        if (!adapters.TryGetDescriptor(observedAccount.Type, out var descriptor))
+            return Conflict("The channel adapter for this account is not installed.");
+        if (!TryValidateAdapterAddress(adapters, descriptor, input!, out input, out error))
+            return Invalid(error!);
+        var discovered = await ResolveBindingTopologyAsync(
+            adapters, descriptor, observedAccount.Context, input!, cancellationToken);
+        if (discovered.Error is not null) return discovered.Error;
+        input = discovered.Input;
+        if (!SupportsBinding(descriptor, input!))
+            return Invalid(input!.ChannelMode == "voice"
+                ? "This channel adapter does not support voice channels."
+                : "This channel adapter does not support inbound text for that conversation kind.");
+
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         const string lockSql = """
             SELECT b.account_id, b.agent_id, b.conversation_id, b.revision,
                    a.type, a.enabled, a.authentication_state,
                    b.conversation_kind, b.native_scope_id,
                    b.native_conversation_id, b.native_thread_id, b.routing_mode,
-                   b.channel_mode, a.configuration::text
+                   b.channel_mode, a.configuration::text, a.revision
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -629,15 +659,9 @@ internal static class ChannelManagementEndpoints
             currentAccount = new(
                 request.AccountId, identity.User.Id, accountType,
                 ChannelConfiguration.Parse(reader.GetString(13)));
+            if (reader.GetInt64(14) != observedAccount.Revision)
+                return Conflict("Channel account changed while the channel was being inspected. Refresh and try again.");
         }
-        if (!adapters.TryGetDescriptor(accountType, out var descriptor))
-            return Conflict("The channel adapter for this account is not installed.");
-        if (!SupportsBinding(descriptor, input!))
-            return Invalid(input!.ChannelMode == "voice"
-                ? "This channel adapter does not support voice channels."
-                : "This channel adapter does not support inbound text for that conversation kind.");
-        if (!TryValidateAdapterAddress(adapters, descriptor, input!, out input, out error))
-            return Invalid(error!);
         if (!await AgentExistsAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken))
             return Results.NotFound();
@@ -1176,6 +1200,55 @@ internal static class ChannelManagementEndpoints
         {
             error = exception.Message;
             return false;
+        }
+    }
+
+    private static async Task<(NormalizedBinding Input, IResult? Error)>
+        ResolveBindingTopologyAsync(
+            ChannelAdapterCatalog adapters,
+            ChannelPluginDescriptor descriptor,
+            ChannelAccountContext account,
+            NormalizedBinding input,
+            CancellationToken cancellationToken)
+    {
+        if (!adapters.TryResolveCapability<IChannelBindingDiscoveryCapability>(
+                descriptor.Type, out var discovery))
+            return (input, null);
+        try
+        {
+            var topology = await discovery!.ResolveBindingTopologyAsync(
+                account, input.ConversationKind, input.Address, cancellationToken);
+            if (topology.RoutingMode is not ("single" or "subconversation")
+                || topology.ChannelMode is not ("text" or "voice"))
+                throw new ChannelProtocolException(
+                    "Channel adapter returned an invalid binding topology.");
+            var resolved = input with
+            {
+                RoutingMode = topology.RoutingMode,
+                ChannelMode = topology.ChannelMode
+            };
+            if (resolved.RoutingMode == "subconversation"
+                && (resolved.ConversationKind != "group"
+                    || resolved.Address.ThreadId is not null)
+                || resolved.ChannelMode == "voice"
+                    && (resolved.ConversationKind != "group"
+                        || resolved.RoutingMode != "single"
+                        || resolved.Address.ScopeId is null
+                        || resolved.Address.ThreadId is not null))
+                throw new ChannelProtocolException(
+                    "Channel adapter returned inconsistent binding topology.");
+            return (resolved, null);
+        }
+        catch (ChannelManagementValidationException exception)
+        {
+            return (input, Invalid(exception.Message));
+        }
+        catch (Exception exception) when (
+            AuthenticationUnavailable(exception, cancellationToken))
+        {
+            return (input, Results.Json(
+                new { error = "Channel metadata is temporarily unavailable." },
+                statusCode: StatusCodes.Status503ServiceUnavailable));
         }
     }
 

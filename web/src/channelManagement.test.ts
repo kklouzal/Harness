@@ -27,6 +27,7 @@ test('channel descriptors retain provider-neutral fields and capability discover
     ],
     bindingPresentation: {
       helpText: 'Use Discord IDs, not names.',
+      discoverTopology: false,
       displayName: { label: 'Harness display name', helpText: 'Local label.', placeholder: 'Support', required: true },
       allowedUsers: { label: 'Discord user IDs', helpText: 'One user ID per line.', placeholder: null, required: false },
       direct: null,
@@ -45,6 +46,7 @@ test('channel descriptors retain provider-neutral fields and capability discover
   assert.equal(plugin.bindingPresentation?.group?.scopeId?.label, 'Server ID')
   assert.equal(plugin.bindingPresentation?.group?.subconversations?.label, 'Forum')
   assert.equal(plugin.bindingPresentation?.allowedUsers.required, false)
+  assert.equal(plugin.bindingPresentation?.discoverTopology, false)
 })
 
 test('accounts expose no credential material and enforce authentication readiness', () => {

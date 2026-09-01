@@ -3,7 +3,8 @@ import { fileURLToPath } from 'node:url'
 import { lstat } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
 import {
-  Client, VoiceMediaSession, ffmpegResource, parseFileRefs, probeVoiceRuntime,
+  ChannelType, Client, VoiceMediaSession, channelTypeName, ffmpegResource,
+  parseFileRefs, probeVoiceRuntime,
 } from '@cloak-software/bot-sdk'
 
 const MAX_LINE_BYTES = 8_388_608
@@ -167,6 +168,35 @@ export function validateTypingCommand(command) {
     throw new Error('Invalid Cloak typing command.')
   }
   return command
+}
+
+export function validateChannelResolveCommand(command) {
+  if (!command || typeof command !== 'object'
+      || !validString(command.operationId, 100)
+      || !validString(command.scopeId)
+      || !validString(command.conversationId)) {
+    throw new Error('Invalid Cloak channel-resolution command.')
+  }
+  return command
+}
+
+export function channelEnvelope(channel) {
+  if (!channel || !validString(channel.id) || !validString(channel.name)
+      || !validString(channel.groupId)
+      || !Number.isSafeInteger(channel.type)) {
+    throw new Error('Cloak returned invalid channel metadata.')
+  }
+  const topology = channel.type === ChannelType.TEXT ? 'text'
+    : channel.type === ChannelType.FORUM ? 'forum'
+      : channel.type === ChannelType.VOICE ? 'voice' : 'unsupported'
+  return {
+    id: channel.id,
+    name: channel.name,
+    groupId: channel.groupId,
+    type: channel.type,
+    typeName: channelTypeName(channel.type) ?? `UNKNOWN_${channel.type}`,
+    topology,
+  }
 }
 
 export function validateActivityCommand(command) {
@@ -500,6 +530,26 @@ async function handleTyping(command) {
   }
 }
 
+async function handleChannelResolve(command) {
+  try {
+    if (!client?.user) throw new Error('Cloak client is not ready.')
+    validateChannelResolveCommand(command)
+    const channels = await client.fetchChannels(command.scopeId)
+    const channel = channels.find((candidate) => candidate.id === command.conversationId)
+    if (!channel) {
+      const error = new Error('Cloak channel was not found or is not visible to this bot.')
+      error.retryable = false
+      throw error
+    }
+    emit({ type: 'channel_result', operationId: command.operationId,
+      succeeded: true, retryable: false, channel: channelEnvelope(channel) })
+  } catch (reason) {
+    emit({ type: 'channel_result', operationId: command?.operationId ?? null,
+      succeeded: false, retryable: reason?.retryable !== false,
+      error: safeError(reason) })
+  }
+}
+
 function rememberMessage(msg) {
   const previous = recentMessages.get(msg.messageId)
   if (previous) recentMessages.delete(msg.messageId)
@@ -519,24 +569,30 @@ async function resolveActivityMessage(command) {
       throw new Error('Cloak activity target does not match the observed source message.')
     return cached
   }
-  if (command.threadId != null) {
-    const error = new Error(
-      'Cloak cannot recover a thread activity target after adapter restart.')
+  const messages = await client.fetchMessages(
+    command.scopeId, command.conversationId,
+    activityHistoryOptions(command))
+  const message = messages.find((candidate) => matchesActivityMessage(command, candidate))
+  if (!message) {
+    const error = new Error('Cloak could not find the activity message in channel history.')
     error.retryable = false
     throw error
   }
-  const messages = await client.fetchMessages(
-    command.scopeId, command.conversationId,
-    { ...(command.occurredAt == null
-        ? {} : { around: new Date(command.occurredAt) }), limit: 100,
-      ...(validString(command.groupId) ? { groupId: command.groupId } : {}) })
-  const message = messages.find((candidate) => matchesActivityMessage(command, candidate))
-  if (!message) throw new Error('Cloak could not find the activity message in channel history.')
   const recovered = { message, applied: null }
   if (recentMessages.size >= MAX_RECENT_MESSAGES)
     recentMessages.delete(recentMessages.keys().next().value)
   recentMessages.set(command.messageId, recovered)
   return recovered
+}
+
+export function activityHistoryOptions(command) {
+  return {
+    ...(command.occurredAt == null
+      ? {} : { around: new Date(command.occurredAt) }),
+    limit: 100,
+    ...(command.threadId == null ? {} : { threadId: command.threadId }),
+    ...(validString(command.groupId) ? { groupId: command.groupId } : {}),
+  }
 }
 
 export function matchesActivityMessage(command, message) {
@@ -808,6 +864,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       sendChain = sendChain.then(() => handleTyping(value)).catch((reason) => emit({
         type: 'typing_result', indicatorId: value?.indicatorId ?? null,
         succeeded: false, error: safeError(reason),
+      }))
+    } else if (value?.type === 'channel_resolve') {
+      sendChain = sendChain.then(() => handleChannelResolve(value)).catch((reason) => emit({
+        type: 'channel_result', operationId: value?.operationId ?? null,
+        succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'activity') {
       sendChain = sendChain.then(() => handleActivity(value)).catch((reason) => emit({

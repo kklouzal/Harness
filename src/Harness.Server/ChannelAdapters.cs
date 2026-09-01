@@ -128,6 +128,10 @@ internal sealed class ChannelAdapterCatalog
             plugin, descriptor, ChannelCapabilities.InteractiveAuthentication);
         ValidateCapability<IChannelVoiceControlCapability>(
             plugin, descriptor, ChannelCapabilities.VoiceControl);
+        if ((plugin is IChannelBindingDiscoveryCapability)
+            != (descriptor.BindingPresentation?.DiscoverTopology == true))
+            throw new InvalidOperationException(
+                $"Channel plugin '{descriptor.Type}' binding topology discovery descriptor and implementation disagree.");
     }
 
     private static void ValidateCapability<TCapability>(
