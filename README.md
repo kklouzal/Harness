@@ -258,19 +258,32 @@ docker compose down --volumes       # intentionally discard this project's data
 
 ## Local build and verification
 
-Requirements: .NET SDK 10 and Node.js 24/npm.
+Requirements: .NET SDK 10, Node.js 24/npm, `jq`, and Docker Compose. The full
+PostgreSQL suite additionally requires `kubectl` access to the isolated test Secret described below.
 
-The tracked `global.json` selects Microsoft Testing Platform for the xUnit v3 test executable.
+The tracked `global.json` selects Microsoft Testing Platform, and the test project explicitly
+selects xUnit's Microsoft Testing Platform runner so solution-wide discovery cannot silently
+fall back to the native executable protocol.
 
 ```bash
 dotnet restore Harness.slnx
 dotnet build Harness.slnx --no-restore
 dotnet test --solution Harness.slnx --no-build
+dotnet format Harness.slnx --verify-no-changes --no-restore
 
 cd web
 npm ci
+npm test
 npm run build
-cd ..
+
+cd ../src/Harness.CloakAdapter
+npm ci
+npm test
+
+cd ../..
+scripts/test-with-kubernetes-test-postgres
+scripts/with-kubernetes-test-postgres \
+  dotnet test --solution Harness.slnx --no-build
 
 docker compose config --quiet
 git diff --check
