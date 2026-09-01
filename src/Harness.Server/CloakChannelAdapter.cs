@@ -683,7 +683,8 @@ internal sealed class CloakBridgeProcess(
     private readonly Dictionary<Guid, TaskCompletionSource<ChannelSendResult>> _pending = [];
     private readonly Dictionary<Guid, TaskCompletionSource<(bool Succeeded, string? Error)>>
         _pendingTyping = [];
-    private readonly Dictionary<Guid, TaskCompletionSource<(bool Succeeded, string? Error)>>
+    private readonly Dictionary<Guid,
+        TaskCompletionSource<(bool Succeeded, bool Retryable, string? Error)>>
         _pendingActivity = [];
     private readonly Dictionary<Guid, TaskCompletionSource<VoiceOperationResult>>
         _pendingVoice = [];
@@ -784,7 +785,8 @@ internal sealed class CloakBridgeProcess(
             || target.Address.ScopeId is null)
             throw new ChannelProtocolException(
                 "Cloak reactions require a server channel message.");
-        var completion = new TaskCompletionSource<(bool Succeeded, string? Error)>(
+        var completion = new TaskCompletionSource<
+            (bool Succeeded, bool Retryable, string? Error)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var operationId = Guid.NewGuid();
         lock (_gate) _pendingActivity.Add(operationId, completion);
@@ -818,8 +820,11 @@ internal sealed class CloakBridgeProcess(
             var result = await completion.Task.WaitAsync(
                 TimeSpan.FromMinutes(1), cancellationToken);
             if (!result.Succeeded)
-                throw new ChannelProtocolException(
-                    result.Error ?? "Cloak could not update its activity reactions.");
+                throw result.Retryable
+                    ? new ChannelProtocolException(
+                        result.Error ?? "Cloak could not update its activity reactions.")
+                    : new ChannelActivityNotRecoverableException(
+                        result.Error ?? "Cloak cannot recover this activity target.");
         }
         catch (TimeoutException exception)
         {
@@ -943,7 +948,8 @@ internal sealed class CloakBridgeProcess(
                          && TryReadActivityResult(value, out var activityId,
                              out var activityResult))
                 {
-                    TaskCompletionSource<(bool Succeeded, string? Error)>? completion;
+                    TaskCompletionSource<
+                        (bool Succeeded, bool Retryable, string? Error)>? completion;
                     lock (_gate) _pendingActivity.TryGetValue(activityId, out completion);
                     completion?.TrySetResult(activityResult);
                 }
@@ -982,7 +988,7 @@ internal sealed class CloakBridgeProcess(
                     completion.TrySetResult((false,
                         "The Cloak bridge stopped before updating its typing indicator."));
                 foreach (var completion in _pendingActivity.Values)
-                    completion.TrySetResult((false,
+                    completion.TrySetResult((false, true,
                         "The Cloak bridge stopped before updating its activity reactions."));
                 foreach (var completion in _pendingVoice.Values)
                     completion.TrySetResult(new(false, null,
@@ -1013,19 +1019,21 @@ internal sealed class CloakBridgeProcess(
     internal static bool TryReadActivityResult(
         JsonElement value,
         out Guid activityId,
-        out (bool Succeeded, string? Error) result)
+        out (bool Succeeded, bool Retryable, string? Error) result)
     {
         activityId = Guid.Empty;
         result = default;
         if (!value.TryGetProperty("activityId", out var id)
             || !Guid.TryParse(id.GetString(), out activityId)
             || !value.TryGetProperty("succeeded", out var succeeded)
-            || succeeded.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            || succeeded.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("retryable", out var retryable)
+            || retryable.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return false;
         var error = value.TryGetProperty("error", out var errorValue)
                     && errorValue.ValueKind == JsonValueKind.String
             ? CloakBridgeLauncher.Bound(errorValue.GetString()!, 1_000) : null;
-        result = (succeeded.GetBoolean(), error);
+        result = (succeeded.GetBoolean(), retryable.GetBoolean(), error);
         return true;
     }
 

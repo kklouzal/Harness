@@ -536,6 +536,35 @@ public sealed class ChannelManagementPostgreSqlTests
                 $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
             Assert.Equal(HttpStatusCode.OK, rejoinVoice.StatusCode);
             Assert.True(plugin.IsVoiceConnected(accountId));
+            using var moveVoice = await client.PutAsJsonAsync(
+                $"/api/channel-bindings/{voiceBindingId}", new
+                {
+                    accountId,
+                    agentId = firstAgent,
+                    displayName = "Guild / moved voice",
+                    conversationKind = "group",
+                    channelMode = "voice",
+                    routingMode = "single",
+                    nativeScopeId = "guild-1",
+                    nativeConversationId = "voice-2",
+                    nativeThreadId = (string?)null,
+                    providerId = provider.Id,
+                    model = provider.Model,
+                    reasoningEffort = (string?)null,
+                    enabled = true,
+                    expectedRevision = voiceBinding.GetProperty("revision").GetInt64(),
+                    allowedUsers = new[]
+                    {
+                        new { nativeUserId = "voice-user", displayName = "Future speaker", enabled = true }
+                    }
+                });
+            Assert.Equal(HttpStatusCode.OK, moveVoice.StatusCode);
+            Assert.False(plugin.IsVoiceConnected(accountId));
+            using var joinMovedVoice = await client.PostAsync(
+                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+            Assert.Equal(HttpStatusCode.OK, joinMovedVoice.StatusCode);
+            Assert.Equal("voice-2",
+                (await Json(joinMovedVoice)).GetProperty("conversationId").GetString());
             using var deleteVoice = await client.DeleteAsync(
                 $"/api/channel-bindings/{voiceBindingId}");
             Assert.Equal(HttpStatusCode.NoContent, deleteVoice.StatusCode);

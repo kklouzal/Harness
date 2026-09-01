@@ -211,6 +211,19 @@ internal sealed class ChannelActivityWorker(
                     _applied.Remove(projection.EventId);
                 }
             }
+            catch (ChannelActivityNotRecoverableException exception)
+            {
+                _retries.Remove(projection.EventId);
+                _applied[projection.EventId] = desired;
+                if (desired == ChannelTurnActivity.None)
+                {
+                    await MarkCleanAsync(projection.EventId, cancellationToken);
+                    _applied.Remove(projection.EventId);
+                }
+                logger.LogInformation(exception,
+                    "Channel activity for inbound event {EventId} cannot be recovered",
+                    projection.EventId);
+            }
             catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
             {
                 var failures = _retries.TryGetValue(projection.EventId, out retry)

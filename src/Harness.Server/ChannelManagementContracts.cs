@@ -197,3 +197,6 @@ internal sealed class ChannelProtocolException(string message, Exception? inner 
 internal sealed class ChannelAuthenticationUnavailableException(
     string message,
     Exception? inner = null) : Exception(message, inner);
+
+internal sealed class ChannelActivityNotRecoverableException(string message)
+    : Exception(message);

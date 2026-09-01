@@ -587,7 +587,7 @@ internal static class ChannelManagementEndpoints
                    a.type, a.enabled, a.authentication_state,
                    b.conversation_kind, b.native_scope_id,
                    b.native_conversation_id, b.native_thread_id, b.routing_mode,
-                   b.channel_mode
+                   b.channel_mode, a.configuration::text
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -603,6 +603,7 @@ internal static class ChannelManagementEndpoints
         string? currentThreadId;
         string currentRoutingMode;
         string currentChannelMode;
+        ChannelAccountContext currentAccount;
         await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
         {
             command.Parameters.AddWithValue("id", bindingId);
@@ -625,6 +626,9 @@ internal static class ChannelManagementEndpoints
             currentThreadId = reader.IsDBNull(10) ? null : reader.GetString(10);
             currentRoutingMode = reader.GetString(11);
             currentChannelMode = reader.GetString(12);
+            currentAccount = new(
+                request.AccountId, identity.User.Id, accountType,
+                ChannelConfiguration.Parse(reader.GetString(13)));
         }
         if (!adapters.TryGetDescriptor(accountType, out var descriptor))
             return Conflict("The channel adapter for this account is not installed.");
@@ -637,6 +641,30 @@ internal static class ChannelManagementEndpoints
         if (!await AgentExistsAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken))
             return Results.NotFound();
+        await using (var duplicate = new NpgsqlCommand("""
+            SELECT 1
+            FROM channel_bindings
+            WHERE owner_user_id=@owner_user_id AND account_id=@account_id
+              AND id<>@binding_id
+              AND native_scope_id IS NOT DISTINCT FROM @scope_id
+              AND native_conversation_id=@conversation_id
+              AND native_thread_id IS NOT DISTINCT FROM @thread_id
+            LIMIT 1;
+            """, connection, transaction))
+        {
+            duplicate.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+            duplicate.Parameters.AddWithValue("account_id", request.AccountId);
+            duplicate.Parameters.AddWithValue("binding_id", bindingId);
+            duplicate.Parameters.AddWithValue(
+                "scope_id", (object?)input.Address.ScopeId ?? DBNull.Value);
+            duplicate.Parameters.AddWithValue(
+                "conversation_id", input.Address.ConversationId);
+            duplicate.Parameters.AddWithValue(
+                "thread_id", (object?)input.Address.ThreadId ?? DBNull.Value);
+            if (await duplicate.ExecuteScalarAsync(cancellationToken) is not null)
+                return Conflict(
+                    "That external conversation is already bound for this channel account.");
+        }
 
         var resetsSubconversations = currentAgentId != request.AgentId
             || currentConversationKind != input.ConversationKind
@@ -698,6 +726,37 @@ internal static class ChannelManagementEndpoints
                         currentConversationId, providerValidation.Selection,
                         cancellationToken))
                     return ProviderSelectionConflict();
+            }
+        }
+
+        var leavesCurrentVoice = currentChannelMode == "voice"
+            && (!input.Enabled || input.ChannelMode != "voice"
+                || currentScopeId != input.Address.ScopeId
+                || currentNativeConversationId != input.Address.ConversationId);
+        if (leavesCurrentVoice)
+        {
+            if (!adapters.TryResolveCapability<IChannelVoiceControlCapability>(
+                    accountType, out var voice))
+                return Conflict("The channel adapter does not provide voice control.");
+            try
+            {
+                var session = ChannelVoiceContract.Validate(
+                    await voice!.ReadVoiceSessionAsync(currentAccount, cancellationToken));
+                if (session.Status == "connected"
+                    && session.ScopeId == currentScopeId
+                    && session.ConversationId == currentNativeConversationId)
+                    await voice.LeaveVoiceAsync(currentAccount, cancellationToken);
+            }
+            catch (Exception exception) when (
+                exception is ChannelAuthenticationUnavailableException
+                    or ChannelProtocolException
+                || exception is OperationCanceledException
+                    && !cancellationToken.IsCancellationRequested)
+            {
+                return Results.Json(new
+                {
+                    error = "The active voice session could not be left; the binding was preserved."
+                }, statusCode: StatusCodes.Status503ServiceUnavailable);
             }
         }
 
@@ -923,9 +982,32 @@ internal static class ChannelManagementEndpoints
         ChannelAdapterCatalog adapters,
         CancellationToken cancellationToken)
     {
-        var binding = await ReadVoiceBindingAsync(
-            configuration, identity.User.Id, bindingId, cancellationToken);
-        if (binding is null) return Results.NotFound();
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        VoiceBindingControl binding;
+        await using (var read = new NpgsqlCommand("""
+            SELECT a.id, a.owner_user_id, a.type, a.configuration::text,
+                   a.enabled, a.authentication_state, b.enabled, b.channel_mode,
+                   b.native_scope_id, b.native_conversation_id
+            FROM channel_bindings b
+            INNER JOIN channel_accounts a
+              ON a.id=b.account_id AND a.owner_user_id=b.owner_user_id
+            WHERE b.id=@binding_id AND b.owner_user_id=@owner_user_id
+            FOR UPDATE OF b, a;
+            """, connection, transaction))
+        {
+            read.Parameters.AddWithValue("binding_id", bindingId);
+            read.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            var account = new ChannelAccountContext(
+                reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
+                ChannelConfiguration.Parse(reader.GetString(3)));
+            binding = new(account, reader.GetBoolean(4),
+                ChannelAuthenticationStates.Parse(reader.GetString(5)), reader.GetBoolean(6),
+                reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
+                reader.GetString(9));
+        }
         if (binding.ChannelMode == "voice"
             && adapters.TryResolveCapability<IChannelVoiceControlCapability>(
                 binding.Account.Type, out var voice))
@@ -952,16 +1034,16 @@ internal static class ChannelManagementEndpoints
                 }, statusCode: StatusCodes.Status503ServiceUnavailable);
             }
         }
-        await using var connection = await OpenAsync(configuration, cancellationToken);
         await using var command = new NpgsqlCommand("""
             DELETE FROM channel_bindings
             WHERE id = @id AND owner_user_id = @owner_user_id;
-            """, connection);
+            """, connection, transaction);
         command.Parameters.AddWithValue("id", bindingId);
         command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 0
-            ? Results.NotFound()
-            : Results.NoContent();
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
+            return Results.NotFound();
+        await transaction.CommitAsync(cancellationToken);
+        return Results.NoContent();
     }
 
     private static bool TryNormalizeBinding(

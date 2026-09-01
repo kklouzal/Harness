@@ -75,8 +75,8 @@ internal static class CloakInboundMapper
             || conversationKind == "group" && address.ScopeId is null)
             throw new ChannelProtocolException(
                 "Cloak bridge returned inconsistent message topology.");
-        var content = Optional(value, "content", 20_000);
         var acceptsArgument = kind is "model" or "think";
+        var content = Optional(value, "content", kind == "message" ? 20_000 : 500);
         if (kind == "message" && string.IsNullOrWhiteSpace(content)
             || !acceptsArgument && kind != "message" && content is not null
             || acceptsArgument && content is not null
@@ -340,7 +340,7 @@ internal sealed class CloakRuntimeHost(
                     if (value.TryGetProperty("type", out var eventType)
                         && eventType.GetString() == "ready")
                         Interlocked.Exchange(ref readyObserved, 1);
-                    return HandleEventAsync(account.Context, value);
+                    return HandleEventAsync(account.Context, account.Revision, value);
                 }, cancellationToken);
             await _gate.WaitAsync(cancellationToken);
             try
@@ -366,7 +366,10 @@ internal sealed class CloakRuntimeHost(
         }
     }
 
-    private async Task HandleEventAsync(ChannelAccountContext account, JsonElement value)
+    private async Task HandleEventAsync(
+        ChannelAccountContext account,
+        long revision,
+        JsonElement value)
     {
         if (!value.TryGetProperty("type", out var typeValue)) return;
         switch (typeValue.GetString())
@@ -394,6 +397,7 @@ internal sealed class CloakRuntimeHost(
                         out var viewText, out var messageSend,
                         out var sendInThread, out var reactionAdd,
                         out var messageReadHistory,
+                        out var commands,
                         out var voiceConnect)) break;
                     string? warning;
                     bool ready;
@@ -403,16 +407,17 @@ internal sealed class CloakRuntimeHost(
                         if (!_permissionWarnings.TryGetValue(account.Id, out var warnings))
                             _permissionWarnings[account.Id] = warnings = [];
                         if (viewText && messageSend && sendInThread && reactionAdd
-                            && messageReadHistory && voiceConnect)
+                            && messageReadHistory && commands && voiceConnect)
                             warnings.Remove(serverId!);
                         else
                         {
-                            var missing = new List<string>(6);
+                            var missing = new List<string>(7);
                             if (!viewText) missing.Add("view_text");
                             if (!messageSend) missing.Add("message_send");
                             if (!sendInThread) missing.Add("send_in_thread");
                             if (!reactionAdd) missing.Add("reaction_add");
                             if (!messageReadHistory) missing.Add("message_read_history");
+                            if (!commands) missing.Add("commands");
                             if (!voiceConnect) missing.Add("voice_connect");
                             warnings[serverId!] =
                                 $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
@@ -430,6 +435,21 @@ internal sealed class CloakRuntimeHost(
                 await inbox.ReceiveAsync(
                     account, CloakInboundMapper.Parse(value), CancellationToken.None);
                 break;
+            case "dropped":
+                {
+                    var reason = value.TryGetProperty("reason", out var reasonValue)
+                                 && reasonValue.ValueKind == JsonValueKind.String
+                        ? CloakBridgeLauncher.Bound(reasonValue.GetString()!, 100)
+                        : "invalid_inbound";
+                    var eventKey = value.TryGetProperty("eventKey", out var keyValue)
+                                   && keyValue.ValueKind == JsonValueKind.String
+                        ? CloakBridgeLauncher.Bound(keyValue.GetString()!, 500)
+                        : "(unknown)";
+                    logger.LogInformation(
+                        "Cloak dropped inbound event {EventKey} for account {AccountId}: {Reason}",
+                        eventKey, account.Id, reason);
+                    break;
+                }
             case "send_rejected":
                 if (ReadRejection(value) is { } rejection)
                     await outbox.ApplyRejectionAsync(
@@ -472,10 +492,30 @@ internal sealed class CloakRuntimeHost(
                     break;
                 }
             case "fatal":
-                await WriteStatusAsync(account, "error", null, null,
-                    ReadOptionalError(value) ?? "Cloak adapter failed.",
-                    CancellationToken.None);
-                break;
+                {
+                    await _gate.WaitAsync();
+                    try
+                    {
+                        if (_running.TryGetValue(account.Id, out var running))
+                            _running[account.Id] = running with { Ready = false };
+                    }
+                    finally { _gate.Release(); }
+                    var category = CloakBridgeLauncher.ReadFatalCategory(value);
+                    await WriteStatusAsync(account, "error", null, null,
+                        ReadOptionalError(value) ?? "Cloak adapter failed.",
+                        CancellationToken.None);
+                    if (category == "credentials_rejected")
+                    {
+                        if (await MarkAuthenticationInvalidAsync(
+                                account, revision, CancellationToken.None))
+                        {
+                            // The revoked token can never recover, but the identity
+                            // and conversation keystore must survive reauthentication.
+                            credentials.ClearToken(account);
+                        }
+                    }
+                    break;
+                }
             case "error":
                 {
                     bool ready;
@@ -594,6 +634,7 @@ internal sealed class CloakRuntimeHost(
         out bool sendInThread,
         out bool reactionAdd,
         out bool messageReadHistory,
+        out bool commands,
         out bool voiceConnect)
     {
         serverId = null;
@@ -602,6 +643,7 @@ internal sealed class CloakRuntimeHost(
         sendInThread = false;
         reactionAdd = false;
         messageReadHistory = false;
+        commands = false;
         voiceConnect = false;
         if (!value.TryGetProperty("serverId", out var server)
             || server.ValueKind != JsonValueKind.String
@@ -617,6 +659,8 @@ internal sealed class CloakRuntimeHost(
             || react.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("messageReadHistory", out var history)
             || history.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("commands", out var commandUse)
+            || commandUse.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("voiceConnect", out var voice)
             || voice.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return false;
@@ -626,6 +670,7 @@ internal sealed class CloakRuntimeHost(
         sendInThread = threadSend.GetBoolean();
         reactionAdd = react.GetBoolean();
         messageReadHistory = history.GetBoolean();
+        commands = commandUse.GetBoolean();
         voiceConnect = voice.GetBoolean();
         return true;
     }
@@ -667,6 +712,30 @@ internal sealed class CloakRuntimeHost(
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account_id", accountId);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private async Task<bool> MarkAuthenticationInvalidAsync(
+        ChannelAccountContext account,
+        long revision,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_accounts
+            SET authentication_state='invalid', enabled=FALSE,
+                revision=revision+1, updated_at=clock_timestamp()
+            WHERE id=@account_id AND owner_user_id=@owner_user_id
+              AND revision=@revision
+              AND authentication_state='authenticated';
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("account_id", account.Id);
+        command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
+        command.Parameters.AddWithValue("revision", revision);
+        var changed = await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+        if (changed) wakeSignal.Signal();
+        return changed;
     }
 
     private void ScheduleRetryLocked(Guid accountId, long revision)

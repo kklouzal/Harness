@@ -11,14 +11,18 @@ import {
   fatalEnvelope,
   groupSendOptions,
   inboundEnvelope,
+  isRegisteredControlText,
   matchesActivityMessage,
   parseStartup,
   parseDirectControl,
   permissionsEnvelope,
   readyEnvelope,
   reconcileActivityReactions,
+  REQUIRED_PERMISSIONS,
   resolveThreadParent,
   splitForSend,
+  shouldStopAfterStartupFailure,
+  terminalDisconnectEnvelope,
   validateSendCommand,
   validateActivityCommand,
   validateTypingCommand,
@@ -28,7 +32,8 @@ import {
 
 test('Cloak file tokens degrade explicitly until attachment streams are wired', () => {
   assert.equal(
-    describeUnavailableAttachments('See [file:file-id:report.pdf] please'),
+    describeUnavailableAttachments(
+      'See [file:123e4567-e89b-12d3-a456-426614174000:report.pdf] please'),
     'See [Cloak file attachment “report.pdf” is not available to Harness yet.] please',
   )
   assert.equal(cloakAttachmentKind('photo.webp'), 'image')
@@ -36,6 +41,8 @@ test('Cloak file tokens degrade explicitly until attachment streams are wired', 
   assert.equal(cloakAttachmentKind('voice.opus'), 'audio')
   assert.equal(cloakAttachmentKind('active.svg'), 'file')
   assert.equal(describeUnavailableAttachments('ordinary text'), 'ordinary text')
+  assert.equal(describeUnavailableAttachments('[file:not-a-file:notes.txt]'),
+    '[file:not-a-file:notes.txt]')
 })
 
 test('startup rejects insecure gateways unless explicitly enabled', () => {
@@ -52,6 +59,13 @@ test('startup rejects insecure gateways unless explicitly enabled', () => {
     allowInsecure: true }).gatewayUrl, 'ws://cloak.local:2001')
 })
 
+test('permission manifest covers every enabled Cloak capability', () => {
+  assert.deepEqual([...REQUIRED_PERMISSIONS], [
+    'view_text', 'message_send', 'send_in_thread', 'reaction_add',
+    'message_read_history', 'commands', 'voice_connect',
+  ])
+})
+
 test('fatal startup classifies terminal login rejections', () => {
   const rejected = Object.assign(new Error('Bot login failed (code -2)'), { loginCode: -2 })
   assert.deepEqual(fatalEnvelope(rejected), {
@@ -60,6 +74,14 @@ test('fatal startup classifies terminal login rejections', () => {
   const outdated = Object.assign(new Error('SDK below backend minimum'), { loginCode: -12 })
   assert.equal(fatalEnvelope(outdated).category, 'sdk_outdated')
   assert.equal(fatalEnvelope(new Error('socket unavailable')).category, 'unavailable')
+  assert.equal(terminalDisconnectEnvelope(rejected).category, 'credentials_rejected')
+  assert.equal(terminalDisconnectEnvelope(outdated).category, 'sdk_outdated')
+  assert.equal(terminalDisconnectEnvelope(new Error('socket unavailable')), null)
+  assert.equal(shouldStopAfterStartupFailure('runtime', fatalEnvelope(rejected)), false)
+  assert.equal(shouldStopAfterStartupFailure('runtime', fatalEnvelope(outdated)), false)
+  assert.equal(shouldStopAfterStartupFailure('verify', fatalEnvelope(rejected)), true)
+  assert.equal(shouldStopAfterStartupFailure('runtime', fatalEnvelope(
+    new Error('socket unavailable'))), true)
 })
 
 test('bridge errors redact JWT-shaped media credentials', () => {
@@ -80,7 +102,7 @@ test('administrator grants satisfy every required effective permission', () => {
   const permissions = permissionsEnvelope({
     serverId: 'server', administrator: true, view_text: false,
     message_send: false, send_in_thread: false, reaction_add: false,
-    message_read_history: false,
+    message_read_history: false, commands: false,
     voice_connect: false,
   })
   assert.equal(permissions.viewText, true)
@@ -88,6 +110,7 @@ test('administrator grants satisfy every required effective permission', () => {
   assert.equal(permissions.sendInThread, true)
   assert.equal(permissions.reactionAdd, true)
   assert.equal(permissions.messageReadHistory, true)
+  assert.equal(permissions.commands, true)
   assert.equal(permissions.voiceConnect, true)
 })
 
@@ -147,6 +170,21 @@ test('voice control validates exact targets and exposes no media credentials', (
   assert.equal('token' in session, false)
   assert.equal('url' in session, false)
   assert.equal(JSON.stringify(session).includes('must-not-escape'), false)
+  assert.throws(() => voiceSessionEnvelope({
+    voiceConnection: () => ({
+      serverId: 'server', channelId: 'voice-channel', joinedAt: new Date(),
+    }),
+    voiceRoster: () => Array.from({ length: 10_001 }, () => ({ })),
+  }), /participant limit/)
+  assert.throws(() => voiceSessionEnvelope({
+    voiceConnection: () => ({
+      serverId: 'server', channelId: 'voice-channel', joinedAt: new Date(),
+    }),
+    voiceRoster: () => [{
+      userId: 'speaker', muted: false, deafened: false,
+      serverMuted: false, serverDeafened: false,
+    }],
+  }), /invalid voice participant/)
 })
 
 test('activity commands map phases, delay, digits, and overflow exactly', () => {
@@ -224,6 +262,15 @@ test('inbound envelope preserves opaque ids and direct-message topology', () => 
     messageId: 'message', scopeId: null, conversationId: 'dm', threadId: null,
     conversationKind: 'direct', userId: 'user', userDisplayName: 'User', content: 'hello',
     occurredAt: '2026-01-02T03:04:05.000Z', groupId: null })
+  assert.throws(() => inboundEnvelope({ content: ' ', authorId: 'user', authorName: '',
+    messageId: 'message', serverId: null, channelId: 'dm', isDM: true,
+    createdAt: null }), /content is empty/)
+  assert.throws(() => inboundEnvelope({ content: 'hello', authorId: 'user', authorName: '',
+    messageId: 'message', serverId: 'unexpected', channelId: 'dm', isDM: true,
+    createdAt: null }), /message identity/)
+  assert.throws(() => inboundEnvelope({ content: 'hello', authorId: 'user', authorName: '',
+    messageId: 'x'.repeat(493), serverId: null, channelId: 'dm', isDM: true,
+    createdAt: null }), /message identity/)
 })
 
 test('native Cloak threads map to one bounded parent and child address', () => {
@@ -239,6 +286,37 @@ test('native Cloak threads map to one bounded parent and child address', () => {
     serverId: 'server', channelId: 'thread', isDM: false, threadId: 'thread',
     threadParentId: null,
   }, 'group'), /complete native message address/)
+  try {
+    inboundEnvelope({
+      content: 'hello', authorId: 'user', authorName: 'User', messageId: 'message',
+      serverId: 'server', channelId: 'thread', isDM: false, threadId: 'thread',
+      threadParentId: null, createdAt: null,
+    }, 'group')
+    assert.fail('expected an invalid address')
+  } catch (reason) {
+    assert.equal(reason.dropReason, 'invalid_native_address')
+  }
+})
+
+test('inbound content is bounded after attachment placeholders are normalized', () => {
+  const base = {
+    authorId: 'user', authorName: 'User', messageId: 'message', serverId: 'server',
+    channelId: 'channel', isDM: false, threadId: null, threadParentId: null,
+    createdAt: null,
+  }
+  assert.throws(() => inboundEnvelope({ ...base, content: 'x'.repeat(20_001) }, null),
+    /ingress limit/)
+  try {
+    inboundEnvelope({ ...base, content: 'x'.repeat(20_001) }, null)
+    assert.fail('expected oversized content')
+  } catch (reason) {
+    assert.equal(reason.dropReason, 'content_too_large')
+  }
+  assert.equal(inboundEnvelope({ ...base, content: 'x'.repeat(20_000) }, null).content.length,
+    20_000)
+  assert.throws(() => inboundEnvelope({ ...base,
+    content: `[file:123e4567-e89b-12d3-a456-426614174000:${'x'.repeat(19_950)}.pdf]`,
+  }, null), /ingress limit/)
 })
 
 test('native Cloak thread parents use the SDK index fallback and still fail closed', () => {
@@ -277,6 +355,11 @@ test('channel controls translate Cloak syntax into provider-neutral operations',
   assert.deepEqual(parseDirectControl('/help'), { kind: 'help', argument: null })
   assert.equal(parseDirectControl('/new extra'), null)
   assert.equal(parseDirectControl('/unknown'), null)
+  assert.equal(parseDirectControl(`/model ${'x'.repeat(501)}`), null)
+  assert.equal(isRegisteredControlText('/new extra'), true)
+  assert.equal(isRegisteredControlText('/model'), true)
+  assert.equal(isRegisteredControlText('/model-name'), false)
+  assert.equal(isRegisteredControlText('/unknown'), false)
 
   const msg = { content: '/model next', authorId: 'user', authorName: 'User',
     messageId: 'command', serverId: null, channelId: 'dm', isDM: true,
