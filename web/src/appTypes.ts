@@ -1,0 +1,270 @@
+import type { ProviderMetrics } from './providerTelemetry.ts'
+
+export type Health = 'checking' | 'ready' | 'unavailable'
+
+export type ProviderStatus = {
+  provider: string
+  model: string
+  status: 'reachable' | 'unavailable'
+  contextMaximum: number | null
+  contextCapabilityStatus: string
+  compatibilityStatus: string
+  reservedCompletionTokens: number
+  exactPromptCountingStatus: string
+}
+
+export type CurrentUser = { id: string; displayName: string }
+
+export type RuntimeSettings = {
+  reservedCompletionTokens: number
+  foregroundExecTimeoutSeconds: number
+  backgroundExecTimeoutSeconds: number
+  interactiveSessionLimit: number
+  archiveSummaryTargetCharacters: number
+  recentSummaryTargetCharacters: number
+  revision: number
+}
+
+export type StorageGovernanceStatus = {
+  minimumAgeDays: number
+  eligibleBefore: string
+  databaseBytes: number
+  messageCount: number
+  messageBytes: number
+  attachedFileCount: number
+  attachedFileBytes: number
+  stagedFileCount: number
+  stagedFileBytes: number
+  eligibleStagedFileCount: number
+  eligibleStagedFileBytes: number
+  semanticIndexCount: number
+  semanticIndexBytes: number
+  eligibleSemanticIndexCount: number
+  retiredSemanticIndexCount: number
+  wikiPageCount: number
+  wikiBytes: number
+  dreamBacklog: number
+  channelPayloadCount: number
+  channelPayloadBytes: number
+  eligibleChannelPayloadCount: number
+  canonicalHistoryAutomaticDeletion: boolean
+}
+
+export type Agent = {
+  id: string
+  ownerUserId: string
+  name: string
+  systemPrompt: string
+}
+
+export type MemoryWikiPageSummary = {
+  id: string
+  path: string
+  title: string
+  createdAt: string
+  updatedAt: string
+}
+
+export type MemoryWikiPage = MemoryWikiPageSummary & { markdown: string }
+
+type MemoryMaintenanceRoutine = {
+  status: 'pending' | 'processing' | 'succeeded' | 'failed'
+  cutoffAt: string
+  providerCalls: number
+  callLimit: number
+  processedCount: number
+  skippedCount: number
+  attempts: number
+  lastError: string | null
+  completedAt: string | null
+  lastSucceededAt: string | null
+  nextDueAt: string
+}
+
+export type MemoryMaintenanceStatus = {
+  pageCount: number
+  dreamBacklog: number
+  dream: MemoryMaintenanceRoutine | null
+  consolidation: MemoryMaintenanceRoutine | null
+}
+
+export type Conversation = {
+  id: string
+  ownerUserId: string
+  agentId: string
+  title: string
+  providerId: string
+  providerName: string
+  selectedModel: string
+  reasoningEffort: string | null
+}
+
+export type Attachment = {
+  id: string
+  fileName: string
+  kind: 'file' | 'image' | 'video' | 'audio'
+  mediaType: string | null
+  previewable: boolean
+  byteLength: number
+  sha256: string
+  workspacePath: string
+  createdAt: string
+}
+
+export type Message = {
+  id: string
+  conversationId: string
+  runId: string | null
+  runSequence: number | null
+  role: 'user' | 'assistant'
+  content: string
+  createdAt: string
+  attachments?: Attachment[]
+}
+
+export type ReasoningMessage = {
+  id: string
+  conversationId: string
+  runId: string
+  runSequence: number
+  content: string
+  createdAt: string
+}
+
+export type Run = {
+  id: string
+  ownerUserId: string
+  conversationId: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  createdAt: string
+  startedAt: string | null
+  completedAt: string | null
+  error: string | null
+  promptTokens: number | null
+  completionTokens: number | null
+  totalTokens: number | null
+  cachedPromptTokens: number | null
+  cacheWritePromptTokens: number | null
+  providerMetrics: ProviderMetrics | null
+  providerId: string
+  providerName: string
+  providerModel: string
+  providerReasoningEffort: string | null
+}
+
+export type RegistryProviderStatus = {
+  providerId: string
+  status: 'reachable' | 'unavailable'
+  metadata: {
+    capability: { status: string; contextMaximum: number | null }
+    compatibility: { status: string; detail: string | null }
+  } | null
+}
+
+export type Turn = { message: Message; run: Run }
+
+export type ToolExecution = {
+  id: string
+  ownerUserId: string
+  agentId: string
+  conversationId: string
+  runId: string
+  sequence: number
+  runSequence: number
+  providerCallId: string
+  providerTurnId: string | null
+  providerToolName: string | null
+  command: string | null
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
+  stdout: string
+  stderr: string
+  error: string | null
+  exitCode: number | null
+  requestedAt: string
+  startedAt: string | null
+  completedAt: string | null
+}
+
+export type ExecJobStatus =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'cancelled'
+  | 'execution_failed'
+  | 'interrupted'
+
+export type ExecJob = {
+  id: string
+  command: string
+  status: ExecJobStatus
+  createdAt: string
+  startedAt: string | null
+  completedAt: string | null
+  exitCode: number | null
+  error: string | null
+  stdoutBytes: number
+  stderrBytes: number
+  stdoutPath: string | null
+  stderrPath: string | null
+}
+
+export type InteractiveSession = {
+  sessionId: string
+  agentId: string
+  runId: string
+  command: string
+  status:
+    | 'running'
+    | 'succeeded'
+    | 'failed'
+    | 'terminated'
+    | 'timed_out'
+    | 'output_limit_exceeded'
+    | 'execution_failed'
+  exitCode: number | null
+  outputBytes: number
+  rows: number
+  columns: number
+  startedAt: string
+  completedAt: string | null
+  error: string | null
+}
+
+export type ConversationCompaction = {
+  id: string
+  conversationId: string
+  parentCompactionId: string | null
+  triggerRunId: string | null
+  status: 'pending' | 'succeeded' | 'failed'
+  cutoffKind: 'ordinary_turn' | 'run'
+  cutoffSourceId: string
+  sourceUnitCount: number
+  sourceUsage: number
+  outputUsage: number | null
+  contextUsageBefore: number | null
+  contextUsageAfter: number | null
+  contextUsageMaximum: number | null
+  contextUsageUnit: 'tokens' | 'utf8_bytes'
+  archiveContent: string | null
+  recentContent: string | null
+  error: string | null
+  createdAt: string
+  completedAt: string | null
+  providerName: string
+  providerModel: string
+  active: boolean
+}
+
+export type ConversationState = {
+  conversationId: string
+  agentId: string
+  messages: Message[]
+  reasoningMessages: ReasoningMessage[]
+  runs: Run[]
+  toolExecutions: ToolExecution[]
+  execJobs: ExecJob[]
+  interactiveSessions: InteractiveSession[]
+  compactions: ConversationCompaction[]
+}

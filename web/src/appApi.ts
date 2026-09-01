@@ -1,0 +1,63 @@
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+  }
+}
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, init)
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`
+    try {
+      const body = (await response.json()) as { error?: unknown }
+      if (typeof body.error === 'string') detail = body.error
+    } catch {
+      // Keep the HTTP status when the response has no JSON body.
+    }
+    throw new ApiError(detail, response.status)
+  }
+  if (response.status === 204) return undefined as T
+  return response.json() as Promise<T>
+}
+
+export const jsonRequest = (body: unknown, method = 'POST'): RequestInit => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+export function providerAuthenticationFailureMessage(
+  providerName: string,
+  error: unknown,
+  action: 'start' | 'poll',
+): string {
+  if (error instanceof ApiError) {
+    if (action === 'start' && error.status === 429) {
+      return `${providerName} sign-in is busy. Please try again shortly.`
+    }
+    if (action === 'poll' && error.status === 404) {
+      return `This ${providerName} sign-in session is no longer available. Start again.`
+    }
+    if (action === 'poll' && error.status === 410) {
+      return `This ${providerName} sign-in code expired. Start again.`
+    }
+    if (error.status === 503) {
+      return `${providerName} authentication is temporarily unavailable. Please retry.`
+    }
+  }
+  return action === 'start'
+    ? `${providerName} sign-in could not be started. Please retry.`
+    : `${providerName} sign-in status could not be checked. Start again.`
+}
+
+export function mergeOrdered<T extends { id: string; createdAt: string }>(
+  current: T[],
+  updates: T[],
+): T[] {
+  const merged = new Map(current.map((item) => [item.id, item]))
+  for (const item of updates) merged.set(item.id, item)
+  return [...merged.values()].sort(
+    (left, right) => left.createdAt.localeCompare(right.createdAt)
+      || left.id.localeCompare(right.id),
+  )
+}

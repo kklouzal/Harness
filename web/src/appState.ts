@@ -1,4 +1,13 @@
-import { isProviderMetrics, type ProviderMetrics } from './providerTelemetry.ts'
+import type {
+  ConversationCompaction as SnapshotConversationCompaction,
+  ExecJob as SnapshotExecJob,
+  InteractiveSession as SnapshotInteractiveSession,
+  Message as SnapshotMessage,
+  ReasoningMessage as SnapshotReasoningMessage,
+  Run as SnapshotRun,
+  ToolExecution as SnapshotToolExecution,
+} from './appTypes.ts'
+import { isProviderMetrics } from './providerTelemetry.ts'
 
 export type ErrorChannel = 'bootstrap' | 'conversation' | 'mutation'
 export type ErrorScope = { agentId?: string; conversationId?: string }
@@ -241,134 +250,12 @@ export function adjacentConversationIdAfterDelete(
   return conversations[deletedIndex + 1]?.id ?? conversations[deletedIndex - 1]?.id ?? null
 }
 
-type SnapshotMessage = {
-  id: string
-  conversationId: string
-  runId: string | null
-  runSequence: number | null
-  role: 'user' | 'assistant'
-  content: string
-  createdAt: string
-  attachments?: SnapshotAttachment[]
-}
-type SnapshotAttachment = {
-  id: string
-  fileName: string
-  kind: 'file' | 'image' | 'video' | 'audio'
-  mediaType: string | null
-  previewable: boolean
-  byteLength: number
-  sha256: string
-  workspacePath: string
-  createdAt: string
-}
-type SnapshotRun = {
-  id: string
-  ownerUserId: string
-  conversationId: string
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
-  createdAt: string
-  startedAt: string | null
-  completedAt: string | null
-  error: string | null
-  promptTokens: number | null
-  completionTokens: number | null
-  totalTokens: number | null
-  cachedPromptTokens: number | null
-  cacheWritePromptTokens: number | null
-  providerMetrics: ProviderMetrics | null
-  providerId: string
-  providerName: string
-  providerModel: string
-  providerReasoningEffort: string | null
-}
-type SnapshotReasoningMessage = {
-  id: string
-  conversationId: string
-  runId: string
-  runSequence: number
-  content: string
-  createdAt: string
-}
-type SnapshotToolExecution = {
-  id: string
-  ownerUserId: string
-  agentId: string
-  conversationId: string
-  runId: string
-  sequence: number
-  runSequence: number
-  providerCallId: string
-  providerTurnId: string | null
-  providerToolName: string | null
-  command: string | null
-  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
-  stdout: string
-  stderr: string
-  error: string | null
-  exitCode: number | null
-  requestedAt: string
-  startedAt: string | null
-  completedAt: string | null
-}
 export type LiveToolCallStart = {
   conversationId: string
   runId: string
   sequence: number
   providerCallId: string
   name: string
-}
-type SnapshotExecJob = {
-  id: string
-  command: string
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'execution_failed' | 'interrupted'
-  createdAt: string
-  startedAt: string | null
-  completedAt: string | null
-  exitCode: number | null
-  error: string | null
-  stdoutBytes: number
-  stderrBytes: number
-  stdoutPath: string | null
-  stderrPath: string | null
-}
-export type SnapshotInteractiveSession = {
-  sessionId: string
-  agentId: string
-  runId: string
-  command: string
-  status: 'running' | 'succeeded' | 'failed' | 'terminated' | 'timed_out' | 'output_limit_exceeded' | 'execution_failed'
-  exitCode: number | null
-  outputBytes: number
-  rows: number
-  columns: number
-  startedAt: string
-  completedAt: string | null
-  error: string | null
-}
-export type SnapshotConversationCompaction = {
-  id: string
-  conversationId: string
-  parentCompactionId: string | null
-  triggerRunId: string | null
-  status: 'pending' | 'succeeded' | 'failed'
-  cutoffKind: 'ordinary_turn' | 'run'
-  cutoffSourceId: string
-  sourceUnitCount: number
-  sourceUsage: number
-  outputUsage: number | null
-  contextUsageBefore: number | null
-  contextUsageAfter: number | null
-  contextUsageMaximum: number | null
-  contextUsageUnit: 'tokens' | 'utf8_bytes'
-  archiveContent: string | null
-  recentContent: string | null
-  error: string | null
-  createdAt: string
-  completedAt: string | null
-  providerName: string
-  providerModel: string
-  active: boolean
 }
 type ValidConversationState = {
   conversationId: string

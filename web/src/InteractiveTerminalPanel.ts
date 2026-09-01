@@ -1,6 +1,6 @@
 import { createElement, useEffect, useRef, useState } from 'react'
 import type { Terminal } from '@xterm/xterm'
-import type { SnapshotInteractiveSession } from './appState.ts'
+import type { InteractiveSession as SnapshotInteractiveSession } from './appTypes.ts'
 import {
   interactiveTerminalEventIsComplete,
   interactiveTerminalEventsPath,

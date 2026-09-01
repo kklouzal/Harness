@@ -1,34 +1,8 @@
 import { createElement, type ReactNode } from 'react'
-import type { SnapshotInteractiveSession } from './appState.ts'
 import { InteractiveTerminalPanel } from './InteractiveTerminalPanel.ts'
+import type { ExecJob, ExecJobStatus, InteractiveSession } from './appTypes.ts'
 
-const execJobStatuses = [
-  'queued',
-  'running',
-  'succeeded',
-  'failed',
-  'timed_out',
-  'cancelled',
-  'execution_failed',
-  'interrupted',
-] as const
-
-type ExecJobStatus = typeof execJobStatuses[number]
-
-export type ExecJob = {
-  id: string
-  command: string
-  status: ExecJobStatus
-  createdAt: string
-  startedAt: string | null
-  completedAt: string | null
-  exitCode: number | null
-  error: string | null
-  stdoutBytes: number
-  stderrBytes: number
-  stdoutPath: string | null
-  stderrPath: string | null
-}
+export type { ExecJob, InteractiveSession } from './appTypes.ts'
 
 export type ExecJobDetail = ExecJob & {
   stdoutTail: string
@@ -42,8 +16,6 @@ export type ExecJobDetailRequest = {
   jobId: string
   revision: string
 }
-
-export type InteractiveSession = SnapshotInteractiveSession
 
 export function canCancelExecJob(status: ExecJobStatus): boolean {
   return status === 'queued' || status === 'running'

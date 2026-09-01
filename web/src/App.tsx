@@ -1,4 +1,4 @@
-import { FormEvent, KeyboardEvent, ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { FormEvent, KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   applyAssistantDelta,
   isAssistantDelta,
@@ -77,7 +77,6 @@ import {
   isProviderProgress,
   providerMetricsLabel,
   providerProgressLabel,
-  type ProviderMetrics,
   type ProviderProgress,
 } from './providerTelemetry.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
@@ -152,6 +151,44 @@ import {
   type WorkspaceViewId,
 } from './viewArchitecture.ts'
 import {
+  ApiError,
+  api,
+  jsonRequest,
+  mergeOrdered,
+  providerAuthenticationFailureMessage,
+} from './appApi.ts'
+import {
+  AttachmentInlineMedia,
+  ConversationCompactionBubble,
+  ToolCallStartedGroupBubble,
+  ToolGroupBubble,
+  WorkspaceFrame,
+  WorkspaceHeader,
+  attachmentKindLabel,
+  compactByteCount,
+} from './AppPrimitives.tsx'
+import type {
+  Agent,
+  Attachment,
+  Conversation,
+  ConversationCompaction,
+  ConversationState,
+  CurrentUser,
+  Health,
+  MemoryMaintenanceStatus,
+  MemoryWikiPage,
+  MemoryWikiPageSummary,
+  Message,
+  ProviderStatus,
+  ReasoningMessage,
+  RegistryProviderStatus,
+  Run,
+  RuntimeSettings,
+  StorageGovernanceStatus,
+  ToolExecution,
+  Turn,
+} from './appTypes.ts'
+import {
   acquireRequest,
   adjacentConversationIdAfterDelete,
   applyToolCallStart,
@@ -160,8 +197,6 @@ import {
   emptyErrors,
   initialConversationLoad,
   isConversationState,
-  isRecentToolCompletion,
-  isTerminalToolStatus,
   isToolCallStart,
   reconcileToolCallStarts,
   retainToolCallStartsForRun,
@@ -170,8 +205,6 @@ import {
   relevantError,
   setErrorChannel,
   shouldSubmitComposerKey,
-  toolBubblePresentation,
-  toolGroupPresentation,
   transitionConversationDeletion,
   transitionConversationLoad,
   type ConversationDeletionConfirmation,
@@ -180,511 +213,10 @@ import {
   type ErrorScope,
   type LiveToolCallStart,
   type RequestGuard,
-  type SnapshotConversationCompaction,
 } from './appState.ts'
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
-
-type Health = 'checking' | 'ready' | 'unavailable'
-type ProviderStatus = {
-  provider: string
-  model: string
-  status: 'reachable' | 'unavailable'
-  contextMaximum: number | null
-  contextCapabilityStatus: string
-  compatibilityStatus: string
-  reservedCompletionTokens: number
-  exactPromptCountingStatus: string
-}
-type CurrentUser = { id: string; displayName: string }
-type RuntimeSettings = {
-  reservedCompletionTokens: number
-  foregroundExecTimeoutSeconds: number
-  backgroundExecTimeoutSeconds: number
-  interactiveSessionLimit: number
-  archiveSummaryTargetCharacters: number
-  recentSummaryTargetCharacters: number
-  revision: number
-}
-type StorageGovernanceStatus = {
-  minimumAgeDays: number
-  eligibleBefore: string
-  databaseBytes: number
-  messageCount: number
-  messageBytes: number
-  attachedFileCount: number
-  attachedFileBytes: number
-  stagedFileCount: number
-  stagedFileBytes: number
-  eligibleStagedFileCount: number
-  eligibleStagedFileBytes: number
-  semanticIndexCount: number
-  semanticIndexBytes: number
-  eligibleSemanticIndexCount: number
-  retiredSemanticIndexCount: number
-  wikiPageCount: number
-  wikiBytes: number
-  dreamBacklog: number
-  channelPayloadCount: number
-  channelPayloadBytes: number
-  eligibleChannelPayloadCount: number
-  canonicalHistoryAutomaticDeletion: boolean
-}
-type Agent = { id: string; ownerUserId: string; name: string; systemPrompt: string }
-type MemoryWikiPageSummary = { id: string; path: string; title: string; createdAt: string; updatedAt: string }
-type MemoryWikiPage = MemoryWikiPageSummary & { markdown: string }
-type MemoryMaintenanceRoutine = {
-  status: 'pending' | 'processing' | 'succeeded' | 'failed'
-  cutoffAt: string
-  providerCalls: number
-  callLimit: number
-  processedCount: number
-  skippedCount: number
-  attempts: number
-  lastError: string | null
-  completedAt: string | null
-  lastSucceededAt: string | null
-  nextDueAt: string
-}
-type MemoryMaintenanceStatus = {
-  pageCount: number
-  dreamBacklog: number
-  dream: MemoryMaintenanceRoutine | null
-  consolidation: MemoryMaintenanceRoutine | null
-}
-type Conversation = {
-  id: string
-  ownerUserId: string
-  agentId: string
-  title: string
-  providerId: string
-  providerName: string
-  selectedModel: string
-  reasoningEffort: string | null
-}
-type Attachment = {
-  id: string
-  fileName: string
-  kind: 'file' | 'image' | 'video' | 'audio'
-  mediaType: string | null
-  previewable: boolean
-  byteLength: number
-  sha256: string
-  workspacePath: string
-  createdAt: string
-}
-type Message = { id: string; conversationId: string; runId: string | null; runSequence: number | null; role: 'user' | 'assistant'; content: string; createdAt: string; attachments?: Attachment[] }
-type ReasoningMessage = { id: string; conversationId: string; runId: string; runSequence: number; content: string; createdAt: string }
-type Run = {
-  id: string
-  ownerUserId: string
-  conversationId: string
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
-  createdAt: string
-  startedAt: string | null
-  completedAt: string | null
-  error: string | null
-  promptTokens: number | null
-  completionTokens: number | null
-  totalTokens: number | null
-  cachedPromptTokens: number | null
-  cacheWritePromptTokens: number | null
-  providerMetrics: ProviderMetrics | null
-  providerId: string
-  providerName: string
-  providerModel: string
-  providerReasoningEffort: string | null
-}
-type RegistryProviderStatus = {
-  providerId: string
-  status: 'reachable' | 'unavailable'
-  metadata: {
-    capability: { status: string; contextMaximum: number | null }
-    compatibility: { status: string; detail: string | null }
-  } | null
-}
-type Turn = { message: Message; run: Run }
-type ToolExecution = {
-  id: string
-  runId: string
-  sequence: number
-  runSequence: number
-  providerCallId: string
-  providerTurnId: string | null
-  providerToolName: string | null
-  command: string | null
-  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
-  stdout: string
-  stderr: string
-  error: string | null
-  exitCode: number | null
-  requestedAt: string
-  startedAt: string | null
-  completedAt: string | null
-}
-type ConversationCompaction = SnapshotConversationCompaction
-
-function compactTokenCount(value: number): string {
-  return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
-    .format(value)
-}
-
-function compactByteCount(bytes: number): string {
-  if (bytes < 1_024) return `${bytes.toLocaleString()} B`
-  if (bytes < 1_048_576) return `${(bytes / 1_024).toFixed(bytes < 10_240 ? 1 : 0)} KiB`
-  if (bytes < 1_073_741_824) return `${(bytes / 1_048_576).toFixed(1)} MiB`
-  return `${(bytes / 1_073_741_824).toFixed(2)} GiB`
-}
-
-function compactionUsage(
-  usage: number | null,
-  maximum: number | null,
-  unit: ConversationCompaction['contextUsageUnit'],
-): string {
-  if (usage === null) return 'usage unavailable'
-  const formatted = unit === 'tokens'
-    ? `${compactTokenCount(usage)} tokens`
-    : `${compactByteCount(usage)} transcript data`
-  if (maximum === null) return formatted
-  const percentage = usage / maximum * 100
-  const formattedMaximum = unit === 'tokens'
-    ? `${compactTokenCount(maximum)} tokens`
-    : compactByteCount(maximum)
-  return `${formatted} / ${formattedMaximum} (${percentage.toFixed(1)}%)`
-}
-
-function compactionDuration(compaction: ConversationCompaction): string | null {
-  if (!compaction.completedAt) return null
-  const milliseconds = Date.parse(compaction.completedAt) - Date.parse(compaction.createdAt)
-  if (!Number.isFinite(milliseconds) || milliseconds < 0) return null
-  return milliseconds < 1_000
-    ? `${milliseconds} ms`
-    : `${(milliseconds / 1_000).toFixed(milliseconds < 10_000 ? 1 : 0)} s`
-}
-
-function ConversationCompactionBubble({
-  compaction,
-  boundary = false,
-}: {
-  compaction: ConversationCompaction
-  boundary?: boolean
-}) {
-  const duration = compactionDuration(compaction)
-  const before = compactionUsage(
-    compaction.contextUsageBefore, compaction.contextUsageMaximum,
-    compaction.contextUsageUnit)
-  const after = compactionUsage(
-    compaction.contextUsageAfter, compaction.contextUsageMaximum,
-    compaction.contextUsageUnit)
-  const usageSummary = compaction.contextUsageAfter === null
-    ? `${before} · current estimate refreshes after compaction`
-    : `${before} → ${after}`
-  if (compaction.status === 'pending') {
-    return (
-      <article className="compaction-bubble compaction-pending" aria-label="Context summarization in progress" role="status">
-        <div className="message-header"><strong>Summarizing context…</strong><span>{before}</span></div>
-        <p>Condensing {compaction.sourceUnitCount} older conversation {compaction.sourceUnitCount === 1 ? 'segment' : 'segments'} with {compaction.providerName}.</p>
-      </article>
-    )
-  }
-  if (compaction.status === 'failed') {
-    return (
-      <article className="compaction-bubble compaction-failed" aria-label="Context summarization failed" role="alert">
-        <div className="message-header">
-          <strong>Context summarization failed</strong>
-          <span>{before}{duration ? ` · ${duration}` : ''}</span>
-        </div>
-        <p>{compaction.error ?? 'Verbatim context was retained.'}</p>
-      </article>
-    )
-  }
-  if (!boundary) {
-    return (
-      <article className="compaction-bubble compaction-complete" aria-label="Context summarization completed" role="status">
-        <div className="message-header">
-          <strong>Context summarized</strong>
-          <span>{usageSummary}{duration ? ` · ${duration}` : ''}</span>
-        </div>
-        <p>{compaction.sourceUnitCount} older conversation {compaction.sourceUnitCount === 1 ? 'segment was' : 'segments were'} condensed. The inspectable context boundary is now shown in the history.</p>
-      </article>
-    )
-  }
-  return (
-    <article className={`compaction-bubble compaction-complete${compaction.active ? ' active' : ''}`} aria-label="Conversation context boundary">
-      <details>
-        <summary>
-          <strong>{compaction.active ? 'Current context boundary' : 'Earlier context summarization'}</strong>
-          <span>{usageSummary}{duration ? ` · ${duration}` : ''}</span>
-        </summary>
-        <p className="compaction-explanation">
-          {compaction.active
-            ? 'Older model-context messages and tool interactions above this line are represented by the summary below. Newer context below remains verbatim.'
-            : 'At this point, older model-context messages and tool interactions above were replaced by this summary. A later compaction incorporated it into the current boundary; context below this marker was still verbatim at the time.'}
-        </p>
-        {compaction.archiveContent && <div className="compaction-summary">
-          <strong>Archive summary</strong>
-          <MessageBody content={compaction.archiveContent} kind="plain" />
-        </div>}
-        {compaction.recentContent && <div className="compaction-summary">
-          <strong>Recent summary</strong>
-          <MessageBody content={compaction.recentContent} kind="plain" />
-        </div>}
-        <p className="compaction-meta">
-          {compaction.sourceUnitCount} {compaction.sourceUnitCount === 1 ? 'segment' : 'segments'} condensed · {compaction.providerName} · {compaction.providerModel}
-        </p>
-      </details>
-    </article>
-  )
-}
-
-function WorkspaceFrame({
-  view,
-  labelledBy,
-  rail,
-  children,
-}: {
-  view: WorkspaceViewId
-  labelledBy: string
-  rail: ReactNode
-  children: ReactNode
-}) {
-  return (
-    <section
-      aria-labelledby={labelledBy}
-      className={workspaceClasses.frame}
-      data-view={view}
-    >
-      {rail}
-      {children}
-    </section>
-  )
-}
-
-function WorkspaceHeader({
-  title,
-  titleId,
-  eyebrow,
-  meta,
-  actions,
-}: {
-  title: ReactNode
-  titleId?: string
-  eyebrow?: ReactNode
-  meta?: ReactNode
-  actions?: ReactNode
-}) {
-  return (
-    <header className={workspaceClasses.header}>
-      <div className="workspace-heading-copy">
-        {eyebrow && <p className="eyebrow">{eyebrow}</p>}
-        <h2 id={titleId}>{title}</h2>
-        {meta && <p className="workspace-header-meta">{meta}</p>}
-      </div>
-      {actions && <div className={workspaceClasses.toolbar}>{actions}</div>}
-    </header>
-  )
-}
-
-function ToolBubble({ tool }: { tool: ToolExecution }) {
-  const presentation = toolBubblePresentation(tool)
-  const [open, setOpen] = useState(
-    presentation.open || isRecentToolCompletion(tool.completedAt, Date.now()),
-  )
-  const previousStatus = useRef(tool.status)
-
-  useEffect(() => {
-    if (!isTerminalToolStatus(previousStatus.current) && isTerminalToolStatus(tool.status)) {
-      setOpen(true)
-    }
-    previousStatus.current = tool.status
-  }, [tool.status])
-
-  return (
-    <article className="tool-bubble" aria-label={presentation.ariaLabel}>
-      <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
-        <summary>
-          {presentation.summary}
-        </summary>
-        {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
-        {tool.stdout && <pre><strong>{tool.providerToolName === 'exec_interactive' ? 'terminal output' : 'stdout'}</strong>{'\n'}{tool.stdout}</pre>}
-        {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
-        {tool.error && <p className="tool-error">{tool.error}</p>}
-      </details>
-    </article>
-  )
-}
-
-function ToolGroupBubble({ tools }: { tools: ToolExecution[] }) {
-  const presentation = toolGroupPresentation(tools)
-  const latestCompletion = tools.reduce<string | null>((latest, tool) => {
-    if (!tool.completedAt) return latest
-    return latest === null || Date.parse(tool.completedAt) > Date.parse(latest)
-      ? tool.completedAt
-      : latest
-  }, null)
-  const [open, setOpen] = useState(
-    presentation.processing || presentation.hasErrors ||
-    isRecentToolCompletion(latestCompletion, Date.now()),
-  )
-  const wasProcessing = useRef(presentation.processing)
-
-  useEffect(() => {
-    if (wasProcessing.current && !presentation.processing) setOpen(true)
-    wasProcessing.current = presentation.processing
-  }, [presentation.processing])
-
-  return (
-    <article
-      className={`tool-group${presentation.hasErrors ? ' tool-group-error' : ''}`}
-      aria-label={presentation.ariaLabel}
-    >
-      <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
-        <summary>{presentation.summary}</summary>
-        <div className="tool-group-children">
-          {tools.map((tool) => <ToolBubble key={tool.id} tool={tool} />)}
-        </div>
-      </details>
-    </article>
-  )
-}
-
-function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolCallStart[] }) {
-  const requests = `${toolCalls.length} tool request${toolCalls.length === 1 ? '' : 's'}`
-  return (
-    <article className="tool-group tool-group-composing" aria-label={`Provider composing ${requests}`}>
-      <details open>
-        <summary>Provider composing {requests}…</summary>
-        <div className="tool-group-children">
-          {toolCalls.map((toolCall) => (
-            <article
-              className="tool-bubble tool-call-started"
-              aria-label={`${toolCall.name} tool request being composed by provider`}
-              key={`${toolCall.runId}:${toolCall.providerCallId}`}
-            >
-              <p><code>{toolCall.name}</code> · composing…</p>
-            </article>
-          ))}
-        </div>
-      </details>
-    </article>
-  )
-}
-type ConversationState = {
-  conversationId: string
-  agentId: string
-  messages: Message[]
-  reasoningMessages: ReasoningMessage[]
-  runs: Run[]
-  toolExecutions: ToolExecution[]
-  execJobs: ExecJob[]
-  interactiveSessions: InteractiveSession[]
-  compactions: ConversationCompaction[]
-}
-
-class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
-    super(message)
-  }
-}
-
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, init)
-  if (!response.ok) {
-    let detail = `${response.status} ${response.statusText}`
-    try {
-      const body = (await response.json()) as { error?: unknown }
-      if (typeof body.error === 'string') detail = body.error
-    } catch {
-      // Keep the HTTP status when the response has no JSON body.
-    }
-    throw new ApiError(detail, response.status)
-  }
-  if (response.status === 204) return undefined as T
-  return response.json() as Promise<T>
-}
-
-const jsonRequest = (body: unknown, method = 'POST'): RequestInit => ({
-  method,
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify(body),
-})
-
-function providerAuthenticationFailureMessage(
-  providerName: string,
-  error: unknown,
-  action: 'start' | 'poll',
-): string {
-  if (error instanceof ApiError) {
-    if (action === 'start' && error.status === 429) {
-      return `${providerName} sign-in is busy. Please try again shortly.`
-    }
-    if (action === 'poll' && error.status === 404) {
-      return `This ${providerName} sign-in session is no longer available. Start again.`
-    }
-    if (action === 'poll' && error.status === 410) {
-      return `This ${providerName} sign-in code expired. Start again.`
-    }
-    if (error.status === 503) return `${providerName} authentication is temporarily unavailable. Please retry.`
-  }
-  return action === 'start'
-    ? `${providerName} sign-in could not be started. Please retry.`
-    : `${providerName} sign-in status could not be checked. Start again.`
-}
-
-function mergeOrdered<T extends { id: string; createdAt: string }>(current: T[], updates: T[]): T[] {
-  const merged = new Map(current.map((item) => [item.id, item]))
-  for (const item of updates) merged.set(item.id, item)
-  return [...merged.values()].sort(
-    (left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id),
-  )
-}
-
-function AttachmentInlineMedia({ attachment }: { attachment: Attachment }) {
-  const [failed, setFailed] = useState(false)
-  if (!attachment.previewable || failed) return null
-  const source = `/api/attachments/${attachment.id}/preview`
-  if (attachment.kind === 'image') {
-    return <img
-      alt={attachment.fileName}
-      className="attachment-image"
-      loading="lazy"
-      onError={() => setFailed(true)}
-      src={source}
-    />
-  }
-  if (attachment.kind === 'video') {
-    return <video
-      aria-label={attachment.fileName}
-      className="attachment-video"
-      controls
-      onError={() => setFailed(true)}
-      playsInline
-      preload="metadata"
-      src={source}
-    />
-  }
-  if (attachment.kind === 'audio') {
-    return <audio
-      aria-label={attachment.fileName}
-      className="attachment-audio"
-      controls
-      onError={() => setFailed(true)}
-      preload="metadata"
-      src={source}
-    />
-  }
-  return null
-}
-
-function attachmentKindLabel(kind: Attachment['kind']): string {
-  return {
-    file: 'File',
-    image: 'Image',
-    video: 'Video',
-    audio: 'Audio',
-  }[kind]
-}
 
 export function App() {
   const [composerRecovery] = useState(() => {
@@ -2779,6 +2311,13 @@ export function App() {
     }
   }
 
+  function applyConversationProviderSelection(conversationId: string, updated: Conversation) {
+    setConversations((current) => current.map((conversation) => conversation.id === conversationId
+      ? updated
+      : conversation))
+    setContextEstimate(null)
+  }
+
   async function persistConversationProviderSelection(selection: ConversationProviderSelection) {
     if (!selectedConversation || conversationSelectionLocked) return
     const conversationId = selectedConversation.id
@@ -2803,10 +2342,7 @@ export function App() {
         conversationSelectionRequestRef.current,
         selectedConversationIdRef.current,
       )) return
-      setConversations((current) => current.map((conversation) => conversation.id === conversationId
-        ? updated
-        : conversation))
-      setContextEstimate(null)
+      applyConversationProviderSelection(conversationId, updated)
     } catch (error) {
       if (!controller.signal.aborted && providerSelectionRequestIsCurrent(
         request,
@@ -2872,10 +2408,7 @@ export function App() {
         selectedConversationIdRef.current,
       )) return
       setConversationModelCatalog(catalog)
-      setConversations((current) => current.map((conversation) => conversation.id === conversationId
-        ? updated
-        : conversation))
-      setContextEstimate(null)
+      applyConversationProviderSelection(conversationId, updated)
     } catch (error) {
       if (!controller.signal.aborted && providerSelectionRequestIsCurrent(
         request,
