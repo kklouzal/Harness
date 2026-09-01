@@ -492,7 +492,7 @@ internal sealed class CloakRuntimeHost(
                                    && keyValue.ValueKind == JsonValueKind.String
                         ? CloakBridgeLauncher.Bound(keyValue.GetString()!, 500)
                         : "(unknown)";
-                    logger.LogInformation(
+                    logger.LogWarning(
                         "Cloak dropped inbound event {EventKey} for account {AccountId}: {Reason}",
                         eventKey, account.Id, reason);
                     break;

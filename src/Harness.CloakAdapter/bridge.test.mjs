@@ -22,6 +22,7 @@ import {
   reconcileActivityReactions,
   REQUIRED_PERMISSIONS,
   resolveThreadParent,
+  selectThreadRecoveryMessages,
   splitForSend,
   shouldStopAfterStartupFailure,
   terminalDisconnectEnvelope,
@@ -386,6 +387,22 @@ test('native Cloak thread parents use the SDK index fallback and still fail clos
   assert.throws(() => inboundEnvelope(resolveThreadParent(message, {
     threadParent: () => undefined,
   }), null), /complete native message address/)
+})
+
+test('thread activity recovery selects only fresh messages at the authoritative timestamp', () => {
+  const activeAt = new Date('2026-09-01T03:00:00Z')
+  const messages = [
+    { messageId: 'old', createdAt: new Date('2026-09-01T02:59:50Z') },
+    { messageId: 'current', createdAt: new Date('2026-09-01T03:00:00Z') },
+    { messageId: 'same-burst', createdAt: new Date('2026-09-01T03:00:01Z') },
+    { messageId: 'future', createdAt: new Date('2026-09-01T03:00:10Z') },
+  ]
+  assert.deepEqual(selectThreadRecoveryMessages(
+    messages, { lastActiveAt: activeAt }, activeAt.getTime() + 5_000)
+    .map((message) => message.messageId), ['current', 'same-burst'])
+  assert.deepEqual(selectThreadRecoveryMessages(
+    messages, { lastActiveAt: activeAt }, activeAt.getTime() + 60_001), [])
+  assert.deepEqual(selectThreadRecoveryMessages(messages, {}, activeAt.getTime()), [])
 })
 
 test('outbound Cloak threads use the SDK thread target on the parent channel', () => {

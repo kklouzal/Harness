@@ -20,6 +20,8 @@ const VOICE_INPUT_AVAILABLE = false
 const RECENT_SEND_MS = 30_000
 const MAX_RECENT_SENDS = 10_000
 const MAX_RECENT_MESSAGES = 1_000
+const THREAD_RECOVERY_MAX_AGE_MS = 60_000
+const THREAD_RECOVERY_CLOCK_SKEW_MS = 2_000
 const ACTIVITY_PHASE_REACTIONS = Object.freeze({
   seen: '👀', thinking: '🧠', using_tools: '🛠️', compacting: '🗜️', responding: '✍️',
 })
@@ -387,6 +389,23 @@ export function resolveThreadParent(msg, activeClient) {
   if (msg.isDM || msg.threadId == null || validString(msg.threadParentId)) return msg
   const parentId = activeClient.threadParent(msg.threadId)
   return validString(parentId) ? { ...msg, threadParentId: parentId } : msg
+}
+
+// Cloak 0.3.x documents thread messages on messageCreate, but the independent
+// thread metadata firehose is also the authoritative activity signal. Recover
+// the message at that activity timestamp so a missing/reordered messageCreate
+// cannot make a forum post disappear. The freshness and timestamp bounds keep
+// lifecycle-only updates from replaying an old thread history into Harness.
+export function selectThreadRecoveryMessages(messages, thread, now = Date.now()) {
+  if (!Array.isArray(messages) || !(thread?.lastActiveAt instanceof Date)) return []
+  const activeAt = thread.lastActiveAt.getTime()
+  if (!Number.isFinite(activeAt) || !Number.isFinite(now)
+      || Math.abs(now - activeAt) > THREAD_RECOVERY_MAX_AGE_MS) return []
+  return messages.filter((message) => {
+    const createdAt = message?.createdAt instanceof Date ? message.createdAt.getTime() : NaN
+    return Number.isFinite(createdAt)
+      && Math.abs(createdAt - activeAt) <= THREAD_RECOVERY_CLOCK_SKEW_MS
+  })
 }
 
 // Cloak's first-party clients encode attachments in message text, but this
@@ -801,8 +820,13 @@ async function start(raw) {
     error: safeError(rejection.message), serverId: rejection.serverId,
     channelId: rejection.channelId,
   }))
-  activeClient.on('messageCreate', (msg) => {
-    if (msg.authorId === activeClient.user?.id || msg.command || !msg.content) return
+  const ingestMessage = (msg) => {
+    if (msg.authorId === activeClient.user?.id || msg.command) return
+    if (!msg.content) {
+      emit({ type: 'dropped', reason: 'empty_or_undecryptable',
+        eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
+      return
+    }
     msg = resolveThreadParent(msg, activeClient)
     const groupId = activeClient.messageLocation(msg.messageId)?.groupId
     const directControl = msg.isDM ? parseDirectControl(msg.content) : null
@@ -823,6 +847,32 @@ async function start(raw) {
       emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',
         eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
     }
+  }
+  const recoverThreadActivity = async (thread) => {
+    if (!validString(thread?.serverId) || !validString(thread?.parentChannelId)
+        || !validString(thread?.threadId) || !(thread.lastActiveAt instanceof Date)) return
+    const messages = await activeClient.fetchMessages(
+      thread.serverId, thread.parentChannelId,
+      { around: thread.lastActiveAt, limit: 10, threadId: thread.threadId })
+    for (const message of selectThreadRecoveryMessages(messages, thread)) {
+      if (recentMessages.has(message.messageId)) continue
+      ingestMessage({ ...message, threadId: thread.threadId,
+        threadParentId: thread.parentChannelId })
+    }
+  }
+  activeClient.on('messageCreate', ingestMessage)
+  activeClient.on('threadUpdate', recoverThreadActivity)
+  activeClient.on('systemMessage', (event) => {
+    if (event.type !== 'thread_created' || !validString(event.threadId)) return
+    // The starter row can land immediately after the system row. Give that
+    // transaction a brief moment; the normal threadUpdate path remains the
+    // retry when the post is created in multiple frames.
+    setTimeout(() => void recoverThreadActivity({
+      serverId: event.serverId,
+      parentChannelId: event.channelId,
+      threadId: event.threadId,
+      lastActiveAt: new Date(),
+    }).catch((reason) => emit({ type: 'error', error: safeError(reason) })), 250)
   })
   activeClient.once('ready', async () => {
     emit(readyEnvelope(activeClient.user))
