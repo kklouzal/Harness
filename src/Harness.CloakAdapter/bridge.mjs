@@ -384,6 +384,7 @@ export function resolveActivityReactionIds(catalog) {
   const required = new Map(ALL_ACTIVITY_REACTIONS.map(
     (reaction) => [normalizedEmojiCharacter(reaction), reaction]))
   const resolved = {}
+  const reactionsById = new Map()
   for (const entry of catalog.emojis) {
     const reactionId = canonicalReactionId(entry?.id)
     if (!entry || typeof entry !== 'object' || !validString(entry.character)
@@ -395,7 +396,13 @@ export function resolveActivityReactionIds(catalog) {
     if (Object.hasOwn(resolved, reaction) && resolved[reaction] !== reactionId) {
       throw new Error(`Cloak returned ambiguous catalog IDs for activity reaction ${reaction}.`)
     }
+    const existingReaction = reactionsById.get(reactionId)
+    if (existingReaction !== undefined && existingReaction !== reaction) {
+      throw new Error(
+        `Cloak returned activity reactions ${existingReaction} and ${reaction} with the same catalog ID.`)
+    }
     resolved[reaction] = reactionId
+    reactionsById.set(reactionId, reaction)
   }
   const missing = ALL_ACTIVITY_REACTIONS.filter(
     (reaction) => !Object.hasOwn(resolved, reaction))
@@ -679,36 +686,82 @@ async function handleChannelResolve(command) {
   }
 }
 
-function rememberMessage(msg) {
+function rememberMessage(msg, recovered = false) {
   const previous = recentMessages.get(msg.messageId)
   if (previous) recentMessages.delete(msg.messageId)
   else if (recentMessages.size >= MAX_RECENT_MESSAGES)
     recentMessages.delete(recentMessages.keys().next().value)
   // Reconnect/redelivery refreshes the actionable SDK Message but retains the
-  // bot-owned reaction set already applied by this bridge process.
-  recentMessages.set(msg.messageId, {
-    message: msg, applied: previous?.applied ?? new Set(),
-  })
+  // bot-owned reaction progress already observed by this bridge process.
+  recentMessages.set(msg.messageId, activityMessageCacheEntry(msg, previous, recovered))
 }
 
-async function resolveActivityMessage(command) {
-  const cached = recentMessages.get(command.messageId)
-  if (cached) {
-    if (!matchesActivityMessage(command, cached.message))
-      throw new Error('Cloak activity target does not match the observed source message.')
-    return cached
+export function createActivityReactionState(recovered = false) {
+  return {
+    knownPresent: new Set(),
+    knownAbsent: new Set(),
+    uncertainAdds: new Set(),
+    uncertainRemovals: new Set(),
+    recovered: recovered === true,
   }
-  const messages = await client.fetchMessages(
-    command.scopeId, command.conversationId,
-    activityHistoryOptions(command))
-  const message = messages.find((candidate) => matchesActivityMessage(command, candidate))
+}
+
+export function activityMessageCacheEntry(message, previous = null, recovered = false) {
+  return {
+    message,
+    reactions: previous && sameActivityMessageIdentity(previous.message, message)
+      ? previous.reactions : createActivityReactionState(recovered),
+  }
+}
+
+export function sameActivityMessageIdentity(left, right) {
+  const leftThreadId = left?.threadId ?? null
+  const rightThreadId = right?.threadId ?? null
+  const leftConversationId = leftThreadId === null ? left?.channelId : left?.threadParentId
+  const rightConversationId = rightThreadId === null ? right?.channelId : right?.threadParentId
+  return left != null && right != null
+    && left.isDM === right.isDM
+    && left.messageId === right.messageId
+    && left.serverId === right.serverId
+    && leftConversationId === rightConversationId
+    && leftThreadId === rightThreadId
+    && left.authorId === right.authorId
+}
+
+export function reusableActivityMessage(command, message) {
+  return matchesActivityMessage(command, message)
+    && message.createdAt instanceof Date
+    && Number.isFinite(message.createdAt.getTime())
+}
+
+export function selectActivityHistoryMessage(command, messages) {
+  const message = Array.isArray(messages)
+    ? messages.find((candidate) => matchesActivityMessage(command, candidate))
+    : null
   if (!message) {
     const error = new Error('Cloak could not find the activity message in channel history.')
     error.retryable = false
     throw error
   }
-  const recovered = { message, applied: null }
-  if (recentMessages.size >= MAX_RECENT_MESSAGES)
+  if (!(message.createdAt instanceof Date) || !Number.isFinite(message.createdAt.getTime())) {
+    const error = new Error('Cloak activity message history has no actionable timestamp.')
+    error.retryable = false
+    throw error
+  }
+  return message
+}
+
+async function resolveActivityMessage(command) {
+  const cached = recentMessages.get(command.messageId)
+  if (cached && reusableActivityMessage(command, cached.message)) return cached
+  const messages = await client.fetchMessages(
+    command.scopeId, command.conversationId,
+    activityHistoryOptions(command))
+  const message = selectActivityHistoryMessage(command, messages)
+  const recovered = activityMessageCacheEntry(
+    message, cached, true)
+  if (cached) recentMessages.delete(command.messageId)
+  else if (recentMessages.size >= MAX_RECENT_MESSAGES)
     recentMessages.delete(recentMessages.keys().next().value)
   recentMessages.set(command.messageId, recovered)
   return recovered
@@ -737,40 +790,91 @@ export function matchesActivityMessage(command, message) {
 
 function convergedReactionError(reason, adding) {
   return reason && typeof reason === 'object'
-    && (adding ? reason.code === -6 : reason.code === -3 || reason.code === -7)
+    && (adding ? reason.code === -6
+      : reason.code === -3 || reason.code === -7
+        || reason.code === -5 && reason.opcode === Op.UPDATE_MESSAGE_REACTIONS)
+}
+
+function recordReactionResult(state, reaction, present) {
+  const presentState = present ? state.knownPresent : state.knownAbsent
+  const absentState = present ? state.knownAbsent : state.knownPresent
+  presentState.add(reaction)
+  absentState.delete(reaction)
+  state.uncertainAdds.delete(reaction)
+  state.uncertainRemovals.delete(reaction)
+}
+
+function recordReactionUncertainty(state, reaction, adding) {
+  state.knownPresent.delete(reaction)
+  state.knownAbsent.delete(reaction)
+  const uncertain = adding ? state.uncertainAdds : state.uncertainRemovals
+  const opposite = adding ? state.uncertainRemovals : state.uncertainAdds
+  uncertain.add(reaction)
+  opposite.delete(reaction)
 }
 
 export async function reconcileActivityReactions(
-  message, current, desiredReactions,
+  message, state, desiredReactions,
   reservedReactions = ALL_ACTIVITY_REACTIONS,
   counterReactions = ACTIVITY_COUNTER_REACTIONS,
 ) {
+  if (!state || !(state.knownPresent instanceof Set)
+      || !(state.knownAbsent instanceof Set)
+      || !(state.uncertainAdds instanceof Set)
+      || !(state.uncertainRemovals instanceof Set)
+      || typeof state.recovered !== 'boolean') {
+    throw new Error('Invalid Cloak activity reaction state.')
+  }
   const update = new Set(desiredReactions)
   // Core's wholly empty snapshot is terminal. A zero subagent count on an
   // otherwise active update instead clears only the replaceable counter group.
   const terminal = update.size === 0
   const counters = new Set(counterReactions)
-  const applied = terminal ? new Set() : new Set(current ?? [])
+  const additions = new Set()
   if (!terminal) {
-    for (const reaction of applied)
-      if (counters.has(reaction)) applied.delete(reaction)
-    for (const reaction of update) applied.add(reaction)
+    for (const reaction of state.uncertainAdds)
+      if (!counters.has(reaction)) additions.add(reaction)
+    for (const reaction of update) additions.add(reaction)
   }
-  const removalCandidates = terminal ? reservedReactions
-    : current == null ? [...counterReactions, ...ALL_ACTIVITY_REACTIONS]
-      : [...current].filter((reaction) => counters.has(reaction))
+  const knownCounterRemovals = [...state.knownPresent]
+    .filter((reaction) => counters.has(reaction))
+  const uncertainCounterAdds = [...state.uncertainAdds]
+    .filter((reaction) => counters.has(reaction))
+  const removalCandidates = terminal
+    ? state.recovered
+      ? [...state.knownPresent, ...state.uncertainAdds, ...state.uncertainRemovals,
+        ...reservedReactions]
+      : [...state.knownPresent, ...state.uncertainAdds, ...state.uncertainRemovals]
+    : state.recovered
+      ? [...knownCounterRemovals, ...state.uncertainRemovals, ...uncertainCounterAdds,
+        ...counterReactions, ...ALL_ACTIVITY_REACTIONS]
+      : [...knownCounterRemovals, ...state.uncertainRemovals, ...uncertainCounterAdds]
   const removals = [...new Set(removalCandidates)]
-    .filter((reaction) => terminal || !update.has(reaction))
+    .filter((reaction) => (terminal || !additions.has(reaction))
+      && !state.knownAbsent.has(reaction))
   for (const reaction of removals) {
     try { await message.unreact(reaction) }
-    catch (reason) { if (!convergedReactionError(reason, false)) throw reason }
+    catch (reason) {
+      if (!convergedReactionError(reason, false)) {
+        recordReactionUncertainty(state, reaction, false)
+        throw reason
+      }
+    }
+    recordReactionResult(state, reaction, false)
   }
-  for (const reaction of update) {
-    if (current?.has(reaction)) continue
+  for (const reaction of additions) {
+    if (state.knownPresent.has(reaction)) continue
     try { await message.react(reaction) }
-    catch (reason) { if (!convergedReactionError(reason, true)) throw reason }
+    catch (reason) {
+      if (!convergedReactionError(reason, true)) {
+        recordReactionUncertainty(state, reaction, true)
+        throw reason
+      }
+    }
+    recordReactionResult(state, reaction, true)
   }
-  return applied
+  if (terminal) state.recovered = false
+  return state
 }
 
 async function handleActivity(command) {
@@ -780,8 +884,8 @@ async function handleActivity(command) {
       throw new Error('Cloak activity reaction catalog is not ready.')
     const desired = activityReactions(command, activityReactionIds)
     const recovered = await resolveActivityMessage(command)
-    recovered.applied = await reconcileActivityReactions(
-      recovered.message, recovered.applied, desired,
+    await reconcileActivityReactions(
+      recovered.message, recovered.reactions, desired,
       activityReactionCleanupIds(activityReactionIds),
       activityCounterReactionCleanupIds(activityReactionIds))
     emit({ type: 'activity_result', activityId: command.activityId,
@@ -990,7 +1094,7 @@ async function start(raw) {
     }
     try {
       const envelope = inboundEnvelope(msg, groupId)
-      if (!msg.isDM) rememberMessage(msg)
+      if (!msg.isDM) rememberMessage(msg, recovered)
       emit(envelope)
       return true
     } catch (reason) {

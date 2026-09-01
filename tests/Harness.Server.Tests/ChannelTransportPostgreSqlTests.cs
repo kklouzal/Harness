@@ -178,6 +178,15 @@ public sealed class ChannelTransportPostgreSqlTests
             var delivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             await outbox.CompleteAsync(delivery,
                 new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
+            recorder.FailuresRemaining = 1;
+            await activityWorker.ReconcileOnceAsync(CancellationToken.None);
+            Assert.Equal(ChannelTurnActivity.None, recorder.Attempts[^1].Activity);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT activity_reaction_cleanup_required FROM channel_inbound_events WHERE id=@id",
+                receipt.Id));
+            await activityWorker.ReconcileOnceAsync(CancellationToken.None);
+            Assert.NotEqual(ChannelTurnActivity.None, recorder.Updates[^1].Activity);
+            activityTime.Advance(TimeSpan.FromSeconds(1));
             await activityWorker.ReconcileOnceAsync(CancellationToken.None);
             Assert.Equal(ChannelTurnActivity.None, recorder.Updates[4].Activity);
             Assert.False(await ScalarAsync<bool>(connectionString,

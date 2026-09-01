@@ -6,11 +6,13 @@ import { CloakActionError, Op } from '@cloak-software/bot-sdk'
 import {
   attributeRejection,
   activityCounterReactionCleanupIds,
+  activityMessageCacheEntry,
   activityReactionCleanupIds,
   activityReactions,
   activityHistoryOptions,
   channelEnvelope,
   controlEnvelope,
+  createActivityReactionState,
   cloakAttachmentKind,
   describeUnavailableAttachments,
   fatalEnvelope,
@@ -29,6 +31,9 @@ import {
   REQUIRED_PERMISSIONS,
   resolveActivityReactionIds,
   resolveThreadParent,
+  reusableActivityMessage,
+  sameActivityMessageIdentity,
+  selectActivityHistoryMessage,
   selectThreadRecoveryMessages,
   splitForSend,
   shouldStopAfterStartupFailure,
@@ -375,24 +380,31 @@ test('activity catalog resolution rejects malformed and incomplete payloads', ()
   incomplete.emojis.pop()
   assert.throws(() => resolveActivityReactionIds(incomplete),
     /missing required activity reactions: ➕/)
+  const duplicateId = activityEmojiCatalog()
+  duplicateId.emojis[1].id = duplicateId.emojis[0].id
+  assert.throws(() => resolveActivityReactionIds(duplicateId),
+    /activity reactions 👀 and 🧠 with the same catalog ID/)
 })
 
 test('nonterminal activity updates accumulate phase and delay reactions', async () => {
   const ids = resolveActivityReactionIds(activityEmojiCatalog())
   const operations = []
+  const state = createActivityReactionState()
+  state.knownPresent.add(ids['👀'])
   const applied = await reconcileActivityReactions({
     unreact: async (reaction) => operations.push(['remove', reaction]),
     react: async (reaction) => {
       operations.push(['add', reaction])
       if (reaction === ids['⏳']) throw Object.assign(new Error('already present'), { code: -6 })
     },
-  }, new Set([ids['👀']]), [ids['🧠'], ids['⏳']],
+  }, state, [ids['🧠'], ids['⏳']],
     activityReactionCleanupIds(ids), activityCounterReactionCleanupIds(ids))
   assert.deepEqual(operations, [
     ['add', '101'], ['add', '105'],
   ])
   assert.equal(operations.every(([, reaction]) => typeof reaction === 'string'), true)
-  assert.deepEqual([...applied], ['100', '101', '105'])
+  assert.equal(applied, state)
+  assert.deepEqual([...state.knownPresent], ['100', '101', '105'])
 })
 
 test('subagent counters replace one another and zero removes the counter only', async () => {
@@ -404,13 +416,15 @@ test('subagent counters replace one another and zero removes the counter only', 
   }
   const cleanup = activityReactionCleanupIds(ids)
   const counters = activityCounterReactionCleanupIds(ids)
-  let applied = await reconcileActivityReactions(message,
-    new Set([ids['👀'], ids['9️⃣'], ids['➕']]),
+  const state = createActivityReactionState()
+  for (const reaction of [ids['👀'], ids['9️⃣'], ids['➕']])
+    state.knownPresent.add(reaction)
+  await reconcileActivityReactions(message, state,
     [ids['🛠️'], ids['3️⃣']], cleanup, counters)
   assert.deepEqual(operations, [
     ['remove', '114'], ['remove', '115'], ['add', '102'], ['add', '108'],
   ])
-  assert.deepEqual([...applied], ['100', '102', '108'])
+  assert.deepEqual([...state.knownPresent], ['100', '102', '108'])
 
   operations.length = 0
   const zeroSubagents = activityReactions({
@@ -418,47 +432,45 @@ test('subagent counters replace one another and zero removes the counter only', 
     messageId: 'message', userId: 'user', phase: 'responding',
     isProviderDelayed: false, activeSubagentCount: 0,
   }, ids)
-  applied = await reconcileActivityReactions(
-    message, applied, zeroSubagents, cleanup, counters)
+  await reconcileActivityReactions(message, state, zeroSubagents, cleanup, counters)
   assert.deepEqual(operations, [
     ['remove', '108'], ['add', '104'],
   ])
-  assert.deepEqual([...applied], ['100', '102', '104'])
+  assert.deepEqual([...state.knownPresent], ['100', '102', '104'])
   assert.equal(operations.some(([, reaction]) => reaction === '0️⃣'), false)
 })
 
-test('terminal empty activity removes accumulated statuses, counters, and legacy reactions', async () => {
+test('normal terminal activity removes only reactions known to this bridge', async () => {
   const ids = resolveActivityReactionIds(activityEmojiCatalog())
   const removed = []
   const added = []
+  const state = createActivityReactionState()
+  for (const reaction of [ids['👀'], ids['🧠'], ids['3️⃣']])
+    state.knownPresent.add(reaction)
   const applied = await reconcileActivityReactions({
     unreact: async (reaction) => removed.push(reaction),
     react: async (reaction) => added.push(reaction),
-  }, new Set([ids['👀'], ids['🧠'], ids['3️⃣']]), [],
+  }, state, [],
     activityReactionCleanupIds(ids), activityCounterReactionCleanupIds(ids))
-  assert.equal(removed.includes(ids['👀']), true)
-  assert.equal(removed.includes(ids['🧠']), true)
-  assert.equal(removed.includes(ids['3️⃣']), true)
-  assert.equal(removed.includes('👀'), true)
-  assert.equal(removed.includes('✍️'), true)
-  assert.equal(removed.includes('1️⃣'), true)
-  assert.equal(removed.includes('➕'), true)
+  assert.deepEqual(removed, [ids['👀'], ids['🧠'], ids['3️⃣']])
   assert.equal([...removed, ...added].every((reaction) => typeof reaction === 'string'), true)
   assert.deepEqual(added, [])
-  assert.deepEqual([...applied], [])
+  assert.equal(applied, state)
+  assert.deepEqual([...state.knownPresent], [])
 })
 
 test('unknown recovered activity preserves catalog statuses while converging counters and legacy IDs', async () => {
   const ids = resolveActivityReactionIds(activityEmojiCatalog())
   const removed = []
   const added = []
+  const state = createActivityReactionState(true)
   const applied = await reconcileActivityReactions({
     unreact: async (reaction) => {
       removed.push(reaction)
       if (reaction === '👀') throw Object.assign(new Error('already absent'), { code: -7 })
     },
     react: async (reaction) => added.push(reaction),
-  }, null, [ids['🧠'], ids['2️⃣']], activityReactionCleanupIds(ids),
+  }, state, [ids['🧠'], ids['2️⃣']], activityReactionCleanupIds(ids),
     activityCounterReactionCleanupIds(ids))
   assert.equal(removed.includes(ids['👀']), false)
   assert.equal(removed.includes(ids['✍️']), false)
@@ -470,7 +482,316 @@ test('unknown recovered activity preserves catalog statuses while converging cou
   assert.equal(removed.includes('➕'), true)
   assert.equal([...removed, ...added].every((reaction) => typeof reaction === 'string'), true)
   assert.deepEqual(added, ['101', '107'])
-  assert.deepEqual([...applied], ['101', '107'])
+  assert.equal(applied, state)
+  assert.deepEqual([...state.knownPresent], ['101', '107'])
+  assert.equal(state.recovered, true)
+})
+
+test('terminal cleanup checkpoints a successful prefix across reaction throttling', async () => {
+  const state = createActivityReactionState()
+  for (const reaction of ['seen', 'thinking', 'counter']) state.knownPresent.add(reaction)
+  const operations = []
+  let throttled = false
+  const message = {
+    unreact: async (reaction) => {
+      operations.push(reaction)
+      if (reaction === 'thinking' && !throttled) {
+        throttled = true
+        throw new CloakActionError(
+          Op.UPDATE_MESSAGE_REACTIONS, -9, 'rate limited (bot reaction throttle)')
+      }
+    },
+    react: async () => assert.fail('terminal activity must not add reactions'),
+  }
+
+  await assert.rejects(
+    reconcileActivityReactions(message, state, [], ['seen', 'thinking', 'counter'], ['counter']),
+    (reason) => reason instanceof CloakActionError && reason.code === -9)
+  assert.deepEqual(operations, ['seen', 'thinking'])
+  assert.deepEqual([...state.knownPresent], ['counter'])
+  assert.deepEqual([...state.knownAbsent], ['seen'])
+  assert.deepEqual([...state.uncertainRemovals], ['thinking'])
+
+  operations.length = 0
+  await reconcileActivityReactions(
+    message, state, [], ['seen', 'thinking', 'counter'], ['counter'])
+  assert.deepEqual(operations, ['counter', 'thinking'])
+  assert.deepEqual([...state.knownPresent], [])
+  assert.deepEqual([...state.uncertainRemovals], [])
+})
+
+test('ambiguous counter add is removed when a newer count supersedes it', async () => {
+  const state = createActivityReactionState()
+  for (const reaction of ['seen', 'old-count']) state.knownPresent.add(reaction)
+  const operations = []
+  let failNewCount = true
+  const message = {
+    unreact: async (reaction) => operations.push(['remove', reaction]),
+    react: async (reaction) => {
+      operations.push(['add', reaction])
+      if (reaction === 'new-count' && failNewCount) {
+        failNewCount = false
+        throw new Error('counter add failed')
+      }
+    },
+  }
+
+  await assert.rejects(reconcileActivityReactions(
+    message, state, ['tools', 'new-count'],
+    ['seen', 'tools', 'responding', 'old-count', 'new-count', 'newer-count'],
+    ['old-count', 'new-count', 'newer-count']), /counter add failed/)
+  assert.deepEqual([...state.knownPresent], ['seen', 'tools'])
+  assert.deepEqual([...state.knownAbsent], ['old-count'])
+  assert.deepEqual([...state.uncertainAdds], ['new-count'])
+
+  await reconcileActivityReactions(
+    message, state, ['responding', 'newer-count'],
+    ['seen', 'tools', 'responding', 'old-count', 'new-count', 'newer-count'],
+    ['old-count', 'new-count', 'newer-count'])
+  assert.deepEqual(operations, [
+    ['remove', 'old-count'],
+    ['add', 'tools'],
+    ['add', 'new-count'],
+    ['remove', 'new-count'],
+    ['add', 'responding'],
+    ['add', 'newer-count'],
+  ])
+  assert.deepEqual([...state.knownPresent], ['seen', 'tools', 'responding', 'newer-count'])
+  assert.deepEqual([...state.uncertainAdds], [])
+})
+
+test('ambiguous counter removal is re-added when that count becomes desired again', async () => {
+  const state = createActivityReactionState()
+  state.knownPresent.add('old-count')
+  const remote = new Set(['old-count'])
+  const operations = []
+  let disconnect = true
+  const message = {
+    unreact: async (reaction) => {
+      operations.push(['remove', reaction])
+      remote.delete(reaction)
+      if (disconnect) {
+        disconnect = false
+        throw new Error('transport disconnected before the removal acknowledgement')
+      }
+    },
+    react: async (reaction) => {
+      operations.push(['add', reaction])
+      if (remote.has(reaction)) {
+        throw new CloakActionError(
+          Op.UPDATE_MESSAGE_REACTIONS, -6, 'already reacted')
+      }
+      remote.add(reaction)
+    },
+  }
+
+  await assert.rejects(reconcileActivityReactions(
+    message, state, ['new-count'], ['old-count', 'new-count'],
+    ['old-count', 'new-count']), /transport disconnected/)
+  assert.deepEqual([...state.knownPresent], [])
+  assert.deepEqual([...state.uncertainRemovals], ['old-count'])
+  assert.deepEqual([...remote], [])
+
+  await reconcileActivityReactions(
+    message, state, ['old-count'], ['old-count', 'new-count'],
+    ['old-count', 'new-count'])
+  assert.deepEqual(operations, [
+    ['remove', 'old-count'],
+    ['add', 'old-count'],
+  ])
+  assert.deepEqual([...remote], ['old-count'])
+  assert.deepEqual([...state.knownPresent], ['old-count'])
+  assert.deepEqual([...state.uncertainRemovals], [])
+})
+
+test('partial multi-add retries only the uncheckpointed reaction', async () => {
+  const state = createActivityReactionState()
+  const operations = []
+  let throttled = false
+  const message = {
+    unreact: async () => assert.fail('no counter should be removed'),
+    react: async (reaction) => {
+      operations.push(reaction)
+      if (reaction === 'delay' && !throttled) {
+        throttled = true
+        throw new CloakActionError(
+          Op.UPDATE_MESSAGE_REACTIONS, -9, 'rate limited (bot reaction throttle)')
+      }
+    },
+  }
+  await assert.rejects(
+    reconcileActivityReactions(message, state, ['thinking', 'delay'], [], []),
+    (reason) => reason instanceof CloakActionError && reason.code === -9)
+  assert.deepEqual([...state.knownPresent], ['thinking'])
+  assert.deepEqual([...state.uncertainAdds], ['delay'])
+
+  operations.length = 0
+  await reconcileActivityReactions(message, state, ['thinking', 'delay'], [], [])
+  assert.deepEqual(operations, ['delay'])
+  assert.deepEqual([...state.knownPresent], ['thinking', 'delay'])
+  assert.deepEqual([...state.uncertainAdds], [])
+})
+
+test('an ambiguous phase add still accumulates after the desired phase changes', async () => {
+  const state = createActivityReactionState()
+  const remote = new Set()
+  const operations = []
+  let disconnect = true
+  const message = {
+    unreact: async () => assert.fail('accumulated phases must not be removed'),
+    react: async (reaction) => {
+      operations.push(reaction)
+      if (remote.has(reaction)) {
+        throw new CloakActionError(
+          Op.UPDATE_MESSAGE_REACTIONS, -6, 'already reacted')
+      }
+      remote.add(reaction)
+      if (reaction === 'thinking' && disconnect) {
+        disconnect = false
+        throw new Error('transport disconnected before the add acknowledgement')
+      }
+    },
+  }
+
+  await assert.rejects(
+    reconcileActivityReactions(message, state, ['thinking'], [], []),
+    /transport disconnected/)
+  assert.deepEqual([...state.uncertainAdds], ['thinking'])
+  assert.deepEqual([...remote], ['thinking'])
+
+  await reconcileActivityReactions(message, state, ['tools'], [], [])
+  assert.deepEqual(operations, ['thinking', 'thinking', 'tools'])
+  assert.deepEqual([...remote], ['thinking', 'tools'])
+  assert.deepEqual([...state.knownPresent], ['thinking', 'tools'])
+  assert.deepEqual([...state.uncertainAdds], [])
+})
+
+test('unknown recovered cleanup checkpoints progress and resumes at the remaining ID', async () => {
+  const ids = resolveActivityReactionIds(activityEmojiCatalog())
+  const state = createActivityReactionState(true)
+  const counters = activityCounterReactionCleanupIds(ids)
+  const operations = []
+  let throttled = false
+  const message = {
+    unreact: async (reaction) => {
+      operations.push(['remove', reaction])
+      if (reaction === ids['3️⃣'] && !throttled) {
+        throttled = true
+        throw new CloakActionError(
+          Op.UPDATE_MESSAGE_REACTIONS, -9, 'rate limited (bot reaction throttle)')
+      }
+    },
+    react: async (reaction) => operations.push(['add', reaction]),
+  }
+  await assert.rejects(reconcileActivityReactions(
+    message, state, [ids['🧠'], ids['2️⃣']], activityReactionCleanupIds(ids), counters),
+  (reason) => reason instanceof CloakActionError && reason.code === -9)
+  assert.deepEqual(operations.slice(0, 3), [
+    ['remove', ids['1️⃣']],
+    ['remove', ids['3️⃣']],
+  ])
+  assert.equal(state.knownAbsent.has(ids['1️⃣']), true)
+  assert.equal(state.uncertainRemovals.has(ids['3️⃣']), true)
+
+  operations.length = 0
+  await reconcileActivityReactions(
+    message, state, [ids['🧠'], ids['2️⃣']], activityReactionCleanupIds(ids), counters)
+  assert.deepEqual(operations[0], ['remove', ids['3️⃣']])
+  assert.equal(operations.some(([, reaction]) => reaction === ids['1️⃣']), false)
+  assert.deepEqual([...state.knownPresent], [ids['🧠'], ids['2️⃣']])
+  assert.deepEqual([...state.uncertainRemovals], [])
+  assert.equal(state.recovered, true)
+})
+
+test('recovered terminal cleanup covers reserved IDs and checkpoints converged removals', async () => {
+  const state = createActivityReactionState(true)
+  state.knownPresent.add('known')
+  state.uncertainAdds.add('possibly-added')
+  state.uncertainRemovals.add('possibly-removed')
+  const removed = []
+  await reconcileActivityReactions({
+    unreact: async (reaction) => {
+      removed.push(reaction)
+      const code = reaction === 'known' ? -3 : reaction === 'mapped' ? -7 : -5
+      throw new CloakActionError(Op.UPDATE_MESSAGE_REACTIONS, code, 'already absent')
+    },
+    react: async () => assert.fail('terminal activity must not add reactions'),
+  }, state, [], ['mapped', 'legacy'], [])
+  assert.deepEqual(removed,
+    ['known', 'possibly-added', 'possibly-removed', 'mapped', 'legacy'])
+  assert.deepEqual([...state.knownPresent], [])
+  assert.deepEqual([...state.knownAbsent],
+    ['known', 'possibly-added', 'possibly-removed', 'mapped', 'legacy'])
+  assert.deepEqual([...state.uncertainAdds], [])
+  assert.deepEqual([...state.uncertainRemovals], [])
+  assert.equal(state.recovered, false)
+})
+
+test('reaction add -6 converges but reaction add -5 remains retryable', async () => {
+  const state = createActivityReactionState()
+  await reconcileActivityReactions({
+    unreact: async () => {},
+    react: async () => {
+      throw new CloakActionError(Op.UPDATE_MESSAGE_REACTIONS, -6, 'already reacted')
+    },
+  }, state, ['present'], [], [])
+  assert.deepEqual([...state.knownPresent], ['present'])
+
+  await assert.rejects(reconcileActivityReactions({
+    unreact: async () => {},
+    react: async () => {
+      throw new CloakActionError(Op.UPDATE_MESSAGE_REACTIONS, -5, 'not found')
+    },
+  }, state, ['present', 'missing'], [], []),
+  (reason) => reason instanceof CloakActionError && reason.code === -5)
+  assert.equal(state.knownPresent.has('missing'), false)
+  assert.equal(state.uncertainAdds.has('missing'), true)
+})
+
+test('message redelivery preserves unknown and partial reaction progress', () => {
+  const message = {
+    isDM: false, messageId: 'message', serverId: 'server', channelId: 'channel',
+    authorId: 'user', createdAt: null,
+  }
+  const initial = activityMessageCacheEntry(message, null, true)
+  initial.reactions.knownAbsent.add('already-removed')
+  initial.reactions.uncertainAdds.add('possibly-added')
+  const redelivered = activityMessageCacheEntry(
+    { ...message, createdAt: new Date() }, initial)
+  assert.equal(redelivered.reactions, initial.reactions)
+  assert.equal(redelivered.reactions.recovered, true)
+  assert.deepEqual([...redelivered.reactions.knownAbsent], ['already-removed'])
+  assert.deepEqual([...redelivered.reactions.uncertainAdds], ['possibly-added'])
+  assert.equal(sameActivityMessageIdentity(message, redelivered.message), true)
+  assert.equal(sameActivityMessageIdentity(message,
+    { ...redelivered.message, authorId: 'other' }), false)
+  assert.equal(sameActivityMessageIdentity(message,
+    { ...redelivered.message, channelId: 'other' }), false)
+  const collided = activityMessageCacheEntry(
+    { ...message, authorId: 'other' }, initial)
+  assert.notEqual(collided.reactions, initial.reactions)
+  assert.equal(collided.reactions.recovered, false)
+})
+
+test('activity message reuse requires exact identity and an actionable timestamp', () => {
+  const command = {
+    activityId: 'activity', scopeId: 'server', conversationId: 'channel',
+    messageId: 'message', userId: 'user', phase: 'thinking',
+    isProviderDelayed: false, activeSubagentCount: 0,
+  }
+  const valid = {
+    isDM: false, messageId: 'message', serverId: 'server', channelId: 'channel',
+    authorId: 'user', createdAt: new Date('2026-01-02T03:04:05Z'),
+  }
+  assert.equal(reusableActivityMessage(command, valid), true)
+  assert.equal(reusableActivityMessage(command, { ...valid, channelId: 'other' }), false)
+  assert.equal(reusableActivityMessage(command, { ...valid, createdAt: null }), false)
+
+  assert.equal(selectActivityHistoryMessage(command, [valid]), valid)
+  assert.throws(() => selectActivityHistoryMessage(command, [{ ...valid, channelId: 'other' }]),
+    (reason) => reason.retryable === false && /could not find/.test(reason.message))
+  assert.throws(() => selectActivityHistoryMessage(command, [{ ...valid, createdAt: null }]),
+    (reason) => reason.retryable === false && /actionable timestamp/.test(reason.message))
 })
 
 test('inbound envelope preserves opaque ids and direct-message topology', () => {
