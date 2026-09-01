@@ -401,9 +401,39 @@ internal sealed class ChannelInboxWorker(
                     "attachment_retry", cancellationToken);
                 return;
             }
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
             await store.FinishWithResponseAsync(receipt.Id, "failed",
                 "attachment_unavailable",
                 "Harness could not securely download one or more attached files.",
+                cancellationToken);
+            return;
+        }
+        catch (ChannelAttachmentLimitException)
+        {
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
+            await store.FinishWithResponseAsync(receipt.Id, "failed",
+                "attachment_limit",
+                "Harness accepts at most 8 attached files, 10 MiB per file, and 25 MiB total.",
+                cancellationToken);
+            return;
+        }
+        catch (ChannelProtocolException)
+        {
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
+            await store.FinishWithResponseAsync(receipt.Id, "failed",
+                "attachment_unavailable",
+                "Harness could not securely download one or more attached files.",
+                cancellationToken);
+            return;
+        }
+        catch (Exception exception) when (
+            exception is UnsupportedChannelTypeException
+                or UnsupportedChannelCapabilityException)
+        {
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
+            await store.FinishWithResponseAsync(receipt.Id, "failed",
+                "provider_unavailable",
+                "Harness could not accept the attached files because their channel adapter is unavailable.",
                 cancellationToken);
             return;
         }
@@ -423,17 +453,20 @@ internal sealed class ChannelInboxWorker(
                     "waiting_for_active_run", cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.NotFound:
+                await DiscardAttachmentsAsync(receipt, cancellationToken);
                 await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
                     null, cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.ProviderDisabled:
             case ConversationTurnAdmissionStatus.ProviderUnsupported:
+                await DiscardAttachmentsAsync(receipt, cancellationToken);
                 await store.FinishWithResponseAsync(receipt.Id, "failed",
                     "provider_unavailable",
                     "Harness could not accept that message because the bound agent has no available chat provider.",
                     cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.AttachmentConflict:
+                await DiscardAttachmentsAsync(receipt, cancellationToken);
                 await store.FinishWithResponseAsync(receipt.Id, "failed",
                     "attachment_route_changed",
                     "Harness could not attach those files because the bound conversation changed while they were downloading.",
@@ -528,13 +561,32 @@ internal sealed class ChannelInboxWorker(
         return outcome;
     }
 
+    private async Task DiscardAttachmentsAsync(
+        ChannelInboundReceipt receipt,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await attachmentIngress.DiscardAsync(receipt, cancellationToken);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Staged rows remain visible to the storage-governance fallback if
+            // immediate cleanup cannot complete.
+            logger.LogWarning(exception,
+                "Could not discard staged attachments for channel event {EventId}",
+                receipt.Id);
+        }
+    }
+
     private static string ProjectContent(ChannelInboundReceipt receipt)
     {
-        if (receipt.RepliedTo?.Content is not { } repliedContent)
-            return receipt.Content!;
-        return $"[Native reply to message {receipt.RepliedTo.NativeMessageId} " +
-               $"from user {receipt.RepliedTo.NativeUserId}]\n" +
-               $"{repliedContent}\n\n{receipt.Content}";
+        if (receipt.RepliedTo is not { } reply) return receipt.Content!;
+        var identity = $"Native reply to message {reply.NativeMessageId} " +
+                       $"from user {reply.NativeUserId}";
+        return reply.Content is { } repliedContent
+            ? $"[{identity}]\n{repliedContent}\n\n{receipt.Content}"
+            : $"[{identity}; quoted content unavailable]\n\n{receipt.Content}";
     }
 }
 

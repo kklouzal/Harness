@@ -319,7 +319,11 @@ public sealed class ChannelTransportPostgreSqlTests
             var account = new ChannelAccountContext(
                 accountId, owner.Id, CloakChannelAdapter.Type,
                 System.Text.Json.JsonSerializer.SerializeToElement(new { }));
-            var first = Envelope("m1", "allowed", "first message");
+            var first = Envelope("m1", "allowed", "first message") with
+            {
+                RepliedTo = new(
+                    "prior", "reply-user", DateTime.UtcNow.AddMinutes(-1), null)
+            };
 
             await inbox.ReceiveAsync(account, first, CancellationToken.None);
             await inbox.ReceiveAsync(account, first, CancellationToken.None);
@@ -330,7 +334,9 @@ public sealed class ChannelTransportPostgreSqlTests
             await worker.ProcessAsync(firstReceipt, CancellationToken.None);
             var firstRun = await ScalarAsync<Guid>(connectionString,
                 "SELECT run_id FROM channel_inbound_events WHERE id=@id", firstReceipt.Id);
-            Assert.Equal("first message", await ScalarAsync<string>(connectionString,
+            Assert.Equal(
+                "[Native reply to message prior from user reply-user; quoted content unavailable]\n\nfirst message",
+                await ScalarAsync<string>(connectionString,
                 "SELECT content FROM messages WHERE run_id=@id AND role='user'", firstRun));
 
             var second = Envelope("m2", "allowed", "second message");
@@ -737,6 +743,21 @@ public sealed class ChannelTransportPostgreSqlTests
             var account = new ChannelAccountContext(
                 accountId, owner.Id, AttachmentPlugin.Type,
                 System.Text.Json.JsonSerializer.SerializeToElement(new { }));
+            var denied = Envelope("denied-attachment", "stranger", "inspect") with
+            {
+                Attachments =
+                [
+                    new("denied-file", "denied.txt", "file", "text/plain", null,
+                        new("server", "channel", null))
+                ]
+            };
+            await inbox.ReceiveAsync(account, denied, CancellationToken.None);
+            var deniedReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await worker.ProcessAsync(deniedReceipt, CancellationToken.None);
+            Assert.Equal("ignored", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id", deniedReceipt.Id));
+            Assert.Equal(0, plugin.DownloadCount);
+
             var envelope = Envelope("attachment-message", "allowed", "inspect") with
             {
                 Attachments =
@@ -749,28 +770,74 @@ public sealed class ChannelTransportPostgreSqlTests
             var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
             await worker.ProcessAsync(receipt, CancellationToken.None);
 
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync();
-            await using var command = new NpgsqlCommand("""
-                SELECT attachment.content, attachment.message_id,
-                       attachment.native_source_attachment_id,
-                       attachment.workspace_relative_path
-                FROM message_attachments attachment
-                WHERE attachment.source_channel_event_id=@event;
-                """, connection);
-            command.Parameters.AddWithValue("event", receipt.Id);
-            await using var reader = await command.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
-            Assert.Equal(plugin.Bytes, reader.GetFieldValue<byte[]>(0));
-            Assert.False(reader.IsDBNull(1));
-            Assert.Equal("native-file", reader.GetString(2));
-            var relative = reader.GetString(3);
-            Assert.False(await reader.ReadAsync());
+            Guid attachmentId;
+            string relative;
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT attachment.id, attachment.content, attachment.message_id,
+                           attachment.native_source_attachment_id,
+                           attachment.workspace_relative_path
+                    FROM message_attachments attachment
+                    WHERE attachment.source_channel_event_id=@event;
+                    """, connection);
+                command.Parameters.AddWithValue("event", receipt.Id);
+                await using var reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                attachmentId = reader.GetGuid(0);
+                Assert.Equal(plugin.Bytes, reader.GetFieldValue<byte[]>(1));
+                Assert.False(reader.IsDBNull(2));
+                Assert.Equal("native-file", reader.GetString(3));
+                relative = reader.GetString(4);
+                Assert.False(await reader.ReadAsync());
+            }
             Assert.Equal(1, plugin.DownloadCount);
             Assert.Equal(plugin.Bytes, await File.ReadAllBytesAsync(Path.Combine(
                 factory.Services.GetRequiredService<WorkspaceSettings>()
                     .EnsureAgentWorkspace(conversation.AgentId),
                 relative.Replace('/', Path.DirectorySeparatorChar))));
+
+            plugin.Bytes = new byte[9 * 1024 * 1024];
+            var excessive = Envelope("attachment-limit", "allowed", "inspect") with
+            {
+                Attachments = Enumerable.Range(1, 3)
+                    .Select(index => new ChannelAttachmentReference(
+                        $"large-{index}", $"large-{index}.bin", "file",
+                        "application/octet-stream", null,
+                        new("server", "channel", null)))
+                    .ToArray()
+            };
+            await inbox.ReceiveAsync(account, excessive, CancellationToken.None);
+            var excessiveReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await worker.ProcessAsync(excessiveReceipt, CancellationToken.None);
+            Assert.Equal("failed", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id", excessiveReceipt.Id));
+            Assert.Equal("attachment_limit", await ScalarAsync<string>(connectionString,
+                "SELECT disposition FROM channel_inbound_events WHERE id=@id",
+                excessiveReceipt.Id));
+            Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM message_attachments WHERE source_channel_event_id=@id",
+                excessiveReceipt.Id));
+            Assert.Equal(
+                "Harness accepts at most 8 attached files, 10 MiB per file, and 25 MiB total.",
+                await ScalarAsync<string>(connectionString,
+                    "SELECT content FROM channel_outbox WHERE source_event_id=@id",
+                    excessiveReceipt.Id));
+            Assert.Equal(4, plugin.DownloadCount);
+            Assert.Single(Directory.GetDirectories(Path.Combine(
+                factory.Services.GetRequiredService<WorkspaceSettings>()
+                    .EnsureAgentWorkspace(conversation.AgentId),
+                "inbox")));
+
+            await ExecuteAsync(connectionString,
+                "DELETE FROM channel_accounts WHERE id=@id", accountId);
+            Assert.True(await IsNullAsync(connectionString,
+                "SELECT source_channel_event_id FROM message_attachments WHERE id=@id",
+                attachmentId));
+            Assert.Equal("native-file", await ScalarAsync<string>(connectionString,
+                "SELECT native_source_attachment_id FROM message_attachments WHERE id=@id",
+                attachmentId));
         }
         finally
         {
@@ -800,9 +867,10 @@ public sealed class ChannelTransportPostgreSqlTests
                 accountId, owner.Id, CloakChannelAdapter.Type,
                 System.Text.Json.JsonSerializer.SerializeToElement(new { }));
             var store = factory.Services.GetRequiredService<ChannelTopologyStore>();
+            var observed = DateTime.UtcNow;
             var unavailable = new ChannelTopologyEvent(
                 "topology:delete", "conversation_unavailable", "server", "channel",
-                null, null, DateTime.UtcNow);
+                null, null, observed);
             await store.ReceiveAsync(account, unavailable, CancellationToken.None);
             await store.ReceiveAsync(account, unavailable, CancellationToken.None);
             await store.ApplyAsync(
@@ -819,8 +887,21 @@ public sealed class ChannelTransportPostgreSqlTests
                 accountId));
 
             await store.ReceiveAsync(account, new(
+                "topology:scope-return", "scope_available", "server", null,
+                null, null, observed.AddSeconds(1)), CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.False(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.Equal("conversation_unavailable", await ScalarAsync<string>(
+                connectionString,
+                "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
+                bindingId));
+
+            await store.ReceiveAsync(account, new(
                 "topology:return", "conversation_available", "server", "channel",
-                null, null, DateTime.UtcNow), CancellationToken.None);
+                null, null, observed.AddSeconds(2)), CancellationToken.None);
             await store.ApplyAsync(
                 Require(await store.ClaimAsync(CancellationToken.None)),
                 CancellationToken.None);
@@ -832,12 +913,48 @@ public sealed class ChannelTransportPostgreSqlTests
             await store.ApplyAsync(new(Guid.NewGuid(), owner.Id, accountId,
                     unavailable with
                     {
+                        EventKey = "topology:equal-delete",
+                        OccurredAt = observed.AddSeconds(2)
+                    }, 1),
+                CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            await store.ApplyAsync(new(Guid.NewGuid(), owner.Id, accountId,
+                    unavailable with
+                    {
                         EventKey = "topology:late-delete",
                         OccurredAt = unavailable.OccurredAt!.Value.AddMinutes(-1)
                     }, 1),
                 CancellationToken.None);
             Assert.True(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+
+            await store.ReceiveAsync(account, new(
+                "topology:scope-delete", "scope_unavailable", "server", null,
+                null, null, observed.AddSeconds(3)), CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.False(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.Equal("scope_unavailable", await ScalarAsync<string>(connectionString,
+                "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
+                bindingId));
+            await store.ReceiveAsync(account, new(
+                "topology:scope-recovered", "scope_available", "server", null,
+                null, null, observed.AddSeconds(4)), CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+
+            await store.ReceiveAsync(account, new(
+                "topology:without-timestamp", "scope_changed", "server", null,
+                null, null, null), CancellationToken.None);
+            var timestamped = Require(await store.ClaimAsync(CancellationToken.None));
+            Assert.NotNull(timestamped.Event.OccurredAt);
+            await store.ApplyAsync(timestamped, CancellationToken.None);
             Assert.Equal(conversation.Id, await ScalarAsync<Guid>(connectionString,
                 "SELECT conversation_id FROM channel_bindings WHERE id=@id", bindingId));
         }
@@ -998,7 +1115,7 @@ public sealed class ChannelTransportPostgreSqlTests
         IChannelInboundAttachmentsCapability
     {
         internal const string Type = "attachment-test";
-        internal byte[] Bytes { get; } = bytes;
+        internal byte[] Bytes { get; set; } = bytes;
         internal int DownloadCount { get; private set; }
 
         public ChannelPluginDescriptor Descriptor { get; } = new(

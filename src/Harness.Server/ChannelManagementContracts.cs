@@ -208,3 +208,6 @@ internal sealed class ChannelAttachmentUnavailableException(
 {
     internal bool Retryable { get; } = retryable;
 }
+
+internal sealed class ChannelAttachmentLimitException(string message)
+    : Exception(message);

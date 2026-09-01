@@ -33,7 +33,7 @@ internal sealed class ChannelAttachmentIngressService(
                         retryable: false);
                 totalBytes = checked(totalBytes + existing.ByteLength);
                 if (totalBytes > AttachmentLimits.MaxTurnBytes)
-                    throw new ChannelProtocolException(
+                    throw new ChannelAttachmentLimitException(
                         "Channel attachments exceed the per-turn size limit.");
                 result.Add(existing.Id);
                 continue;
@@ -47,12 +47,63 @@ internal sealed class ChannelAttachmentIngressService(
             var bytes = buffer.ToArray();
             totalBytes = checked(totalBytes + bytes.LongLength);
             if (totalBytes > AttachmentLimits.MaxTurnBytes)
-                throw new ChannelProtocolException(
+                throw new ChannelAttachmentLimitException(
                     "Channel attachments exceed the per-turn size limit.");
             result.Add(await InsertAsync(receipt, reference, conversationId, agentId,
                 bytes, cancellationToken));
         }
         return result.AsReadOnly();
+    }
+
+    internal async Task DiscardAsync(
+        ChannelInboundReceipt receipt,
+        CancellationToken cancellationToken)
+    {
+        const string selectSql = """
+            SELECT id, agent_id, workspace_relative_path
+            FROM message_attachments
+            WHERE owner_user_id=@owner AND source_channel_event_id=@event
+              AND message_id IS NULL
+            ORDER BY created_at, id
+            FOR UPDATE;
+            """;
+        var candidates = new List<(Guid Id, Guid AgentId, string RelativePath)>();
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var select = new NpgsqlCommand(selectSql, connection, transaction))
+        {
+            select.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+            select.Parameters.AddWithValue("event", receipt.Id);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                candidates.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2)));
+        }
+        if (candidates.Count == 0)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return;
+        }
+        var workspaces = services.GetRequiredService<WorkspaceSettings>();
+        foreach (var candidate in candidates)
+        {
+            // The managed-copy deletion is idempotent. If storage fails after the
+            // file disappears but before this row commits, the next cleanup pass
+            // observes the missing file as success and completes the row delete.
+            if (!AttachmentWorkspace.TryDeleteManagedCopy(
+                    workspaces, candidate.Id, candidate.AgentId,
+                    candidate.RelativePath)) continue;
+            await using var delete = new NpgsqlCommand("""
+                DELETE FROM message_attachments
+                WHERE id=@id AND owner_user_id=@owner
+                  AND source_channel_event_id=@event AND message_id IS NULL;
+                """, connection, transaction);
+            delete.Parameters.AddWithValue("id", candidate.Id);
+            delete.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+            delete.Parameters.AddWithValue("event", receipt.Id);
+            await delete.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
     }
 
     private async Task<ChannelAccountContext> ReadAccountAsync(
@@ -72,8 +123,9 @@ internal sealed class ChannelAttachmentIngressService(
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
-            throw new ChannelAuthenticationUnavailableException(
-                "The channel account became unavailable while downloading an attachment.");
+            throw new ChannelAttachmentUnavailableException(
+                "The channel account became unavailable while downloading an attachment.",
+                retryable: false);
         return new(receipt.AccountId, receipt.OwnerUserId, reader.GetString(0),
             ChannelConfiguration.Parse(reader.GetString(1)));
     }
@@ -180,7 +232,7 @@ internal sealed class ChannelAttachmentIngressService(
         private void Check(int count)
         {
             if (count < 0 || _length > maximum - count)
-                throw new ChannelProtocolException(
+                throw new ChannelAttachmentLimitException(
                     "A channel attachment exceeds the per-file size limit.");
             _length += count;
         }

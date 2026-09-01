@@ -991,12 +991,20 @@ test('attachment commands and topology events fail closed on malformed identity'
   assert.throws(() => inboundAttachments({ content: '', attachments: [
     { fileId: '', name: 'broken.txt' },
   ] }), /invalid attachment metadata/)
+  assert.throws(() => inboundAttachments({ content: '', attachments: [
+    { fileId: 'same-file', name: 'first.txt' },
+    { fileId: 'same-file', name: 'second.txt' },
+  ] }), /duplicate attachment metadata/)
   const event = topologyEnvelope('conversation_unavailable', {
     serverId: 'server', channelId: 'channel',
   }, Date.parse('2026-09-01T12:00:00Z'))
   assert.equal(event.scopeId, 'server')
   assert.equal(event.conversationId, 'channel')
   assert.match(event.eventKey, /^topology:conversation_unavailable:/)
+  const nextEvent = topologyEnvelope('conversation_available', {
+    serverId: 'server', channelId: 'channel',
+  }, Date.parse('2026-09-01T12:00:00Z'))
+  assert.ok(Date.parse(nextEvent.occurredAt) > Date.parse(event.occurredAt))
   assert.throws(() => topologyEnvelope('subconversation_changed', {
     serverId: 'server', parentChannelId: 'channel',
   }), /topology event identity/)

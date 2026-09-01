@@ -62,6 +62,7 @@ let activityReactionIds = null
 const recentSends = []
 const recentMessages = new Map()
 let topologySequence = 0
+let topologyObservedAt = 0
 
 function emit(value) { process.stdout.write(`${JSON.stringify(value)}\n`) }
 
@@ -272,7 +273,8 @@ export function topologyEnvelope(kind, value, now = Date.now()) {
     'conversation_available', 'conversation_changed', 'conversation_unavailable',
     'subconversation_available', 'subconversation_changed',
     'subconversation_unavailable', 'group_changed',
-  ].includes(kind) || !Number.isFinite(now))
+  ].includes(kind) || !Number.isSafeInteger(now) || now < 0
+      || now > 8_640_000_000_000_000)
     throw new Error('Invalid Cloak topology event kind.')
   const scopeId = value?.serverId ?? value?.id ?? null
   const conversationId = value?.channelId ?? value?.parentChannelId ?? null
@@ -285,11 +287,15 @@ export function topologyEnvelope(kind, value, now = Date.now()) {
       || kind === 'group_changed' && !validString(groupId))
     throw new Error('Invalid Cloak topology event identity.')
   topologySequence = topologySequence >= Number.MAX_SAFE_INTEGER ? 1 : topologySequence + 1
+  const observedAt = Math.max(now, topologyObservedAt + 1)
+  if (observedAt > 8_640_000_000_000_000)
+    throw new Error('Invalid Cloak topology event timestamp.')
+  topologyObservedAt = observedAt
   return {
     type: 'topology',
-    eventKey: `topology:${kind}:${now.toString(36)}:${topologySequence.toString(36)}`,
+    eventKey: `topology:${kind}:${observedAt.toString(36)}:${topologySequence.toString(36)}`,
     kind, scopeId, conversationId, subconversationId, groupId,
-    occurredAt: new Date(now).toISOString(),
+    occurredAt: new Date(observedAt).toISOString(),
   }
 }
 
@@ -579,7 +585,8 @@ export function inboundAttachments(msg) {
   for (const value of values) {
     if (!validString(value?.fileId) || !validString(value?.name, 255))
       throw inboundError('Cloak returned invalid attachment metadata.')
-    if (seen.has(value.fileId)) continue
+    if (seen.has(value.fileId))
+      throw inboundError('Cloak returned duplicate attachment metadata.')
     seen.add(value.fileId)
     result.push({ nativeId: value.fileId, fileName: value.name,
       kind: cloakAttachmentKind(value.name), mediaType: null })

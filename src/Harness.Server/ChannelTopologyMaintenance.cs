@@ -85,6 +85,9 @@ internal sealed class ChannelTopologyStore(
         CancellationToken cancellationToken)
     {
         value = ChannelTopologyContract.Validate(value);
+        // Persist a single observation instant even when an adapter omitted one.
+        // A retry must not become newer merely because it was retried later.
+        value = value with { OccurredAt = value.OccurredAt ?? DateTime.UtcNow };
         const string sql = """
             INSERT INTO channel_topology_events
                 (id, owner_user_id, account_id, event_key, kind,
@@ -156,17 +159,31 @@ internal sealed class ChannelTopologyStore(
         var available = !item.Event.Kind.EndsWith(
             "_unavailable", StringComparison.Ordinal);
         var reason = available ? null : item.Event.Kind;
-        var observedAt = item.Event.OccurredAt ?? DateTime.UtcNow;
+        var observedAt = item.Event.OccurredAt
+            ?? throw new ChannelProtocolException(
+                "Stored channel topology event has no observation timestamp.");
         var sql = item.Event.Kind switch
         {
             "scope_available" or "scope_changed" or "scope_unavailable" => """
                 UPDATE channel_bindings
-                SET native_available=@available,
-                    native_availability_reason=@reason,
+                SET native_available=CASE
+                        WHEN @available
+                             AND native_availability_reason='scope_unavailable'
+                          THEN TRUE
+                        WHEN NOT @available THEN FALSE
+                        ELSE native_available
+                    END,
+                    native_availability_reason=CASE
+                        WHEN @available
+                             AND native_availability_reason='scope_unavailable'
+                          THEN NULL
+                        WHEN NOT @available AND native_available THEN @reason
+                        ELSE native_availability_reason
+                    END,
                     native_observed_at=@observed, updated_at=clock_timestamp()
                 WHERE owner_user_id=@owner AND account_id=@account
                   AND native_scope_id=@scope
-                  AND (native_observed_at IS NULL OR native_observed_at <= @observed);
+                  AND (native_observed_at IS NULL OR native_observed_at < @observed);
                 """,
             "conversation_available" or "conversation_changed"
                 or "conversation_unavailable" => """
@@ -177,7 +194,7 @@ internal sealed class ChannelTopologyStore(
                 WHERE owner_user_id=@owner AND account_id=@account
                   AND native_scope_id=@scope
                   AND native_conversation_id=@conversation
-                  AND (native_observed_at IS NULL OR native_observed_at <= @observed);
+                  AND (native_observed_at IS NULL OR native_observed_at < @observed);
                 """,
             "subconversation_available" or "subconversation_changed"
                 or "subconversation_unavailable" => """
@@ -194,7 +211,7 @@ internal sealed class ChannelTopologyStore(
                   AND binding.native_conversation_id=@conversation
                   AND child.native_subconversation_id=@subconversation
                   AND (child.native_observed_at IS NULL
-                       OR child.native_observed_at <= @observed);
+                       OR child.native_observed_at < @observed);
                 """,
             "group_changed" => "SELECT 1;",
             _ => throw new ChannelProtocolException(

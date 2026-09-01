@@ -3744,6 +3744,11 @@ internal sealed class DatabaseInitializer(
             UNIQUE (owner_user_id, account_id, event_key),
             CHECK (updated_at >= created_at)
         );
+        UPDATE channel_topology_events
+        SET occurred_at=created_at
+        WHERE occurred_at IS NULL;
+        ALTER TABLE channel_topology_events
+            ALTER COLUMN occurred_at SET NOT NULL;
         DO $$ BEGIN
             ALTER TABLE channel_topology_events
                 ADD CONSTRAINT channel_topology_events_shape_check CHECK (
@@ -3849,8 +3854,7 @@ internal sealed class DatabaseInitializer(
             ADD CONSTRAINT message_attachments_channel_source_check CHECK (
                 (source_channel_event_id IS NULL
                  AND native_source_attachment_id IS NULL)
-                OR (source_channel_event_id IS NOT NULL
-                    AND native_source_attachment_id IS NOT NULL
+                OR (native_source_attachment_id IS NOT NULL
                     AND char_length(native_source_attachment_id) BETWEEN 1 AND 500));
         CREATE UNIQUE INDEX IF NOT EXISTS message_attachments_channel_source_idx
             ON message_attachments (

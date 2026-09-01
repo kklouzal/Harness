@@ -150,14 +150,14 @@ public sealed class StorageGovernancePostgreSqlTests
                         'ignored', 'not_authorized', @old);
                     INSERT INTO channel_topology_events (
                         id, owner_user_id, account_id, event_key, kind,
-                        native_scope_id, status, created_at, updated_at)
+                        native_scope_id, status, occurred_at, created_at, updated_at)
                     VALUES
                       (@old_topology, @owner, @account, 'old-topology',
-                       'scope_changed', 'server', 'applied', @old, @old),
+                       'scope_changed', 'server', 'applied', @old, @old, @old),
                       (@recent_topology, @owner, @account, 'recent-topology',
-                       'scope_changed', 'server', 'applied', @recent, @recent),
+                       'scope_changed', 'server', 'applied', @recent, @recent, @recent),
                       (@failed_topology, @owner, @account, 'failed-topology',
-                       'scope_changed', 'server', 'failed', @old, @old);
+                       'scope_changed', 'server', 'failed', @old, @old, @old);
                     INSERT INTO message_attachments (
                         id, owner_user_id, agent_id, conversation_id, message_id, ordinal,
                         original_file_name, kind, media_type, byte_length, sha256, content,
