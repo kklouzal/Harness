@@ -94,7 +94,8 @@ internal enum ChannelCapabilities : long
     Health = 1L << 22,
     Authentication = 1L << 23,
     InteractiveAuthentication = 1L << 24,
-    VoiceControl = 1L << 25
+    VoiceControl = 1L << 25,
+    OutboundPresence = 1L << 26
 }
 
 internal sealed record ChannelPluginDescriptor(
@@ -130,7 +131,8 @@ internal sealed record ChannelPluginDescriptor(
         ChannelCapabilities.Health |
         ChannelCapabilities.Authentication |
         ChannelCapabilities.InteractiveAuthentication |
-        ChannelCapabilities.VoiceControl;
+        ChannelCapabilities.VoiceControl |
+        ChannelCapabilities.OutboundPresence;
 
     public IReadOnlyList<string> CapabilityNames => Enum.GetValues<ChannelCapabilities>()
         .Where(capability => capability != ChannelCapabilities.None
@@ -256,6 +258,10 @@ internal interface IChannelOutboundTypingIndicatorsCapability
         bool isTyping,
         CancellationToken cancellationToken);
 }
+// Presence is account-wide connection availability, not per-conversation turn
+// activity. An adapter that advertises this capability publishes its connected
+// runtime as available using the provider's supported lifecycle semantics.
+internal interface IChannelOutboundPresenceCapability;
 internal interface IChannelOutboundStreamingCapability;
 internal interface IChannelHealthCapability;
 internal sealed record ChannelVoiceTarget(

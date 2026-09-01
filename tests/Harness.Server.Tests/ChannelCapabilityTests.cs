@@ -72,6 +72,14 @@ public sealed class ChannelCapabilityTests
             new ChannelAdapterCatalog([hiddenImplementation]));
         Assert.Contains("advertised=False but implemented=True", hiddenImplementationError.Message,
             StringComparison.Ordinal);
+
+        var falsePresenceClaim = new DescriptorOnlyPlugin(new ChannelPluginDescriptor(
+            "false-presence", "False presence",
+            ChannelCapabilities.OutboundPresence, []));
+        var falsePresenceError = Assert.Throws<InvalidOperationException>(() =>
+            new ChannelAdapterCatalog([falsePresenceClaim]));
+        Assert.Contains(nameof(ChannelCapabilities.OutboundPresence),
+            falsePresenceError.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -396,6 +404,7 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
         Assert.True(cloak.BindingPresentation.DiscoverTopology);
         Assert.Contains("outboundTypingIndicators", cloak.CapabilityNames);
         Assert.Contains("outboundReactions", cloak.CapabilityNames);
+        Assert.Contains("outboundPresence", cloak.CapabilityNames);
         Assert.DoesNotContain(descriptors!, descriptor => descriptor.Type == "web");
     }
 

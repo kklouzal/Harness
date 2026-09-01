@@ -102,6 +102,16 @@ export function readyEnvelope(user) {
   }
 }
 
+export async function publishRuntimePresence(activeClient, mode) {
+  if (mode === 'verify') return
+  if (mode !== 'runtime' || typeof activeClient?.setStatus !== 'function')
+    throw new Error('Invalid Cloak runtime presence target.')
+  // Cloak persists this account-level base status. `online` is deliberately
+  // chosen because it alone defers the displayed state to connection liveness;
+  // pinned away/busy/dnd/invisible states could outlive a crashed process.
+  await activeClient.setStatus('online')
+}
+
 export function permissionsEnvelope(permissions) {
   const granted = (value) => permissions.administrator === true || value === true
   return {
@@ -1030,7 +1040,11 @@ async function start(raw) {
   activeClient.on('error', (reason) => emit({ type: 'error', error: safeError(reason) }))
   activeClient.on('reconnecting', ({ attempt, delayMs }) =>
     emit({ type: 'lifecycle', status: 'reconnecting', attempt, delayMs }))
-  activeClient.on('reconnected', () => emit({ type: 'lifecycle', status: 'ready' }))
+  activeClient.on('reconnected', () => {
+    // The account-level base presence is persisted; reconnect liveness alone
+    // restores the displayed online state, so do not write the status again.
+    emit({ type: 'lifecycle', status: 'ready' })
+  })
   activeClient.on('disconnect', (reason) => {
     if (stopping || terminalFailure) return
     const terminal = terminalDisconnectEnvelope(reason)
@@ -1219,6 +1233,9 @@ async function start(raw) {
     scheduleForumPoll(0)
   }
   await activeClient.login()
+  // Publish once for the initial runtime login. The SDK persists the base
+  // status, and its reconnect loop retains the same live session semantics.
+  await publishRuntimePresence(activeClient, config.mode)
   activityReactionIds = resolveActivityReactionIds(await activeClient.fetchEmojis())
   emit(readyEnvelope(activeClient.user))
   scheduleForumPoll(0)

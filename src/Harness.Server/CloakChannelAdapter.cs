@@ -294,6 +294,7 @@ internal sealed class CloakChannelAdapter(
       IChannelOutboundThreadsCapability,
       IChannelOutboundReactionsCapability,
       IChannelOutboundTypingIndicatorsCapability,
+      IChannelOutboundPresenceCapability,
       IChannelVoiceControlCapability,
       IChannelHealthCapability,
       IChannelAuthenticationCapability,
@@ -317,6 +318,7 @@ internal sealed class CloakChannelAdapter(
         ChannelCapabilities.OutboundThreads |
         ChannelCapabilities.OutboundReactions |
         ChannelCapabilities.OutboundTypingIndicators |
+        ChannelCapabilities.OutboundPresence |
         ChannelCapabilities.VoiceControl |
         ChannelCapabilities.Health |
         ChannelCapabilities.Authentication,

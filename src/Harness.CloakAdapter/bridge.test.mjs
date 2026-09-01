@@ -26,6 +26,7 @@ import {
   parseDirectControl,
   parseRecoveredServerControl,
   permissionsEnvelope,
+  publishRuntimePresence,
   readyEnvelope,
   reconcileActivityReactions,
   REQUIRED_PERMISSIONS,
@@ -97,6 +98,26 @@ test('permission manifest covers every enabled Cloak capability', () => {
     'view_text', 'message_send', 'send_in_thread', 'reaction_add',
     'message_read_history', 'commands', 'voice_connect', 'voice_listen',
   ])
+})
+
+test('runtime presence publishes online once and verification stays read-only', async () => {
+  const statuses = []
+  const activeClient = {
+    setStatus: async (status) => statuses.push(status),
+  }
+
+  await publishRuntimePresence(activeClient, 'runtime')
+  await publishRuntimePresence(activeClient, 'verify')
+
+  assert.deepEqual(statuses, ['online'])
+  await assert.rejects(
+    publishRuntimePresence({
+      setStatus: async () => { throw new Error('presence rejected') },
+    }, 'runtime'),
+    /presence rejected/,
+  )
+  await assert.rejects(publishRuntimePresence(activeClient, 'unknown'),
+    /Invalid Cloak runtime presence target/)
 })
 
 test('fatal startup classifies terminal login rejections', () => {

@@ -118,6 +118,8 @@ internal sealed class ChannelAdapterCatalog
             plugin, descriptor, ChannelCapabilities.OutboundReadReceipts);
         ValidateCapability<IChannelOutboundTypingIndicatorsCapability>(
             plugin, descriptor, ChannelCapabilities.OutboundTypingIndicators);
+        ValidateCapability<IChannelOutboundPresenceCapability>(
+            plugin, descriptor, ChannelCapabilities.OutboundPresence);
         ValidateCapability<IChannelOutboundStreamingCapability>(
             plugin, descriptor, ChannelCapabilities.OutboundStreaming);
         ValidateCapability<IChannelHealthCapability>(
