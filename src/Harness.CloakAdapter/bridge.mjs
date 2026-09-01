@@ -36,6 +36,8 @@ const ALL_ACTIVITY_REACTIONS = Object.freeze([
   ...Object.values(ACTIVITY_PHASE_REACTIONS), DELAY_REACTION,
   ...ACTIVITY_DIGITS.slice(1), OVERFLOW_REACTION,
 ])
+const LEGACY_ACTIVITY_REACTION_IDS = Object.freeze(Object.fromEntries(
+  ALL_ACTIVITY_REACTIONS.map((reaction) => [reaction, reaction])))
 
 export const REQUIRED_PERMISSIONS = Object.freeze([
   'view_text', 'message_send', 'send_in_thread', 'reaction_add',
@@ -52,6 +54,7 @@ let mediaRoot = null
 let voiceMedia = null
 let forumPollTimer = null
 let configureForumTargets = null
+let activityReactionIds = null
 const recentSends = []
 const recentMessages = new Map()
 
@@ -361,15 +364,59 @@ export function voiceUtteranceEnvelope(input) {
   return { ...input, type: 'voice_utterance' }
 }
 
-export function activityReactions(command) {
+function normalizedEmojiCharacter(value) {
+  return value.replaceAll('\uFE0F', '')
+}
+
+function validReactionId(value) {
+  return Number.isSafeInteger(value) && value >= 0 || validString(value)
+}
+
+export function resolveActivityReactionIds(catalog) {
+  if (!catalog || typeof catalog !== 'object' || !Array.isArray(catalog.emojis)
+      || catalog.emojis.length === 0) {
+    throw new Error('Cloak returned a malformed emoji catalog.')
+  }
+  const required = new Map(ALL_ACTIVITY_REACTIONS.map(
+    (reaction) => [normalizedEmojiCharacter(reaction), reaction]))
+  const resolved = {}
+  for (const entry of catalog.emojis) {
+    if (!entry || typeof entry !== 'object' || !validString(entry.character)
+        || !validReactionId(entry.id)) {
+      throw new Error('Cloak returned a malformed emoji catalog entry.')
+    }
+    const reaction = required.get(normalizedEmojiCharacter(entry.character))
+    if (reaction === undefined) continue
+    if (Object.hasOwn(resolved, reaction) && resolved[reaction] !== entry.id) {
+      throw new Error(`Cloak returned ambiguous catalog IDs for activity reaction ${reaction}.`)
+    }
+    resolved[reaction] = entry.id
+  }
+  const missing = ALL_ACTIVITY_REACTIONS.filter(
+    (reaction) => !Object.hasOwn(resolved, reaction))
+  if (missing.length > 0) {
+    throw new Error(`Cloak emoji catalog is missing required activity reactions: ${missing.join(' ')}`)
+  }
+  return Object.freeze(resolved)
+}
+
+export function activityReactionCleanupIds(resolvedIds = LEGACY_ACTIVITY_REACTION_IDS) {
+  return [...new Set([
+    ...ALL_ACTIVITY_REACTIONS.map((reaction) => resolvedIds[reaction]),
+    ...ALL_ACTIVITY_REACTIONS,
+  ])]
+}
+
+export function activityReactions(command, resolvedIds = LEGACY_ACTIVITY_REACTION_IDS) {
   validateActivityCommand(command)
   const desired = []
-  if (command.phase != null) desired.push(ACTIVITY_PHASE_REACTIONS[command.phase])
-  if (command.isProviderDelayed) desired.push(DELAY_REACTION)
+  if (command.phase != null)
+    desired.push(resolvedIds[ACTIVITY_PHASE_REACTIONS[command.phase]])
+  if (command.isProviderDelayed) desired.push(resolvedIds[DELAY_REACTION])
   if (command.activeSubagentCount > 0 && command.activeSubagentCount < 10)
-    desired.push(ACTIVITY_DIGITS[command.activeSubagentCount])
+    desired.push(resolvedIds[ACTIVITY_DIGITS[command.activeSubagentCount]])
   else if (command.activeSubagentCount >= 10)
-    desired.push(ACTIVITY_DIGITS[9], OVERFLOW_REACTION)
+    desired.push(resolvedIds[ACTIVITY_DIGITS[9]], resolvedIds[OVERFLOW_REACTION])
   return desired
 }
 
@@ -679,9 +726,11 @@ function convergedReactionError(reason, adding) {
     && (adding ? reason.code === -6 : reason.code === -3 || reason.code === -7)
 }
 
-export async function reconcileActivityReactions(message, current, desiredReactions) {
+export async function reconcileActivityReactions(
+  message, current, desiredReactions, reservedReactions = ALL_ACTIVITY_REACTIONS,
+) {
   const desired = new Set(desiredReactions)
-  const removals = (current == null ? ALL_ACTIVITY_REACTIONS : [...current])
+  const removals = (current == null ? reservedReactions : [...current])
     .filter((reaction) => !desired.has(reaction))
   for (const reaction of removals) {
     try { await message.unreact(reaction) }
@@ -698,10 +747,13 @@ export async function reconcileActivityReactions(message, current, desiredReacti
 async function handleActivity(command) {
   try {
     if (!client?.user) throw new Error('Cloak client is not ready.')
-    const desired = activityReactions(command)
+    if (activityReactionIds === null)
+      throw new Error('Cloak activity reaction catalog is not ready.')
+    const desired = activityReactions(command, activityReactionIds)
     const recovered = await resolveActivityMessage(command)
     recovered.applied = await reconcileActivityReactions(
-      recovered.message, recovered.applied, desired)
+      recovered.message, recovered.applied, desired,
+      activityReactionCleanupIds(activityReactionIds))
     emit({ type: 'activity_result', activityId: command.activityId,
       succeeded: true, retryable: false })
   } catch (reason) {
@@ -755,6 +807,7 @@ async function shutdown(exitCode = 0) {
   configureForumTargets = null
   const activeClient = client
   client = null
+  activityReactionIds = null
   try { await detachVoiceMedia() } catch (reason) {
     emit({ type: 'error', error: safeError(reason) }); exitCode = 1
   }
@@ -778,6 +831,7 @@ async function quiesce() {
   configureForumTargets = null
   const activeClient = client
   client = null
+  activityReactionIds = null
   try { await detachVoiceMedia() } catch (reason) {
     emit({ type: 'error', error: safeError(reason) })
   }
@@ -790,6 +844,7 @@ async function start(raw) {
   const config = parseStartup(raw)
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot
+  activityReactionIds = null
   const activeClient = new Client({
     token: config.token, keystorePath: config.keystorePath,
     ...(config.gatewayUrl ? { url: config.gatewayUrl } : {}),
@@ -1029,12 +1084,11 @@ async function start(raw) {
     forumPollTimer = null
     scheduleForumPoll(0)
   }
-  activeClient.once('ready', async () => {
-    emit(readyEnvelope(activeClient.user))
-    scheduleForumPoll(0)
-    if (config.mode === 'verify') await shutdown(0)
-  })
   await activeClient.login()
+  activityReactionIds = resolveActivityReactionIds(await activeClient.fetchEmojis())
+  emit(readyEnvelope(activeClient.user))
+  scheduleForumPoll(0)
+  if (config.mode === 'verify') await shutdown(0)
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {

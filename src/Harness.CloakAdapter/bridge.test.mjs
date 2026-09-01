@@ -5,6 +5,7 @@ import { once } from 'node:events'
 import { CloakActionError, Op } from '@cloak-software/bot-sdk'
 import {
   attributeRejection,
+  activityReactionCleanupIds,
   activityReactions,
   activityHistoryOptions,
   channelEnvelope,
@@ -25,6 +26,7 @@ import {
   readyEnvelope,
   reconcileActivityReactions,
   REQUIRED_PERMISSIONS,
+  resolveActivityReactionIds,
   resolveThreadParent,
   selectThreadRecoveryMessages,
   splitForSend,
@@ -39,6 +41,21 @@ import {
   voiceSessionEnvelope,
   voiceUtteranceEnvelope,
 } from './bridge.mjs'
+
+const ACTIVITY_REACTION_GLYPHS = [
+  '👀', '🧠', '🛠️', '🗜️', '✍️', '⏳',
+  '1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '➕',
+]
+
+function activityEmojiCatalog({ stripVariationSelectors = false } = {}) {
+  return {
+    emojis: ACTIVITY_REACTION_GLYPHS.map((character, index) => ({
+      character: stripVariationSelectors ? character.replaceAll('\uFE0F', '') : character,
+      id: 100 + index,
+    })),
+    category: [],
+  }
+}
 
 test('Cloak file tokens degrade explicitly until attachment streams are wired', () => {
   assert.equal(
@@ -320,41 +337,74 @@ test('activity commands map phases, delay, digits, and overflow exactly', () => 
     { ...threadMessage, threadParentId: 'other' }), false)
 })
 
-test('activity reconciliation edits only the bot-owned activity set and converges duplicates', async () => {
+test('activity reactions resolve to opaque numeric Cloak catalog IDs', () => {
+  const ids = resolveActivityReactionIds(activityEmojiCatalog())
+  const command = { activityId: 'activity', scopeId: 'server', conversationId: 'channel',
+    groupId: 'group', messageId: 'message', userId: 'user', phase: 'using_tools',
+    isProviderDelayed: true, activeSubagentCount: 3 }
+  assert.deepEqual(activityReactions(command, ids), [102, 105, 108])
+  assert.equal(Object.isFrozen(ids), true)
+})
+
+test('activity catalog matching normalizes Unicode variation selectors', () => {
+  const ids = resolveActivityReactionIds(activityEmojiCatalog({
+    stripVariationSelectors: true,
+  }))
+  assert.equal(ids['🛠️'], 102)
+  assert.equal(ids['1️⃣'], 106)
+  assert.equal(ids['✍️'], 104)
+})
+
+test('activity catalog resolution rejects malformed and incomplete payloads', () => {
+  assert.throws(() => resolveActivityReactionIds(null), /malformed emoji catalog/)
+  assert.throws(() => resolveActivityReactionIds({ emojis: {} }), /malformed emoji catalog/)
+  assert.throws(() => resolveActivityReactionIds({ emojis: [null] }),
+    /malformed emoji catalog entry/)
+  const incomplete = activityEmojiCatalog()
+  incomplete.emojis.pop()
+  assert.throws(() => resolveActivityReactionIds(incomplete),
+    /missing required activity reactions: ➕/)
+})
+
+test('activity reconciliation uses resolved IDs and converges duplicates', async () => {
+  const ids = resolveActivityReactionIds(activityEmojiCatalog())
   const operations = []
   const message = {
     unreact: async (reaction) => {
       operations.push(['remove', reaction])
-      if (reaction === '👀') throw Object.assign(new Error('already absent'), { code: -7 })
+      if (reaction === ids['👀']) throw Object.assign(new Error('already absent'), { code: -7 })
     },
     react: async (reaction) => {
       operations.push(['add', reaction])
-      if (reaction === '2️⃣') throw Object.assign(new Error('already present'), { code: -6 })
+      if (reaction === ids['2️⃣']) throw Object.assign(new Error('already present'), { code: -6 })
     },
   }
   const applied = await reconcileActivityReactions(
-    message, new Set(['👀', '1️⃣']), ['🧠', '2️⃣'])
+    message, new Set([ids['👀'], ids['1️⃣']]), [ids['🧠'], ids['2️⃣']])
   assert.deepEqual(operations, [
-    ['remove', '👀'], ['remove', '1️⃣'], ['add', '🧠'], ['add', '2️⃣'],
+    ['remove', 100], ['remove', 106], ['add', 101], ['add', 107],
   ])
-  assert.deepEqual([...applied], ['🧠', '2️⃣'])
+  assert.deepEqual([...applied], [101, 107])
 })
 
-test('unknown recovered activity state removes every stale reserved reaction', async () => {
+test('unknown recovered activity state removes catalog IDs and legacy Unicode artifacts', async () => {
+  const ids = resolveActivityReactionIds(activityEmojiCatalog())
   const removed = []
   const added = []
   const applied = await reconcileActivityReactions({
     unreact: async (reaction) => removed.push(reaction),
     react: async (reaction) => added.push(reaction),
-  }, null, ['🧠', '2️⃣'])
-  assert.equal(removed.includes('🧠'), false)
-  assert.equal(removed.includes('2️⃣'), false)
+  }, null, [ids['🧠'], ids['2️⃣']], activityReactionCleanupIds(ids))
+  assert.equal(removed.includes(ids['🧠']), false)
+  assert.equal(removed.includes(ids['2️⃣']), false)
+  assert.equal(removed.includes(ids['👀']), true)
+  assert.equal(removed.includes(ids['✍️']), true)
   assert.equal(removed.includes('👀'), true)
   assert.equal(removed.includes('✍️'), true)
   assert.equal(removed.includes('1️⃣'), true)
   assert.equal(removed.includes('➕'), true)
-  assert.deepEqual(added, ['🧠', '2️⃣'])
-  assert.deepEqual([...applied], ['🧠', '2️⃣'])
+  assert.deepEqual(added, [101, 107])
+  assert.deepEqual([...applied], [101, 107])
 })
 
 test('inbound envelope preserves opaque ids and direct-message topology', () => {
