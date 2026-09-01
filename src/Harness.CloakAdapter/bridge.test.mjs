@@ -5,6 +5,7 @@ import { once } from 'node:events'
 import { CloakActionError, Op } from '@cloak-software/bot-sdk'
 import {
   attributeRejection,
+  activityCounterReactionCleanupIds,
   activityReactionCleanupIds,
   activityReactions,
   activityHistoryOptions,
@@ -376,40 +377,93 @@ test('activity catalog resolution rejects malformed and incomplete payloads', ()
     /missing required activity reactions: ➕/)
 })
 
-test('activity reconciliation uses resolved IDs and converges duplicates', async () => {
+test('nonterminal activity updates accumulate phase and delay reactions', async () => {
+  const ids = resolveActivityReactionIds(activityEmojiCatalog())
+  const operations = []
+  const applied = await reconcileActivityReactions({
+    unreact: async (reaction) => operations.push(['remove', reaction]),
+    react: async (reaction) => {
+      operations.push(['add', reaction])
+      if (reaction === ids['⏳']) throw Object.assign(new Error('already present'), { code: -6 })
+    },
+  }, new Set([ids['👀']]), [ids['🧠'], ids['⏳']],
+    activityReactionCleanupIds(ids), activityCounterReactionCleanupIds(ids))
+  assert.deepEqual(operations, [
+    ['add', '101'], ['add', '105'],
+  ])
+  assert.equal(operations.every(([, reaction]) => typeof reaction === 'string'), true)
+  assert.deepEqual([...applied], ['100', '101', '105'])
+})
+
+test('subagent counters replace one another and zero removes the counter only', async () => {
   const ids = resolveActivityReactionIds(activityEmojiCatalog())
   const operations = []
   const message = {
-    unreact: async (reaction) => {
-      operations.push(['remove', reaction])
-      if (reaction === ids['👀']) throw Object.assign(new Error('already absent'), { code: -7 })
-    },
-    react: async (reaction) => {
-      operations.push(['add', reaction])
-      if (reaction === ids['2️⃣']) throw Object.assign(new Error('already present'), { code: -6 })
-    },
+    unreact: async (reaction) => operations.push(['remove', reaction]),
+    react: async (reaction) => operations.push(['add', reaction]),
   }
-  const applied = await reconcileActivityReactions(
-    message, new Set([ids['👀'], ids['1️⃣']]), [ids['🧠'], ids['2️⃣']])
+  const cleanup = activityReactionCleanupIds(ids)
+  const counters = activityCounterReactionCleanupIds(ids)
+  let applied = await reconcileActivityReactions(message,
+    new Set([ids['👀'], ids['9️⃣'], ids['➕']]),
+    [ids['🛠️'], ids['3️⃣']], cleanup, counters)
   assert.deepEqual(operations, [
-    ['remove', '100'], ['remove', '106'], ['add', '101'], ['add', '107'],
+    ['remove', '114'], ['remove', '115'], ['add', '102'], ['add', '108'],
   ])
-  assert.equal(operations.every(([, reaction]) => typeof reaction === 'string'), true)
-  assert.deepEqual([...applied], ['101', '107'])
+  assert.deepEqual([...applied], ['100', '102', '108'])
+
+  operations.length = 0
+  const zeroSubagents = activityReactions({
+    activityId: 'activity', scopeId: 'server', conversationId: 'channel',
+    messageId: 'message', userId: 'user', phase: 'responding',
+    isProviderDelayed: false, activeSubagentCount: 0,
+  }, ids)
+  applied = await reconcileActivityReactions(
+    message, applied, zeroSubagents, cleanup, counters)
+  assert.deepEqual(operations, [
+    ['remove', '108'], ['add', '104'],
+  ])
+  assert.deepEqual([...applied], ['100', '102', '104'])
+  assert.equal(operations.some(([, reaction]) => reaction === '0️⃣'), false)
 })
 
-test('unknown recovered activity state removes catalog IDs and legacy Unicode artifacts', async () => {
+test('terminal empty activity removes accumulated statuses, counters, and legacy reactions', async () => {
   const ids = resolveActivityReactionIds(activityEmojiCatalog())
   const removed = []
   const added = []
   const applied = await reconcileActivityReactions({
     unreact: async (reaction) => removed.push(reaction),
     react: async (reaction) => added.push(reaction),
-  }, null, [ids['🧠'], ids['2️⃣']], activityReactionCleanupIds(ids))
-  assert.equal(removed.includes(ids['🧠']), false)
-  assert.equal(removed.includes(ids['2️⃣']), false)
+  }, new Set([ids['👀'], ids['🧠'], ids['3️⃣']]), [],
+    activityReactionCleanupIds(ids), activityCounterReactionCleanupIds(ids))
   assert.equal(removed.includes(ids['👀']), true)
-  assert.equal(removed.includes(ids['✍️']), true)
+  assert.equal(removed.includes(ids['🧠']), true)
+  assert.equal(removed.includes(ids['3️⃣']), true)
+  assert.equal(removed.includes('👀'), true)
+  assert.equal(removed.includes('✍️'), true)
+  assert.equal(removed.includes('1️⃣'), true)
+  assert.equal(removed.includes('➕'), true)
+  assert.equal([...removed, ...added].every((reaction) => typeof reaction === 'string'), true)
+  assert.deepEqual(added, [])
+  assert.deepEqual([...applied], [])
+})
+
+test('unknown recovered activity preserves catalog statuses while converging counters and legacy IDs', async () => {
+  const ids = resolveActivityReactionIds(activityEmojiCatalog())
+  const removed = []
+  const added = []
+  const applied = await reconcileActivityReactions({
+    unreact: async (reaction) => {
+      removed.push(reaction)
+      if (reaction === '👀') throw Object.assign(new Error('already absent'), { code: -7 })
+    },
+    react: async (reaction) => added.push(reaction),
+  }, null, [ids['🧠'], ids['2️⃣']], activityReactionCleanupIds(ids),
+    activityCounterReactionCleanupIds(ids))
+  assert.equal(removed.includes(ids['👀']), false)
+  assert.equal(removed.includes(ids['✍️']), false)
+  assert.equal(removed.includes(ids['1️⃣']), true)
+  assert.equal(removed.includes(ids['2️⃣']), false)
   assert.equal(removed.includes('👀'), true)
   assert.equal(removed.includes('✍️'), true)
   assert.equal(removed.includes('1️⃣'), true)

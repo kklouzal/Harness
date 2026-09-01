@@ -32,9 +32,12 @@ const ACTIVITY_PHASE_REACTIONS = Object.freeze({
 const ACTIVITY_DIGITS = Object.freeze(['0️⃣', '1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣'])
 const DELAY_REACTION = '⏳'
 const OVERFLOW_REACTION = '➕'
+const ACTIVITY_COUNTER_REACTIONS = Object.freeze([
+  ...ACTIVITY_DIGITS.slice(1), OVERFLOW_REACTION,
+])
 const ALL_ACTIVITY_REACTIONS = Object.freeze([
   ...Object.values(ACTIVITY_PHASE_REACTIONS), DELAY_REACTION,
-  ...ACTIVITY_DIGITS.slice(1), OVERFLOW_REACTION,
+  ...ACTIVITY_COUNTER_REACTIONS,
 ])
 const LEGACY_ACTIVITY_REACTION_IDS = Object.freeze(Object.fromEntries(
   ALL_ACTIVITY_REACTIONS.map((reaction) => [reaction, reaction])))
@@ -409,6 +412,15 @@ export function activityReactionCleanupIds(resolvedIds = LEGACY_ACTIVITY_REACTIO
   ])]
 }
 
+export function activityCounterReactionCleanupIds(
+  resolvedIds = LEGACY_ACTIVITY_REACTION_IDS,
+) {
+  return [...new Set([
+    ...ACTIVITY_COUNTER_REACTIONS.map((reaction) => resolvedIds[reaction]),
+    ...ACTIVITY_COUNTER_REACTIONS,
+  ])]
+}
+
 export function activityReactions(command, resolvedIds = LEGACY_ACTIVITY_REACTION_IDS) {
   validateActivityCommand(command)
   const desired = []
@@ -729,21 +741,36 @@ function convergedReactionError(reason, adding) {
 }
 
 export async function reconcileActivityReactions(
-  message, current, desiredReactions, reservedReactions = ALL_ACTIVITY_REACTIONS,
+  message, current, desiredReactions,
+  reservedReactions = ALL_ACTIVITY_REACTIONS,
+  counterReactions = ACTIVITY_COUNTER_REACTIONS,
 ) {
-  const desired = new Set(desiredReactions)
-  const removals = (current == null ? reservedReactions : [...current])
-    .filter((reaction) => !desired.has(reaction))
+  const update = new Set(desiredReactions)
+  // Core's wholly empty snapshot is terminal. A zero subagent count on an
+  // otherwise active update instead clears only the replaceable counter group.
+  const terminal = update.size === 0
+  const counters = new Set(counterReactions)
+  const applied = terminal ? new Set() : new Set(current ?? [])
+  if (!terminal) {
+    for (const reaction of applied)
+      if (counters.has(reaction)) applied.delete(reaction)
+    for (const reaction of update) applied.add(reaction)
+  }
+  const removalCandidates = terminal ? reservedReactions
+    : current == null ? [...counterReactions, ...ALL_ACTIVITY_REACTIONS]
+      : [...current].filter((reaction) => counters.has(reaction))
+  const removals = [...new Set(removalCandidates)]
+    .filter((reaction) => terminal || !update.has(reaction))
   for (const reaction of removals) {
     try { await message.unreact(reaction) }
     catch (reason) { if (!convergedReactionError(reason, false)) throw reason }
   }
-  for (const reaction of desired) {
+  for (const reaction of update) {
     if (current?.has(reaction)) continue
     try { await message.react(reaction) }
     catch (reason) { if (!convergedReactionError(reason, true)) throw reason }
   }
-  return desired
+  return applied
 }
 
 async function handleActivity(command) {
@@ -755,7 +782,8 @@ async function handleActivity(command) {
     const recovered = await resolveActivityMessage(command)
     recovered.applied = await reconcileActivityReactions(
       recovered.message, recovered.applied, desired,
-      activityReactionCleanupIds(activityReactionIds))
+      activityReactionCleanupIds(activityReactionIds),
+      activityCounterReactionCleanupIds(activityReactionIds))
     emit({ type: 'activity_result', activityId: command.activityId,
       succeeded: true, retryable: false })
   } catch (reason) {
