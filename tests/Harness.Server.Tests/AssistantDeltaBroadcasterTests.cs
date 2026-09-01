@@ -366,18 +366,21 @@ public sealed class AssistantDeltaBroadcasterTests
         await replay.Reader.ReadAsync();
         Assert.Equal(latest, await replay.ProviderProgress.ReadAsync());
 
+        var pendingReset = subscription.ProviderProgress.ReadAsync().AsTask();
         broadcaster.ResetProviderTurn(owner, conversation, run);
-        var reset = await subscription.ProviderProgress.ReadAsync();
-        Assert.True(reset.Reset);
-        Assert.Null(reset.Progress);
-        Assert.Equal(0, reset.Sequence);
         using var afterReset = broadcaster.Subscribe(owner, conversation)!;
         await afterReset.Reader.ReadAsync();
         Assert.False(afterReset.ProviderProgress.TryRead(out _));
 
         broadcaster.PublishProviderProgress(owner, conversation, run, new(
             HarnessProviderProgressPhase.InputProcessing, 20, 5, 10, 30));
-        Assert.False((await subscription.ProviderProgress.ReadAsync()).Reset);
+        var reset = await pendingReset;
+        Assert.True(reset.Reset);
+        Assert.Null(reset.Progress);
+        Assert.Equal(0, reset.Sequence);
+        var postReset = await subscription.ProviderProgress.ReadAsync();
+        Assert.False(postReset.Reset);
+        Assert.Equal(postReset, await afterReset.ProviderProgress.ReadAsync());
         broadcaster.Complete(owner, conversation, run);
         var completionReset = await subscription.ProviderProgress.ReadAsync();
         Assert.True(completionReset.Reset);

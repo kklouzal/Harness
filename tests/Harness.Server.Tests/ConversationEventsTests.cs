@@ -355,10 +355,22 @@ public sealed class ConversationEventsTests
             Assert.Equal(25.5,
                 progressFrame.Data.GetProperty("elapsedMilliseconds").GetDouble());
 
+            broadcaster.PublishReasoning(user.Id, conversation.Id, runId, "thinking");
+            var reasoningBaseline = await ReadNamedFrame(
+                reader, "assistant-reset", cancellation.Token);
+            Assert.True(reasoningBaseline.Data.GetProperty("reasoning").GetBoolean());
+            var reasoningDelta = await ReadNamedFrame(
+                reader, "assistant-delta", cancellation.Token);
+            Assert.True(reasoningDelta.Data.GetProperty("reasoning").GetBoolean());
+
             broadcaster.ResetProviderTurn(user.Id, conversation.Id, runId);
             var providerBoundary = await ReadNamedFrame(
                 reader, "assistant-reset", cancellation.Token);
             Assert.True(providerBoundary.Data.GetProperty("reset").GetBoolean());
+            Assert.False(providerBoundary.Data.GetProperty("reasoning").GetBoolean());
+            var reasoningBoundary = await ReadNamedFrame(
+                reader, "assistant-reset", cancellation.Token);
+            Assert.True(reasoningBoundary.Data.GetProperty("reasoning").GetBoolean());
             var progressReset = await ReadNamedFrame(
                 reader, "provider-progress", cancellation.Token);
             Assert.True(progressReset.Data.GetProperty("reset").GetBoolean());
@@ -670,9 +682,24 @@ public sealed class ConversationEventsTests
         string? id = null;
         string? eventName = null;
         string? data = null;
+        var unexpectedEvents = new List<string>();
         while (true)
         {
-            var line = await reader.ReadLineAsync(cancellationToken);
+            string? line;
+            try
+            {
+                line = await reader.ReadLineAsync(cancellationToken);
+            }
+            catch (OperationCanceledException exception)
+            {
+                var observed = unexpectedEvents.Count == 0
+                    ? "none"
+                    : string.Join(", ", unexpectedEvents);
+                throw new OperationCanceledException(
+                    $"Timed out waiting for SSE event '{expectedEvent}'; observed: {observed}.",
+                    exception,
+                    cancellationToken);
+            }
             Assert.NotNull(line);
             if (line.Length == 0)
             {
@@ -682,6 +709,7 @@ public sealed class ConversationEventsTests
                     return new SseFrame(id, document.RootElement.Clone());
                 }
 
+                if (eventName is not null) unexpectedEvents.Add(eventName);
                 id = null;
                 eventName = null;
                 data = null;

@@ -63,20 +63,41 @@ internal static class ConversationEvents
             await context.Response.WriteAsync("retry: 2000\n", cancellationToken);
             await WriteStateEventAsync(context.Response, serialized, baselineIds.Next(), cancellationToken);
 
-            Task<AssistantDeltaBroadcaster.DeltaEvent?>? pendingDelta = null;
-            Task<AssistantDeltaBroadcaster.ToolCallStartedEvent?>? pendingToolCall = null;
-            Task<AssistantDeltaBroadcaster.ProviderProgressEvent?>? pendingProviderProgress = null;
+            Task<AssistantDeltaBroadcaster.DeltaEvent>? pendingDelta = null;
+            Task<AssistantDeltaBroadcaster.ToolCallStartedEvent>? pendingToolCall = null;
+            Task<AssistantDeltaBroadcaster.ProviderProgressEvent>? pendingProviderProgress = null;
             Task<bool>? pendingDurableStateChange = null;
             var heartbeatDelay = Task.Delay(TimeSpan.FromSeconds(HeartbeatIntervalSeconds), cancellationToken);
+            var lastResetRunId = Guid.Empty;
+            var lastResetBoundary = -1L;
+            var lastResetCount = 0;
+
+            void TrackReset(AssistantDeltaBroadcaster.DeltaEvent delta)
+            {
+                if (!delta.Reset) return;
+                if (delta.RunId == lastResetRunId && delta.Boundary == lastResetBoundary)
+                {
+                    lastResetCount++;
+                    return;
+                }
+                lastResetRunId = delta.RunId;
+                lastResetBoundary = delta.Boundary;
+                lastResetCount = 1;
+            }
+
+            bool HasPrecedingResets(AssistantDeltaBroadcaster.ProviderProgressEvent progress) =>
+                progress.RunId == lastResetRunId
+                && progress.Boundary == lastResetBoundary
+                && lastResetCount >= progress.PrecedingDeltaResetCount;
+
             while (!cancellationToken.IsCancellationRequested)
             {
-                pendingDelta ??= ReadDeltaAsync(subscription.Reader, cancellationToken);
-                pendingToolCall ??= ReadToolCallStartedAsync(
-                    subscription.ToolCalls, cancellationToken);
-                pendingProviderProgress ??= ReadProviderProgressAsync(
-                    subscription.ProviderProgress, cancellationToken);
-                pendingDurableStateChange ??= ReadDurableStateChangeAsync(
-                    subscription.DurableStateChanges, cancellationToken);
+                pendingDelta ??= subscription.Reader.ReadAsync(cancellationToken).AsTask();
+                pendingToolCall ??= subscription.ToolCalls.ReadAsync(cancellationToken).AsTask();
+                pendingProviderProgress ??=
+                    subscription.ProviderProgress.ReadAsync(cancellationToken).AsTask();
+                pendingDurableStateChange ??=
+                    subscription.DurableStateChanges.ReadAsync(cancellationToken).AsTask();
                 await Task.WhenAny(
                     pendingToolCall, pendingProviderProgress,
                     pendingDurableStateChange, pendingDelta, heartbeatDelay);
@@ -88,7 +109,6 @@ internal static class ConversationEvents
                 {
                     var toolCall = await pendingToolCall;
                     pendingToolCall = null;
-                    if (toolCall is null) break;
                     await WriteToolCallStartedAsync(
                         context.Response, toolCall, cancellationToken);
                     continue;
@@ -103,6 +123,7 @@ internal static class ConversationEvents
                     pendingDelta = null;
                     await WriteDeltaEventAsync(
                         context.Response, reset, baselineIds, cancellationToken);
+                    TrackReset(reset);
                     continue;
                 }
 
@@ -110,7 +131,7 @@ internal static class ConversationEvents
                 // or provider-progress stream cannot starve authoritative state convergence.
                 if (pendingDurableStateChange.IsCompleted)
                 {
-                    if (!await pendingDurableStateChange) break;
+                    await pendingDurableStateChange;
                     pendingDurableStateChange = null;
                     var current = await ReadSnapshotAsync(
                         configuration.GetConnectionString("Postgres"),
@@ -137,7 +158,16 @@ internal static class ConversationEvents
                 {
                     var progress = await pendingProviderProgress;
                     pendingProviderProgress = null;
-                    if (progress is null) break;
+                    while (progress.Reset && !HasPrecedingResets(progress))
+                    {
+                        pendingDelta ??=
+                            subscription.Reader.ReadAsync(cancellationToken).AsTask();
+                        var precedingReset = await pendingDelta;
+                        pendingDelta = null;
+                        await WriteDeltaEventAsync(
+                            context.Response, precedingReset, baselineIds, cancellationToken);
+                        TrackReset(precedingReset);
+                    }
                     await WriteProviderProgressAsync(
                         context.Response, progress, cancellationToken);
                     continue;
@@ -147,8 +177,8 @@ internal static class ConversationEvents
                 {
                     var delta = await pendingDelta;
                     pendingDelta = null;
-                    if (delta is null) break;
                     await WriteDeltaEventAsync(context.Response, delta, baselineIds, cancellationToken);
+                    TrackReset(delta);
                     continue;
                 }
 
@@ -195,6 +225,10 @@ internal static class ConversationEvents
         catch (IOException)
         {
             // The client disconnected while a frame was being written.
+        }
+        catch (ChannelClosedException)
+        {
+            // The subscription was closed while the stream was waiting for an event.
         }
     }
 
@@ -309,38 +343,6 @@ internal static class ConversationEvents
         var flush = await response.BodyWriter.FlushAsync(cancellationToken);
         if (flush.IsCanceled || flush.IsCompleted)
             throw new OperationCanceledException(cancellationToken);
-    }
-
-    private static async Task<AssistantDeltaBroadcaster.DeltaEvent?> ReadDeltaAsync(
-        ChannelReader<AssistantDeltaBroadcaster.DeltaEvent> reader,
-        CancellationToken cancellationToken)
-    {
-        return await reader.WaitToReadAsync(cancellationToken) && reader.TryRead(out var item) ? item : null;
-    }
-
-    private static async Task<AssistantDeltaBroadcaster.ToolCallStartedEvent?> ReadToolCallStartedAsync(
-        ChannelReader<AssistantDeltaBroadcaster.ToolCallStartedEvent> reader,
-        CancellationToken cancellationToken)
-    {
-        return await reader.WaitToReadAsync(cancellationToken) && reader.TryRead(out var item)
-            ? item
-            : null;
-    }
-
-    private static async Task<AssistantDeltaBroadcaster.ProviderProgressEvent?> ReadProviderProgressAsync(
-        ChannelReader<AssistantDeltaBroadcaster.ProviderProgressEvent> reader,
-        CancellationToken cancellationToken)
-    {
-        return await reader.WaitToReadAsync(cancellationToken) && reader.TryRead(out var item)
-            ? item
-            : null;
-    }
-
-    private static async Task<bool> ReadDurableStateChangeAsync(
-        ChannelReader<bool> reader,
-        CancellationToken cancellationToken)
-    {
-        return await reader.WaitToReadAsync(cancellationToken) && reader.TryRead(out _);
     }
 
     private static async Task<ConversationStateSnapshot?> ReadSnapshotAsync(
