@@ -107,6 +107,8 @@ import {
   decodeProviders,
   decodeProviderPlugins,
   defaultMemoryCuratorProviderPath,
+  defaultSpeechToTextProviderPath,
+  defaultTextToSpeechProviderPath,
   providerDraft,
   providerRequest,
   providerSupports,
@@ -3321,6 +3323,8 @@ export function App() {
                 const supportsCompaction = providerSupportsPurpose(plugin, 'compaction')
                 const supportsMemoryCurator = providerSupportsPurpose(plugin, 'memoryCurator')
                 const supportsEmbeddings = providerSupportsPurpose(plugin, 'embedding')
+                const supportsSpeechToText = providerSupportsPurpose(plugin, 'speechToText')
+                const supportsTextToSpeech = providerSupportsPurpose(plugin, 'textToSpeech')
                 return (
                 <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
                   <div className="surface-header">
@@ -3338,6 +3342,8 @@ export function App() {
                     {provider.isDefaultCompaction && <span>Default compaction</span>}
                     {provider.isDefaultMemoryCurator && <span>Default memory curator</span>}
                     {provider.isDefaultEmbedding && <span>Default embedding</span>}
+                    {provider.isDefaultSpeechToText && <span>Default speech to text</span>}
+                    {provider.isDefaultTextToSpeech && <span>Default text to speech</span>}
                   </div>
                   {selectedStatusProviderId === provider.id && (
                     <div className="provider-live-status" aria-live="polite">
@@ -3355,6 +3361,8 @@ export function App() {
                     {supportsCompaction && <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${provider.id}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>}
                     {supportsMemoryCurator && <button disabled={!provider.enabled || provider.isDefaultMemoryCurator || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>}
                     {supportsEmbeddings && <button disabled={!provider.enabled || (plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions') && provider.embeddingDimensions === null) || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${provider.id}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
+                    {supportsSpeechToText && <button disabled={!provider.enabled || provider.isDefaultSpeechToText || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(provider.id), 'PUT', `default-speech-to-text:${provider.id}`, 'Default speech-to-text provider saved.')} type="button">Set STT default</button>}
+                    {supportsTextToSpeech && <button disabled={!provider.enabled || provider.isDefaultTextToSpeech || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(provider.id), 'PUT', `default-text-to-speech:${provider.id}`, 'Default text-to-speech provider saved.')} type="button">Set TTS default</button>}
                     <button className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
                   </div>
                 </article>
@@ -3367,6 +3375,10 @@ export function App() {
               <section className={`${workspaceClasses.surface} compaction-defaults`}>
                 <div><strong>Memory curator provider</strong><p>Memory curation falls back to compaction, then chat. Only plugins with text-completion capability are eligible.</p></div>
                 <button disabled={!providers.some((provider) => provider.isDefaultMemoryCurator) || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(), 'DELETE', 'clear-memory-curator', 'Explicit memory curator default cleared.')} type="button">Clear explicit default</button>
+              </section>
+              <section className={`${workspaceClasses.surface} compaction-defaults`}>
+                <div><strong>Voice providers</strong><p>Speech-to-text and text-to-speech defaults are independent and provider-neutral. Voice channels can consume them without coupling channel adapters to a specific inference server.</p></div>
+                <div className="form-actions"><button disabled={!providers.some((provider) => provider.isDefaultSpeechToText) || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(), 'DELETE', 'clear-speech-to-text', 'Speech-to-text default cleared.')} type="button">Clear STT default</button><button disabled={!providers.some((provider) => provider.isDefaultTextToSpeech) || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(), 'DELETE', 'clear-text-to-speech', 'Text-to-speech default cleared.')} type="button">Clear TTS default</button></div>
               </section>
               <section aria-labelledby="completion-headroom-title">
                 <WorkspaceHeader eyebrow="Generation capacity" meta="Reserved in the context window for each new assistant response." title="Context headroom" titleId="completion-headroom-title" />

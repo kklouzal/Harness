@@ -841,6 +841,85 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task SpeechDefaults_AreIndependentCapabilityCheckedAndReadableByCore()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "speech-default-owner");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            using var sttResponse = await client.PostAsJsonAsync("/api/providers", new
+            {
+                name = "Parakeet",
+                type = ProviderTypes.OpenAiSpeechToText,
+                model = "parakeet",
+                requestTimeoutSeconds = 120,
+                enabled = true,
+                displayOrder = 1,
+                configuration = new { baseUrl = "http://192.168.1.250:8006" }
+            });
+            Assert.Equal(HttpStatusCode.Created, sttResponse.StatusCode);
+            var stt = (await sttResponse.Content.ReadFromJsonAsync<ProviderResponse>())!;
+            using var ttsResponse = await client.PostAsJsonAsync("/api/providers", new
+            {
+                name = "Chatterbox",
+                type = ProviderTypes.OpenAiTextToSpeech,
+                model = "chatterbox",
+                requestTimeoutSeconds = 120,
+                enabled = true,
+                displayOrder = 2,
+                configuration = new
+                {
+                    baseUrl = "http://192.168.1.250:8005",
+                    defaultVoice = "claudia"
+                }
+            });
+            Assert.Equal(HttpStatusCode.Created, ttsResponse.StatusCode);
+            var tts = (await ttsResponse.Content.ReadFromJsonAsync<ProviderResponse>())!;
+
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsync($"/api/providers/default-speech-to-text/{tts.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsync($"/api/providers/default-text-to-speech/{stt.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsync($"/api/providers/default-speech-to-text/{stt.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsync($"/api/providers/default-text-to-speech/{tts.Id}", null));
+
+            var registry = new ProviderRegistryStore(
+                Configuration(connectionString, "unused", "unused"));
+            Assert.Equal(stt.Id, (await registry.GetDefaultSpeechToTextAsync(
+                owner.Id, CancellationToken.None))!.Id);
+            Assert.Equal(tts.Id, (await registry.GetDefaultTextToSpeechAsync(
+                owner.Id, CancellationToken.None))!.Id);
+            var providers = (await client.GetFromJsonAsync<ProviderResponse[]>(
+                "/api/providers"))!;
+            Assert.True(providers.Single(provider => provider.Id == stt.Id)
+                .IsDefaultSpeechToText);
+            Assert.True(providers.Single(provider => provider.Id == tts.Id)
+                .IsDefaultTextToSpeech);
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.DeleteAsync($"/api/providers/{stt.Id}"));
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.DeleteAsync($"/api/providers/{tts.Id}"));
+
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.DeleteAsync("/api/providers/default-speech-to-text"));
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.DeleteAsync("/api/providers/default-text-to-speech"));
+            Assert.Null(await registry.GetDefaultSpeechToTextAsync(
+                owner.Id, CancellationToken.None));
+            Assert.Null(await registry.GetDefaultTextToSpeechAsync(
+                owner.Id, CancellationToken.None));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task MemoryCuratorDefault_RegistryFallsBackFromExplicitToCompactionToChat()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -1448,7 +1527,9 @@ public sealed class ProviderRegistryTests
         bool IsDefaultChat,
         bool IsDefaultCompaction,
         bool IsDefaultMemoryCurator,
-        bool IsDefaultEmbedding);
+        bool IsDefaultEmbedding,
+        bool IsDefaultSpeechToText,
+        bool IsDefaultTextToSpeech);
 
     private sealed record ProviderConversationResponse(
         Guid Id,

@@ -131,7 +131,7 @@ export type ChannelVoiceSession = {
     reconnecting: boolean
   }[]
   mediaReady: false
-  mediaState: 'awaitingProviders'
+  mediaState: 'awaitingMediaIntegration'
   canListen: false
   canSpeak: false
 }
@@ -457,7 +457,7 @@ export function decodeChannelVoiceSession(value: unknown): ChannelVoiceSession {
       || !(item.joinedAt === null || timestamp(item.joinedAt))
       || !(item.participants === null || Array.isArray(item.participants))
       || Array.isArray(item.participants) && item.participants.length > 10_000
-      || item.mediaReady !== false || item.mediaState !== 'awaitingProviders'
+      || item.mediaReady !== false || item.mediaState !== 'awaitingMediaIntegration'
       || item.canListen !== false || item.canSpeak !== false) {
     throw new Error('Channel voice-session response is invalid.')
   }
@@ -491,7 +491,7 @@ export function decodeChannelVoiceSession(value: unknown): ChannelVoiceSession {
     joinedAt: item.joinedAt,
     participants,
     mediaReady: false,
-    mediaState: 'awaitingProviders',
+    mediaState: 'awaitingMediaIntegration',
     canListen: false,
     canSpeak: false,
   }

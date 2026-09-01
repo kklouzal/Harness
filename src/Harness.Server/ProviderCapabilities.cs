@@ -143,7 +143,8 @@ internal interface IProviderPlugin
 internal sealed record ProviderSpeechToTextRequest(
     Stream Audio,
     string MediaType,
-    string? Language = null);
+    string? Language = null,
+    string FileName = "audio.wav");
 
 internal sealed record ProviderSpeechToTextResult(
     string Text,
@@ -165,6 +166,70 @@ internal sealed record ProviderSpeechAudio(
     string MediaType,
     int? SampleRate = null,
     int? ChannelCount = null);
+
+internal static class ProviderSpeechContract
+{
+    internal const int MaxAudioBytes = 25 * 1024 * 1024;
+    internal const int MaxTranscriptionBytes = 64 * 1024;
+    internal const int MaxTextCharacters = 4_096;
+    internal const int MaxLanguageLength = 100;
+    internal const int MaxVoiceLength = 500;
+    internal const int MaxFileNameLength = 255;
+
+    internal static ProviderSpeechToTextRequest Validate(ProviderSpeechToTextRequest? request)
+    {
+        if (request?.Audio is null || !request.Audio.CanRead
+            || !ValidMediaType(request.MediaType)
+            || !ProviderResultContract.ValidOptionalText(request.Language, MaxLanguageLength)
+            || !ValidFileName(request.FileName))
+            throw new ArgumentException("Speech-to-text input is invalid.", nameof(request));
+        return request;
+    }
+
+    internal static ProviderTextToSpeechRequest Validate(ProviderTextToSpeechRequest? request)
+    {
+        if (request is null || string.IsNullOrWhiteSpace(request.Text)
+            || request.Text.Length > MaxTextCharacters
+            || request.Text != request.Text.Trim()
+            || !ProviderResultContract.ValidOptionalText(request.Voice, MaxVoiceLength))
+            throw new ArgumentException("Text-to-speech input is invalid.", nameof(request));
+        return request;
+    }
+
+    internal static ProviderSpeechToTextResult Validate(ProviderSpeechToTextResult? result)
+    {
+        if (result is null || string.IsNullOrWhiteSpace(result.Text)
+            || result.Text.Length > 20_000
+            || result.Text != result.Text.Trim()
+            || !ProviderResultContract.ValidOptionalText(result.Language, MaxLanguageLength))
+            throw new ProviderProtocolException("Speech provider returned an invalid transcription.");
+        return result;
+    }
+
+    internal static ProviderSpeechAudio Validate(ProviderSpeechAudio? result)
+    {
+        if (result is null || !ValidMediaType(result.MediaType)
+            || result.SampleRate is <= 0 or > 384_000
+            || result.ChannelCount is <= 0 or > 32)
+            throw new ProviderProtocolException("Speech provider returned invalid audio metadata.");
+        return result;
+    }
+
+    private static bool ValidMediaType(string? value) =>
+        value is { Length: > 0 and <= 200 }
+        && value == value.Trim()
+        && value.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
+        && !value.Any(char.IsControl);
+
+    private static bool ValidFileName(string? value) =>
+        value is { Length: > 0 and <= MaxFileNameLength }
+        && value == value.Trim()
+        && value == Path.GetFileName(value)
+        && !value.Contains('/')
+        && !value.Contains('\\')
+        && value is not "." and not ".."
+        && !value.Any(char.IsControl);
+}
 
 internal interface IProviderTextToSpeechCapability
 {

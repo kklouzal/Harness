@@ -1,0 +1,231 @@
+using System.Net.Http.Headers;
+using System.Text.Json;
+
+internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory)
+{
+    internal const string HttpClientName = "openai.speech";
+
+    internal async Task<ProviderSpeechToTextResult> TranscribeAsync(
+        ProviderConfig provider,
+        ProviderSpeechToTextRequest input,
+        CancellationToken cancellationToken)
+    {
+        ProviderSpeechContract.Validate(input);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(provider.RequestTimeout);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            new Uri(provider.RequireBaseUrl(), "v1/audio/transcriptions"));
+        using var form = new MultipartFormDataContent();
+        var bounded = new BoundedReadStream(
+            input.Audio,
+            ProviderSpeechContract.MaxAudioBytes,
+            () => new InvalidOperationException(
+                "Speech-to-text audio exceeded the 25 MiB limit."),
+            leaveOpen: true);
+        var audio = new StreamContent(bounded);
+        audio.Headers.ContentType = MediaTypeHeaderValue.Parse(input.MediaType);
+        form.Add(audio, "file", input.FileName);
+        form.Add(new StringContent(provider.Model), "model");
+        form.Add(new StringContent("json"), "response_format");
+        if (input.Language is not null)
+            form.Add(new StringContent(input.Language), "language");
+        request.Content = form;
+
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(
+            request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (!response.IsSuccessStatusCode)
+            throw new ProviderUnavailableException(
+                $"Speech-to-text provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
+        if (response.Content.Headers.ContentLength > ProviderSpeechContract.MaxTranscriptionBytes)
+            throw new ProviderProtocolException(
+                "Speech-to-text provider response exceeded the 64 KiB limit.");
+
+        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+        using var document = await ReadBoundedJsonAsync(stream, timeout.Token);
+        return ParseTranscription(document.RootElement);
+    }
+
+    internal async Task<ProviderSpeechAudio> SynthesizeAsync(
+        ProviderConfig provider,
+        ProviderTextToSpeechRequest input,
+        string defaultVoice,
+        Stream destination,
+        CancellationToken cancellationToken)
+    {
+        ProviderSpeechContract.Validate(input);
+        if (!destination.CanWrite)
+            throw new ArgumentException("Text-to-speech destination must be writable.", nameof(destination));
+        var voice = input.Voice ?? defaultVoice;
+        if (!ProviderResultContract.ValidText(voice, ProviderSpeechContract.MaxVoiceLength))
+            throw new InvalidOperationException(
+                "Text-to-speech provider does not configure a valid default voice.");
+        var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            model = provider.Model,
+            input = input.Text,
+            voice,
+            response_format = "wav"
+        });
+        if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
+            throw new InvalidOperationException("Text-to-speech request exceeded the 4 MiB limit.");
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(provider.RequestTimeout);
+        using var request = OpenAiCompatibleRequestBuilder.JsonPost(
+            provider, "v1/audio/speech", requestBytes);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(
+            request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (!response.IsSuccessStatusCode)
+            throw new ProviderUnavailableException(
+                $"Text-to-speech provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
+        if (response.Content.Headers.ContentLength > ProviderSpeechContract.MaxAudioBytes)
+            throw new ProviderProtocolException(
+                "Text-to-speech provider response exceeded the 25 MiB limit.");
+
+        var declaredMediaType = response.Content.Headers.ContentType?.MediaType;
+        var mediaType = declaredMediaType is not null
+                        && declaredMediaType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
+            ? declaredMediaType.ToLowerInvariant()
+            : declaredMediaType is null or "application/octet-stream"
+                ? "audio/wav"
+                : throw new ProviderProtocolException(
+                    "Text-to-speech provider returned a non-audio response.");
+        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+        var buffer = new byte[16 * 1024];
+        var total = 0;
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer, timeout.Token);
+            if (read == 0) break;
+            if (read > ProviderSpeechContract.MaxAudioBytes - total)
+                throw new ProviderProtocolException(
+                    "Text-to-speech provider response exceeded the 25 MiB limit.");
+            await destination.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
+            total += read;
+        }
+        if (total == 0)
+            throw new ProviderProtocolException("Text-to-speech provider returned empty audio.");
+        return ProviderSpeechContract.Validate(new ProviderSpeechAudio(mediaType));
+    }
+
+    private static async Task<JsonDocument> ReadBoundedJsonAsync(
+        Stream stream,
+        CancellationToken cancellationToken)
+    {
+        await using var buffer = new MemoryStream();
+        var chunk = new byte[8 * 1024];
+        while (true)
+        {
+            var read = await stream.ReadAsync(chunk, cancellationToken);
+            if (read == 0) break;
+            if (read > ProviderSpeechContract.MaxTranscriptionBytes - buffer.Length)
+                throw new ProviderProtocolException(
+                    "Speech-to-text provider response exceeded the 64 KiB limit.");
+            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken);
+        }
+        try
+        {
+            return JsonDocument.Parse(buffer.ToArray(), new JsonDocumentOptions
+            {
+                AllowTrailingCommas = false,
+                CommentHandling = JsonCommentHandling.Disallow,
+                MaxDepth = 16
+            });
+        }
+        catch (JsonException exception)
+        {
+            throw new ProviderProtocolException(
+                "Speech-to-text provider returned invalid JSON.", exception);
+        }
+    }
+
+    internal static ProviderSpeechToTextResult ParseTranscription(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("text", out var textValue)
+            || textValue.ValueKind != JsonValueKind.String)
+            throw new ProviderProtocolException(
+                "Speech-to-text provider returned an invalid transcription response.");
+        var language = root.TryGetProperty("language", out var languageValue)
+                       && languageValue.ValueKind == JsonValueKind.String
+            ? languageValue.GetString()
+            : null;
+        return ProviderSpeechContract.Validate(new ProviderSpeechToTextResult(
+            textValue.GetString()?.Trim() ?? string.Empty,
+            string.IsNullOrWhiteSpace(language) ? null : language.Trim()));
+    }
+}
+
+internal static class OpenAiSpeechProviderConfiguration
+{
+    internal static readonly ProviderConfigurationFieldDescriptor BaseUrl = new(
+        "baseUrl", "Base URL", ProviderConfigurationFieldType.HttpUrl,
+        Required: true,
+        HelpText: "Absolute HTTP(S) OpenAI-compatible endpoint without credentials, query, or fragment.",
+        MaximumLength: ProviderConfig.MaxBaseUrlLength,
+        Projection: ProviderConfigurationProjection.BaseUrl);
+
+    internal static string DefaultVoice(ProviderConfig provider)
+    {
+        var configuration = provider.Configuration;
+        return configuration.TryGetProperty("defaultVoice", out var value)
+               && value.ValueKind == JsonValueKind.String
+            ? value.GetString() ?? string.Empty
+            : string.Empty;
+    }
+}
+
+internal sealed class OpenAiSpeechToTextProviderAdapter(
+    OpenAiSpeechTransport transport) : IProviderPlugin,
+    IProviderSpeechToTextCapability
+{
+    internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
+        ProviderTypes.OpenAiSpeechToText,
+        "OpenAI-compatible speech to text",
+        ProviderCapabilities.SpeechToText,
+        [OpenAiSpeechProviderConfiguration.BaseUrl]);
+
+    public ProviderPluginDescriptor Descriptor => PluginDescriptor;
+
+    public async Task<ProviderSpeechToTextResult> TranscribeAsync(
+        ProviderConfig provider,
+        ProviderSpeechToTextRequest request,
+        CancellationToken cancellationToken) =>
+        await OpenAiCompatibleFailureBoundary.InvokeAsync(
+            () => transport.TranscribeAsync(provider, request, cancellationToken),
+            "Speech-to-text provider is unavailable.", cancellationToken);
+}
+
+internal sealed class OpenAiTextToSpeechProviderAdapter(
+    OpenAiSpeechTransport transport) : IProviderPlugin,
+    IProviderTextToSpeechCapability
+{
+    internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
+        ProviderTypes.OpenAiTextToSpeech,
+        "OpenAI-compatible text to speech",
+        ProviderCapabilities.TextToSpeech,
+        [
+            OpenAiSpeechProviderConfiguration.BaseUrl,
+            new(
+                "defaultVoice", "Default voice", ProviderConfigurationFieldType.String,
+                Required: true,
+                HelpText: "Voice identifier sent when a request does not select one explicitly.",
+                MaximumLength: ProviderSpeechContract.MaxVoiceLength)
+        ]);
+
+    public ProviderPluginDescriptor Descriptor => PluginDescriptor;
+
+    public async Task<ProviderSpeechAudio> SynthesizeAsync(
+        ProviderConfig provider,
+        ProviderTextToSpeechRequest request,
+        Stream destination,
+        CancellationToken cancellationToken) =>
+        await OpenAiCompatibleFailureBoundary.InvokeAsync(
+            () => transport.SynthesizeAsync(
+                provider, request, OpenAiSpeechProviderConfiguration.DefaultVoice(provider),
+                destination, cancellationToken),
+            "Text-to-speech provider is unavailable.", cancellationToken);
+}

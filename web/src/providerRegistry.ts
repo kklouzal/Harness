@@ -13,6 +13,8 @@ export type ProviderRecord = {
   isDefaultCompaction: boolean
   isDefaultMemoryCurator: boolean
   isDefaultEmbedding: boolean
+  isDefaultSpeechToText: boolean
+  isDefaultTextToSpeech: boolean
 }
 
 export type ProviderDraft = {
@@ -183,6 +185,18 @@ export function defaultMemoryCuratorProviderPath(providerId?: string): string {
     : '/api/providers/default-memory-curator'
 }
 
+export function defaultSpeechToTextProviderPath(providerId?: string): string {
+  return providerId
+    ? `/api/providers/default-speech-to-text/${providerId}`
+    : '/api/providers/default-speech-to-text'
+}
+
+export function defaultTextToSpeechProviderPath(providerId?: string): string {
+  return providerId
+    ? `/api/providers/default-text-to-speech/${providerId}`
+    : '/api/providers/default-text-to-speech'
+}
+
 const requireString = (value: unknown, field: string) => {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`Provider ${field} is invalid.`)
   return value
@@ -272,6 +286,8 @@ export function decodeProviders(
     const configuration = decodeProviderConfiguration(record.configuration, plugin)
     const isDefaultMemoryCurator = record.isDefaultMemoryCurator
     const isDefaultEmbedding = record.isDefaultEmbedding ?? false
+    const isDefaultSpeechToText = record.isDefaultSpeechToText ?? false
+    const isDefaultTextToSpeech = record.isDefaultTextToSpeech ?? false
     if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
         || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
       throw new Error('Provider embedding dimensions are invalid.')
@@ -290,7 +306,9 @@ export function decodeProviders(
     }
     if (typeof record.enabled !== 'boolean' || typeof record.isDefaultChat !== 'boolean'
         || typeof record.isDefaultCompaction !== 'boolean' || typeof isDefaultMemoryCurator !== 'boolean'
-        || typeof isDefaultEmbedding !== 'boolean') {
+        || typeof isDefaultEmbedding !== 'boolean'
+        || typeof isDefaultSpeechToText !== 'boolean'
+        || typeof isDefaultTextToSpeech !== 'boolean') {
       throw new Error('Provider state is invalid.')
     }
     return {
@@ -308,6 +326,8 @@ export function decodeProviders(
       isDefaultCompaction: record.isDefaultCompaction,
       isDefaultMemoryCurator,
       isDefaultEmbedding,
+      isDefaultSpeechToText,
+      isDefaultTextToSpeech,
     }
   })
   if (new Set(providers.map((provider) => provider.id)).size !== providers.length) {

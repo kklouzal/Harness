@@ -1,7 +1,8 @@
 internal sealed class BoundedReadStream(
     Stream inner,
     int maxBytes,
-    Func<Exception> limitExceptionFactory) : Stream
+    Func<Exception> limitExceptionFactory,
+    bool leaveOpen = false) : Stream
 {
     private int _read;
     private bool _innerDisposed;
@@ -39,7 +40,7 @@ internal sealed class BoundedReadStream(
     {
         if (disposing && !_innerDisposed)
         {
-            inner.Dispose();
+            if (!leaveOpen) inner.Dispose();
             _innerDisposed = true;
         }
         base.Dispose(disposing);
@@ -49,7 +50,7 @@ internal sealed class BoundedReadStream(
     {
         if (!_innerDisposed)
         {
-            await inner.DisposeAsync().ConfigureAwait(false);
+            if (!leaveOpen) await inner.DisposeAsync().ConfigureAwait(false);
             _innerDisposed = true;
         }
         await base.DisposeAsync().ConfigureAwait(false);

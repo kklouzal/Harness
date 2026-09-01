@@ -525,7 +525,7 @@ public sealed class ChannelManagementPostgreSqlTests
             Assert.Equal("guild-1", joinedVoice.GetProperty("scopeId").GetString());
             Assert.Equal("voice-1", joinedVoice.GetProperty("conversationId").GetString());
             Assert.False(joinedVoice.GetProperty("mediaReady").GetBoolean());
-            Assert.Equal("awaitingProviders",
+            Assert.Equal("awaitingMediaIntegration",
                 joinedVoice.GetProperty("mediaState").GetString());
             using var leaveVoice = await client.PostAsync(
                 $"/api/channel-bindings/{voiceBindingId}/voice/leave", null);

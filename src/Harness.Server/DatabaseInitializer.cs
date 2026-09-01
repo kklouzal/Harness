@@ -262,18 +262,30 @@ internal sealed class DatabaseInitializer(
             default_compaction_provider_id uuid,
             default_memory_curator_provider_id uuid,
             default_embedding_provider_id uuid,
+            default_speech_to_text_provider_id uuid,
+            default_text_to_speech_provider_id uuid,
             FOREIGN KEY (default_chat_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id),
             FOREIGN KEY (default_compaction_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id),
-            FOREIGN KEY (default_memory_curator_provider_id, owner_user_id)
+            CONSTRAINT provider_defaults_memory_curator_fkey
+                FOREIGN KEY (default_memory_curator_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id),
-            FOREIGN KEY (default_embedding_provider_id, owner_user_id)
+            CONSTRAINT provider_defaults_embedding_fkey
+                FOREIGN KEY (default_embedding_provider_id, owner_user_id)
+                REFERENCES providers (id, owner_user_id),
+            CONSTRAINT provider_defaults_speech_to_text_fkey
+                FOREIGN KEY (default_speech_to_text_provider_id, owner_user_id)
+                REFERENCES providers (id, owner_user_id),
+            CONSTRAINT provider_defaults_text_to_speech_fkey
+                FOREIGN KEY (default_text_to_speech_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id)
         );
 
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_memory_curator_provider_id uuid;
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_embedding_provider_id uuid;
+        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_speech_to_text_provider_id uuid;
+        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_text_to_speech_provider_id uuid;
         DO $migration$
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_memory_curator_fkey') THEN
@@ -284,6 +296,16 @@ internal sealed class DatabaseInitializer(
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_embedding_fkey') THEN
                 ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_embedding_fkey
                     FOREIGN KEY (default_embedding_provider_id, owner_user_id)
+                    REFERENCES providers (id, owner_user_id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_speech_to_text_fkey') THEN
+                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_speech_to_text_fkey
+                    FOREIGN KEY (default_speech_to_text_provider_id, owner_user_id)
+                    REFERENCES providers (id, owner_user_id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_text_to_speech_fkey') THEN
+                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_text_to_speech_fkey
+                    FOREIGN KEY (default_text_to_speech_provider_id, owner_user_id)
                     REFERENCES providers (id, owner_user_id);
             END IF;
         END

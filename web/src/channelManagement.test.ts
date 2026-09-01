@@ -134,13 +134,13 @@ test('voice sessions expose control state while media remains unavailable', () =
     joinedAt: timestamp, participants: [{ nativeUserId: 'speaker', muted: false,
       deafened: false, serverMuted: false, serverDeafened: false,
       reconnecting: false }],
-    mediaReady: false, mediaState: 'awaitingProviders',
+    mediaReady: false, mediaState: 'awaitingMediaIntegration',
     canListen: false, canSpeak: false,
   }).participants[0]?.nativeUserId, 'speaker')
   assert.throws(() => decodeChannelVoiceSession({
     status: 'connected', scopeId: 'server', conversationId: 'voice',
     joinedAt: timestamp, participants: [], mediaReady: true,
-    mediaState: 'awaitingProviders', canListen: false, canSpeak: false,
+    mediaState: 'awaitingMediaIntegration', canListen: false, canSpeak: false,
   }))
 })
 

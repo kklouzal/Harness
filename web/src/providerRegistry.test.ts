@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   defaultMemoryCuratorProviderPath,
+  defaultSpeechToTextProviderPath,
+  defaultTextToSpeechProviderPath,
   decodeProviderPlugins,
   decodeProviders as decodeProviderRecords,
   providerDraft as makeProviderDraft,
@@ -158,6 +160,8 @@ const rawProvider = (overrides: Record<string, unknown> = {}) => ({
   isDefaultCompaction: false,
   isDefaultMemoryCurator: false,
   isDefaultEmbedding: false,
+  isDefaultSpeechToText: false,
+  isDefaultTextToSpeech: false,
   embeddingDimensions: null,
   configuration: { baseUrl: 'http://local.invalid/root/' },
   ...overrides,
@@ -230,6 +234,13 @@ test('provider decoding retains the memory-curator default flag', () => {
 test('memory-curator default actions use the provider registry API routes', () => {
   assert.equal(defaultMemoryCuratorProviderPath('provider-1'), '/api/providers/default-memory-curator/provider-1')
   assert.equal(defaultMemoryCuratorProviderPath(), '/api/providers/default-memory-curator')
+})
+
+test('speech default actions use the provider registry API routes', () => {
+  assert.equal(defaultSpeechToTextProviderPath('provider-1'), '/api/providers/default-speech-to-text/provider-1')
+  assert.equal(defaultSpeechToTextProviderPath(), '/api/providers/default-speech-to-text')
+  assert.equal(defaultTextToSpeechProviderPath('provider-1'), '/api/providers/default-text-to-speech/provider-1')
+  assert.equal(defaultTextToSpeechProviderPath(), '/api/providers/default-text-to-speech')
 })
 
 test('provider validation mirrors registry input bounds', () => {

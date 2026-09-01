@@ -277,7 +277,7 @@ internal sealed record ChannelVoiceSession(
     IReadOnlyList<ChannelVoiceParticipant>? Participants = null)
 {
     public bool MediaReady => false;
-    public string MediaState => "awaitingProviders";
+    public string MediaState => "awaitingMediaIntegration";
     public bool CanListen => false;
     public bool CanSpeak => false;
 }
