@@ -398,8 +398,9 @@ internal sealed class CloakRuntimeHost(
                         new(account.Context.Id, account.Revision, process,
                             Ready: Volatile.Read(ref readyObserved) == 1)))
                     await process.DisposeAsync();
-                else
-                    _retries.Remove(account.Context.Id);
+                // Retain any prior failure count until the bridge emits ready.
+                // Process creation alone does not prove that login, presence
+                // publication, and the rest of startup have succeeded.
             }
             finally { _gate.Release(); }
         }
@@ -911,13 +912,25 @@ internal sealed class CloakRuntimeHost(
 
     private void ScheduleRetryLocked(Guid accountId, long revision)
     {
-        var count = _retries.TryGetValue(accountId, out var current)
-                    && current.Revision == revision
-            ? current.AttemptCount + 1 : 1;
-        var baseline = Math.Min(300, 1 << Math.Min(count, 8));
+        _retries.TryGetValue(accountId, out var current);
+        var next = CalculateRetry(
+            accountId, revision, current?.Revision, current?.AttemptCount ?? 0);
+        _retries[accountId] = new(revision, next.AttemptCount,
+            DateTime.UtcNow.Add(next.Delay));
+    }
+
+    internal static (int AttemptCount, TimeSpan Delay) CalculateRetry(
+        Guid accountId,
+        long revision,
+        long? currentRevision,
+        int currentAttemptCount)
+    {
+        var count = 1;
+        if (currentRevision == revision && currentAttemptCount > 0)
+            count = currentAttemptCount >= 8 ? 8 : currentAttemptCount + 1;
+        var baselineSeconds = Math.Min(300, 1 << Math.Min(count, 8));
         var jitter = 0.8 + (uint)accountId.GetHashCode() % 401 / 1_000d;
-        _retries[accountId] = new(revision, count,
-            DateTime.UtcNow.AddSeconds(baseline * jitter));
+        return (count, TimeSpan.FromSeconds(baselineSeconds * jitter));
     }
 
     private sealed record RunningAccount(

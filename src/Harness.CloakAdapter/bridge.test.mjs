@@ -107,15 +107,25 @@ test('runtime presence publishes online once and verification stays read-only', 
   }
 
   await publishRuntimePresence(activeClient, 'runtime')
-  await publishRuntimePresence(activeClient, 'verify')
+  await publishRuntimePresence(Object.defineProperty({}, 'setStatus', {
+    get: () => { throw new Error('verification read presence') },
+  }), 'verify')
 
   assert.deepEqual(statuses, ['online'])
+  const rejection = new Error('presence rejected')
   await assert.rejects(
     publishRuntimePresence({
-      setStatus: async () => { throw new Error('presence rejected') },
+      setStatus: async () => { throw rejection },
     }, 'runtime'),
-    /presence rejected/,
+    (error) => {
+      assert.match(error.message,
+        /Cloak runtime presence publication failed: presence rejected/)
+      assert.equal(error.cause, rejection)
+      return true
+    },
   )
+  await assert.rejects(publishRuntimePresence({}, 'runtime'),
+    /Invalid Cloak runtime presence target/)
   await assert.rejects(publishRuntimePresence(activeClient, 'unknown'),
     /Invalid Cloak runtime presence target/)
 })

@@ -316,6 +316,34 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void RuntimeRetryBackoffAccumulatesForSameRevisionAndCapsSafely()
+    {
+        var accountId = Guid.Parse("2f5179ac-2ba2-40e6-87a9-af71284dad96");
+        const long revision = 7;
+
+        var retry = CloakRuntimeHost.CalculateRetry(accountId, revision, null, 0);
+        Assert.Equal(1, retry.AttemptCount);
+        var firstDelay = retry.Delay;
+        for (var expected = 2; expected <= 8; expected++)
+        {
+            retry = CloakRuntimeHost.CalculateRetry(
+                accountId, revision, revision, retry.AttemptCount);
+            Assert.Equal(expected, retry.AttemptCount);
+        }
+        var capped = CloakRuntimeHost.CalculateRetry(
+            accountId, revision, revision, retry.AttemptCount);
+        Assert.Equal(8, capped.AttemptCount);
+        Assert.Equal(retry.Delay, capped.Delay);
+        Assert.True(retry.Delay > firstDelay);
+        Assert.InRange(retry.Delay.TotalSeconds, 204.8, 307.2);
+
+        var revised = CloakRuntimeHost.CalculateRetry(
+            accountId, revision + 1, revision, retry.AttemptCount);
+        Assert.Equal(1, revised.AttemptCount);
+        Assert.Equal(firstDelay, revised.Delay);
+    }
+
+    [Fact]
     public void BridgeTypingResultsRequireExactOperationIdentityAndBooleanOutcome()
     {
         var id = Guid.NewGuid();

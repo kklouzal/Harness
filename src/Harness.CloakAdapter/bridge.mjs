@@ -109,7 +109,11 @@ export async function publishRuntimePresence(activeClient, mode) {
   // Cloak persists this account-level base status. `online` is deliberately
   // chosen because it alone defers the displayed state to connection liveness;
   // pinned away/busy/dnd/invisible states could outlive a crashed process.
-  await activeClient.setStatus('online')
+  try { await activeClient.setStatus('online') }
+  catch (reason) {
+    throw new Error(`Cloak runtime presence publication failed: ${safeError(reason)}`,
+      { cause: reason })
+  }
 }
 
 export function permissionsEnvelope(permissions) {
