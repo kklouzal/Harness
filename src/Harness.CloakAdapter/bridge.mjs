@@ -22,6 +22,9 @@ const MAX_RECENT_SENDS = 10_000
 const MAX_RECENT_MESSAGES = 1_000
 const THREAD_RECOVERY_MAX_AGE_MS = 60_000
 const THREAD_RECOVERY_CLOCK_SKEW_MS = 2_000
+const FORUM_POLL_INTERVAL_MS = 2_000
+const FORUM_INITIAL_LOOKBACK_MS = 60 * 60_000
+const MAX_FORUM_TARGETS = 100
 const ACTIVITY_PHASE_REACTIONS = Object.freeze({
   seen: '👀', thinking: '🧠', using_tools: '🛠️', compacting: '🗜️', responding: '✍️',
 })
@@ -46,6 +49,8 @@ let sendChain = Promise.resolve()
 let credentialToRedact = null
 let mediaRoot = null
 let voiceMedia = null
+let forumPollTimer = null
+let configureForumTargets = null
 const recentSends = []
 const recentMessages = new Map()
 
@@ -178,6 +183,24 @@ export function validateChannelResolveCommand(command) {
       || !validString(command.scopeId)
       || !validString(command.conversationId)) {
     throw new Error('Invalid Cloak channel-resolution command.')
+  }
+  return command
+}
+
+export function validateForumTargetsCommand(command) {
+  if (!command || typeof command !== 'object' || !Array.isArray(command.targets)
+      || command.targets.length > MAX_FORUM_TARGETS) {
+    throw new Error('Invalid Cloak forum-target command.')
+  }
+  const keys = new Set()
+  for (const target of command.targets) {
+    if (!target || typeof target !== 'object' || !validString(target.scopeId)
+        || !validString(target.conversationId)) {
+      throw new Error('Invalid Cloak forum target.')
+    }
+    const key = JSON.stringify([target.scopeId, target.conversationId])
+    if (keys.has(key)) throw new Error('Duplicate Cloak forum target.')
+    keys.add(key)
   }
   return command
 }
@@ -406,6 +429,21 @@ export function selectThreadRecoveryMessages(messages, thread, now = Date.now())
     return Number.isFinite(createdAt)
       && Math.abs(createdAt - activeAt) <= THREAD_RECOVERY_CLOCK_SKEW_MS
   })
+}
+
+export function forumRecoveryBatch(messages, previous) {
+  if (!Array.isArray(messages) || !Number.isFinite(previous))
+    return { messages: [], newest: previous }
+  const selected = []
+  let newest = previous
+  for (const message of messages) {
+    const createdAt = message?.createdAt instanceof Date
+      ? message.createdAt.getTime() : NaN
+    if (!Number.isFinite(createdAt) || createdAt <= previous) continue
+    newest = Math.max(newest, createdAt)
+    selected.push(message)
+  }
+  return { messages: selected, newest }
 }
 
 // Cloak's first-party clients encode attachments in message text, but this
@@ -706,6 +744,9 @@ async function handleVoice(command) {
 async function shutdown(exitCode = 0) {
   if (stopping) return
   stopping = true
+  if (forumPollTimer) clearTimeout(forumPollTimer)
+  forumPollTimer = null
+  configureForumTargets = null
   const activeClient = client
   client = null
   try { await detachVoiceMedia() } catch (reason) {
@@ -726,6 +767,9 @@ async function shutdown(exitCode = 0) {
 }
 
 async function quiesce() {
+  if (forumPollTimer) clearTimeout(forumPollTimer)
+  forumPollTimer = null
+  configureForumTargets = null
   const activeClient = client
   client = null
   try { await detachVoiceMedia() } catch (reason) {
@@ -826,20 +870,20 @@ async function start(raw) {
     channelId: rejection.channelId,
   }))
   const ingestMessage = (msg, recovered = false) => {
-    if (msg.authorId === activeClient.user?.id || msg.command) return
+    if (msg.authorId === activeClient.user?.id || msg.command) return false
     if (!msg.content) {
       emit({ type: 'dropped', reason: 'empty_or_undecryptable',
         eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
-      return
+      return false
     }
     msg = resolveThreadParent(msg, activeClient)
     const groupId = activeClient.messageLocation(msg.messageId)?.groupId
     const directControl = msg.isDM ? parseDirectControl(msg.content) : null
     if (directControl) {
-      emitControl(msg, directControl.kind, directControl.argument); return
+      emitControl(msg, directControl.kind, directControl.argument); return true
     }
     if (msg.isDM && isRegisteredControlText(msg.content)) {
-      emitControl(msg, 'help'); return
+      emitControl(msg, 'help'); return true
     }
     // A registered server command with invalid arguments has no msg.command.
     // Its commandError event follows a live messageCreate and emits help. A
@@ -849,16 +893,19 @@ async function start(raw) {
       if (recovered) {
         const control = parseRecoveredServerControl(msg.content)
         emitControl(msg, control.kind, control.argument)
+        return true
       }
-      return
+      return false
     }
     try {
       const envelope = inboundEnvelope(msg, groupId)
       if (!msg.isDM) rememberMessage(msg)
       emit(envelope)
+      return true
     } catch (reason) {
       emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',
         eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
+      return false
     }
   }
   const recoverThreadActivity = async (thread) => {
@@ -887,8 +934,94 @@ async function start(raw) {
       lastActiveAt: new Date(),
     }).catch((reason) => emit({ type: 'error', error: safeError(reason) })), 250)
   })
+  const forumTargets = new Map()
+  let forumPollRunning = false
+  const scheduleForumPoll = (delay = FORUM_POLL_INTERVAL_MS) => {
+    if (stopping || forumPollTimer || forumTargets.size === 0) return
+    forumPollTimer = setTimeout(() => {
+      forumPollTimer = null
+      void pollForums()
+    }, delay)
+    forumPollTimer.unref?.()
+  }
+  const pollForums = async () => {
+    if (forumPollRunning || stopping || !activeClient.user) return
+    forumPollRunning = true
+    try {
+      for (const target of forumTargets.values()) {
+        let recovered = 0
+        try {
+          const page = await activeClient.fetchThreads(
+            target.scopeId, target.conversationId,
+            { includeArchived: true, limit: 50 })
+          for (const thread of page.threads) {
+            if (!(thread.lastActiveAt instanceof Date)) continue
+            const activeAt = thread.lastActiveAt.getTime()
+            if (!Number.isFinite(activeAt)) continue
+            const previous = target.threadCursors.get(thread.threadId)
+              ?? target.initialFloor
+            if (activeAt <= previous) {
+              target.threadCursors.set(thread.threadId, Math.max(previous, activeAt))
+              continue
+            }
+            const messages = await activeClient.fetchMessages(
+              target.scopeId, target.conversationId, {
+                after: new Date(previous), limit: 100, threadId: thread.threadId,
+              })
+            // Advance only through rows we actually observed. Thread metadata
+            // can commit before its history row, and `after` returns the oldest
+            // bounded page first; jumping directly to lastActiveAt would lose
+            // either race-delayed rows or the rest of a backlog over 100 rows.
+            const batch = forumRecoveryBatch(messages, previous)
+            for (const message of batch.messages) {
+              if (recentMessages.has(message.messageId)) continue
+              if (ingestMessage({ ...message, threadId: thread.threadId,
+                threadParentId: target.conversationId }, true)) recovered++
+            }
+            target.threadCursors.set(thread.threadId, batch.newest)
+          }
+          if (!target.reported || recovered > 0) emit({
+            type: 'forum_poll', scopeId: target.scopeId,
+            conversationId: target.conversationId,
+            threadCount: page.threads.length, recoveredCount: recovered,
+          })
+          target.reported = true
+          target.lastError = null
+        } catch (reason) {
+          const error = safeError(reason)
+          if (target.lastError !== error) emit({
+            type: 'forum_poll', scopeId: target.scopeId,
+            conversationId: target.conversationId, error,
+          })
+          target.lastError = error
+        }
+      }
+    } finally {
+      forumPollRunning = false
+      scheduleForumPoll()
+    }
+  }
+  configureForumTargets = (command) => {
+    validateForumTargetsCommand(command)
+    const desired = new Set(command.targets.map(
+      (target) => JSON.stringify([target.scopeId, target.conversationId])))
+    for (const key of forumTargets.keys())
+      if (!desired.has(key)) forumTargets.delete(key)
+    for (const target of command.targets) {
+      const key = JSON.stringify([target.scopeId, target.conversationId])
+      if (!forumTargets.has(key)) forumTargets.set(key, {
+        ...target,
+        initialFloor: Date.now() - FORUM_INITIAL_LOOKBACK_MS,
+        threadCursors: new Map(), reported: false, lastError: null,
+      })
+    }
+    if (forumPollTimer) clearTimeout(forumPollTimer)
+    forumPollTimer = null
+    scheduleForumPoll(0)
+  }
   activeClient.once('ready', async () => {
     emit(readyEnvelope(activeClient.user))
+    scheduleForumPoll(0)
     if (config.mode === 'verify') await shutdown(0)
   })
   await activeClient.login()
@@ -933,6 +1066,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         type: 'channel_result', operationId: value?.operationId ?? null,
         succeeded: false, retryable: true, error: safeError(reason),
       }))
+    } else if (value?.type === 'forum_targets') {
+      try { configureForumTargets?.(value) }
+      catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
     } else if (value?.type === 'activity') {
       sendChain = sendChain.then(() => handleActivity(value)).catch((reason) => emit({
         type: 'activity_result', activityId: value?.activityId ?? null,

@@ -775,6 +775,19 @@ internal sealed class CloakBridgeProcess(
         }
     }
 
+    internal Task SetForumTargetsAsync(
+        IReadOnlyList<CloakForumTarget> targets,
+        CancellationToken cancellationToken) =>
+        WriteAsync(new
+        {
+            type = "forum_targets",
+            targets = targets.Select(target => new
+            {
+                scopeId = target.ScopeId,
+                conversationId = target.ConversationId
+            })
+        }, cancellationToken);
+
     internal async Task SetTypingAsync(
         ChannelTypingIndicator indicator,
         bool isTyping,

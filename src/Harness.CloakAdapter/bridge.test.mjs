@@ -11,6 +11,7 @@ import {
   cloakAttachmentKind,
   describeUnavailableAttachments,
   fatalEnvelope,
+  forumRecoveryBatch,
   groupSendOptions,
   inboundEnvelope,
   isRegisteredControlText,
@@ -29,6 +30,7 @@ import {
   terminalDisconnectEnvelope,
   validateSendCommand,
   validateChannelResolveCommand,
+  validateForumTargetsCommand,
   validateActivityCommand,
   validateTypingCommand,
   validateVoiceCommand,
@@ -168,6 +170,41 @@ test('channel discovery validates exact IDs and preserves authoritative Cloak ty
     type: 99 }).typeName, 'UNKNOWN_99')
   assert.throws(() => channelEnvelope({ id: 'bad', name: '', type: 0 }),
     /invalid channel metadata/)
+})
+
+test('forum polling accepts only bounded, unique configured parent channels', () => {
+  const command = { type: 'forum_targets', targets: [
+    { scopeId: 'server', conversationId: 'forum' },
+  ] }
+  assert.equal(validateForumTargetsCommand(command), command)
+  assert.equal(validateForumTargetsCommand({ type: 'forum_targets', targets: [] }).targets.length, 0)
+  assert.throws(() => validateForumTargetsCommand({ targets: [
+    { scopeId: 'server', conversationId: 'forum' },
+    { scopeId: 'server', conversationId: 'forum' },
+  ] }), /Duplicate/)
+  assert.throws(() => validateForumTargetsCommand({ targets: [
+    { scopeId: '', conversationId: 'forum' },
+  ] }), /Invalid/)
+  assert.throws(() => validateForumTargetsCommand({
+    targets: Array.from({ length: 101 }, (_, index) => ({
+      scopeId: 'server', conversationId: `forum-${index}`,
+    })),
+  }), /Invalid/)
+})
+
+test('forum polling advances only through history rows actually observed', () => {
+  const previous = Date.parse('2026-09-01T00:00:00Z')
+  const first = { messageId: 'first', createdAt: new Date(previous + 1) }
+  const second = { messageId: 'second', createdAt: new Date(previous + 2) }
+  const batch = forumRecoveryBatch([
+    { messageId: 'old', createdAt: new Date(previous) },
+    first,
+    { messageId: 'invalid', createdAt: null },
+    second,
+  ], previous)
+  assert.deepEqual(batch.messages, [first, second])
+  assert.equal(batch.newest, previous + 2)
+  assert.deepEqual(forumRecoveryBatch([], previous), { messages: [], newest: previous })
 })
 
 test('activity history recovery scopes thread targets to their parent channel', () => {

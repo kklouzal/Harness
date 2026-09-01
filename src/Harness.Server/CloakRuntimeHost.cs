@@ -9,6 +9,8 @@ internal sealed record CloakRuntimeAccount(
     long Revision,
     CloakAccountConfiguration Configuration);
 
+internal sealed record CloakForumTarget(string ScopeId, string ConversationId);
+
 internal sealed class CloakRuntimeControl(
     IServiceProvider services,
     ChannelRuntimeWakeSignal wakeSignal)
@@ -298,6 +300,7 @@ internal sealed class CloakRuntimeHost(
     private async Task SynchronizeAsync(CancellationToken cancellationToken)
     {
         var desired = await ReadDesiredAsync(cancellationToken);
+        var forumTargets = await ReadForumTargetsAsync(cancellationToken);
         List<(RunningAccount Account, bool Exited)> stopped = [];
         await _gate.WaitAsync(cancellationToken);
         try
@@ -345,6 +348,15 @@ internal sealed class CloakRuntimeHost(
             finally { _gate.Release(); }
             await StartAccountAsync(account, cancellationToken);
         }
+
+        RunningAccount[] runningAccounts;
+        await _gate.WaitAsync(cancellationToken);
+        try { runningAccounts = _running.Values.ToArray(); }
+        finally { _gate.Release(); }
+        foreach (var running in runningAccounts)
+            await running.Process.SetForumTargetsAsync(
+                forumTargets.GetValueOrDefault(running.AccountId) ?? [],
+                cancellationToken);
     }
 
     private async Task StartAccountAsync(
@@ -497,6 +509,40 @@ internal sealed class CloakRuntimeHost(
                         eventKey, account.Id, reason);
                     break;
                 }
+            case "forum_poll":
+                {
+                    var scopeId = value.TryGetProperty("scopeId", out var scopeValue)
+                                  && scopeValue.ValueKind == JsonValueKind.String
+                        ? CloakBridgeLauncher.Bound(scopeValue.GetString()!, 500)
+                        : "(unknown)";
+                    var conversationId = value.TryGetProperty(
+                                             "conversationId", out var conversationValue)
+                                         && conversationValue.ValueKind == JsonValueKind.String
+                        ? CloakBridgeLauncher.Bound(conversationValue.GetString()!, 500)
+                        : "(unknown)";
+                    if (ReadOptionalError(value) is { } pollError)
+                        logger.LogWarning(
+                            "Cloak forum polling failed for {ScopeId}/{ConversationId} " +
+                            "on account {AccountId}: {Error}",
+                            scopeId, conversationId, account.Id, pollError);
+                    else
+                    {
+                        var threadCount = value.TryGetProperty(
+                                              "threadCount", out var threadCountValue)
+                                          && threadCountValue.TryGetInt32(out var threads)
+                            ? threads : 0;
+                        var recoveredCount = value.TryGetProperty(
+                                                 "recoveredCount", out var recoveredValue)
+                                             && recoveredValue.TryGetInt32(out var recovered)
+                            ? recovered : 0;
+                        logger.LogInformation(
+                            "Cloak forum polling inspected {ThreadCount} threads and " +
+                            "recovered {RecoveredCount} messages for " +
+                            "{ScopeId}/{ConversationId} on account {AccountId}",
+                            threadCount, recoveredCount, scopeId, conversationId, account.Id);
+                    }
+                    break;
+                }
             case "send_rejected":
                 if (ReadRejection(value) is { } rejection)
                     await outbox.ApplyRejectionAsync(
@@ -604,6 +650,40 @@ internal sealed class CloakRuntimeHost(
                 CloakAccountConfiguration.Parse(context.Configuration)));
         }
         return result;
+    }
+
+    private async Task<Dictionary<Guid, IReadOnlyList<CloakForumTarget>>>
+        ReadForumTargetsAsync(CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT b.account_id, b.native_scope_id, b.native_conversation_id
+            FROM channel_accounts a
+            INNER JOIN channel_bindings b
+              ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
+            WHERE a.type='cloak' AND a.enabled
+              AND a.authentication_state='authenticated'
+              AND b.enabled AND b.channel_mode='text'
+              AND b.conversation_kind='group'
+              AND b.routing_mode='subconversation'
+              AND b.native_scope_id IS NOT NULL
+              AND b.native_thread_id IS NULL
+            ORDER BY b.account_id, b.native_scope_id, b.native_conversation_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var mutable = new Dictionary<Guid, List<CloakForumTarget>>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var accountId = reader.GetGuid(0);
+            if (!mutable.TryGetValue(accountId, out var targets))
+                mutable.Add(accountId, targets = []);
+            targets.Add(new(reader.GetString(1), reader.GetString(2)));
+        }
+        return mutable.ToDictionary(
+            item => item.Key,
+            item => (IReadOnlyList<CloakForumTarget>)item.Value.AsReadOnly());
     }
 
     private async Task WriteStatusAsync(
