@@ -454,6 +454,11 @@ export function isRegisteredControlText(content) {
     && /^\/(?:new|stop|cancel|model|think|status|help)(?:\s|$)/i.test(content)
 }
 
+export function parseRecoveredServerControl(content) {
+  if (!isRegisteredControlText(content)) return null
+  return parseDirectControl(content) ?? { kind: 'help', argument: null }
+}
+
 function rememberSend(command) {
   const now = Date.now()
   while (recentSends.length && recentSends[0].at < now - RECENT_SEND_MS) recentSends.shift()
@@ -820,7 +825,7 @@ async function start(raw) {
     error: safeError(rejection.message), serverId: rejection.serverId,
     channelId: rejection.channelId,
   }))
-  const ingestMessage = (msg) => {
+  const ingestMessage = (msg, recovered = false) => {
     if (msg.authorId === activeClient.user?.id || msg.command) return
     if (!msg.content) {
       emit({ type: 'dropped', reason: 'empty_or_undecryptable',
@@ -837,8 +842,16 @@ async function start(raw) {
       emitControl(msg, 'help'); return
     }
     // A registered server command with invalid arguments has no msg.command.
-    // Its commandError event follows messageCreate and emits the help control.
-    if (!msg.isDM && isRegisteredControlText(msg.content)) return
+    // Its commandError event follows a live messageCreate and emits help. A
+    // history-recovered command has no later callback, so reproduce the same
+    // semantic control directly instead of silently discarding it.
+    if (!msg.isDM && isRegisteredControlText(msg.content)) {
+      if (recovered) {
+        const control = parseRecoveredServerControl(msg.content)
+        emitControl(msg, control.kind, control.argument)
+      }
+      return
+    }
     try {
       const envelope = inboundEnvelope(msg, groupId)
       if (!msg.isDM) rememberMessage(msg)
@@ -857,7 +870,7 @@ async function start(raw) {
     for (const message of selectThreadRecoveryMessages(messages, thread)) {
       if (recentMessages.has(message.messageId)) continue
       ingestMessage({ ...message, threadId: thread.threadId,
-        threadParentId: thread.parentChannelId })
+        threadParentId: thread.parentChannelId }, true)
     }
   }
   activeClient.on('messageCreate', ingestMessage)

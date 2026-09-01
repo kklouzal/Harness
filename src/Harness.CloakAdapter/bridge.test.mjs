@@ -17,6 +17,7 @@ import {
   matchesActivityMessage,
   parseStartup,
   parseDirectControl,
+  parseRecoveredServerControl,
   permissionsEnvelope,
   readyEnvelope,
   reconcileActivityReactions,
@@ -425,6 +426,13 @@ test('channel controls translate Cloak syntax into provider-neutral operations',
   assert.deepEqual(parseDirectControl('/status'), { kind: 'status', argument: null })
   assert.deepEqual(parseDirectControl('/help'), { kind: 'help', argument: null })
   assert.equal(parseDirectControl('/new extra'), null)
+  assert.deepEqual(parseRecoveredServerControl('/status'), {
+    kind: 'status', argument: null,
+  })
+  assert.deepEqual(parseRecoveredServerControl('/new extra'), {
+    kind: 'help', argument: null,
+  })
+  assert.equal(parseRecoveredServerControl('ordinary message'), null)
   assert.equal(parseDirectControl('/unknown'), null)
   assert.equal(parseDirectControl(`/model ${'x'.repeat(501)}`), null)
   assert.equal(isRegisteredControlText('/new extra'), true)
