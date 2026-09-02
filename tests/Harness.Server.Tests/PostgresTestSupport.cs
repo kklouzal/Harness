@@ -176,4 +176,15 @@ internal sealed record ToolExecutionResponse(
     int? ExitCode,
     DateTime RequestedAt,
     DateTime? StartedAt,
-    DateTime? CompletedAt);
+    DateTime? CompletedAt,
+    UserQuestionResponse? Question);
+internal sealed record UserQuestionResponse(
+    string Id,
+    string Prompt,
+    IReadOnlyList<UserQuestionChoiceResponse> Choices,
+    bool AllowMultiple,
+    bool AllowCustomResponse);
+internal sealed record UserQuestionChoiceResponse(
+    string Id,
+    string Label,
+    string? Description);

@@ -1121,6 +1121,69 @@ public sealed class FeatureEndpointTests
     }
 
     [PostgreSqlFact]
+    public async Task ToolExecutions_ProjectAskUserQuestionWithoutRawProviderArguments()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(
+                connectionString, $"ask-user-api-{Guid.NewGuid():N}", "Ask User API"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = (await CreateTurn(client, conversation.Id, "Ask me")).Run;
+            await SetRunStatus(connectionString, run.Id, "succeeded");
+            var executionId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO tool_executions (
+                        id, owner_user_id, agent_id, conversation_id, run_id,
+                        sequence, run_sequence, provider_call_id, provider_turn_id,
+                        provider_tool_name, provider_arguments_json, command,
+                        status, stdout, stderr, exit_code, completed_at)
+                    VALUES (
+                        @id, @owner, @agent, @conversation, @run,
+                        1, 1, 'ask-call', @provider_turn, 'ask_user',
+                        '{"prompt":"Where should this deploy?","choices":[{"label":"Staging","description":"Verify first."},{"label":"Production"}],"allow_custom_response":true}',
+                        'ask_user', 'succeeded', '', '', 0, clock_timestamp());
+                    """, connection);
+                command.Parameters.AddWithValue("id", executionId);
+                command.Parameters.AddWithValue("owner", user.Id);
+                command.Parameters.AddWithValue("agent", conversation.AgentId);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                command.Parameters.AddWithValue("run", run.Id);
+                command.Parameters.AddWithValue("provider_turn", Guid.NewGuid());
+                Assert.Equal(1, await command.ExecuteNonQueryAsync());
+            }
+
+            var response = await client.GetAsync($"/api/runs/{run.Id}/tool-executions");
+            response.EnsureSuccessStatusCode();
+            var json = await response.Content.ReadAsStringAsync();
+            Assert.DoesNotContain("providerArgumentsJson", json, StringComparison.Ordinal);
+            var execution = Assert.Single(
+                (await response.Content.ReadFromJsonAsync<ToolExecutionResponse[]>())!);
+            Assert.Equal(executionId.ToString("N"), execution.Question?.Id);
+            Assert.Equal("Where should this deploy?", execution.Question?.Prompt);
+            Assert.Equal(["Staging", "Production"],
+                execution.Question?.Choices.Select(choice => choice.Label));
+            Assert.True(execution.Question!.AllowCustomResponse);
+
+            var conversationExecutions = await client.GetFromJsonAsync<ToolExecutionResponse[]>(
+                $"/api/conversations/{conversation.Id}/tool-executions");
+            var conversationQuestion = Assert.Single(conversationExecutions!).Question;
+            Assert.Equal(execution.Question.Id, conversationQuestion?.Id);
+            Assert.Equal(execution.Question.Prompt, conversationQuestion?.Prompt);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ConversationToolExecutions_KeepPriorRunsVisibleInTranscriptOrder()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

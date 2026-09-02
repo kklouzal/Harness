@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { Fragment, type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -7,6 +7,7 @@ import {
   type LiveToolCallStart,
 } from './appState.ts'
 import { MessageBody } from './messageBody.ts'
+import { userQuestionAnswer } from './askUser.ts'
 import type { Attachment, ConversationCompaction, ToolExecution } from './appTypes.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 
@@ -202,9 +203,125 @@ function ToolBubble({ tool }: { tool: ToolExecution }) {
   )
 }
 
-export function ToolGroupBubble({ tools }: { tools: ToolExecution[] }) {
-  const presentation = toolGroupPresentation(tools)
-  const latestCompletion = tools.reduce<string | null>((latest, tool) => {
+export type QuestionInteractionState = 'active' | 'queued' | 'closed'
+
+export function UserQuestionCard({
+  tool,
+  interaction,
+  onAnswer,
+  contextLabel,
+  timestamp,
+}: {
+  tool: ToolExecution & { question: NonNullable<ToolExecution['question']> }
+  interaction: QuestionInteractionState
+  onAnswer?: ((executionId: string, content: string) => boolean) | undefined
+  contextLabel?: string | null | undefined
+  timestamp?: string | undefined
+}) {
+  const question = tool.question
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [customResponse, setCustomResponse] = useState('')
+  const [submitted, setSubmitted] = useState(false)
+  const state = submitted ? 'queued' : interaction
+  const answer = userQuestionAnswer(question, selectedIds, customResponse)
+
+  useEffect(() => setSubmitted(false), [interaction])
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    if (state !== 'active' || !answer || !onAnswer) return
+    if (onAnswer(tool.id, answer)) setSubmitted(true)
+  }
+
+  const selectChoice = (choiceId: string, checked: boolean) => {
+    setCustomResponse('')
+    setSelectedIds((current) => question.allowMultiple
+      ? checked ? [...current, choiceId] : current.filter((id) => id !== choiceId)
+      : checked ? [choiceId] : [])
+  }
+
+  return (
+    <article
+      aria-label="Assistant question"
+      className={`ask-user-card ask-user-${state}`}
+    >
+      <form onSubmit={submit}>
+        <div className="ask-user-header">
+          <strong>Assistant question</strong>
+          <span>
+            {state === 'active' ? 'Awaiting your response' : state === 'queued' ? 'Response queued' : 'Closed'}
+            {contextLabel && <> · {contextLabel}</>}
+            {timestamp && <> · <time dateTime={timestamp}>{new Date(timestamp).toLocaleString()}</time></>}
+          </span>
+        </div>
+        <p className="ask-user-prompt">{question.prompt}</p>
+        <fieldset disabled={state !== 'active'}>
+          <legend>{question.allowMultiple ? 'Select one or more options' : 'Select one option'}</legend>
+          <div className="ask-user-choices">
+            {question.choices.map((choice) => (
+              <label className="ask-user-choice" key={choice.id}>
+                <input
+                  checked={selectedIds.includes(choice.id)}
+                  name={`ask-user-${question.id}`}
+                  onChange={(event) => selectChoice(choice.id, event.target.checked)}
+                  type={question.allowMultiple ? 'checkbox' : 'radio'}
+                  value={choice.id}
+                />
+                <span>
+                  <strong>{choice.label}</strong>
+                  {choice.description && <small>{choice.description}</small>}
+                </span>
+              </label>
+            ))}
+          </div>
+          {question.allowCustomResponse && (
+            <label className="ask-user-custom">
+              <span>Or enter a custom response</span>
+              <textarea
+                maxLength={20_000}
+                onChange={(event) => {
+                  setSelectedIds([])
+                  setCustomResponse(event.target.value)
+                }}
+                placeholder="Type your response…"
+                rows={2}
+                value={customResponse}
+              />
+            </label>
+          )}
+        </fieldset>
+        {state === 'active' && (
+          <button className="ask-user-submit" disabled={!answer} type="submit">
+            Submit response
+          </button>
+        )}
+      </form>
+    </article>
+  )
+}
+
+export function ToolGroupBubble({
+  tools,
+  presentedQuestionIds = new Set<string>(),
+  activeQuestionId = null,
+  queuedQuestionIds = new Set<string>(),
+  deferredQuestionIds = new Set<string>(),
+  onQuestionAnswer,
+}: {
+  tools: ToolExecution[]
+  presentedQuestionIds?: ReadonlySet<string>
+  activeQuestionId?: string | null
+  queuedQuestionIds?: ReadonlySet<string>
+  deferredQuestionIds?: ReadonlySet<string>
+  onQuestionAnswer?: (executionId: string, content: string) => boolean
+}) {
+  const questions = tools.filter((tool): tool is ToolExecution & {
+    question: NonNullable<ToolExecution['question']>
+  } => presentedQuestionIds.has(tool.id) && !deferredQuestionIds.has(tool.id) &&
+    tool.question !== null)
+  const regularTools = tools.filter((tool) => !presentedQuestionIds.has(tool.id))
+  const presentation = toolGroupPresentation(regularTools)
+  const latestCompletion = regularTools.reduce<string | null>((latest, tool) => {
     if (!tool.completedAt) return latest
     return latest === null || Date.parse(tool.completedAt) > Date.parse(latest)
       ? tool.completedAt
@@ -222,17 +339,31 @@ export function ToolGroupBubble({ tools }: { tools: ToolExecution[] }) {
   }, [presentation.processing])
 
   return (
-    <article
-      className={`tool-group${presentation.hasErrors ? ' tool-group-error' : ''}`}
-      aria-label={presentation.ariaLabel}
-    >
-      <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
-        <summary>{presentation.summary}</summary>
-        <div className="tool-group-children">
-          {tools.map((tool) => <ToolBubble key={tool.id} tool={tool} />)}
-        </div>
-      </details>
-    </article>
+    <Fragment>
+      {regularTools.length > 0 && (
+        <article
+          className={`tool-group${presentation.hasErrors ? ' tool-group-error' : ''}`}
+          aria-label={presentation.ariaLabel}
+        >
+          <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+            <summary>{presentation.summary}</summary>
+            <div className="tool-group-children">
+              {regularTools.map((tool) => <ToolBubble key={tool.id} tool={tool} />)}
+            </div>
+          </details>
+        </article>
+      )}
+      {questions.map((tool) => (
+        <UserQuestionCard
+          interaction={tool.id === activeQuestionId
+            ? 'active'
+            : queuedQuestionIds.has(tool.id) ? 'queued' : 'closed'}
+          key={tool.id}
+          onAnswer={onQuestionAnswer}
+          tool={tool}
+        />
+      ))}
+    </Fragment>
   )
 }
 

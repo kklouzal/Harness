@@ -27,6 +27,11 @@ import {
   type QueuedTurn,
 } from './composerQueue.ts'
 import { composerDraft, setComposerDraft } from './composerDrafts.ts'
+import {
+  activeQuestionExecutionId,
+  projectedQuestionExecutionIds,
+  questionTerminalMessageIds,
+} from './askUser.ts'
 import { transcriptNodes } from './transcriptView.ts'
 import {
   COMPOSER_SESSION_KEY,
@@ -163,6 +168,7 @@ import {
   ConversationCompactionBubble,
   ToolCallStartedGroupBubble,
   ToolGroupBubble,
+  UserQuestionCard,
   WorkspaceFrame,
   WorkspaceHeader,
   attachmentKindLabel,
@@ -492,6 +498,26 @@ export function App() {
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
     : EMPTY_QUEUED_TURNS
+  const presentedQuestionIds = projectedQuestionExecutionIds(toolExecutions, runs)
+  const latestQuestionExecutionId = activeQuestionExecutionId(toolExecutions, runs, messages)
+  const queuedQuestionIds = new Set(queuedTurns.flatMap((turn) =>
+    turn.answerToQuestionId ? [turn.answerToQuestionId] : []))
+  const activeQuestionId = queuedTurns.length === 0 ? latestQuestionExecutionId : null
+  const terminalMessageIds = questionTerminalMessageIds(
+    toolExecutions, presentedQuestionIds, messages)
+  const questionByTerminalMessageId = new Map<string, ToolExecution & {
+    question: NonNullable<ToolExecution['question']>
+  }>()
+  const deferredQuestionIds = new Set<string>()
+  for (const tool of toolExecutions) {
+    const terminalMessageId = terminalMessageIds.get(tool.id)
+    if (!terminalMessageId || tool.question === null) continue
+    questionByTerminalMessageId.set(terminalMessageId, {
+      ...tool,
+      question: tool.question,
+    })
+    deferredQuestionIds.add(tool.id)
+  }
   const editedQueuedTurn = editingQueuedTurn?.conversationId === selectedConversationId
     ? queuedTurns.find((turn) => turn.id === editingQueuedTurn.original.id) ?? null
     : null
@@ -1924,6 +1950,35 @@ export function App() {
     }
   }
 
+  function enqueueTurn(
+    conversationId: string,
+    content: string,
+    attachmentIds: string[] = [],
+    answerToQuestionId?: string,
+  ) {
+    forceMessagesScrollToBottom()
+    const turn: QueuedTurn = {
+      id: `queued-turn-${createQueueItemId()}`,
+      content,
+      ...(attachmentIds.length ? { attachmentIds } : {}),
+      ...(answerToQuestionId ? { answerToQuestionId } : {}),
+      phase: 'pending',
+    }
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: appendQueuedTurn(current[conversationId] ?? [], turn),
+    }))
+    setChannelError('mutation', null)
+  }
+
+  function answerQuestion(executionId: string, content: string) {
+    const conversationId = selectedConversationId
+    if (!conversationId || executionId !== activeQuestionId || queuedTurns.length > 0)
+      return false
+    enqueueTurn(conversationId, content, [], executionId)
+    return true
+  }
+
   function postMessage(event: FormEvent) {
     event.preventDefault()
     const content = messageContent
@@ -1946,20 +2001,13 @@ export function App() {
     if (!selectedConversationId || uploadingAttachments
         || (!content.trim() && stagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
-    forceMessagesScrollToBottom()
-    const turn: QueuedTurn = {
-      id: `queued-turn-${createQueueItemId()}`,
+    enqueueTurn(
+      conversationId,
       content,
-      attachmentIds: stagedAttachments.map((attachment) => attachment.id),
-      phase: 'pending',
-    }
-    setQueuedTurnsByConversation((current) => ({
-      ...current,
-      [conversationId]: appendQueuedTurn(current[conversationId] ?? [], turn),
-    }))
+      stagedAttachments.map((attachment) => attachment.id),
+    )
     setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
     setStagedAttachments([])
-    setChannelError('mutation', null)
   }
 
   useEffect(() => {
@@ -3486,39 +3534,59 @@ export function App() {
                 toolExecutions,
                 (message) => {
                   const usage = messageUsageLabel(message, runs)
-                  return (
-                    <article>
-                      <div className="message-header">
-                        <span className="message-label"><strong>{message.role}</strong>{usage && <span>{usage}</span>}</span>
-                        <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
-                      </div>
-                      <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
-                      {(message.attachments?.length ?? 0) > 0 && (
-                        <ul className="message-attachments" aria-label="Message files">
-                          {message.attachments!.map((attachment) => (
-                            <li key={attachment.id}>
-                              <div className="attachment-item-main">
-                                <AttachmentInlineMedia attachment={attachment} />
-                                <span>
-                                  <strong>{attachment.fileName}</strong>
-                                  <small>{attachmentKindLabel(attachment.kind)} · {attachment.mediaType ?? 'type unknown'} · {compactByteCount(attachment.byteLength)} · {attachment.workspacePath}</small>
-                                </span>
-                              </div>
-                              <a
-                                aria-label={`Download ${attachment.fileName}`}
-                                download={attachment.fileName}
-                                href={`/api/attachments/${attachment.id}/content`}
-                              >
-                                Download
-                              </a>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </article>
+                  const questionTool = questionByTerminalMessageId.get(message.id)
+                  return questionTool ? (
+                    <UserQuestionCard
+                      contextLabel={usage}
+                      interaction={questionTool.id === activeQuestionId
+                        ? 'active'
+                        : queuedQuestionIds.has(questionTool.id) ? 'queued' : 'closed'}
+                      onAnswer={answerQuestion}
+                      timestamp={message.createdAt}
+                      tool={questionTool}
+                    />
+                  ) : (
+                      <article>
+                        <div className="message-header">
+                          <span className="message-label"><strong>{message.role}</strong>{usage && <span>{usage}</span>}</span>
+                          <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
+                        </div>
+                        <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
+                        {(message.attachments?.length ?? 0) > 0 && (
+                          <ul className="message-attachments" aria-label="Message files">
+                            {message.attachments!.map((attachment) => (
+                              <li key={attachment.id}>
+                                <div className="attachment-item-main">
+                                  <AttachmentInlineMedia attachment={attachment} />
+                                  <span>
+                                    <strong>{attachment.fileName}</strong>
+                                    <small>{attachmentKindLabel(attachment.kind)} · {attachment.mediaType ?? 'type unknown'} · {compactByteCount(attachment.byteLength)} · {attachment.workspacePath}</small>
+                                  </span>
+                                </div>
+                                <a
+                                  aria-label={`Download ${attachment.fileName}`}
+                                  download={attachment.fileName}
+                                  href={`/api/attachments/${attachment.id}/content`}
+                                >
+                                  Download
+                                </a>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </article>
                   )
                 },
-                (tools) => <ToolGroupBubble tools={tools} />,
+                (tools) => (
+                  <ToolGroupBubble
+                    activeQuestionId={activeQuestionId}
+                    deferredQuestionIds={deferredQuestionIds}
+                    onQuestionAnswer={answerQuestion}
+                    presentedQuestionIds={presentedQuestionIds}
+                    queuedQuestionIds={queuedQuestionIds}
+                    tools={tools}
+                  />
+                ),
                 reasoningMessages,
                 (reasoning) => (
                   <article className="reasoning-bubble">

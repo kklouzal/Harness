@@ -78,7 +78,13 @@ internal sealed class ChannelCommandService(
         if (await ReadAuthorizedRouteAsync(receipt, cancellationToken) is null)
             return Denied();
         return Completed("command_help",
-            "Harness commands: /new starts a fresh conversation; /stop and /cancel stop the active response; /model [exact-model-id] shows or selects the model; /think [level|default] shows or selects the thinking level; /status shows the current binding state; /help shows this message.");
+            "Harness commands\n" +
+            "/new — start a fresh conversation\n" +
+            "/stop or /cancel — stop the active response\n" +
+            "/model [exact-model-id] — show or select the model\n" +
+            "/think [level|default] — show or select the thinking level\n" +
+            "/status — show the current binding state\n" +
+            "/help — show this message");
     }
 
     private async Task<ChannelCommandOutcome> StatusAsync(
@@ -90,9 +96,12 @@ internal sealed class ChannelCommandService(
         var runStatus = await ReadActiveRunStatusAsync(
             route.OwnerUserId, route.ConversationId, cancellationToken) ?? "idle";
         return Completed("command_status",
-            $"Harness status: conversation \"{route.BindingDisplayName}\"; " +
-            $"provider \"{route.Provider.Name}\"; model \"{route.SelectedModel}\"; " +
-            $"thinking {DisplayReasoning(route.ReasoningEffort)}; run {runStatus}.");
+            "Harness status\n" +
+            $"Conversation: {route.BindingDisplayName}\n" +
+            $"Provider: {route.Provider.Name}\n" +
+            $"Model: {route.SelectedModel}\n" +
+            $"Thinking: {DisplayReasoning(route.ReasoningEffort)}\n" +
+            $"Run: {runStatus}");
     }
 
     private async Task<ChannelCommandOutcome> ModelAsync(

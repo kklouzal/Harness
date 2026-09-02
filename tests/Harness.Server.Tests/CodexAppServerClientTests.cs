@@ -1163,7 +1163,7 @@ public sealed class CodexAppServerClientTests
             CodexAppServerLaunchOptions.Default, ClientInfo,
             new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5));
 
-        Assert.Equal(new HarnessTurnUsage(170, 8, 90, 20), result.Usage);
+        Assert.Equal(new HarnessTurnUsage(170, 8, 90, 20, 73, 258_400), result.Usage);
     }
 
     [Fact]

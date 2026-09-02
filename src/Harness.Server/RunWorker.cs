@@ -637,6 +637,7 @@ internal sealed class RunWorker(
                 .ToList();
             var acceptedCalls = parsedCalls.Select(parsedCall =>
                 parsedCall with { ExecutionId = Guid.NewGuid() }).ToArray();
+            RejectNonTerminalAskUserCalls(acceptedCalls);
             var reasoningSequence = !string.IsNullOrWhiteSpace(turn.ReasoningContent)
                 ? runSequence++
                 : (int?)null;
@@ -729,6 +730,13 @@ internal sealed class RunWorker(
 
                 var result = await ExecuteAcceptedToolAsync(
                     toolContext, parsedCall, cancellationToken);
+                if (result.Question is not null)
+                {
+                    await PersistSuccessAsync(
+                        connectionString, claim, runSequence,
+                        AskUserTool.AssistantContent(result.Question), cancellationToken);
+                    return;
+                }
                 messages.Add(ToolResultMessage(
                     parsedCall.Call.ProviderCallId, result.Content));
             }
@@ -814,6 +822,7 @@ internal sealed class RunWorker(
         var usageAccumulator = new RunUsageAccumulator();
         var toolSequence = 0;
         var runSequence = 1;
+        UserQuestion? pendingQuestion = null;
         var toolContext = new ToolExecutionContext(
             connectionString,
             claim,
@@ -869,6 +878,14 @@ internal sealed class RunWorker(
                     {
                         ExecutionId = Guid.NewGuid()
                     };
+                    if (pendingQuestion is not null)
+                    {
+                        parsedCall = parsedCall with
+                        {
+                            ArgumentError =
+                                "ask_user is terminal and must be the final tool call in a turn."
+                        };
+                    }
                     var precedingOutput = invocation.PrecedingOutput
                         .Where(item => !string.IsNullOrWhiteSpace(item.Content))
                         .ToArray();
@@ -900,6 +917,8 @@ internal sealed class RunWorker(
                     }
                     var toolResult = await ExecuteAcceptedToolAsync(
                         toolContext, parsedCall, callbackCancellationToken);
+                    if (toolResult.Question is not null)
+                        pendingQuestion = toolResult.Question;
                     activityTracker?.ProviderProgress(claim.Id);
                     return new HarnessToolResult(
                         toolResult.Content, toolResult.Success);
@@ -1019,6 +1038,8 @@ internal sealed class RunWorker(
                 : string.Join('\n', result.OrderedOutput
                     .Where(item => !item.Reasoning && !string.IsNullOrWhiteSpace(item.Content))
                     .Select(item => item.Content));
+            if (pendingQuestion is not null)
+                terminalAssistantContent = AskUserTool.AssistantContent(pendingQuestion);
             if (string.IsNullOrWhiteSpace(terminalAssistantContent))
                 throw new InvalidOperationException("Provider returned an empty terminal assistant response.");
             if (Encoding.UTF8.GetByteCount(terminalAssistantContent) > MaxAssistantContentBytes)
@@ -1029,7 +1050,7 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException(
                     $"Provider reasoning content exceeded the {MaxReasoningContentBytes}-byte UTF-8 limit.");
 
-            if (IsToolFreeActionPreamble(
+            if (pendingQuestion is null && IsToolFreeActionPreamble(
                     terminalAssistantContent,
                     context.Messages))
             {
@@ -1052,10 +1073,20 @@ internal sealed class RunWorker(
                 continue;
             }
 
+            if (pendingQuestion is not null)
+            {
+                // Any provider prose after the terminal tool is transient. Core owns the
+                // durable question so every provider and channel observes one contract.
+                deltaBroadcaster?.ResetProviderTurn(
+                    claim.OwnerUserId, claim.ConversationId, claim.Id);
+            }
             await PersistInlineSuccessAsync(
                 connectionString, claim, continuationId, nativeTurnId,
-                runSequence, result.ReasoningContent, terminalAssistantContent,
-                result.OrderedOutput, continuationFingerprint, systemPrompt,
+                runSequence,
+                pendingQuestion is null ? result.ReasoningContent : null,
+                terminalAssistantContent,
+                pendingQuestion is null ? result.OrderedOutput : null,
+                continuationFingerprint, systemPrompt,
                 cancellationToken);
             return;
         }
@@ -1204,12 +1235,34 @@ internal sealed class RunWorker(
                     CronEdit: arguments)
                 : Malformed(error);
         }
+        if (call.Name == AskUserTool.Name)
+        {
+            return AskUserTool.TryParseArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    AskUser: arguments)
+                : Malformed(error);
+        }
         return Malformed(
             $"{providerLabel} requested unknown tool '{Bound(call.Name, 100)}'.");
 
         ParsedToolCall Malformed(string? error) =>
             new(call, null, null, null, null, null, null,
                 ArgumentError: error ?? "Tool arguments were invalid.");
+    }
+
+    private static void RejectNonTerminalAskUserCalls(ParsedToolCall[] calls)
+    {
+        for (var index = 0; index < calls.Length - 1; index++)
+        {
+            if (calls[index].AskUser is null) continue;
+            calls[index] = calls[index] with
+            {
+                ArgumentError =
+                    "ask_user is terminal and must be the final tool call in a turn."
+            };
+        }
     }
 
     private static async Task<ExecutedToolResult> ExecuteAcceptedToolAsync(
@@ -1582,6 +1635,15 @@ internal sealed class RunWorker(
                 status = result.Success ? "succeeded" : "execution_failed";
                 error = result.Error;
             }
+            else if (call.AskUser is not null)
+            {
+                // The question itself is durable in provider_arguments_json.
+                // Channel and first-party UI projections can render it without
+                // holding this run open or coupling tool execution to a provider.
+                content = AskUserTool.ProviderResult();
+                status = "succeeded";
+                error = null;
+            }
             else
             {
                 throw new InvalidOperationException("Tool request was not parsed.");
@@ -1597,7 +1659,10 @@ internal sealed class RunWorker(
                 error,
                 cancellationToken);
             NotifyChanged();
-            return new(content, status == "succeeded");
+            var question = status == "succeeded" && call.AskUser is not null
+                ? AskUserTool.ToQuestion(call.ExecutionId, call.AskUser)
+                : null;
+            return new(content, status == "succeeded", question);
         }
         catch (OperationCanceledException)
         {
@@ -2845,7 +2910,8 @@ internal sealed class RunWorker(
         const string completeSql = """
             UPDATE runs
             SET status = 'succeeded', completed_at = GREATEST(clock_timestamp(), started_at), error = NULL
-            WHERE id = @run_id AND status = 'running';
+            WHERE id = @run_id AND owner_user_id = @owner_user_id
+              AND conversation_id = @conversation_id AND status = 'running';
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -2870,6 +2936,8 @@ internal sealed class RunWorker(
         await using (var complete = new NpgsqlCommand(completeSql, connection, transaction))
         {
             complete.Parameters.AddWithValue("run_id", claim.Id);
+            complete.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
+            complete.Parameters.AddWithValue("conversation_id", claim.ConversationId);
             if (await complete.ExecuteNonQueryAsync(cancellationToken) != 1)
             {
                 throw new InvalidOperationException("Run was no longer active while completing it.");
@@ -2887,6 +2955,8 @@ internal sealed class RunWorker(
         long? completionTokens,
         long? cachedPromptTokens,
         long? cacheWritePromptTokens,
+        long? contextTokens,
+        long? contextMaximumTokens,
         HarnessProviderMetrics? providerMetrics,
         CancellationToken cancellationToken)
     {
@@ -2899,6 +2969,10 @@ internal sealed class RunWorker(
                     ELSE @prompt_tokens + @completion_tokens END,
                 cached_prompt_tokens = CASE WHEN @update_usage THEN @cached_prompt_tokens ELSE cached_prompt_tokens END,
                 cache_write_prompt_tokens = CASE WHEN @update_usage THEN @cache_write_prompt_tokens ELSE cache_write_prompt_tokens END,
+                provider_context_tokens = CASE WHEN @update_context
+                    THEN @context_tokens ELSE provider_context_tokens END,
+                provider_context_maximum_tokens = CASE WHEN @update_context
+                    THEN @context_maximum_tokens ELSE provider_context_maximum_tokens END,
                 provider_metrics = @provider_metrics
             WHERE id = @id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running';
@@ -2910,10 +2984,16 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
         command.Parameters.AddWithValue("update_usage", updateUsage);
+        command.Parameters.AddWithValue("update_context",
+            contextTokens.HasValue && contextMaximumTokens.HasValue);
         command.Parameters.AddWithValue("prompt_tokens", NpgsqlDbType.Bigint, (object?)promptTokens ?? DBNull.Value);
         command.Parameters.AddWithValue("completion_tokens", NpgsqlDbType.Bigint, (object?)completionTokens ?? DBNull.Value);
         command.Parameters.AddWithValue("cached_prompt_tokens", NpgsqlDbType.Bigint, (object?)cachedPromptTokens ?? DBNull.Value);
         command.Parameters.AddWithValue("cache_write_prompt_tokens", NpgsqlDbType.Bigint, (object?)cacheWritePromptTokens ?? DBNull.Value);
+        command.Parameters.AddWithValue("context_tokens", NpgsqlDbType.Bigint,
+            (object?)contextTokens ?? DBNull.Value);
+        command.Parameters.AddWithValue("context_maximum_tokens", NpgsqlDbType.Bigint,
+            (object?)contextMaximumTokens ?? DBNull.Value);
         command.Parameters.AddWithValue(
             "provider_metrics", NpgsqlDbType.Jsonb,
             (object?)ProviderTelemetryContract.SerializeMetrics(providerMetrics) ?? DBNull.Value);
@@ -2947,7 +3027,8 @@ internal sealed class RunWorker(
         await PersistUsageAsync(
             connectionString, claim, updateUsage, snapshot.PromptTokens,
             snapshot.CompletionTokens, snapshot.CachedPromptTokens,
-            snapshot.CacheWritePromptTokens, providerMetrics,
+            snapshot.CacheWritePromptTokens, usage.ContextTokens,
+            usage.ContextMaximumTokens, providerMetrics,
             cancellationToken);
     }
 
@@ -2961,6 +3042,11 @@ internal sealed class RunWorker(
             || usage.CompletionTokens is < 0
             || usage.CachedPromptTokens is < 0
             || usage.CacheWritePromptTokens is < 0
+            || usage.ContextTokens.HasValue != usage.ContextMaximumTokens.HasValue
+            || usage.ContextTokens is < 0
+            || usage.ContextMaximumTokens is <= 0
+            || usage.ContextTokens is > ProviderTelemetryContract.MaxJsonSafeInteger
+            || usage.ContextMaximumTokens is > ProviderTelemetryContract.MaxJsonSafeInteger
             || (usage.CachedPromptTokens.HasValue && !usage.PromptTokens.HasValue)
             || (usage.CacheWritePromptTokens.HasValue && !usage.PromptTokens.HasValue)
             || (usage.CachedPromptTokens is long cached
@@ -3158,8 +3244,12 @@ internal sealed class RunWorker(
         CronTools.ListArguments? CronList = null,
         CronTools.EditArguments? CronEdit = null,
         FileTools.ListFileArguments? FileList = null,
-        FileTools.SearchFileArguments? FileSearch = null);
-    private sealed record ExecutedToolResult(string Content, bool Success);
+        FileTools.SearchFileArguments? FileSearch = null,
+        AskUserTool.Arguments? AskUser = null);
+    private sealed record ExecutedToolResult(
+        string Content,
+        bool Success,
+        UserQuestion? Question = null);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(

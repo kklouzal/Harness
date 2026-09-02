@@ -97,7 +97,8 @@ internal enum ChannelCapabilities : long
     VoiceControl = 1L << 25,
     OutboundPresence = 1L << 26,
     InboundMentions = 1L << 27,
-    OutboundMentions = 1L << 28
+    OutboundMentions = 1L << 28,
+    OutboundRichMessages = 1L << 29
 }
 
 internal sealed record ChannelPluginDescriptor(
@@ -136,7 +137,8 @@ internal sealed record ChannelPluginDescriptor(
         ChannelCapabilities.VoiceControl |
         ChannelCapabilities.OutboundPresence |
         ChannelCapabilities.InboundMentions |
-        ChannelCapabilities.OutboundMentions;
+        ChannelCapabilities.OutboundMentions |
+        ChannelCapabilities.OutboundRichMessages;
 
     public IReadOnlyList<string> CapabilityNames => Enum.GetValues<ChannelCapabilities>()
         .Where(capability => capability != ChannelCapabilities.None
@@ -169,6 +171,9 @@ internal interface IChannelInboundRepliesCapability;
 internal interface IChannelOutboundRepliesCapability;
 internal interface IChannelInboundMentionsCapability;
 internal interface IChannelOutboundMentionsCapability;
+// A rich-message adapter consumes semantic ChannelMessagePresentation values.
+// This marker promises only presentation, not buttons, forms, or interactions.
+internal interface IChannelOutboundRichMessagesCapability;
 
 internal sealed record ChannelNativeReply(
     string NativeMessageId,
@@ -619,7 +624,8 @@ internal sealed record ChannelDelivery(
     string Content,
     ChannelNativeReply? ReplyTo = null,
     IReadOnlyList<ChannelMentionTarget>? Mentions = null,
-    IReadOnlyList<ChannelAttachmentUpload>? Attachments = null);
+    IReadOnlyList<ChannelAttachmentUpload>? Attachments = null,
+    ChannelMessagePresentation? Presentation = null);
 
 internal enum ChannelSendOutcome
 {
@@ -748,6 +754,8 @@ internal sealed class ChannelPluginDescriptorCatalog
         RequireAll(descriptor, ChannelCapabilities.InboundReplies,
             ChannelCapabilities.InboundText, "inbound text");
         RequireAll(descriptor, ChannelCapabilities.OutboundReplies,
+            ChannelCapabilities.OutboundText, "outbound text");
+        RequireAll(descriptor, ChannelCapabilities.OutboundRichMessages,
             ChannelCapabilities.OutboundText, "outbound text");
         RequireAny(descriptor, ChannelCapabilities.InboundAttachments,
             ChannelCapabilities.InboundText, "inbound text");

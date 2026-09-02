@@ -6,7 +6,7 @@ namespace Harness.Server.Tests;
 
 public sealed class HarnessTranscriptTests
 {
-    private const int MaxStaticToolDefinitionBytes = 10_240;
+    private const int MaxStaticToolDefinitionBytes = 12_288;
     private const int MaxCompactionAwarenessBytes = 384;
 
     [Fact]
@@ -20,7 +20,7 @@ public sealed class HarnessTranscriptTests
                 "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "memory_search", "memory_get", "memory_edit",
-                "cron_list", "cron_edit"
+                "cron_list", "cron_edit", "ask_user"
             ],
             names);
     }

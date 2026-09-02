@@ -131,6 +131,33 @@ public sealed class RunWorkerFailureTextTests
         RunWorker.ValidateProviderUsage(new HarnessTurnUsage(5, 1, null, 2));
     }
 
+    [Theory]
+    [InlineData(10L, null)]
+    [InlineData(null, 100L)]
+    [InlineData(-1L, 100L)]
+    [InlineData(10L, 0L)]
+    public void ProviderContextUsageMustBePairedAndWithinTelemetryBounds(
+        long? contextTokens,
+        long? contextMaximumTokens)
+    {
+        Assert.Throws<ProviderProtocolException>(() => RunWorker.ValidateProviderUsage(
+            new HarnessTurnUsage(
+                PromptTokens: null,
+                CompletionTokens: null,
+                CachedPromptTokens: null,
+                CacheWritePromptTokens: null,
+                ContextTokens: contextTokens,
+                ContextMaximumTokens: contextMaximumTokens)));
+
+        RunWorker.ValidateProviderUsage(new HarnessTurnUsage(
+            PromptTokens: null,
+            CompletionTokens: null,
+            CachedPromptTokens: null,
+            CacheWritePromptTokens: null,
+            ContextTokens: 110,
+            ContextMaximumTokens: 100));
+    }
+
     [Fact]
     public void ProviderTurnEnvelopeMustMatchTheAdvertisedExecutionMode()
     {
@@ -720,7 +747,7 @@ public sealed class RunWorkerPostgreSqlTests
                         "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                         "file_list", "file_search", "file_read", "file_edit", "file_create",
                         "memory_search", "memory_get", "memory_edit",
-                        "cron_list", "cron_edit"
+                        "cron_list", "cron_edit", "ask_user"
                     },
                     request.Tools!.Select(tool => tool.Name));
                 Assert.NotNull(request.ToolCallback);
@@ -1444,7 +1471,8 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
-                "memory_search", "memory_get", "memory_edit", "cron_list", "cron_edit"
+                "memory_search", "memory_get", "memory_edit", "cron_list", "cron_edit",
+                "ask_user"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -2986,6 +3014,179 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal("succeeded", state.Status);
             Assert.Equal(2, state.AssistantCount);
             foreach (var request in requests) request.Dispose();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task AskUserCompletesDeterministicallyWithoutAnotherProviderTurn()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
+                ++providerCalls == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream(
+                        "ask_1",
+                        AskUserTool.Name,
+                        """
+                        {"prompt":"Where should this deploy?","choices":[{"label":"Staging"},{"label":"Production"}],"allow_custom_response":true}
+                        """))
+                    : throw new InvalidOperationException(
+                        "ask_user made an unnecessary follow-up provider request."))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(
+                    new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerContextService: CreateProviderContextService());
+
+            Assert.Equal(1, providerCalls);
+            var execution = Assert.Single(
+                await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal(AskUserTool.Name, execution.Command);
+            Assert.Equal("succeeded", execution.Status);
+            Assert.Equal("", execution.Stdout);
+            Assert.Equal("", execution.Stderr);
+            using var result = JsonDocument.Parse(execution.ProviderResultContent!);
+            Assert.Equal("awaiting_user", result.RootElement.GetProperty("status").GetString());
+            Assert.False(result.RootElement.TryGetProperty("question", out _));
+
+            var state = await ReadState(
+                fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Equal(
+                "Where should this deploy?\n\n" +
+                "1. Staging\n" +
+                "2. Production\n\n" +
+                "Reply with one number.\n" +
+                "You may instead reply with a custom response.",
+                state.Messages[^1]);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task AskUserMustBeTheFinalDeferredToolCallBeforeItCanEndTheRun()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var calls = new object[]
+            {
+                new
+                {
+                    index = 0,
+                    id = "ask_not_terminal",
+                    type = "function",
+                    function = new
+                    {
+                        name = AskUserTool.Name,
+                        arguments =
+                            "{\"prompt\":\"Choose a target.\",\"choices\":[{\"label\":\"Staging\"},{\"label\":\"Production\"}]}"
+                    }
+                },
+                ExecCall(1, "exec_after_ask", "true")
+            };
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
+                ++providerCalls == 1
+                    ? Sse(HttpStatusCode.OK, ToolCallsStream(calls))
+                    : Sse(HttpStatusCode.OK, TextStream("Recovered after the invalid ordering.")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(
+                    new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService());
+
+            Assert.Equal(2, providerCalls);
+            var executions = await ReadToolExecutions(
+                fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(2, executions.Length);
+            Assert.Equal("malformed_arguments", executions[0].Status);
+            Assert.Contains("must be the final tool call", executions[0].Error);
+            Assert.Equal("succeeded", executions[1].Status);
+            var state = await ReadState(
+                fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Equal("Recovered after the invalid ordering.", state.Messages[^1]);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task InlineAskUserAcceptsAnEmptyProviderTailAndPersistsCoreQuestion()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var providerCalls = 0;
+            var executor = new DelegateTurnExecutor(async (_, request, cancellationToken) =>
+            {
+                providerCalls++;
+                var result = await request.OrderedToolCallback!(new HarnessToolInvocation(
+                    new HarnessToolCall(
+                        "inline_ask_1",
+                        AskUserTool.Name,
+                        """
+                        {"prompt":"Choose a release lane.","choices":[{"label":"Canary"},{"label":"Stable"}]}
+                        """),
+                    []), cancellationToken);
+                Assert.True(result.Success);
+                using var content = JsonDocument.Parse(result.Content);
+                Assert.Equal("awaiting_user",
+                    content.RootElement.GetProperty("status").GetString());
+                return new HarnessTurnResult(
+                    "thread-inline-ask", "turn-inline-ask", null, null, [],
+                    new HarnessTurnUsage(null, null, null),
+                    HarnessFinishReason.Completed, []);
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException(
+                    "Codex run used the legacy HTTP transport.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(
+                    new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation
+                    | ProviderCapabilities.InlineToolExecution);
+
+            Assert.Equal(1, providerCalls);
+            var execution = Assert.Single(
+                await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal(AskUserTool.Name, execution.Command);
+            Assert.Equal("succeeded", execution.Status);
+            var state = await ReadState(
+                fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Equal(
+                "Choose a release lane.\n\n" +
+                "1. Canary\n" +
+                "2. Stable\n\n" +
+                "Reply with one number.",
+                state.Messages[^1]);
         }
         finally
         {

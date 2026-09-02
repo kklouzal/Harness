@@ -410,7 +410,7 @@ internal static class ConversationEvents
 
             SELECT te.id, te.owner_user_id, te.agent_id, te.conversation_id, te.run_id,
                    te.sequence, te.run_sequence, te.provider_call_id, te.provider_turn_id,
-                   te.provider_tool_name,
+                   te.provider_tool_name, te.provider_arguments_json,
                    te.command, te.status,
                    te.stdout, te.stderr, te.error, te.exit_code, te.requested_at, te.started_at, te.completed_at
             FROM (
@@ -423,7 +423,7 @@ internal static class ConversationEvents
             CROSS JOIN LATERAL (
                 SELECT id, owner_user_id, agent_id, conversation_id, run_id,
                        sequence, run_sequence, provider_call_id, provider_turn_id,
-                       provider_tool_name,
+                       provider_tool_name, provider_arguments_json,
                        command, status, stdout, stderr,
                        error, exit_code, requested_at, started_at, completed_at
                 FROM tool_executions
@@ -552,8 +552,11 @@ internal static class ConversationEvents
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
+            var executionId = reader.GetGuid(0);
+            var providerToolName = reader.IsDBNull(9) ? null : reader.GetString(9);
+            var status = reader.GetString(12);
             tools.Add(new ToolExecutionState(
-                reader.GetGuid(0),
+                executionId,
                 reader.GetGuid(1),
                 reader.GetGuid(2),
                 reader.GetGuid(3),
@@ -562,16 +565,21 @@ internal static class ConversationEvents
                 reader.GetInt32(6),
                 reader.GetString(7),
                 reader.IsDBNull(8) ? null : reader.GetGuid(8),
-                reader.IsDBNull(9) ? null : reader.GetString(9),
-                reader.IsDBNull(10) ? null : reader.GetString(10),
-                reader.GetString(11),
-                reader.GetString(12),
+                providerToolName,
+                reader.IsDBNull(11) ? null : reader.GetString(11),
+                status,
                 reader.GetString(13),
-                reader.IsDBNull(14) ? null : reader.GetString(14),
-                reader.IsDBNull(15) ? null : reader.GetInt32(15),
-                reader.GetDateTime(16),
-                reader.IsDBNull(17) ? null : reader.GetDateTime(17),
-                reader.IsDBNull(18) ? null : reader.GetDateTime(18)));
+                reader.GetString(14),
+                reader.IsDBNull(15) ? null : reader.GetString(15),
+                reader.IsDBNull(16) ? null : reader.GetInt32(16),
+                reader.GetDateTime(17),
+                reader.IsDBNull(18) ? null : reader.GetDateTime(18),
+                reader.IsDBNull(19) ? null : reader.GetDateTime(19),
+                AskUserTool.ProjectQuestion(
+                    executionId,
+                    providerToolName,
+                    status,
+                    reader.IsDBNull(10) ? null : reader.GetString(10))));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -721,7 +729,8 @@ internal static class ConversationEvents
         int? ExitCode,
         DateTime RequestedAt,
         DateTime? StartedAt,
-        DateTime? CompletedAt);
+        DateTime? CompletedAt,
+        UserQuestion? Question);
     private sealed record ExecJobState(
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,
         DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,

@@ -991,6 +991,8 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS total_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS cached_prompt_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS cache_write_prompt_tokens bigint;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_context_tokens bigint;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_context_maximum_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_metrics jsonb;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_id uuid;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_name text;
@@ -1200,6 +1202,22 @@ internal sealed class DatabaseInitializer(
                 ALTER TABLE runs ADD CONSTRAINT runs_cache_write_prompt_tokens_check CHECK (
                     cache_write_prompt_tokens IS NULL OR
                     (cache_write_prompt_tokens >= 0 AND prompt_tokens IS NOT NULL AND cache_write_prompt_tokens <= prompt_tokens));
+            END IF;
+        END
+        $migration$;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'runs'::regclass
+                  AND conname = 'runs_provider_context_usage_check'
+            ) THEN
+                ALTER TABLE runs
+                    ADD CONSTRAINT runs_provider_context_usage_check CHECK (
+                        (provider_context_tokens IS NULL
+                         AND provider_context_maximum_tokens IS NULL)
+                        OR (provider_context_tokens >= 0
+                            AND provider_context_maximum_tokens > 0));
             END IF;
         END
         $migration$;
@@ -3746,6 +3764,27 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE channel_outbox
             ADD COLUMN IF NOT EXISTS source_message_id uuid REFERENCES messages (id)
                 ON DELETE SET NULL;
+        ALTER TABLE channel_outbox
+            ADD COLUMN IF NOT EXISTS presentation jsonb;
+        ALTER TABLE channel_outbox
+            ADD COLUMN IF NOT EXISTS presentation_pending boolean NOT NULL DEFAULT false;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'channel_outbox'::regclass
+                  AND conname = 'channel_outbox_presentation_check'
+            ) THEN
+                ALTER TABLE channel_outbox
+                    ADD CONSTRAINT channel_outbox_presentation_check CHECK (
+                        (presentation IS NULL OR
+                            (jsonb_typeof(presentation)='object'
+                             AND octet_length(presentation::text) <= 65536))
+                        AND NOT (presentation_pending
+                                 AND presentation IS NOT NULL));
+            END IF;
+        END
+        $migration$;
         ALTER TABLE channel_outbox
             DROP CONSTRAINT IF EXISTS channel_outbox_topology_check;
         ALTER TABLE channel_outbox

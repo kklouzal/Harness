@@ -376,6 +376,7 @@ public sealed class CloakChannelAdapterTests
             serverId = "server-1",
             viewText = true,
             messageSend = false,
+            embedLink = true,
             uploadFile = true,
             sendInThread = true,
             reactionAdd = true,
@@ -386,12 +387,14 @@ public sealed class CloakChannelAdapterTests
         });
         Assert.True(CloakRuntimeHost.TryReadPermissions(
             value, out var serverId, out var viewText, out var messageSend,
+            out var embedLink,
             out var uploadFile,
             out var sendInThread, out var reactionAdd, out var messageReadHistory,
             out var commands, out var voiceConnect, out var voiceSpeak));
         Assert.Equal("server-1", serverId);
         Assert.True(viewText);
         Assert.False(messageSend);
+        Assert.True(embedLink);
         Assert.True(uploadFile);
         Assert.True(sendInThread);
         Assert.True(reactionAdd);
@@ -404,7 +407,7 @@ public sealed class CloakChannelAdapterTests
             {
                 serverId = "server-1",
                 viewText = true
-            }), out _, out _, out _, out _, out _, out _, out _, out _, out _, out _));
+            }), out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _));
     }
 
     [Fact]

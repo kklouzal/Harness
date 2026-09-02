@@ -296,6 +296,7 @@ internal sealed class CloakChannelAdapter(
       IChannelOutboundRepliesCapability,
       IChannelInboundMentionsCapability,
       IChannelOutboundMentionsCapability,
+      IChannelOutboundRichMessagesCapability,
       IChannelInboundAttachmentsCapability,
       IChannelOutboundAttachmentsCapability,
       IChannelInboundMessageEditsCapability,
@@ -328,6 +329,7 @@ internal sealed class CloakChannelAdapter(
         ChannelCapabilities.OutboundReplies |
         ChannelCapabilities.InboundMentions |
         ChannelCapabilities.OutboundMentions |
+        ChannelCapabilities.OutboundRichMessages |
         ChannelCapabilities.InboundAttachments |
         ChannelCapabilities.OutboundAttachments |
         ChannelCapabilities.InboundMessageEdits |
@@ -861,7 +863,47 @@ internal sealed class CloakBridgeProcess(
                         kind = mention.Kind,
                         nativeId = mention.NativeId
                     }),
-                attachments
+                attachments,
+                presentation = delivery.Presentation is null ? null : new
+                {
+                    kind = Wire(delivery.Presentation.Kind),
+                    title = delivery.Presentation.Title,
+                    summary = delivery.Presentation.Summary,
+                    tone = Wire(delivery.Presentation.Tone),
+                    footer = delivery.Presentation.Footer,
+                    sections = delivery.Presentation.Sections.Select(section => new
+                    {
+                        kind = Wire(section.Kind),
+                        heading = section.Heading,
+                        content = section.Content,
+                        collapsible = section.Collapsible,
+                        initiallyExpanded = section.InitiallyExpanded,
+                        truncated = section.Truncated
+                    }),
+                    metrics = (delivery.Presentation.Metrics
+                               ?? Array.Empty<ChannelPresentationMetric>())
+                        .Select(metric => new
+                        {
+                            label = metric.Label,
+                            current = metric.Current,
+                            maximum = metric.Maximum,
+                            unit = metric.Unit
+                        }),
+                    question = delivery.Presentation.Question is null ? null : new
+                    {
+                        id = delivery.Presentation.Question.Id,
+                        prompt = delivery.Presentation.Question.Prompt,
+                        allowMultiple = delivery.Presentation.Question.AllowMultiple,
+                        allowCustomResponse =
+                            delivery.Presentation.Question.AllowCustomResponse,
+                        choices = delivery.Presentation.Question.Choices.Select(choice => new
+                        {
+                            id = choice.Id,
+                            label = choice.Label,
+                            description = choice.Description
+                        })
+                    }
+                }
             }, cancellationToken);
             return await completion.Task.WaitAsync(TimeSpan.FromMinutes(2), cancellationToken);
         }
@@ -892,6 +934,33 @@ internal sealed class CloakBridgeProcess(
             }
         }
     }
+
+    private static string Wire(ChannelPresentationKind value) => value switch
+    {
+        ChannelPresentationKind.TurnResult => "turn_result",
+        ChannelPresentationKind.CommandResult => "command_result",
+        ChannelPresentationKind.Question => "question",
+        ChannelPresentationKind.Notice => "notice",
+        _ => throw new ChannelProtocolException("Unknown channel presentation kind.")
+    };
+
+    private static string Wire(ChannelPresentationTone value) => value switch
+    {
+        ChannelPresentationTone.Neutral => "neutral",
+        ChannelPresentationTone.Informational => "informational",
+        ChannelPresentationTone.Success => "success",
+        ChannelPresentationTone.Warning => "warning",
+        ChannelPresentationTone.Error => "error",
+        _ => throw new ChannelProtocolException("Unknown channel presentation tone.")
+    };
+
+    private static string Wire(ChannelPresentationSectionKind value) => value switch
+    {
+        ChannelPresentationSectionKind.Reasoning => "reasoning",
+        ChannelPresentationSectionKind.Answer => "answer",
+        ChannelPresentationSectionKind.Detail => "detail",
+        _ => throw new ChannelProtocolException("Unknown channel presentation section kind.")
+    };
 
     internal static async Task CopyExactAsync(
         Stream source,

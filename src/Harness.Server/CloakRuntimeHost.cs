@@ -624,6 +624,7 @@ internal sealed class CloakRuntimeHost(
                 {
                     if (!TryReadPermissions(value, out var serverId,
                         out var viewText, out var messageSend,
+                        out var embedLink,
                         out var uploadFile,
                         out var sendInThread, out var reactionAdd,
                         out var messageReadHistory,
@@ -637,14 +638,15 @@ internal sealed class CloakRuntimeHost(
                     {
                         if (!_permissionWarnings.TryGetValue(account.Id, out var warnings))
                             _permissionWarnings[account.Id] = warnings = [];
-                        if (viewText && messageSend && uploadFile && sendInThread && reactionAdd
+                        if (viewText && messageSend && embedLink && uploadFile && sendInThread && reactionAdd
                             && messageReadHistory && commands && voiceConnect && voiceSpeak)
                             warnings.Remove(serverId!);
                         else
                         {
-                            var missing = new List<string>(9);
+                            var missing = new List<string>(10);
                             if (!viewText) missing.Add("view_text");
                             if (!messageSend) missing.Add("message_send");
+                            if (!embedLink) missing.Add("embed_link");
                             if (!uploadFile) missing.Add("upload_file");
                             if (!sendInThread) missing.Add("send_in_thread");
                             if (!reactionAdd) missing.Add("reaction_add");
@@ -1007,6 +1009,7 @@ internal sealed class CloakRuntimeHost(
         out string? serverId,
         out bool viewText,
         out bool messageSend,
+        out bool embedLink,
         out bool uploadFile,
         out bool sendInThread,
         out bool reactionAdd,
@@ -1018,6 +1021,7 @@ internal sealed class CloakRuntimeHost(
         serverId = null;
         viewText = false;
         messageSend = false;
+        embedLink = false;
         uploadFile = false;
         sendInThread = false;
         reactionAdd = false;
@@ -1033,6 +1037,8 @@ internal sealed class CloakRuntimeHost(
             || view.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("messageSend", out var send)
             || send.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("embedLink", out var embed)
+            || embed.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("uploadFile", out var upload)
             || upload.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("sendInThread", out var threadSend)
@@ -1051,6 +1057,7 @@ internal sealed class CloakRuntimeHost(
         serverId = server.GetString();
         viewText = view.GetBoolean();
         messageSend = send.GetBoolean();
+        embedLink = embed.GetBoolean();
         uploadFile = upload.GetBoolean();
         sendInThread = threadSend.GetBoolean();
         reactionAdd = react.GetBoolean();

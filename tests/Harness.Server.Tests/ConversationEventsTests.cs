@@ -111,9 +111,21 @@ public sealed class ConversationEventsTests
                 initial.GetProperty("toolExecutions").EnumerateArray()
                     .Select(tool => tool.GetProperty("runId").GetGuid()).ToArray());
             Assert.Equal(
-                ["exec", "file_read", "write_memory"],
+                ["ask_user", "file_read", "write_memory"],
                 initial.GetProperty("toolExecutions").EnumerateArray()
                     .Select(tool => tool.GetProperty("providerToolName").GetString()!).ToArray());
+            var projectedQuestion = initial.GetProperty("toolExecutions")[0]
+                .GetProperty("question");
+            Assert.Equal("Choose an environment.",
+                projectedQuestion.GetProperty("prompt").GetString());
+            Assert.Equal(["Staging", "Production"],
+                projectedQuestion.GetProperty("choices").EnumerateArray()
+                    .Select(choice => choice.GetProperty("label").GetString()).ToArray());
+            Assert.True(projectedQuestion.GetProperty("allowCustomResponse").GetBoolean());
+            Assert.Equal(JsonValueKind.Null,
+                initial.GetProperty("toolExecutions")[1].GetProperty("question").ValueKind);
+            Assert.All(initial.GetProperty("toolExecutions").EnumerateArray(), tool =>
+                Assert.False(tool.TryGetProperty("providerArgumentsJson", out _)));
 
             var newMessageId = await PersistUpdate(connectionString, conversation.Id, fixture.ActiveRunId);
             factory.Services.GetRequiredService<AssistantDeltaBroadcaster>()
@@ -925,7 +937,8 @@ public sealed class ConversationEventsTests
                 command, status, stdout, stderr, exit_code, started_at, completed_at)
             VALUES
                 (@older_tool, @owner, @agent, @conversation, @older_run, 1, 1,
-                 'call_old', @older_provider_turn, 'exec', '{}',
+                 'call_old', @older_provider_turn, 'ask_user',
+                 '{"prompt":"Choose an environment.","choices":[{"label":"Staging"},{"label":"Production"}],"allow_custom_response":true}',
                  'printf old', 'succeeded', 'old', '', 0,
                  '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00'),
                 (@second_tool, @owner, @agent, @conversation, @latest_run, 2, 2,

@@ -58,6 +58,25 @@ test('composer session round-trips drafts, FIFO identity, phases, and retry targ
   assert.deepEqual(decodeComposerSession(encodeComposerSession(state)), state)
 })
 
+test('queued question answers retain their question identity across reload', () => {
+  const state = {
+    drafts: {},
+    conversations: { c1: { agentId: 'a1', title: 'Questions' } },
+    queues: { c1: [{
+      id: 'answer-one', content: 'Production', answerToQuestionId: 'question-one',
+      phase: 'pending' as const,
+    }] },
+  }
+  assert.deepEqual(decodeComposerSession(encodeComposerSession(state)), state)
+
+  const invalid = decodeComposerSession(JSON.stringify({
+    version: 2, drafts: {}, conversations: {}, queues: {
+      c1: [{ id: 'answer-one', content: 'Production', answerToQuestionId: '', phase: 'pending' }],
+    },
+  }))
+  assert.deepEqual(invalid, { drafts: {}, queues: {}, conversations: {} })
+})
+
 test('corrupt and unsupported records fail closed', () => {
   assert.deepEqual(decodeComposerSession('{'), { drafts: {}, queues: {}, conversations: {} })
   assert.deepEqual(decodeComposerSession('{"version":3,"drafts":{"c":"lost"}}'), { drafts: {}, queues: {}, conversations: {} })

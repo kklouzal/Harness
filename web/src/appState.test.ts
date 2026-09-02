@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import type { ToolExecution } from './appTypes.ts'
 import {
   acquireRequest,
   adjacentConversationIdAfterDelete,
@@ -213,6 +214,7 @@ const representativeConversationState = () => ({
     requestedAt: '2026-01-01T00:00:01Z',
     startedAt: '2026-01-01T00:00:01Z',
     completedAt: '2026-01-01T00:00:02Z',
+    question: null as ToolExecution['question'],
   }],
   execJobs: [{
     id: 'job-a',
@@ -402,6 +404,45 @@ test('conversation-state validation accepts a pending tool with a request time b
   }
 
   assert.equal(isConversationState(state, 'conversation-a'), true)
+})
+
+test('conversation-state validation accepts a bounded provider-neutral user question', () => {
+  const state = representativeConversationState()
+  state.toolExecutions[0].providerToolName = 'ask_user'
+  state.toolExecutions[0].question = {
+    id: 'question-a',
+    prompt: 'Where should this deploy?',
+    choices: [
+      { id: '1', label: 'Staging', description: 'Deploy for verification.' },
+      { id: '2', label: 'Production', description: null },
+    ],
+    allowMultiple: false,
+    allowCustomResponse: true,
+  }
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+
+  state.toolExecutions[0].question.choices[1] = {
+    ...state.toolExecutions[0].question.choices[1], id: '1',
+  }
+  assert.equal(isConversationState(state, 'conversation-a'), false)
+})
+
+test('conversation-state validation rejects malformed user-question controls', () => {
+  const question = {
+    id: 'question-a', prompt: 'Choose.',
+    choices: [
+      { id: '1', label: 'One', description: null },
+      { id: '2', label: 'Two', description: null },
+    ],
+    allowMultiple: false, allowCustomResponse: false,
+  }
+  assert.equal(isConversationState(withTool('question', { ...question, prompt: ' Choose. ' }), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('question', { ...question, id: ' question-a' }), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('question', { ...question, choices: question.choices.slice(0, 1) }), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('question', { ...question, allowMultiple: 'yes' }), 'conversation-a'), false)
+  const incoherent = representativeConversationState()
+  incoherent.toolExecutions[0].question = question
+  assert.equal(isConversationState(incoherent, 'conversation-a'), false)
 })
 
 test('tool bubble presentation retains provider-neutral names across durable lifecycle states', () => {

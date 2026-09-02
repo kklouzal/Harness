@@ -4,7 +4,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lstat, readFile, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
 import {
-  ChannelType, Client, CloakActionError, Op, VoiceMediaSession,
+  ChannelType, Client, CloakActionError, CloakEmbedError, Op, VoiceMediaSession,
+  assertCardMessage, encodeBotEmbed,
   channelTypeName, ffmpegResource,
   parseFileRefs, probeVoiceRuntime, userMention,
 } from '@cloak-software/bot-sdk'
@@ -45,7 +46,7 @@ const LEGACY_ACTIVITY_REACTION_IDS = Object.freeze(Object.fromEntries(
   ALL_ACTIVITY_REACTIONS.map((reaction) => [reaction, reaction])))
 
 export const REQUIRED_PERMISSIONS = Object.freeze([
-  'view_text', 'message_send', 'upload_file', 'send_in_thread', 'reaction_add',
+  'view_text', 'message_send', 'embed_link', 'upload_file', 'send_in_thread', 'reaction_add',
   'message_read_history', 'commands', 'voice_connect', 'voice_speak',
 ])
 
@@ -127,6 +128,7 @@ export function permissionsEnvelope(permissions) {
     serverId: permissions.serverId,
     viewText: granted(permissions.view_text),
     messageSend: granted(permissions.message_send),
+    embedLink: granted(permissions.embed_link),
     uploadFile: granted(permissions.upload_file),
     sendInThread: granted(permissions.send_in_thread),
     reactionAdd: granted(permissions.reaction_add),
@@ -139,6 +141,62 @@ export function permissionsEnvelope(permissions) {
 
 function validString(value, maximum = 500) {
   return typeof value === 'string' && value.length > 0 && value.length <= maximum
+}
+
+function trimStableString(value, maximum) {
+  return validString(value, maximum) && value.trim() === value
+}
+
+function validatePresentation(presentation) {
+  if (presentation == null) return null
+  const kinds = ['turn_result', 'command_result', 'question', 'notice']
+  const tones = ['neutral', 'informational', 'success', 'warning', 'error']
+  const sectionKinds = ['reasoning', 'answer', 'detail']
+  if (!presentation || typeof presentation !== 'object'
+      || !kinds.includes(presentation.kind)
+      || !tones.includes(presentation.tone)
+      || !trimStableString(presentation.title, 256)
+      || !trimStableString(presentation.summary, 1_000)
+      || presentation.footer != null && !trimStableString(presentation.footer, 256)
+      || !Array.isArray(presentation.sections) || presentation.sections.length > 8
+      || presentation.sections.some((section) => !section || typeof section !== 'object'
+        || !sectionKinds.includes(section.kind)
+        || !trimStableString(section.heading, 128)
+        || !trimStableString(section.content, 20_000)
+        || typeof section.collapsible !== 'boolean'
+        || typeof section.initiallyExpanded !== 'boolean'
+        || typeof section.truncated !== 'boolean')
+      || !Array.isArray(presentation.metrics) || presentation.metrics.length > 8
+      || presentation.metrics.some((metric) => !metric || typeof metric !== 'object'
+        || !trimStableString(metric.label, 100) || !trimStableString(metric.unit, 100)
+        || !Number.isSafeInteger(metric.current) || metric.current < 0
+        || metric.maximum != null && (!Number.isSafeInteger(metric.maximum)
+          || metric.maximum < 1))) {
+    throw new Error('Invalid Cloak semantic presentation.')
+  }
+  const question = presentation.question
+  if (presentation.kind === 'question') {
+    if (!question || typeof question !== 'object'
+        || !trimStableString(question.id, 50)
+        || !trimStableString(question.prompt, 2_000)
+        || typeof question.allowMultiple !== 'boolean'
+        || typeof question.allowCustomResponse !== 'boolean'
+        || !Array.isArray(question.choices) || question.choices.length < 2
+        || question.choices.length > 12
+        || question.choices.some((choice) => !choice || typeof choice !== 'object'
+          || !trimStableString(choice.id, 50)
+          || !trimStableString(choice.label, 200)
+          || choice.description != null && !trimStableString(choice.description, 500))
+        || new Set(question.choices.map((choice) => choice.id)).size
+          !== question.choices.length) {
+      throw new Error('Invalid Cloak semantic question.')
+    }
+  } else if (question != null) {
+    throw new Error('Only a question presentation may contain a question.')
+  }
+  if (presentation.sections.length === 0 && question == null)
+    throw new Error('Cloak semantic presentation has no visible content.')
+  return presentation
 }
 
 function inboundError(message, dropReason = 'invalid_inbound') {
@@ -197,6 +255,7 @@ export function validateSendCommand(command) {
         (total, attachment) => total + attachment.byteLength, 0) > 25 * 1024 * 1024) {
     throw new Error('Invalid Cloak send command.')
   }
+  validatePresentation(command.presentation)
   if (command.conversationKind === 'direct') {
     if (!validString(command.targetUserId) || command.scopeId != null
         || command.groupId != null || command.threadId != null)
@@ -788,6 +847,103 @@ export function nativeSendProjection(command) {
   }
 }
 
+function presentationSection(section, content = section.content) {
+  return `${section.heading}\n${content}`
+}
+
+function withEllipsis(value, maximum) {
+  if (value.length <= maximum) return value
+  if (maximum <= 1) return '…'.slice(0, maximum)
+  let end = maximum - 1
+  const preceding = value.charCodeAt(end - 1)
+  const following = value.charCodeAt(end)
+  if (preceding >= 0xD800 && preceding <= 0xDBFF
+      && following >= 0xDC00 && following <= 0xDFFF) end--
+  return `${value.slice(0, end)}…`
+}
+
+function questionDescription(question) {
+  const lines = [question.prompt, '']
+  question.choices.forEach((choice, index) => {
+    lines.push(`${index + 1}. ${choice.label}${choice.description == null
+      ? '' : ` — ${choice.description}`}`)
+  })
+  lines.push('', question.allowMultiple
+    ? 'Reply with one or more numbers separated by commas.'
+    : 'Reply with one number.')
+  if (question.allowCustomResponse)
+    lines.push('You may instead reply with a custom response.')
+  return lines.join('\n')
+}
+
+function presentationDescription(presentation) {
+  if (presentation.question) {
+    const description = questionDescription(presentation.question)
+    return description.length <= 2_048 ? description : null
+  }
+  const required = presentation.sections
+    .filter((section) => section.kind !== 'reasoning')
+    .map((section) => presentationSection(section)).join('\n\n')
+  if (required.length > 2_048) return null
+  const reasoning = presentation.sections
+    .filter((section) => section.kind === 'reasoning')
+    .map((section) => presentationSection(section)).join('\n\n')
+  if (!reasoning) return required
+  const separator = required ? '\n\n' : ''
+  if (reasoning.length + separator.length + required.length <= 2_048)
+    return `${reasoning}${separator}${required}`
+  const budget = 2_048 - separator.length - required.length
+  if (budget < 40) return required
+  return `${withEllipsis(reasoning, budget)}${separator}${required}`
+}
+
+function presentationMetric(metric) {
+  const current = metric.current.toLocaleString('en-US')
+  if (metric.maximum == null) return `${metric.label}: ${current} ${metric.unit}`
+  const percentage = metric.current / metric.maximum * 100
+  const formatted = percentage === 0 ? '0' : percentage.toFixed(1).replace(/\.0$/, '')
+  return `${metric.label}: ${current} / ${metric.maximum.toLocaleString('en-US')} ${metric.unit} (${formatted}%)`
+}
+
+export function cloakCardProjection(command, native = null) {
+  validateSendCommand(command)
+  const presentation = validatePresentation(command.presentation)
+  if (presentation == null || command.conversationKind !== 'group'
+      || command.threadId != null || (command.attachments ?? []).length > 0) return null
+  native ??= nativeSendProjection(command)
+  const description = presentationDescription(presentation)
+  if (!description) return null
+  const metricFooter = presentation.metrics.map(presentationMetric).join(' • ')
+  const footerText = [metricFooter, presentation.footer].filter(Boolean).join(' • ')
+  const boundedFooter = withEllipsis(footerText, 256)
+  const color = {
+    neutral: '#64748b', informational: '#3b82f6', success: '#22c55e',
+    warning: '#f59e0b', error: '#ef4444',
+  }[presentation.tone]
+  const card = {
+    // Cloak uses this for search, notifications, quoting, exports, and clients
+    // without card rendering. Preserve Core's complete canonical fallback.
+    content: native.content,
+    embed: {
+      title: presentation.title,
+      description,
+      color,
+      ...(boundedFooter ? { footer: { text: boundedFooter } } : {}),
+    },
+    ...(validString(command.groupId) ? { groupId: command.groupId } : {}),
+    ...(native.mentions.length > 0 ? { mentions: native.mentions } : {}),
+    ...(native.replyTo ? { replyTo: native.replyTo } : {}),
+  }
+  try {
+    assertCardMessage(card)
+    encodeBotEmbed(card.embed)
+  } catch (reason) {
+    if (reason instanceof CloakEmbedError) return null
+    throw reason
+  }
+  return card
+}
+
 export function groupSendOptions(command, native = null) {
   const groupId = validString(command.groupId) ? command.groupId : null
   const threadId = validString(command.threadId) ? command.threadId : null
@@ -840,6 +996,17 @@ async function handleSend(command) {
   }
   try {
     const native = nativeSendProjection(command)
+    const card = command.conversationKind === 'group'
+      && client.can('embed_link', command.scopeId)
+      ? cloakCardProjection(command, native)
+      : null
+    if (card) {
+      rememberDispatch()
+      await client.sendCard(command.scopeId, command.conversationId, card)
+      dispatched = true
+      emit({ type: 'send_result', deliveryId: command.deliveryId, outcome: 'indeterminate' })
+      return
+    }
     const chunks = splitForSend(native.content)
     const attachments = command.attachments ?? []
     let index = 0

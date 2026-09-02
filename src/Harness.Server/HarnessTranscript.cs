@@ -77,7 +77,8 @@ internal static class HarnessToolCatalog
         MemoryTools.GetToolDefinition,
         MemoryTools.EditToolDefinition,
         CronTools.ListToolDefinition,
-        CronTools.EditToolDefinition
+        CronTools.EditToolDefinition,
+        AskUserTool.ToolDefinition
     });
 
     internal static string ContinuationFingerprint(
@@ -147,7 +148,9 @@ internal sealed record HarnessTurnUsage(
     long? PromptTokens,
     long? CompletionTokens,
     long? CachedPromptTokens,
-    long? CacheWritePromptTokens = null);
+    long? CacheWritePromptTokens = null,
+    long? ContextTokens = null,
+    long? ContextMaximumTokens = null);
 
 internal sealed record HarnessTextUsage(
     int PromptTokens,

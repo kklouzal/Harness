@@ -518,7 +518,13 @@ internal sealed class CodexAppServerRuntime(
                                     ValidateScope(updated.ThreadId, updated.TurnId, threadId, turnId);
                                     ValidateTokenUsage(updated.TokenUsage.Total, "total");
                                     var latest = ValidateTokenUsage(updated.TokenUsage.Last, "last");
-                                    usage = AccumulateUsage(usage, latest);
+                                    if (updated.TokenUsage.ModelContextWindow is <= 0
+                                        or > ProviderTelemetryContract.MaxJsonSafeInteger)
+                                        throw new CodexAppServerProtocolException(
+                                            "Codex app-server returned an invalid model context window.");
+                                    usage = AccumulateUsage(
+                                        usage, latest,
+                                        updated.TokenUsage.ModelContextWindow);
                                     break;
                                 }
                             case CodexAppServerProtocol.TurnCompletedMethod:
@@ -944,7 +950,8 @@ internal sealed class CodexAppServerRuntime(
 
     private static HarnessTurnUsage AccumulateUsage(
         HarnessTurnUsage? accumulated,
-        CodexAppServerProtocol.TokenUsageBreakdown latest)
+        CodexAppServerProtocol.TokenUsageBreakdown latest,
+        long? contextMaximumTokens)
     {
         try
         {
@@ -952,7 +959,9 @@ internal sealed class CodexAppServerRuntime(
                 checked((accumulated?.PromptTokens ?? 0) + latest.InputTokens),
                 checked((accumulated?.CompletionTokens ?? 0) + latest.OutputTokens),
                 checked((accumulated?.CachedPromptTokens ?? 0) + latest.CachedInputTokens),
-                checked((accumulated?.CacheWritePromptTokens ?? 0) + latest.CacheWriteInputTokens));
+                checked((accumulated?.CacheWritePromptTokens ?? 0) + latest.CacheWriteInputTokens),
+                contextMaximumTokens.HasValue ? latest.TotalTokens : null,
+                contextMaximumTokens);
         }
         catch (OverflowException exception)
         {

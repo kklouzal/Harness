@@ -651,6 +651,18 @@ public sealed class ChannelTransportPostgreSqlTests
             Assert.Equal("server", delivery.Delivery.Address.ScopeId);
             Assert.Equal("channel", delivery.Delivery.Address.ConversationId);
             Assert.Null(delivery.Delivery.TargetUserId);
+            Assert.NotNull(delivery.Delivery.Presentation);
+            Assert.Equal(ChannelPresentationKind.TurnResult,
+                delivery.Delivery.Presentation!.Kind);
+            Assert.Equal("first response",
+                Assert.Single(delivery.Delivery.Presentation.Sections,
+                    section => section.Kind == ChannelPresentationSectionKind.Answer).Content);
+            Assert.True(delivery.Delivery.Presentation.Metrics!.Count > 0
+                || delivery.Delivery.Presentation.Footer ==
+                    "Context utilization unavailable");
+            Assert.False(await ScalarAsync<bool>(connectionString,
+                "SELECT presentation_pending FROM channel_outbox WHERE id=@id",
+                delivery.Id));
             await outbox.CompleteAsync(delivery,
                 new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
             Assert.Equal("indeterminate", await ScalarAsync<string>(connectionString,
@@ -674,6 +686,28 @@ public sealed class ChannelTransportPostgreSqlTests
             await worker.ProcessAsync(reclaimed, CancellationToken.None);
             Assert.Equal("admitted", await ScalarAsync<string>(connectionString,
                 "SELECT status FROM channel_inbound_events WHERE id=@id", secondReceipt.Id));
+            var secondRun = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", secondReceipt.Id);
+            await CompleteRunAsync(connectionString, secondRun, owner.Id, conversation.Id,
+                "Please choose an environment.");
+            await InsertAskUserExecutionAsync(
+                connectionString, secondRun, owner.Id, conversation.AgentId,
+                conversation.Id);
+            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            var interruptedDelivery = Require(
+                await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal(
+                "Which environments should I deploy?\n\n" +
+                "1. Staging — Internal validation\n" +
+                "2. Production\n\n" +
+                "Reply with one or more numbers separated by commas.\n" +
+                "You may instead reply with a custom response.",
+                interruptedDelivery.Delivery.Content);
+            Assert.Equal(ChannelPresentationKind.Question,
+                interruptedDelivery.Delivery.Presentation!.Kind);
+            Assert.True(interruptedDelivery.Delivery.Presentation.Question!.AllowMultiple);
+            Assert.True(
+                interruptedDelivery.Delivery.Presentation.Question.AllowCustomResponse);
 
             var denied = Envelope("m3", "stranger", "not allowed");
             await inbox.ReceiveAsync(account, denied, CancellationToken.None);
@@ -699,9 +733,6 @@ public sealed class ChannelTransportPostgreSqlTests
                 "SELECT outcome FROM channel_delivery_attempts WHERE outbox_id=@id",
                 racedDelivery.Id));
 
-            await outbox.EnqueueResponseAsync(secondReceipt.Id,
-                "lease recovery probe", CancellationToken.None);
-            var interruptedDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             await ExecuteAsync(connectionString,
                 "UPDATE channel_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE id=@id",
                 interruptedDelivery.Id);
@@ -1434,6 +1465,62 @@ public sealed class ChannelTransportPostgreSqlTests
         command.Parameters.AddWithValue("sha",
             System.Security.Cryptography.SHA256.HashData(bytes));
         command.Parameters.AddWithValue("content", bytes);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task InsertAskUserExecutionAsync(
+        string connectionString,
+        Guid runId,
+        Guid ownerId,
+        Guid agentId,
+        Guid conversationId)
+    {
+        var arguments = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            prompt = "Which environments should I deploy?",
+            choices = new object[]
+            {
+                new { label = "Staging", description = "Internal validation" },
+                new { label = "Production" }
+            },
+            allow_multiple = true,
+            allow_custom_response = true
+        });
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            WITH now AS (SELECT clock_timestamp() AS value)
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id,
+                sequence, run_sequence, provider_call_id, provider_turn_id,
+                provider_tool_name, provider_arguments_json, command, status,
+                provider_result_content, exit_code, requested_at, started_at,
+                completed_at)
+            SELECT gen_random_uuid(), @owner, @agent, @conversation, @run,
+                   1, 2, 'ask-user-call', gen_random_uuid(), @tool, @arguments,
+                   @tool, 'succeeded', '{"status":"awaiting_user"}', 0,
+                   value, value, value
+            FROM now;
+
+            WITH now AS (SELECT clock_timestamp() AS value)
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id,
+                sequence, run_sequence, provider_call_id, provider_turn_id,
+                provider_tool_name, provider_arguments_json, status, error,
+                provider_result_content, requested_at, completed_at)
+            SELECT gen_random_uuid(), @owner, @agent, @conversation, @run,
+                   2, 3, 'invalid-after-ask', gen_random_uuid(), 'exec', '{}',
+                   'malformed_arguments',
+                   'ask_user is terminal and must be the final tool call in a turn.',
+                   '{"error":"terminal tool already completed"}', value, value
+            FROM now;
+            """, connection);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("tool", AskUserTool.Name);
+        command.Parameters.AddWithValue("arguments", arguments);
         await command.ExecuteNonQueryAsync();
     }
 

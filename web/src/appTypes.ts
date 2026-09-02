@@ -163,6 +163,20 @@ export type RegistryProviderStatus = {
 
 export type Turn = { message: Message; run: Run }
 
+export type UserQuestionChoice = {
+  id: string
+  label: string
+  description: string | null
+}
+
+export type UserQuestion = {
+  id: string
+  prompt: string
+  choices: UserQuestionChoice[]
+  allowMultiple: boolean
+  allowCustomResponse: boolean
+}
+
 export type ToolExecution = {
   id: string
   ownerUserId: string
@@ -183,6 +197,7 @@ export type ToolExecution = {
   requestedAt: string
   startedAt: string | null
   completedAt: string | null
+  question: UserQuestion | null
 }
 
 export type ExecJobStatus =

@@ -91,15 +91,16 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
       if (!validKey(turn.id) || typeof turn.content !== 'string' || (!turn.content.trim() && attachmentIds.length === 0) || turn.content.length > MAX_CONTENT_LENGTH || !phases.has(turn.phase as QueuedTurn['phase'])) continue
       if (turn.retryAfterRunId !== undefined && turn.retryAfterRunId !== null && !validKey(turn.retryAfterRunId)) continue
       if (turn.steerRunId !== undefined && !validKey(turn.steerRunId)) continue
+      if (turn.answerToQuestionId !== undefined && !validKey(turn.answerToQuestionId)) continue
       if (turn.error !== undefined && (typeof turn.error !== 'string' || turn.error.length > 1000)) continue
-      let phase = turn.phase as QueuedTurn['phase']; let error = turn.error as string | undefined; let retryAfterRunId = turn.retryAfterRunId as string | null | undefined; const steerRunId = turn.steerRunId as string | undefined
+      let phase = turn.phase as QueuedTurn['phase']; let error = turn.error as string | undefined; let retryAfterRunId = turn.retryAfterRunId as string | null | undefined; const steerRunId = turn.steerRunId as string | undefined; const answerToQuestionId = turn.answerToQuestionId as string | undefined
       if (phase === 'dispatching') { phase = 'failed'; error = AMBIGUOUS_DISPATCH_ERROR; retryAfterRunId = undefined }
       if (phase === 'editing') {
         if (editingTurnRecovered) {
           phase = 'failed'; error = AMBIGUOUS_EDIT_ERROR; retryAfterRunId = undefined
         } else editingTurnRecovered = true
       }
-      queue.push({ id: turn.id, content: turn.content, ...(attachmentIds.length ? { attachmentIds } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(steerRunId !== undefined ? { steerRunId } : {}), ...(error !== undefined ? { error } : {}) })
+      queue.push({ id: turn.id, content: turn.content, ...(attachmentIds.length ? { attachmentIds } : {}), ...(answerToQuestionId !== undefined ? { answerToQuestionId } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(steerRunId !== undefined ? { steerRunId } : {}), ...(error !== undefined ? { error } : {}) })
     }
     if (queue.length) queues[id] = queue
   }

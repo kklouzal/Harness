@@ -14,6 +14,7 @@ import {
   controlEnvelope,
   createActivityReactionState,
   cloakAttachmentKind,
+  cloakCardProjection,
   attachmentMessageContent,
   fatalEnvelope,
   forumRecoveryBatch,
@@ -93,7 +94,7 @@ test('startup rejects insecure gateways unless explicitly enabled', () => {
 
 test('permission manifest covers every enabled Cloak capability', () => {
   assert.deepEqual([...REQUIRED_PERMISSIONS], [
-    'view_text', 'message_send', 'upload_file', 'send_in_thread', 'reaction_add',
+    'view_text', 'message_send', 'embed_link', 'upload_file', 'send_in_thread', 'reaction_add',
     'message_read_history', 'commands', 'voice_connect', 'voice_speak',
   ])
 })
@@ -170,6 +171,7 @@ test('administrator grants satisfy every required effective permission', () => {
   })
   assert.equal(permissions.viewText, true)
   assert.equal(permissions.messageSend, true)
+  assert.equal(permissions.embedLink, true)
   assert.equal(permissions.uploadFile, true)
   assert.equal(permissions.sendInThread, true)
   assert.equal(permissions.reactionAdd, true)
@@ -1000,6 +1002,90 @@ test('native replies and mentions are emitted only on the first outbound part', 
     groupId: 'group', mentions: [{ userId }], replyTo: native.replyTo,
   })
   assert.deepEqual(groupSendOptions(command, null), { groupId: 'group' })
+})
+
+test('semantic turn presentations map to encrypted Cloak cards without truncating the answer', () => {
+  const command = {
+    deliveryId: 'delivery-card', content: 'Complete answer with detail',
+    conversationKind: 'group',
+    scopeId: 'server', conversationId: 'channel', threadId: null,
+    targetUserId: null, groupId: 'group', replyTo: null, mentions: [], attachments: [],
+    presentation: {
+      kind: 'turn_result', title: 'Harness response', summary: 'Complete answer',
+      tone: 'success', footer: null,
+      sections: [
+        { kind: 'reasoning', heading: 'Thinking', content: '🧠'.repeat(1_500),
+          collapsible: true, initiallyExpanded: false, truncated: false },
+        { kind: 'answer', heading: 'Response', content: 'Complete answer with detail',
+          collapsible: false, initiallyExpanded: true, truncated: false },
+      ],
+      metrics: [{ label: 'Context', current: 1_200, maximum: 8_000, unit: 'tokens' }],
+      question: null,
+    },
+  }
+  const card = cloakCardProjection(command)
+  assert.equal(card.content, 'Complete answer with detail')
+  assert.equal(card.embed.title, 'Harness response')
+  assert.equal(card.embed.color, '#22c55e')
+  assert.ok(card.embed.description.startsWith('Thinking\n'))
+  assert.ok(card.embed.description.endsWith(
+    '…\n\nResponse\nComplete answer with detail'))
+  assert.equal(Buffer.from(card.embed.description).toString(), card.embed.description)
+  assert.ok(card.embed.description.length <= 2_048)
+  assert.equal(card.embed.footer.text, 'Context: 1,200 / 8,000 tokens (15%)')
+  assert.equal(card.groupId, 'group')
+})
+
+test('semantic questions render numbered multi-select and custom-response guidance', () => {
+  const command = {
+    deliveryId: 'delivery-question', content: 'Which environments?',
+    conversationKind: 'group', scopeId: 'server', conversationId: 'channel',
+    threadId: null, targetUserId: null, groupId: null, replyTo: null,
+    mentions: [], attachments: [],
+    presentation: {
+      kind: 'question', title: 'Harness question', summary: 'Which environments?',
+      tone: 'informational', footer: 'Context utilization unavailable', sections: [],
+      metrics: [],
+      question: {
+        id: 'question-1', prompt: 'Which environments should I deploy?',
+        allowMultiple: true, allowCustomResponse: true,
+        choices: [
+          { id: '1', label: 'Staging', description: 'Internal validation' },
+          { id: '2', label: 'Production', description: null },
+        ],
+      },
+    },
+  }
+  const card = cloakCardProjection(command)
+  assert.match(card.embed.description, /1\. Staging — Internal validation/)
+  assert.match(card.embed.description, /one or more numbers separated by commas/)
+  assert.match(card.embed.description, /custom response/)
+  assert.equal(card.embed.footer.text, 'Context utilization unavailable')
+})
+
+test('Cloak rich messages fall back to canonical text on unsupported targets or oversized answers', () => {
+  const presentation = {
+    kind: 'turn_result', title: 'Harness response', summary: 'Answer', tone: 'success',
+    footer: null, metrics: [], question: null,
+    sections: [{ kind: 'answer', heading: 'Response', content: 'Answer',
+      collapsible: false, initiallyExpanded: true, truncated: false }],
+  }
+  const base = {
+    deliveryId: 'delivery-fallback', content: 'Answer', conversationKind: 'group',
+    scopeId: 'server', conversationId: 'channel', threadId: null,
+    targetUserId: null, groupId: null, replyTo: null, mentions: [], attachments: [],
+    presentation,
+  }
+  assert.equal(cloakCardProjection({ ...base, threadId: 'thread' }), null)
+  assert.equal(cloakCardProjection({ ...base, conversationKind: 'direct', scopeId: null,
+    targetUserId: 'user' }), null)
+  assert.equal(cloakCardProjection({ ...base,
+    attachments: [{ path: '/tmp/file', fileName: 'file', kind: 'file',
+      mediaType: null, byteLength: 1 }] }), null)
+  assert.equal(cloakCardProjection({ ...base, presentation: { ...presentation,
+    sections: [{ ...presentation.sections[0], content: 'a'.repeat(2_049) }] } }), null)
+  assert.equal(cloakCardProjection({ ...base, presentation: { ...presentation,
+    sections: [{ ...presentation.sections[0], content: '\u0001'.repeat(2_039) }] } }), null)
 })
 
 test('inbound native reply, mention, and attachment metadata stay structured', () => {

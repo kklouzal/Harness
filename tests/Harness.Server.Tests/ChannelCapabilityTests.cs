@@ -405,6 +405,7 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
         Assert.Contains("outboundTypingIndicators", cloak.CapabilityNames);
         Assert.Contains("outboundReactions", cloak.CapabilityNames);
         Assert.Contains("outboundPresence", cloak.CapabilityNames);
+        Assert.Contains("outboundRichMessages", cloak.CapabilityNames);
         Assert.DoesNotContain(descriptors!, descriptor => descriptor.Type == "web");
     }
 

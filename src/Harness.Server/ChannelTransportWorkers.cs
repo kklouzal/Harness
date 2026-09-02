@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -200,11 +201,12 @@ internal sealed class ChannelInboxStore(
             INSERT INTO channel_outbox (
                 id, owner_user_id, account_id, source_event_id, conversation_kind,
                 native_scope_id, native_conversation_id, native_thread_id,
-                native_target_user_id, native_group_id, content)
+                native_target_user_id, native_group_id, content,
+                presentation_pending)
             SELECT gen_random_uuid(), owner_user_id, account_id, id, conversation_kind,
                    native_scope_id, native_conversation_id, native_thread_id,
                    CASE WHEN conversation_kind='direct' THEN native_user_id ELSE NULL END,
-                   native_group_id, @content
+                   native_group_id, @content, true
             FROM finished
             ON CONFLICT (source_event_id) DO NOTHING;
             """;
@@ -772,8 +774,15 @@ internal sealed class ChannelOutboxStore(
     IConfiguration configuration,
     ChannelTransportWakeSignal wakeSignal,
     ChannelTypingWakeSignal typingWakeSignal,
-    ChannelActivityWakeSignal activityWakeSignal)
+    ChannelActivityWakeSignal activityWakeSignal,
+    ConversationContextService contextService,
+    ILogger<ChannelOutboxStore> logger)
 {
+    private static readonly JsonSerializerOptions PresentationJsonOptions = new(
+        JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, false) }
+    };
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -787,11 +796,12 @@ internal sealed class ChannelOutboxStore(
             INSERT INTO channel_outbox (
                 id, owner_user_id, account_id, source_event_id, conversation_kind,
                 native_scope_id, native_conversation_id, native_thread_id,
-                native_target_user_id, native_group_id, content)
+                native_target_user_id, native_group_id, content,
+                presentation_pending)
             SELECT gen_random_uuid(), owner_user_id, account_id, id, conversation_kind,
                    native_scope_id, native_conversation_id, native_thread_id,
                    CASE WHEN conversation_kind='direct' THEN native_user_id ELSE NULL END,
-                   native_group_id, @content
+                   native_group_id, @content, true
             FROM channel_inbound_events WHERE id=@event_id
             ON CONFLICT (source_event_id) DO NOTHING;
             """;
@@ -814,7 +824,8 @@ internal sealed class ChannelOutboxStore(
                 id, owner_user_id, account_id, source_event_id, source_message_id,
                 conversation_kind,
                 native_scope_id, native_conversation_id, native_thread_id,
-                native_target_user_id, native_group_id, content)
+                native_target_user_id, native_group_id, content,
+                presentation_pending)
             SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id,
                    CASE WHEN r.status='succeeded' THEN terminal.id ELSE NULL END,
                    e.conversation_kind, e.native_scope_id, e.native_conversation_id,
@@ -822,7 +833,8 @@ internal sealed class ChannelOutboxStore(
                    CASE WHEN e.conversation_kind='direct' THEN e.native_user_id ELSE NULL END,
                    e.native_group_id,
                    CASE WHEN r.status='succeeded' THEN terminal.content
-                        ELSE 'Harness could not complete that request.' END
+                        ELSE 'Harness could not complete that request.' END,
+                   true
             FROM channel_inbound_events e
             INNER JOIN runs r ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
             LEFT JOIN LATERAL (
@@ -846,8 +858,336 @@ internal sealed class ChannelOutboxStore(
         }
     }
 
+    // Presentation enrichment is deliberately complete before ClaimAsync changes
+    // a row to "sending". Provider metadata lookup can fail or Harness can stop
+    // here without creating an indeterminate-delivery record for a frame that was
+    // never attempted.
+    internal async Task<bool> PrepareNextPresentationAsync(
+        CancellationToken cancellationToken)
+    {
+        const string selectSql = """
+            SELECT o.id, o.content, e.kind, e.disposition, e.run_id,
+                   e.owner_user_id, r.status
+            FROM channel_outbox o
+            INNER JOIN channel_accounts a
+              ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
+            INNER JOIN channel_inbound_events e ON e.id=o.source_event_id
+            LEFT JOIN runs r
+              ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
+            WHERE o.status='queued' AND o.presentation_pending
+              AND o.available_at <= clock_timestamp()
+              AND a.enabled
+              AND a.authentication_state IN ('not_required', 'authenticated')
+            ORDER BY o.available_at, o.created_at, o.id
+            LIMIT 1;
+            """;
+        ChannelPresentationSource? source = null;
+        await using (var connection = new NpgsqlConnection(_connectionString))
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand(selectSql, connection);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+                source = new(
+                    reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3),
+                    reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetGuid(5),
+                    reader.IsDBNull(6) ? null : reader.GetString(6));
+        }
+        if (source is null) return false;
+
+        var projection = await BuildPresentationAsync(source, cancellationToken);
+        const string updateSql = """
+            UPDATE channel_outbox
+            SET content=@content, presentation=@presentation,
+                presentation_pending=false, updated_at=clock_timestamp()
+            WHERE id=@id AND status='queued' AND presentation_pending;
+            """;
+        await using var updateConnection = new NpgsqlConnection(_connectionString);
+        await updateConnection.OpenAsync(cancellationToken);
+        await using var update = new NpgsqlCommand(updateSql, updateConnection);
+        update.Parameters.AddWithValue("id", source.Id);
+        update.Parameters.AddWithValue("content", projection.Content);
+        update.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value =
+            projection.Presentation is null
+                ? DBNull.Value
+                : JsonSerializer.Serialize(
+                    ChannelPresentationContract.Validate(projection.Presentation),
+                    PresentationJsonOptions);
+        return await update.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    private async Task<ChannelPresentationProjection> BuildPresentationAsync(
+        ChannelPresentationSource source,
+        CancellationToken cancellationToken)
+    {
+        if (source.EventKind != "message")
+            return ProjectCommand(source);
+        if (source.RunStatus != "succeeded" || source.RunId is not Guid runId)
+            return ProjectNotice(source.Content, "Harness request failed",
+                ChannelPresentationTone.Error);
+        var displayContent = source.Content.Trim();
+        if (displayContent.Length > ChannelPresentationContract.MaxSectionContentCharacters)
+            return new(source.Content, null);
+
+        var question = await ReadQuestionAsync(
+            source.OwnerUserId, runId, cancellationToken);
+        var metric = await TryReadContextMetricAsync(
+            source.OwnerUserId, runId, cancellationToken);
+        if (question is not null)
+        {
+            var fallback = ChannelPresentationContract.QuestionFallback(question);
+            return new(fallback, new(
+                ChannelPresentationKind.Question,
+                "Harness question",
+                Summary(question.Prompt),
+                [],
+                metric.Metrics,
+                ChannelPresentationTone.Informational,
+                question,
+                metric.Footer));
+        }
+
+        var reasoning = await ReadReasoningExcerptAsync(
+            source.OwnerUserId, runId, cancellationToken);
+        var sections = new List<ChannelPresentationSection>();
+        if (reasoning is not null)
+            sections.Add(new(
+                ChannelPresentationSectionKind.Reasoning,
+                reasoning.Value.Truncated ? "Thinking (excerpt)" : "Thinking",
+                reasoning.Value.Content,
+                Collapsible: true,
+                InitiallyExpanded: false,
+                reasoning.Value.Truncated));
+        sections.Add(new(
+            ChannelPresentationSectionKind.Answer,
+            "Response",
+            displayContent));
+        return new(source.Content, new(
+            ChannelPresentationKind.TurnResult,
+            "Harness response",
+            Summary(displayContent),
+            sections.AsReadOnly(),
+            metric.Metrics,
+            ChannelPresentationTone.Success,
+            Footer: metric.Footer));
+    }
+
+    private static ChannelPresentationProjection ProjectCommand(
+        ChannelPresentationSource source)
+    {
+        var displayContent = source.Content.Trim();
+        if (displayContent.Length > ChannelPresentationContract.MaxSectionContentCharacters)
+            return new(source.Content, null);
+        var title = source.EventKind switch
+        {
+            "status" => "Harness status",
+            "model" => "Harness model",
+            "think" => "Harness thinking",
+            "help" => "Harness commands",
+            "cancel" => "Harness cancellation",
+            "start_fresh" => "Harness conversation",
+            _ => "Harness"
+        };
+        var tone = source.Disposition switch
+        {
+            "command_run_cancelled" or "conversation_rotated" =>
+                ChannelPresentationTone.Success,
+            { } value when value.Contains("unavailable", StringComparison.Ordinal)
+                || value.Contains("failed", StringComparison.Ordinal) =>
+                ChannelPresentationTone.Error,
+            { } value when value.Contains("rejected", StringComparison.Ordinal)
+                || value.Contains("busy", StringComparison.Ordinal)
+                || value.Contains("changed", StringComparison.Ordinal) =>
+                ChannelPresentationTone.Warning,
+            _ => ChannelPresentationTone.Informational
+        };
+        var detail = displayContent.StartsWith(title, StringComparison.Ordinal)
+            && displayContent.Length > title.Length
+            && displayContent[title.Length] is '\r' or '\n'
+                ? displayContent[title.Length..].TrimStart()
+                : displayContent;
+        return new(source.Content, new(
+            ChannelPresentationKind.CommandResult,
+            title,
+            Summary(displayContent),
+            [new(ChannelPresentationSectionKind.Detail, "Details", detail)],
+            Tone: tone));
+    }
+
+    private static ChannelPresentationProjection ProjectNotice(
+        string content,
+        string title,
+        ChannelPresentationTone tone) =>
+        content.Trim().Length > ChannelPresentationContract.MaxSectionContentCharacters
+            ? new(content, null)
+            : new(content, new(
+                ChannelPresentationKind.Notice,
+                title,
+                Summary(content),
+                [new(ChannelPresentationSectionKind.Detail, "Details", content.Trim())],
+                Tone: tone));
+
+    private async Task<UserQuestion?> ReadQuestionAsync(
+        Guid ownerUserId,
+        Guid runId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT id, provider_tool_name, provider_arguments_json, status
+            FROM tool_executions
+            WHERE run_id=@run_id AND owner_user_id=@owner_user_id
+              AND status='succeeded'
+            ORDER BY run_sequence DESC, id DESC LIMIT 1;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("run_id", runId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        if (reader.IsDBNull(1)
+            || !string.Equals(reader.GetString(1), AskUserTool.Name,
+                StringComparison.Ordinal)
+            || reader.IsDBNull(2)
+            || !string.Equals(reader.GetString(3), "succeeded",
+                StringComparison.Ordinal))
+            return null;
+        var executionId = reader.GetGuid(0);
+        var argumentsJson = reader.GetString(2);
+        if (AskUserTool.TryParseArguments(argumentsJson, out var arguments, out _))
+            return AskUserTool.ToQuestion(executionId, arguments!);
+        logger.LogWarning(
+            "Run {RunId} contained invalid durable ask_user arguments; using its plain response",
+            runId);
+        return null;
+    }
+
+    private async Task<ContextMetricProjection> TryReadContextMetricAsync(
+        Guid ownerUserId,
+        Guid runId,
+        CancellationToken cancellationToken)
+    {
+        Guid? conversationId = null;
+        long? providerContextTokens = null;
+        long? providerContextMaximum = null;
+        await using (var connection = new NpgsqlConnection(_connectionString))
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand("""
+                SELECT conversation_id, provider_context_tokens,
+                       provider_context_maximum_tokens
+                FROM runs
+                WHERE id=@run_id AND owner_user_id=@owner_user_id;
+                """, connection);
+            command.Parameters.AddWithValue("run_id", runId);
+            command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                conversationId = reader.GetGuid(0);
+                providerContextTokens = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+                providerContextMaximum = reader.IsDBNull(2) ? null : reader.GetInt64(2);
+            }
+        }
+        if (conversationId is null)
+            return new([], "Context utilization unavailable");
+        if (providerContextTokens is long current
+            && providerContextMaximum is long maximum)
+            return new([new("Context", current, maximum, "tokens")], null);
+
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var estimate = await contextService.EstimateAsync(
+                conversationId.Value, ownerUserId, null, timeout.Token);
+            return estimate is null
+                ? new([], "Context utilization unavailable")
+                : new([new("Context", estimate.CurrentPromptTokens,
+                    estimate.ContextMaximum, "tokens")], null);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogDebug("Context utilization timed out for channel run {RunId}", runId);
+            return new([], "Context utilization unavailable");
+        }
+        catch (Exception exception) when (exception is not NpgsqlException)
+        {
+            logger.LogDebug(exception,
+                "Context utilization was unavailable for channel run {RunId}", runId);
+            return new([], "Context utilization unavailable");
+        }
+    }
+
+    private async Task<ReasoningExcerpt?> ReadReasoningExcerptAsync(
+        Guid ownerUserId,
+        Guid runId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT right(content, 4000), char_length(content) > 4000, total_count
+            FROM (
+                SELECT content, run_sequence, id, count(*) OVER () AS total_count
+                FROM reasoning_messages
+                WHERE run_id=@run_id AND owner_user_id=@owner_user_id
+            ) reasoning
+            ORDER BY run_sequence DESC, id DESC LIMIT 4;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("run_id", runId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var newestFirst = new List<string>();
+        var truncated = false;
+        long total = 0;
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            newestFirst.Add(reader.GetString(0));
+            truncated |= reader.GetBoolean(1);
+            total = reader.GetInt64(2);
+        }
+        if (newestFirst.Count == 0) return null;
+        truncated |= total > newestFirst.Count;
+        newestFirst.Reverse();
+        var content = string.Join("\n\n", newestFirst);
+        if (content.Length > 8_000)
+        {
+            var start = content.Length - 7_999;
+            if (char.IsLowSurrogate(content[start])
+                && char.IsHighSurrogate(content[start - 1]))
+                start++;
+            content = "…" + content[start..];
+            truncated = true;
+        }
+        return new(content.Trim(), truncated);
+    }
+
+    private static string Summary(string content)
+    {
+        var firstLine = content.Split(['\r', '\n'], 2)[0].Trim();
+        var value = firstLine.Length == 0 ? content.Trim() : firstLine;
+        return value.Length <= ChannelPresentationContract.MaxSummaryCharacters
+            ? value
+            : WithEllipsis(value, ChannelPresentationContract.MaxSummaryCharacters);
+    }
+
+    private static string WithEllipsis(string value, int maximum)
+    {
+        if (value.Length <= maximum) return value;
+        var end = maximum - 1;
+        if (end > 0 && char.IsHighSurrogate(value[end - 1])
+            && char.IsLowSurrogate(value[end]))
+            end--;
+        return value[..end] + "…";
+    }
+
     internal async Task<ChannelOutboxItem?> ClaimAsync(CancellationToken cancellationToken)
     {
+        await PrepareNextPresentationAsync(cancellationToken);
         const string sql = """
             WITH recovered AS (
                 UPDATE channel_outbox
@@ -872,7 +1212,7 @@ internal sealed class ChannelOutboxStore(
                 WHERE a.enabled
                   AND a.authentication_state IN ('not_required', 'authenticated')
                   AND o.available_at <= clock_timestamp()
-                  AND o.status='queued'
+                  AND o.status='queued' AND NOT o.presentation_pending
                 ORDER BY o.available_at, o.created_at, o.id
                 FOR UPDATE OF o SKIP LOCKED LIMIT 1
             ), claimed AS (
@@ -892,6 +1232,7 @@ internal sealed class ChannelOutboxStore(
                    claimed.native_scope_id, claimed.native_conversation_id,
                    claimed.native_thread_id, claimed.native_target_user_id,
                    claimed.native_group_id, claimed.content,
+                   claimed.presentation::text,
                    e.native_message_id, e.native_user_id, e.occurred_at,
                    claimed.source_message_id, claimed.owner_user_id
             FROM claimed
@@ -912,6 +1253,7 @@ internal sealed class ChannelOutboxStore(
         string? targetUserId;
         string? groupId;
         string content;
+        ChannelMessagePresentation? presentation;
         ChannelNativeReply? replyTo;
         string sourceNativeUserId;
         Guid? sourceMessageId;
@@ -934,13 +1276,20 @@ internal sealed class ChannelOutboxStore(
             targetUserId = reader.IsDBNull(8) ? null : reader.GetString(8);
             groupId = reader.IsDBNull(9) ? null : reader.GetString(9);
             content = reader.GetString(10);
-            sourceNativeUserId = reader.GetString(12);
-            replyTo = reader.IsDBNull(13)
+            presentation = reader.IsDBNull(11)
                 ? null
-                : new(reader.GetString(11), sourceNativeUserId,
-                    reader.GetDateTime(13));
-            sourceMessageId = reader.IsDBNull(14) ? null : reader.GetGuid(14);
-            ownerUserId = reader.GetGuid(15);
+                : ChannelPresentationContract.Validate(
+                    JsonSerializer.Deserialize<ChannelMessagePresentation>(
+                        reader.GetString(11), PresentationJsonOptions)
+                    ?? throw new ChannelProtocolException(
+                        "Stored channel presentation could not be decoded."));
+            sourceNativeUserId = reader.GetString(13);
+            replyTo = reader.IsDBNull(14)
+                ? null
+                : new(reader.GetString(12), sourceNativeUserId,
+                    reader.GetDateTime(14));
+            sourceMessageId = reader.IsDBNull(15) ? null : reader.GetGuid(15);
+            ownerUserId = reader.GetGuid(16);
         }
         var attachments = sourceMessageId is { } messageId
             ? await ReadAttachmentsAsync(
@@ -952,7 +1301,8 @@ internal sealed class ChannelOutboxStore(
             conversationKind == "group"
                 ? [new ChannelMentionTarget("user", sourceNativeUserId)]
                 : Array.Empty<ChannelMentionTarget>(),
-            attachments);
+            attachments,
+            presentation);
         return new(id, accountId, channelType, attempt, delivery);
     }
 
@@ -1048,6 +1398,25 @@ internal sealed class ChannelOutboxStore(
         return TimeSpan.FromSeconds(baseline * jitter);
     }
 
+    private sealed record ChannelPresentationSource(
+        Guid Id,
+        string Content,
+        string EventKind,
+        string? Disposition,
+        Guid? RunId,
+        Guid OwnerUserId,
+        string? RunStatus);
+
+    private sealed record ChannelPresentationProjection(
+        string Content,
+        ChannelMessagePresentation? Presentation);
+
+    private sealed record ContextMetricProjection(
+        IReadOnlyList<ChannelPresentationMetric> Metrics,
+        string? Footer);
+
+    private readonly record struct ReasoningExcerpt(string Content, bool Truncated);
+
     internal async Task ApplyRejectionAsync(
         ChannelAccountContext account,
         Guid deliveryId,
@@ -1125,12 +1494,16 @@ internal sealed class ChannelOutboxWorker(
                 try
                 {
                     var descriptor = adapters.GetDescriptor(item.ChannelType);
-                    result = item.Delivery.Attachments is { Count: > 0 }
+                    var delivery = descriptor.Supports(
+                        ChannelCapabilities.OutboundRichMessages)
+                        ? item.Delivery
+                        : item.Delivery with { Presentation = null };
+                    result = delivery.Attachments is { Count: > 0 }
                              && !descriptor.Supports(ChannelCapabilities.OutboundAttachments)
                         ? new(ChannelSendOutcome.Failed,
                             $"Channel adapter '{item.ChannelType}' does not support outbound attachments.")
                         : await runtimes.Resolve(item.ChannelType)
-                            .SendAsync(item.AccountId, item.Delivery, stoppingToken);
+                            .SendAsync(item.AccountId, delivery, stoppingToken);
                 }
                 catch (Exception exception) when (
                     exception is UnsupportedChannelTypeException

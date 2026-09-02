@@ -293,6 +293,28 @@ const isNullableTimestamp = (value: unknown): value is string | null =>
 const isNullableInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isInteger(value))
 
+const isUserQuestion = (value: unknown): boolean => {
+  if (!isRecord(value) || !isId(value.id) || value.id.trim() !== value.id ||
+      value.id.length > 50 ||
+      typeof value.prompt !== 'string' || value.prompt.trim() !== value.prompt ||
+      value.prompt.length === 0 || value.prompt.length > 2_000 ||
+      !Array.isArray(value.choices) || value.choices.length < 2 || value.choices.length > 12 ||
+      typeof value.allowMultiple !== 'boolean' ||
+      typeof value.allowCustomResponse !== 'boolean') return false
+  const ids = new Set<string>()
+  return value.choices.every((choice) => {
+    if (!isRecord(choice) || !isId(choice.id) || choice.id.trim() !== choice.id ||
+        choice.id.length > 50 || ids.has(choice.id) ||
+        typeof choice.label !== 'string' || choice.label.trim() !== choice.label ||
+        choice.label.length === 0 || choice.label.length > 200 ||
+        !(choice.description === null ||
+          typeof choice.description === 'string' && choice.description.trim() === choice.description &&
+          choice.description.length > 0 && choice.description.length <= 500)) return false
+    ids.add(choice.id)
+    return true
+  })
+}
+
 export function isToolCallStart(
   value: unknown,
   conversationId: string,
@@ -473,7 +495,10 @@ export function isConversationState(
         typeof tool.stdout !== 'string' || typeof tool.stderr !== 'string' ||
         !isNullableString(tool.error) || !isNullableInteger(tool.exitCode) ||
         !isTimestamp(tool.requestedAt) || !isNullableTimestamp(tool.startedAt) ||
-        !isNullableTimestamp(tool.completedAt)) return false
+        !isNullableTimestamp(tool.completedAt) ||
+        !(tool.question === null || isUserQuestion(tool.question)) ||
+        tool.question !== null &&
+          (tool.status !== 'succeeded' || tool.providerToolName !== 'ask_user')) return false
 
     const run = runById.get(tool.runId)
     return Boolean(run && run.ownerUserId === tool.ownerUserId && tool.agentId === value.agentId)
