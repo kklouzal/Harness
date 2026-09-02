@@ -1,10 +1,10 @@
 # Kubernetes deployment
 
-These manifests deploy source commit `910c76c81a8a244b262ec00d041d1af0a2d9467b` as one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
+These manifests deploy source commit `5589e70cd54dd1a6e563d3512db1ec0756afe122` as one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
 
 ## Assumptions
 
-- Images `harness-server:910c76c`, `harness-exec-runtime:910c76c`, and `harness-web:910c76c` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
+- Images `harness-server:5589e70`, `harness-exec-runtime:5589e70`, and `harness-web:5589e70` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
 - PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value. The target database must already have the `vector` extension installed by a privileged database migration; the non-superuser Harness role only verifies that prerequisite at startup.
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
 - The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `Qwen3-Embedding-4B-Q8_0.gguf`, and returns 2560-dimensional vectors.
@@ -57,7 +57,7 @@ unset HARNESS_IDENTITY_KEY HARNESS_DISPLAY_NAME
 
 ## Build, distribute, and deploy
 
-Build `harness-server:910c76c` and `harness-exec-runtime:910c76c` from the repository root at commit `910c76c81a8a244b262ec00d041d1af0a2d9467b`; build `harness-web:910c76c` from that same commit. Use the server Dockerfile's default `final` stage for the server and its `exec-runtime` target for the sidecar, and use `web/Dockerfile` for the web image. Save, copy, and import the images with `ctr -n k8s.io images import`; this cluster does not use a registry for local Harness images. Exact transfer commands depend on operator access and are intentionally not automated here.
+Build `harness-server:5589e70` and `harness-exec-runtime:5589e70` from the repository root at commit `5589e70cd54dd1a6e563d3512db1ec0756afe122`; build `harness-web:5589e70` from that same commit. Use the server Dockerfile's default `final` stage for the server and its `exec-runtime` target for the sidecar, and use `web/Dockerfile` for the web image. Save, copy, and import the images with `ctr -n k8s.io images import`; this cluster does not use a registry for local Harness images. Exact transfer commands depend on operator access and are intentionally not automated here.
 
 Before apply, recheck that the requested LAN IP is unused:
 
