@@ -1702,6 +1702,125 @@ public sealed class CodexAppServerClientTests
     }
 
     [Fact]
+    public async Task RuntimeSteersTheExactActiveTurnThroughTheProviderNeutralLane()
+    {
+        var turnStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-steer" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new
+                {
+                    id = "turn-steer",
+                    status = "inProgress",
+                    items = Array.Empty<object>()
+                }
+            });
+            turnStarted.SetResult();
+            using var steer = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/steer",
+                steer.RootElement.GetProperty("method").GetString());
+            var parameters = steer.RootElement.GetProperty("params");
+            Assert.Equal("thread-steer", parameters.GetProperty("threadId").GetString());
+            Assert.Equal("turn-steer",
+                parameters.GetProperty("expectedTurnId").GetString());
+            Assert.Equal("replacement instruction", parameters.GetProperty("input")[0]
+                .GetProperty("text").GetString());
+            await ReplyAsync(process, steer, new { turnId = "turn-steer" });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "turn/completed",
+                @params = new
+                {
+                    threadId = "thread-steer",
+                    turn = new
+                    {
+                        id = "turn-steer",
+                        status = "completed",
+                        items = Array.Empty<object>()
+                    }
+                }
+            });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var coordinator = new RunSteeringCoordinator();
+        var runId = Guid.NewGuid();
+        using var steering = coordinator.Register(runId);
+        var pending = runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", Steering: steering),
+            timeout: TimeSpan.FromSeconds(5));
+        await turnStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await coordinator.SteerAsync(
+            runId, "runtime-steer", "replacement instruction");
+
+        var result = await pending;
+
+        Assert.Equal("completed", result.Status);
+        coordinator.Complete(runId);
+        await runtime.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task RuntimeInterruptsPromptlyWhenNativeSteeringIsRejected()
+    {
+        var turnStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start,
+                new { thread = new { id = "thread-steer-fail" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new
+                {
+                    id = "turn-steer-fail",
+                    status = "inProgress",
+                    items = Array.Empty<object>()
+                }
+            });
+            turnStarted.SetResult();
+            using var steer = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/steer",
+                steer.RootElement.GetProperty("method").GetString());
+            await process.WriteServerMessageAsync(new
+            {
+                id = steer.RootElement.GetProperty("id").GetInt64(),
+                error = new { code = -1, message = "steering rejected" }
+            });
+            using var interrupt = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/interrupt",
+                interrupt.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, interrupt, new { });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var coordinator = new RunSteeringCoordinator();
+        var runId = Guid.NewGuid();
+        using var steering = coordinator.Register(runId);
+        var pending = runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", Steering: steering),
+            timeout: TimeSpan.FromSeconds(5));
+        await turnStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(await coordinator.TrySteerAsync(
+            runId, "runtime-steer-fail", "replacement instruction"));
+
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => pending);
+
+        coordinator.Complete(runId);
+        await runtime.DisposeAsync();
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Fact]
     public async Task RuntimeFailsClosedOnInterruptedTerminal()
     {
         var factory = RuntimeFactory(async process =>

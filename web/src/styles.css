@@ -578,6 +578,8 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .message-form { display: grid; grid-template-columns: minmax(0, 1fr) 5.5rem; gap: var(--space-2) var(--space-3); align-items: end; }
 .message-form label { grid-column: 1 / -1; margin-bottom: -0.2rem; }
 .message-form textarea { grid-column: 1 / -1; min-height: 3.5rem; max-height: 11rem; margin: 0; }
+.queue-edit-banner { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 0.45rem 0.6rem; border: 1px solid #a16207; border-radius: 0.35rem; color: #fde68a; background: #422006; font-size: 0.78rem; }
+.queue-edit-banner button { flex: none; padding: 0.25rem 0.5rem; }
 .attachment-controls { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); color: var(--color-muted); font-size: 0.74rem; }
 .attachment-controls button { padding: 0.35rem 0.65rem; white-space: nowrap; }
 .attachment-input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
@@ -603,9 +605,14 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .message-form .queue-retry, .message-form .queue-discard { padding: 0.25rem var(--space-2); color: var(--color-danger); border-color: var(--color-danger-border); background: var(--color-danger-bg); }
 .message-form .queue-retry:hover, .message-form .queue-discard:hover { background: #501329; }
 .queued-turn-list { grid-column: 1 / -1; max-height: 8rem; margin: -0.35rem 0 0; padding: 0; overflow-y: auto; list-style: none; }
-.queued-turn-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 0.5rem; padding: 0.3rem 0; border-top: 1px solid var(--color-border); }
+.queued-turn-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 0.5rem; padding: 0.3rem; border-top: 1px solid var(--color-border); }
+.queued-turn-list li.editing { border-color: #a16207; background: #422006; }
 .queued-turn-preview { overflow: hidden; color: #c8d5d1; font-size: 0.78rem; text-overflow: ellipsis; white-space: nowrap; }
 .queued-turn-phase { color: var(--color-muted-strong); font-size: 0.72rem; }
+.queued-turn-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.35rem; }
+.queued-turn-actions button { padding: 0.25rem var(--space-2); }
+.message-form .queue-steer { color: #99f6e4; border-color: #0f766e; background: #123c35; }
+.message-form .queue-edit { color: #fde68a; border-color: #a16207; background: #422006; }
 .message-submit { width: 5.5rem; white-space: nowrap; }
 
 @media (max-width: 760px) {
@@ -674,6 +681,8 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
   .messages article .message-header { align-items: flex-start; flex-direction: column; gap: 0.15rem; }
   .message-form { padding: 0.5rem; }
   .message-form textarea { min-height: 3.25rem; }
+  .queued-turn-list li { grid-template-columns: minmax(0, 1fr) auto; }
+  .queued-turn-actions { grid-column: 1 / -1; }
   .message-submit, .run-button, .message-form button { min-height: 2.75rem; }
 }
 

@@ -10,6 +10,274 @@ namespace Harness.Server.Tests;
 public sealed class ChannelTransportPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task NativeMutationsConvergeAcrossQueueAndRunningRunAndProjectOutboundFiles()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-mutations-{Guid.NewGuid():N}", "Channel Mutations"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            await ExecuteAsync(connectionString, """
+                UPDATE providers p
+                SET type='codex', base_url=NULL, configuration='{}'::jsonb
+                FROM conversations c
+                WHERE c.id=@id AND c.owner_user_id=@owner
+                  AND p.id=c.provider_id AND p.owner_user_id=c.owner_user_id;
+                """, conversation.Id, owner.Id);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+            var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+            var steering = factory.Services.GetRequiredService<RunSteeringCoordinator>();
+            var account = new ChannelAccountContext(accountId, owner.Id,
+                CloakChannelAdapter.Type,
+                System.Text.Json.JsonSerializer.SerializeToElement(new { }));
+
+            await inbox.ReceiveAsync(account, Envelope("removed", "allowed", "remove me"),
+                CancellationToken.None);
+            await mutations.ReceiveAsync(account, new(
+                "message_edit:removed:v2", "edit", "removed", "server", "channel",
+                "updated before claim"), CancellationToken.None);
+            await mutations.ReceiveAsync(account, new(
+                "message_edit:removed:v2", "edit", "removed", "server", "channel",
+                "updated before claim"), CancellationToken.None);
+            await mutations.ReceiveAsync(account, new(
+                "message_edit:removed:v3", "edit", "removed", "server", "channel",
+                "intermediate value"), CancellationToken.None);
+            await mutations.ReceiveAsync(account, new(
+                "message_edit:removed:v4", "edit", "removed", "server", "channel",
+                "updated before claim"), CancellationToken.None);
+            Assert.Equal("updated before claim", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM channel_inbound_events WHERE native_message_id='removed' AND account_id=@id",
+                accountId));
+            Assert.Equal(3, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM channel_message_mutations WHERE account_id=@id AND native_message_id='removed' AND kind='edit'",
+                accountId));
+            var revisionBeforeDuplicate = await ScalarAsync<int>(connectionString,
+                "SELECT turn_revision FROM channel_inbound_events WHERE native_message_id='removed' AND account_id=@id",
+                accountId);
+            await mutations.ReceiveAsync(account, new(
+                "message_edit:removed:v5", "edit", "removed", "server", "channel",
+                "updated before claim"), CancellationToken.None);
+            Assert.Equal(revisionBeforeDuplicate, await ScalarAsync<int>(connectionString,
+                "SELECT turn_revision FROM channel_inbound_events WHERE native_message_id='removed' AND account_id=@id",
+                accountId));
+            Assert.Equal("message_edit_no_change", await ScalarAsync<string>(
+                connectionString,
+                "SELECT disposition FROM channel_message_mutations WHERE event_key='message_edit:removed:v5' AND account_id=@id",
+                accountId));
+            await mutations.ReceiveAsync(account, new(
+                "message_delete:removed", "delete", "removed", "server", "channel"),
+                CancellationToken.None);
+            Assert.Equal("ignored", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE native_message_id='removed' AND account_id=@id",
+                accountId));
+
+            await inbox.ReceiveAsync(account, Envelope("fifo-first", "allowed", "first"),
+                CancellationToken.None);
+            await inbox.ReceiveAsync(account, Envelope("fifo-second", "allowed", "second"),
+                CancellationToken.None);
+            var fifoFirst = Require(await inbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("fifo-first", fifoFirst.NativeMessageId);
+            await inbox.RequeueAsync(fifoFirst.Id, TimeSpan.FromMinutes(1),
+                "waiting_for_active_run", CancellationToken.None);
+            Assert.Null(await inbox.ClaimAsync(CancellationToken.None));
+            await ExecuteAsync(connectionString, """
+                UPDATE channel_inbound_events
+                SET available_at=clock_timestamp()
+                WHERE id=@id;
+                """, fifoFirst.Id, owner.Id);
+            Assert.Equal(fifoFirst.Id,
+                Require(await inbox.ClaimAsync(CancellationToken.None)).Id);
+            await inbox.FinishAsync(fifoFirst.Id, "ignored", "test_complete", null,
+                CancellationToken.None);
+            var fifoSecond = Require(await inbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("fifo-second", fifoSecond.NativeMessageId);
+            await inbox.FinishAsync(fifoSecond.Id, "ignored", "test_complete", null,
+                CancellationToken.None);
+
+            await inbox.ReceiveAsync(account, Envelope("queued", "allowed", "queued original"),
+                CancellationToken.None);
+            var queuedReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await CreateInboxWorker(factory, inbox).ProcessAsync(
+                queuedReceipt, CancellationToken.None);
+            var queuedRunId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", queuedReceipt.Id);
+            await mutations.ReceiveAsync(account, new(
+                "message_edit:queued:v2", "edit", "queued", "server", "channel",
+                "queued replacement"), CancellationToken.None);
+            Assert.Equal("queued replacement", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM messages WHERE run_id=@id AND role='user'", queuedRunId));
+            await mutations.ReceiveAsync(account, new(
+                "message_delete:queued", "delete", "queued", "server", "channel"),
+                CancellationToken.None);
+            Assert.Equal("cancelled", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM runs WHERE id=@id", queuedRunId));
+            Assert.Equal("[Deleted channel message.]", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM messages WHERE run_id=@id AND role='user'", queuedRunId));
+
+            await inbox.ReceiveAsync(account,
+                Envelope("active", "allowed", "original") with
+                {
+                    RepliedTo = new ChannelNativeReply(
+                        "quoted-message", "quoted-user", DateTime.UtcNow, "quoted content")
+                }, CancellationToken.None);
+            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await CreateInboxWorker(factory, inbox).ProcessAsync(receipt, CancellationToken.None);
+            var runId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+            await ExecuteAsync(connectionString, """
+                UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@id;
+                """, runId, owner.Id);
+            using var registration = steering.Register(runId);
+            var activeEdit = mutations.ReceiveAsync(account, new(
+                "message_edit:active:v2", "edit", "active", "server", "channel",
+                "replacement"), CancellationToken.None);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await using (var instructions = registration.ReadAllAsync(timeout.Token)
+                             .GetAsyncEnumerator())
+            {
+                Assert.True(await instructions.MoveNextAsync());
+                Assert.Contains("replacement", instructions.Current.Content, StringComparison.Ordinal);
+                Assert.Contains("quoted-message", instructions.Current.Content, StringComparison.Ordinal);
+                Assert.Contains("quoted content", instructions.Current.Content, StringComparison.Ordinal);
+                instructions.Current.Accept();
+            }
+            await activeEdit;
+            var canonicalReplacement = await ScalarAsync<string>(connectionString,
+                "SELECT content FROM messages WHERE run_id=@id AND role='user'", runId);
+            Assert.Contains("quoted-message", canonicalReplacement, StringComparison.Ordinal);
+            Assert.Contains("quoted content", canonicalReplacement, StringComparison.Ordinal);
+            Assert.EndsWith("replacement", canonicalReplacement, StringComparison.Ordinal);
+            await mutations.ReceiveAsync(account, new(
+                "message_delete:active", "delete", "active", "server", "channel"),
+                CancellationToken.None);
+            Assert.Equal("cancelled", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM runs WHERE id=@id", runId));
+            Assert.Equal("[Deleted channel message.]", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM messages WHERE run_id=@id AND role='user'", runId));
+            steering.Complete(runId);
+
+            await inbox.ReceiveAsync(account, Envelope(
+                "unsteerable", "allowed", "unsteerable original"), CancellationToken.None);
+            var unsteerableReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await CreateInboxWorker(factory, inbox).ProcessAsync(
+                unsteerableReceipt, CancellationToken.None);
+            var unsteerableRunId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id",
+                unsteerableReceipt.Id);
+            await ExecuteAsync(connectionString, """
+                UPDATE runs
+                SET status='running', started_at=clock_timestamp(), provider_type='llama.cpp'
+                WHERE id=@id;
+                """, unsteerableRunId, owner.Id);
+            await mutations.ReceiveAsync(account, new(
+                "message_edit:unsteerable:v2", "edit", "unsteerable", "server", "channel",
+                "unsteerable replacement"), CancellationToken.None);
+            Assert.Equal("cancelled", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM runs WHERE id=@id", unsteerableRunId));
+            Assert.Equal("[Superseded by edited channel message.]",
+                await ScalarAsync<string>(connectionString,
+                    "SELECT content FROM messages WHERE run_id=@id AND role='user'",
+                    unsteerableRunId));
+            Assert.Equal("received", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id",
+                unsteerableReceipt.Id));
+            Assert.Equal(1, await ScalarAsync<int>(connectionString,
+                "SELECT turn_revision FROM channel_inbound_events WHERE id=@id",
+                unsteerableReceipt.Id));
+            var replacementReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal(unsteerableReceipt.Id, replacementReceipt.Id);
+            await CreateInboxWorker(factory, inbox).ProcessAsync(
+                replacementReceipt, CancellationToken.None);
+            var replacementRunId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id",
+                unsteerableReceipt.Id);
+            Assert.NotEqual(unsteerableRunId, replacementRunId);
+            Assert.Equal("unsteerable replacement", await ScalarAsync<string>(
+                connectionString,
+                "SELECT content FROM messages WHERE run_id=@id AND role='user'",
+                replacementRunId));
+            Assert.EndsWith(":1", await ScalarAsync<string>(connectionString,
+                "SELECT request_id FROM runs WHERE id=@id", replacementRunId),
+                StringComparison.Ordinal);
+            await ExecuteAsync(connectionString, """
+                UPDATE runs
+                SET status='cancelled', completed_at=clock_timestamp()
+                WHERE id=@id;
+                """, replacementRunId, owner.Id);
+
+            await inbox.ReceiveAsync(account,
+                Envelope("file-response", "allowed", "make file") with
+                {
+                    OccurredAt = null
+                }, CancellationToken.None);
+            var fileReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await CreateInboxWorker(factory, inbox).ProcessAsync(
+                fileReceipt, CancellationToken.None);
+            var fileRunId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", fileReceipt.Id);
+            await CompleteRunAsync(connectionString, fileRunId, owner.Id, conversation.Id,
+                "attached response");
+            var assistantMessageId = await ScalarAsync<Guid>(connectionString,
+                "SELECT id FROM messages WHERE run_id=@id AND role='assistant'", fileRunId);
+            var bytes = "outbound bytes"u8.ToArray();
+            await InsertMessageAttachmentAsync(
+                connectionString, owner.Id, conversation.AgentId,
+                conversation.Id, assistantMessageId, bytes);
+            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            var delivery = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Null(delivery.Delivery.ReplyTo);
+            Assert.Equal("allowed",
+                Assert.Single(delivery.Delivery.Mentions!).NativeId);
+            var attachment = Assert.Single(delivery.Delivery.Attachments!);
+            Assert.Equal("answer.txt", attachment.FileName);
+            await using var attachmentStream = await attachment.OpenReadAsync(
+                CancellationToken.None);
+            using var memory = new MemoryStream();
+            await attachmentStream.CopyToAsync(memory);
+            Assert.Equal(bytes, memory.ToArray());
+
+            await inbox.ReceiveAsync(account,
+                Envelope("failed-file-response", "allowed", "fail with a partial file"),
+                CancellationToken.None);
+            var failedFileReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await CreateInboxWorker(factory, inbox).ProcessAsync(
+                failedFileReceipt, CancellationToken.None);
+            var failedFileRunId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id",
+                failedFileReceipt.Id);
+            await CompleteRunAsync(connectionString, failedFileRunId, owner.Id,
+                conversation.Id, "partial response");
+            var partialAssistantId = await ScalarAsync<Guid>(connectionString,
+                "SELECT id FROM messages WHERE run_id=@id AND role='assistant'",
+                failedFileRunId);
+            await InsertMessageAttachmentAsync(
+                connectionString, owner.Id, conversation.AgentId,
+                conversation.Id, partialAssistantId, bytes);
+            await ExecuteAsync(connectionString, """
+                UPDATE runs
+                SET status='failed', error='test failure'
+                WHERE id=@id;
+                """, failedFileRunId, owner.Id);
+            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            var failedDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("Harness could not complete that request.",
+                failedDelivery.Delivery.Content);
+            Assert.Empty(failedDelivery.Delivery.Attachments!);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task VoiceTurnsUseTheirOwnAdmissionAndPlaybackLedger()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -198,6 +466,32 @@ public sealed class ChannelTransportPostgreSqlTests
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT activity_reaction_cleanup_required FROM channel_inbound_events WHERE id=@id",
                 receipt.Id));
+
+            await inbox.ReceiveAsync(account,
+                Envelope("orphaned-activity", "allowed", "work"),
+                CancellationToken.None);
+            var orphaned = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await inboxWorker.ProcessAsync(orphaned, CancellationToken.None);
+            var orphanedRunId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", orphaned.Id);
+            await activityWorker.ReconcileOnceAsync(CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT activity_reaction_cleanup_required FROM channel_inbound_events WHERE id=@id",
+                orphaned.Id));
+            await ExecuteAsync(connectionString, """
+                UPDATE runs
+                SET status='cancelled', completed_at=clock_timestamp()
+                WHERE id=@id;
+                UPDATE channel_inbound_events
+                SET status='failed', run_id=NULL, disposition='replacement_failed',
+                    updated_at=clock_timestamp()
+                WHERE run_id=@id;
+                """, orphanedRunId, owner.Id);
+            await activityWorker.ReconcileOnceAsync(CancellationToken.None);
+            Assert.Equal(ChannelTurnActivity.None, recorder.Updates[^1].Activity);
+            Assert.False(await ScalarAsync<bool>(connectionString,
+                "SELECT activity_reaction_cleanup_required FROM channel_inbound_events WHERE id=@id",
+                orphaned.Id));
         }
         finally
         {
@@ -758,6 +1052,81 @@ public sealed class ChannelTransportPostgreSqlTests
                 "SELECT status FROM channel_inbound_events WHERE id=@id", deniedReceipt.Id));
             Assert.Equal(0, plugin.DownloadCount);
 
+            var mutationService = factory.Services
+                .GetRequiredService<ChannelMessageMutationService>();
+            var racedEdit = Envelope("attachment-edit-race", "allowed", "old text") with
+            {
+                Attachments =
+                [
+                    new("old-native-file", "old.txt", "file", "text/plain", null,
+                        new("server", "channel", null))
+                ]
+            };
+            await inbox.ReceiveAsync(account, racedEdit, CancellationToken.None);
+            var staleReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await attachmentIngress.StageAsync(
+                staleReceipt, conversation.Id, conversation.AgentId,
+                CancellationToken.None);
+            await mutationService.ReceiveAsync(account, new(
+                "message_edit:attachment-edit-race:v2", "edit",
+                "attachment-edit-race", "server", "channel", "new text",
+                [new("old-native-file", "new.txt", "file", "text/plain")]),
+                CancellationToken.None);
+            await worker.ProcessAsync(staleReceipt, CancellationToken.None);
+            Assert.Equal("received", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id", staleReceipt.Id));
+            Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM message_attachments WHERE source_channel_event_id=@id",
+                staleReceipt.Id));
+            var revisedReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal(staleReceipt.Id, revisedReceipt.Id);
+            Assert.Equal(1, revisedReceipt.TurnRevision);
+            Assert.Equal("new text", revisedReceipt.Content);
+            Assert.Equal("old-native-file", Assert.Single(revisedReceipt.Attachments).NativeId);
+            Assert.Equal("new.txt", Assert.Single(revisedReceipt.Attachments).FileName);
+            await worker.ProcessAsync(revisedReceipt, CancellationToken.None);
+            var revisedRunId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", revisedReceipt.Id);
+            Assert.Equal("new text", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM messages WHERE run_id=@id AND role='user'", revisedRunId));
+            Assert.Equal("new.txt", await ScalarAsync<string>(connectionString, """
+                SELECT original_file_name
+                FROM message_attachments
+                WHERE source_channel_event_id=@id AND message_id IS NOT NULL;
+                """, revisedReceipt.Id));
+            await ExecuteAsync(connectionString, """
+                UPDATE runs SET status='cancelled', completed_at=clock_timestamp()
+                WHERE id=@id;
+                UPDATE message_attachments
+                SET message_id=NULL, ordinal=NULL, attached_at=NULL
+                WHERE source_channel_event_id=(
+                    SELECT id FROM channel_inbound_events WHERE run_id=@id);
+                """, revisedRunId, owner.Id);
+            await attachmentIngress.DiscardAsync(revisedReceipt, CancellationToken.None);
+
+            var stagedDelete = Envelope("attachment-delete-race", "allowed", "delete me") with
+            {
+                Attachments =
+                [
+                    new("delete-native-file", "delete.txt", "file", "text/plain", null,
+                        new("server", "channel", null))
+                ]
+            };
+            await inbox.ReceiveAsync(account, stagedDelete, CancellationToken.None);
+            var deleteReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await attachmentIngress.StageAsync(
+                deleteReceipt, conversation.Id, conversation.AgentId,
+                CancellationToken.None);
+            await mutationService.ReceiveAsync(account, new(
+                "message_delete:attachment-delete-race", "delete",
+                "attachment-delete-race", "server", "channel"),
+                CancellationToken.None);
+            Assert.Equal("ignored", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id", deleteReceipt.Id));
+            Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM message_attachments WHERE source_channel_event_id=@id",
+                deleteReceipt.Id));
+
             var envelope = Envelope("attachment-message", "allowed", "inspect") with
             {
                 Attachments =
@@ -792,7 +1161,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 relative = reader.GetString(4);
                 Assert.False(await reader.ReadAsync());
             }
-            Assert.Equal(1, plugin.DownloadCount);
+            Assert.Equal(5, plugin.DownloadCount);
             Assert.Equal(plugin.Bytes, await File.ReadAllBytesAsync(Path.Combine(
                 factory.Services.GetRequiredService<WorkspaceSettings>()
                     .EnsureAgentWorkspace(conversation.AgentId),
@@ -824,7 +1193,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 await ScalarAsync<string>(connectionString,
                     "SELECT content FROM channel_outbox WHERE source_event_id=@id",
                     excessiveReceipt.Id));
-            Assert.Equal(4, plugin.DownloadCount);
+            Assert.Equal(8, plugin.DownloadCount);
             Assert.Single(Directory.GetDirectories(Path.Combine(
                 factory.Services.GetRequiredService<WorkspaceSettings>()
                     .EnsureAgentWorkspace(conversation.AgentId),
@@ -1038,6 +1407,36 @@ public sealed class ChannelTransportPostgreSqlTests
         await command.ExecuteNonQueryAsync();
     }
 
+    private static async Task InsertMessageAttachmentAsync(
+        string connectionString,
+        Guid ownerId,
+        Guid agentId,
+        Guid conversationId,
+        Guid messageId,
+        byte[] bytes)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO message_attachments (
+                id, owner_user_id, agent_id, conversation_id, message_id,
+                ordinal, original_file_name, kind, media_type, byte_length,
+                sha256, content, workspace_relative_path, attached_at)
+            VALUES (gen_random_uuid(), @owner, @agent, @conversation, @message,
+                0, 'answer.txt', 'file', 'text/plain', @length,
+                @sha, @content, 'outbox/answer.txt', clock_timestamp());
+            """, connection);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("message", messageId);
+        command.Parameters.AddWithValue("length", bytes.LongLength);
+        command.Parameters.AddWithValue("sha",
+            System.Security.Cryptography.SHA256.HashData(bytes));
+        command.Parameters.AddWithValue("content", bytes);
+        await command.ExecuteNonQueryAsync();
+    }
+
     private static async Task<T> ScalarAsync<T>(
         string connectionString,
         string sql,
@@ -1107,6 +1506,23 @@ public sealed class ChannelTransportPostgreSqlTests
         Assert.NotNull(value);
         return value!;
     }
+
+    private static ChannelInboxWorker CreateInboxWorker(
+        DatabaseApplicationFactory factory,
+        ChannelInboxStore inbox) => new(
+        inbox,
+        factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
+        factory.Services.GetRequiredService<IChannelConversationControl>(),
+        factory.Services.GetRequiredService<ChannelCommandService>(),
+        factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
+        factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
+        factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
+        factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
+        factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+        factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
+        factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
+        factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
+        NullLogger<ChannelInboxWorker>.Instance);
 
     private sealed class AttachmentPlugin(byte[] bytes) :
         IChannelPlugin,

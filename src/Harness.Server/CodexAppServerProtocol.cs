@@ -9,6 +9,7 @@ internal static class CodexAppServerProtocol
     internal const string ThreadResumeMethod = "thread/resume";
     internal const string ThreadInjectItemsMethod = "thread/inject_items";
     internal const string TurnStartMethod = "turn/start";
+    internal const string TurnSteerMethod = "turn/steer";
     internal const string TurnInterruptMethod = "turn/interrupt";
     internal const string TurnCompletedMethod = "turn/completed";
     internal const string ThreadTokenUsageUpdatedMethod = "thread/tokenUsage/updated";
@@ -170,6 +171,12 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("environments"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<JsonElement>? Environments = null);
 
     internal sealed record TurnStartResponse([property: JsonPropertyName("turn")] Turn Turn);
+    internal sealed record TurnSteerParams(
+        [property: JsonPropertyName("threadId")] string ThreadId,
+        [property: JsonPropertyName("input")] IReadOnlyList<TextUserInput> Input,
+        [property: JsonPropertyName("expectedTurnId")] string ExpectedTurnId);
+    internal sealed record TurnSteerResponse(
+        [property: JsonPropertyName("turnId")] string TurnId);
     internal sealed record TurnInterruptParams(
         [property: JsonPropertyName("threadId")] string ThreadId,
         [property: JsonPropertyName("turnId")] string TurnId);

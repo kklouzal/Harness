@@ -24,6 +24,7 @@ import {
   nativeSendProjection,
   isRegisteredControlText,
   matchesActivityMessage,
+  messageMutationEnvelope,
   parseStartup,
   parseDirectControl,
   parseRecoveredServerControl,
@@ -92,7 +93,7 @@ test('startup rejects insecure gateways unless explicitly enabled', () => {
 
 test('permission manifest covers every enabled Cloak capability', () => {
   assert.deepEqual([...REQUIRED_PERMISSIONS], [
-    'view_text', 'message_send', 'send_in_thread', 'reaction_add',
+    'view_text', 'message_send', 'upload_file', 'send_in_thread', 'reaction_add',
     'message_read_history', 'commands', 'voice_connect', 'voice_speak',
   ])
 })
@@ -169,6 +170,7 @@ test('administrator grants satisfy every required effective permission', () => {
   })
   assert.equal(permissions.viewText, true)
   assert.equal(permissions.messageSend, true)
+  assert.equal(permissions.uploadFile, true)
   assert.equal(permissions.sendInThread, true)
   assert.equal(permissions.reactionAdd, true)
   assert.equal(permissions.messageReadHistory, true)
@@ -192,6 +194,51 @@ test('outbound commands enforce Cloak DM and server-channel topology', () => {
     scopeId: null, targetUserId: null }), /Invalid group/)
   assert.equal(validateSendCommand({ ...base, conversationKind: 'group',
     scopeId: 'server', targetUserId: null, threadId: 'post' }).threadId, 'post')
+  assert.equal(validateSendCommand({ ...base, conversationKind: 'group',
+    scopeId: 'server', targetUserId: null, attachments: [{
+      path: '/private/file', fileName: 'report.pdf', kind: 'file',
+      mediaType: 'application/pdf', byteLength: 123,
+    }] }).attachments.length, 1)
+  assert.throws(() => validateSendCommand({ ...base, conversationKind: 'group',
+    scopeId: 'server', targetUserId: null, attachments: [{
+      path: '/private/file', fileName: 'large.bin', kind: 'file',
+      mediaType: null, byteLength: 11 * 1024 * 1024,
+    }] }), /Invalid Cloak send/)
+})
+
+test('message mutations are bounded, revision-safe, and never trust an author field', () => {
+  const edit = messageMutationEnvelope({
+    messageId: 'message', serverId: 'server', channelId: 'channel',
+    content: 'updated [file:0f01-aaaa:notes.txt]',
+  }, 'edit', 'observation-1')
+  assert.equal(edit.type, 'message_mutation')
+  assert.equal(edit.kind, 'edit')
+  assert.equal(edit.content, 'updated')
+  assert.deepEqual(edit.attachments, [{
+    nativeId: '0f01-aaaa', fileName: 'notes.txt', kind: 'file', mediaType: null,
+  }])
+  assert.match(edit.eventKey, /^message_edit:[0-9a-f]{64}$/)
+  const repeatedValue = messageMutationEnvelope({
+    messageId: 'message', serverId: 'server', channelId: 'channel',
+    content: 'updated',
+  }, 'edit', 'observation-2')
+  assert.notEqual(edit.eventKey, repeatedValue.eventKey)
+  const removed = messageMutationEnvelope({
+    messageId: 'message', serverId: 'server', channelId: 'channel',
+  }, 'delete')
+  assert.deepEqual(removed, {
+    type: 'message_mutation',
+    eventKey: removed.eventKey,
+    kind: 'delete', messageId: 'message', scopeId: 'server',
+    conversationId: 'channel', content: null, attachments: [],
+  })
+  assert.match(removed.eventKey, /^message_delete:[0-9a-f]{64}$/)
+  assert.equal(removed.eventKey, messageMutationEnvelope({
+    messageId: 'message', serverId: 'server', channelId: 'channel',
+  }, 'delete').eventKey)
+  assert.throws(() => messageMutationEnvelope({
+    messageId: 'message', serverId: 'server', channelId: 'channel', content: '',
+  }, 'edit'), /empty, undecryptable/)
 })
 
 test('typing commands require an exact server-channel target and boolean state', () => {

@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { lstat, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { lstat, readFile, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
 import {
   ChannelType, Client, CloakActionError, Op, VoiceMediaSession,
@@ -44,7 +45,7 @@ const LEGACY_ACTIVITY_REACTION_IDS = Object.freeze(Object.fromEntries(
   ALL_ACTIVITY_REACTIONS.map((reaction) => [reaction, reaction])))
 
 export const REQUIRED_PERMISSIONS = Object.freeze([
-  'view_text', 'message_send', 'send_in_thread', 'reaction_add',
+  'view_text', 'message_send', 'upload_file', 'send_in_thread', 'reaction_add',
   'message_read_history', 'commands', 'voice_connect', 'voice_speak',
 ])
 
@@ -126,6 +127,7 @@ export function permissionsEnvelope(permissions) {
     serverId: permissions.serverId,
     viewText: granted(permissions.view_text),
     messageSend: granted(permissions.message_send),
+    uploadFile: granted(permissions.upload_file),
     sendInThread: granted(permissions.send_in_thread),
     reactionAdd: granted(permissions.reaction_add),
     messageReadHistory: granted(permissions.message_read_history),
@@ -181,7 +183,18 @@ export function validateSendCommand(command) {
           || !Number.isFinite(Date.parse(command.replyTo.occurredAt)))
       || !Array.isArray(command.mentions) || command.mentions.length > 100
       || command.mentions.some((mention) => mention?.kind !== 'user'
-          || !validString(mention.nativeId))) {
+          || !validString(mention.nativeId))
+      || command.attachments != null && !Array.isArray(command.attachments)
+      || (command.attachments ?? []).length > 8
+      || (command.attachments ?? []).some((attachment) => !attachment
+          || !validString(attachment.path, 4_096)
+          || !validString(attachment.fileName, 255)
+          || !['file', 'image', 'video', 'audio'].includes(attachment.kind)
+          || attachment.mediaType != null && !validString(attachment.mediaType, 200)
+          || !Number.isSafeInteger(attachment.byteLength)
+          || attachment.byteLength < 0 || attachment.byteLength > MAX_ATTACHMENT_BYTES)
+      || (command.attachments ?? []).reduce(
+        (total, attachment) => total + attachment.byteLength, 0) > 25 * 1024 * 1024) {
     throw new Error('Invalid Cloak send command.')
   }
   if (command.conversationKind === 'direct') {
@@ -193,6 +206,40 @@ export function validateSendCommand(command) {
     throw new Error('Invalid group Cloak delivery target.')
   }
   return command
+}
+
+export function messageMutationEnvelope(event, kind, observationId = randomUUID()) {
+  if (!event || !['edit', 'delete'].includes(kind)
+      || !validString(event.messageId)
+      || !validString(event.serverId)
+      || !validString(event.channelId)
+      || !validString(observationId, 100)
+      || kind === 'edit' && typeof event.content !== 'string')
+    throw inboundError('Cloak did not provide a valid message mutation.')
+  let content = null
+  if (kind === 'edit') {
+    const attachments = inboundAttachments({ content: event.content })
+    content = attachmentMessageContent(event.content, attachments)
+    if (!validString(content, MAX_INBOUND_CONTENT_CHARS))
+      throw inboundError('Cloak message edit is empty, undecryptable, or too large.')
+  }
+  // Cloak does not expose a native edit revision. A content-only key would
+  // incorrectly suppress a legitimate B -> C -> B edit, so each live edit
+  // observation gets an identity while deletes remain naturally idempotent.
+  const fingerprint = createHash('sha256').update(JSON.stringify([
+    kind, event.messageId, event.serverId, event.channelId, content,
+    kind === 'edit' ? observationId : 'deleted',
+  ]), 'utf8').digest('hex')
+  return {
+    type: 'message_mutation',
+    eventKey: `message_${kind}:${fingerprint}`,
+    kind,
+    messageId: event.messageId,
+    scopeId: event.serverId,
+    conversationId: event.channelId,
+    content,
+    attachments: kind === 'edit' ? inboundAttachments({ content: event.content }) : [],
+  }
 }
 
 export function validateAttachmentCommand(command) {
@@ -761,20 +808,60 @@ function classifySendError(reason) {
     return { outcome: 'retryable', error }
   if (reason && typeof reason === 'object' && Number.isInteger(reason.code))
     return { outcome: 'rejected', error, rejectionCode: reason.code }
+  if (Number.isInteger(reason?.status)
+      && (reason.status === 0 || reason.status === 429 || reason.status >= 500))
+    return { outcome: 'retryable', error }
   return { outcome: 'failed', error }
+}
+
+async function readOutboundAttachment(attachment) {
+  const path = resolve(attachment.path)
+  const rel = relative(mediaRoot, path)
+  if (!rel || rel.startsWith('..') || resolve(mediaRoot, rel) !== path)
+    throw new Error('Cloak outbound attachment escaped its private spool.')
+  const stat = await lstat(path)
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== attachment.byteLength
+      || stat.size > MAX_ATTACHMENT_BYTES)
+    throw new Error('Cloak outbound attachment spool is invalid.')
+  const bytes = await readFile(path)
+  if (bytes.length !== attachment.byteLength)
+    throw new Error('Cloak outbound attachment changed while being read.')
+  return { name: attachment.fileName, bytes,
+    ...(attachment.mediaType == null ? {} : { contentType: attachment.mediaType }) }
 }
 
 async function handleSend(command) {
   if (!client?.user) throw new Error('Cloak client is not ready.')
   validateSendCommand(command)
-  rememberSend(command)
   let dispatched = false
+  let remembered = false
+  const rememberDispatch = () => {
+    if (!remembered) { rememberSend(command); remembered = true }
+  }
   try {
     const native = nativeSendProjection(command)
     const chunks = splitForSend(native.content)
-    for (let index = 0; index < chunks.length; index++) {
+    const attachments = command.attachments ?? []
+    let index = 0
+    if (attachments.length > 0) {
+      const file = await readOutboundAttachment(attachments[0])
+      rememberDispatch()
+      if (command.conversationKind === 'direct') {
+        await client.sendFileDM(command.targetUserId, file, {
+          text: chunks[0], ...(native.replyTo ? { replyTo: native.replyTo } : {}),
+        })
+      } else {
+        await client.sendFile(command.scopeId, command.conversationId, file, {
+          ...(groupSendOptions(command, native) ?? {}), text: chunks[0],
+        })
+      }
+      dispatched = true
+      index = 1
+    }
+    for (; index < chunks.length; index++) {
       const chunk = chunks[index]
       const first = index === 0 ? native : null
+      rememberDispatch()
       if (command.conversationKind === 'direct') {
         await client.sendDM(command.targetUserId, chunk,
           first?.replyTo ? { replyTo: first.replyTo } : undefined)
@@ -782,6 +869,17 @@ async function handleSend(command) {
         await client.send(command.scopeId, command.conversationId, chunk,
           groupSendOptions(command, first))
       }
+      dispatched = true
+    }
+    for (let attachmentIndex = 1; attachmentIndex < attachments.length;
+      attachmentIndex++) {
+      const file = await readOutboundAttachment(attachments[attachmentIndex])
+      rememberDispatch()
+      if (command.conversationKind === 'direct')
+        await client.sendFileDM(command.targetUserId, file)
+      else
+        await client.sendFile(command.scopeId, command.conversationId, file,
+          groupSendOptions(command))
       dispatched = true
     }
     emit({ type: 'send_result', deliveryId: command.deliveryId, outcome: 'indeterminate' })
@@ -1327,6 +1425,22 @@ async function start(raw) {
     }
   }
   activeClient.on('messageCreate', ingestMessage)
+  activeClient.on('messageUpdate', (event) => {
+    try { emit(messageMutationEnvelope(event, 'edit')) }
+    catch (reason) {
+      emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_message_edit',
+        eventKey: validString(event?.messageId) ? `message_edit:${event.messageId}` : null })
+    }
+  })
+  activeClient.on('messageDelete', (event) => {
+    try {
+      emit(messageMutationEnvelope(event, 'delete'))
+      recentMessages.delete(event.messageId)
+    } catch (reason) {
+      emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_message_delete',
+        eventKey: validString(event?.messageId) ? `message_delete:${event.messageId}` : null })
+    }
+  })
   activeClient.on('threadUpdate', recoverThreadActivity)
   activeClient.on('threadUpdate', (event) =>
     emitTopology('subconversation_changed', event))

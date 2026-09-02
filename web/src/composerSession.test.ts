@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  AMBIGUOUS_EDIT_ERROR,
   AMBIGUOUS_DISPATCH_ERROR,
   COMPOSER_SESSION_KEY,
   createQueueItemId,
@@ -78,7 +79,10 @@ test('invalid entries and phases are ignored without discarding valid siblings',
 
 test('ambiguous dispatching head becomes explicit failure and preserves FIFO', () => {
   const decoded = decodeComposerSession(JSON.stringify({ version: 1, drafts: {}, queues: { c1: [
-    { id: 'stable-one', content: 'possibly sent', phase: 'dispatching' },
+    {
+      id: 'stable-one', content: 'possibly sent', phase: 'dispatching',
+      steerRunId: 'run-steer',
+    },
     { id: 'stable-two', content: 'next', phase: 'pending' },
   ] } }))
   assert.deepEqual(decoded.queues.c1.map(({ id, content, phase }) => ({ id, content, phase })), [
@@ -86,6 +90,39 @@ test('ambiguous dispatching head becomes explicit failure and preserves FIFO', (
     { id: 'stable-two', content: 'next', phase: 'pending' },
   ])
   assert.equal(decoded.queues.c1[0].error, AMBIGUOUS_DISPATCH_ERROR)
+  assert.equal(decoded.queues.c1[0].steerRunId, 'run-steer')
+})
+
+test('a reload preserves an unfinished queue edit without making it dispatchable', () => {
+  const state = decodeComposerSession(JSON.stringify({
+    version: 2,
+    drafts: { conversation: 'unsaved edit text' },
+    queues: {
+      conversation: [
+        { id: 'first', content: 'original', phase: 'editing' },
+        { id: 'second', content: 'later', phase: 'pending' },
+      ],
+    },
+    conversations: {},
+  }))
+  assert.equal(state.queues.conversation[0]?.phase, 'editing')
+  assert.deepEqual(state.queues.conversation.map((turn) => turn.id), ['first', 'second'])
+  assert.equal(state.drafts.conversation, 'unsaved edit text')
+})
+
+test('reload fails a second impossible simultaneous edit closed', () => {
+  const state = decodeComposerSession(JSON.stringify({
+    version: 2,
+    drafts: {},
+    queues: {
+      first: [{ id: 'one', content: 'one', phase: 'editing' }],
+      second: [{ id: 'two', content: 'two', phase: 'editing' }],
+    },
+    conversations: {},
+  }))
+  assert.equal(state.queues.first[0]?.phase, 'editing')
+  assert.equal(state.queues.second[0]?.phase, 'failed')
+  assert.equal(state.queues.second[0]?.error, AMBIGUOUS_EDIT_ERROR)
 })
 
 test('the stable deployed key reads and upgrades v1 drafts and FIFO queues', () => {

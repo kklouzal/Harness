@@ -297,6 +297,9 @@ internal sealed class CloakChannelAdapter(
       IChannelInboundMentionsCapability,
       IChannelOutboundMentionsCapability,
       IChannelInboundAttachmentsCapability,
+      IChannelOutboundAttachmentsCapability,
+      IChannelInboundMessageEditsCapability,
+      IChannelInboundMessageDeletesCapability,
       IChannelOutboundReactionsCapability,
       IChannelOutboundTypingIndicatorsCapability,
       IChannelOutboundPresenceCapability,
@@ -326,6 +329,9 @@ internal sealed class CloakChannelAdapter(
         ChannelCapabilities.InboundMentions |
         ChannelCapabilities.OutboundMentions |
         ChannelCapabilities.InboundAttachments |
+        ChannelCapabilities.OutboundAttachments |
+        ChannelCapabilities.InboundMessageEdits |
+        ChannelCapabilities.InboundMessageDeletes |
         ChannelCapabilities.OutboundReactions |
         ChannelCapabilities.OutboundTypingIndicators |
         ChannelCapabilities.OutboundPresence |
@@ -658,6 +664,16 @@ internal sealed class CloakBridgeLauncher(
                     "Could not remove orphaned Cloak attachment {AttachmentPath}", orphan);
             }
         }
+        foreach (var orphan in Directory.EnumerateFiles(mediaRoot, "*.outbound"))
+        {
+            try { File.Delete(orphan); }
+            catch (IOException exception)
+            {
+                logger.LogWarning(exception,
+                    "Could not remove orphaned Cloak outbound attachment {AttachmentPath}",
+                    orphan);
+            }
+        }
         var start = new ProcessStartInfo
         {
             FileName = settings.NodeExecutablePath,
@@ -777,11 +793,51 @@ internal sealed class CloakBridgeProcess(
         ChannelDelivery delivery,
         CancellationToken cancellationToken)
     {
+        var outboundFiles = new List<string>();
         var completion = new TaskCompletionSource<ChannelSendResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate) _pending.Add(delivery.Id, completion);
+        var dispatchAttempted = false;
         try
         {
+            var attachments = new List<object>();
+            long aggregateBytes = 0;
+            foreach (var attachment in delivery.Attachments
+                         ?? Array.Empty<ChannelAttachmentUpload>())
+            {
+                aggregateBytes = checked(aggregateBytes + attachment.ByteLength);
+                if (attachments.Count >= AttachmentLimits.MaxFilesPerTurn
+                    || attachment.ByteLength is < 0 or > AttachmentLimits.MaxFileBytes
+                    || aggregateBytes > AttachmentLimits.MaxTurnBytes)
+                    throw new ChannelProtocolException(
+                        "Cloak outbound attachments exceed the delivery limit.");
+                var path = Path.Combine(mediaRoot, $"{Guid.NewGuid():N}.outbound");
+                outboundFiles.Add(path);
+                await using (var destination = new FileStream(
+                    path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                    64 * 1024, FileOptions.Asynchronous | FileOptions.WriteThrough))
+                await using (var source = await attachment.OpenReadAsync(cancellationToken))
+                {
+                    if (!OperatingSystem.IsWindows())
+                        File.SetUnixFileMode(path,
+                            UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    await CopyExactAsync(
+                        source, destination, attachment.ByteLength, cancellationToken);
+                    await destination.FlushAsync(cancellationToken);
+                    if (destination.Length != attachment.ByteLength)
+                        throw new ChannelProtocolException(
+                            "Cloak outbound attachment length changed during delivery.");
+                }
+                attachments.Add(new
+                {
+                    path,
+                    fileName = attachment.FileName,
+                    kind = attachment.Kind,
+                    mediaType = attachment.MediaType,
+                    byteLength = attachment.ByteLength
+                });
+            }
+            dispatchAttempted = true;
             await WriteAsync(new
             {
                 type = "send",
@@ -804,7 +860,8 @@ internal sealed class CloakBridgeProcess(
                     {
                         kind = mention.Kind,
                         nativeId = mention.NativeId
-                    })
+                    }),
+                attachments
             }, cancellationToken);
             return await completion.Task.WaitAsync(TimeSpan.FromMinutes(2), cancellationToken);
         }
@@ -813,10 +870,51 @@ internal sealed class CloakBridgeProcess(
             return new(ChannelSendOutcome.Indeterminate,
                 "Cloak did not report a local send outcome before the timeout.");
         }
+        catch (Exception exception) when (
+            !dispatchAttempted && !cancellationToken.IsCancellationRequested)
+        {
+            // Attachment materialization is wholly local. A failure before the
+            // bridge command cannot be an indeterminate provider delivery.
+            return new(ChannelSendOutcome.Failed, exception.Message);
+        }
         finally
         {
             lock (_gate) _pending.Remove(delivery.Id);
+            foreach (var path in outboundFiles)
+            {
+                try { File.Delete(path); }
+                catch (Exception exception) when (
+                    exception is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogWarning(exception,
+                        "Could not remove Cloak outbound attachment spool {Path}", path);
+                }
+            }
         }
+    }
+
+    internal static async Task CopyExactAsync(
+        Stream source,
+        Stream destination,
+        long expectedBytes,
+        CancellationToken cancellationToken)
+    {
+        var buffer = new byte[64 * 1024];
+        long remaining = expectedBytes;
+        while (remaining > 0)
+        {
+            var read = await source.ReadAsync(
+                buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)),
+                cancellationToken);
+            if (read == 0)
+                throw new ChannelProtocolException(
+                    "Cloak outbound attachment ended before its declared length.");
+            await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+            remaining -= read;
+        }
+        if (await source.ReadAsync(buffer.AsMemory(0, 1), cancellationToken) != 0)
+            throw new ChannelProtocolException(
+                "Cloak outbound attachment exceeded its declared length.");
     }
 
     internal Task SetForumTargetsAsync(

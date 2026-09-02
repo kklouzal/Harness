@@ -19,6 +19,7 @@ import {
   dispatchableHead,
   removeDispatchedHead,
   removeLocalQueuedTurn,
+  restoreEditingQueuedTurn,
   queuedTurnPreview,
   shouldWaitForTerminalAfterConflict,
   transitionQueuedTurn,
@@ -217,6 +218,7 @@ import {
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
+type SteerRunResponse = { disposition: 'steered' | 'restart' }
 
 export function App() {
   const [composerRecovery] = useState(() => {
@@ -322,6 +324,20 @@ export function App() {
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
     () => composerRecovery.session.queues,
   )
+  const [editingQueuedTurn, setEditingQueuedTurn] = useState<{
+    conversationId: string
+    original: QueuedTurn
+  } | null>(() => {
+    for (const [conversationId, queue] of Object.entries(composerRecovery.session.queues)) {
+      const original = queue.find((turn) => turn.phase === 'editing')
+      if (original) return {
+        conversationId,
+        original: restoreEditingQueuedTurn(original),
+      }
+    }
+    return null
+  })
+  const [steeringQueuedTurnId, setSteeringQueuedTurnId] = useState<string | null>(null)
   const [composerConversations, setComposerConversations] = useState(
     () => composerRecovery.session.conversations,
   )
@@ -476,6 +492,9 @@ export function App() {
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
     : EMPTY_QUEUED_TURNS
+  const editedQueuedTurn = editingQueuedTurn?.conversationId === selectedConversationId
+    ? queuedTurns.find((turn) => turn.id === editingQueuedTurn.original.id) ?? null
+    : null
   const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const durableContextRevision = `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}`
@@ -584,6 +603,13 @@ export function App() {
       setComposerStorageWarning('Same-tab reload recovery is unavailable because browser session storage could not be updated. Keep this tab open; composing and sending still work.')
     }
   }, [composerSessionFingerprint])
+
+  useEffect(() => {
+    if (!editingQueuedTurn) return
+    const current = queuedTurnsByConversation[editingQueuedTurn.conversationId]
+      ?.find((turn) => turn.id === editingQueuedTurn.original.id)
+    if (!current || current.phase !== 'editing') setEditingQueuedTurn(null)
+  }, [editingQueuedTurn, queuedTurnsByConversation])
 
   useEffect(() => {
     setComposerConversations((current) => {
@@ -1901,6 +1927,22 @@ export function App() {
   function postMessage(event: FormEvent) {
     event.preventDefault()
     const content = messageContent
+    if (selectedConversationId && editedQueuedTurn) {
+      if (!content.trim() && (editedQueuedTurn.attachmentIds?.length ?? 0) === 0) return
+      const conversationId = selectedConversationId
+      setQueuedTurnsByConversation((current) => ({
+        ...current,
+        [conversationId]: updateQueuedTurn(
+          current[conversationId] ?? [],
+          editedQueuedTurn.id,
+          (turn) => transitionQueuedTurn({ ...turn, content }, 'pending'),
+        ),
+      }))
+      setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
+      setEditingQueuedTurn(null)
+      setChannelError('mutation', null)
+      return
+    }
     if (!selectedConversationId || uploadingAttachments
         || (!content.trim() && stagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
@@ -2029,6 +2071,10 @@ export function App() {
 
   function retryFailedQueuedTurn() {
     if (!selectedConversationId || !failedQueuedTurn) return
+    if (failedQueuedTurn.steerRunId) {
+      void steerQueuedTurn(failedQueuedTurn, failedQueuedTurn.steerRunId)
+      return
+    }
     const conversationId = selectedConversationId
     setQueuedTurnsByConversation((current) => ({
       ...current,
@@ -2046,6 +2092,11 @@ export function App() {
     const conversationId = selectedConversationId
     const discarded = (queuedTurnsByConversation[conversationId] ?? [])
       .find((turn) => turn.id === turnId)
+    if (editingQueuedTurn?.conversationId === conversationId
+        && editingQueuedTurn.original.id === turnId) {
+      setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
+      setEditingQueuedTurn(null)
+    }
     setQueuedTurnsByConversation((current) => {
       const queue = current[conversationId] ?? []
       const remaining = removeLocalQueuedTurn(queue, turnId)
@@ -2061,6 +2112,145 @@ export function App() {
         `/api/conversations/${conversationId}/attachments/${attachmentId}`,
         { method: 'DELETE' },
       ).catch(() => undefined)
+    }
+  }
+
+  function beginQueuedTurnEdit(turn: QueuedTurn) {
+    const conversationId = selectedConversationId
+    if (!conversationId || turn.phase === 'dispatching') return
+    if (turn.steerRunId) {
+      setChannelError(
+        'mutation',
+        'Resolve or delete this ambiguous steering attempt before editing it.',
+        { conversationId },
+      )
+      return
+    }
+    if (editingQueuedTurn) {
+      setChannelError(
+        'mutation',
+        'Finish or cancel the queued message edit already in progress.',
+        { conversationId },
+      )
+      return
+    }
+    if (messageContent.trim() || stagedAttachments.length > 0) {
+      setChannelError(
+        'mutation',
+        'Queue or clear the current draft before editing a queued message.',
+        { conversationId },
+      )
+      return
+    }
+    setEditingQueuedTurn({ conversationId, original: turn })
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(
+        current[conversationId] ?? [], turn.id,
+        (item) => ({ ...item, phase: 'editing' }),
+      ),
+    }))
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, turn.content))
+    setChannelError('mutation', null)
+  }
+
+  function cancelQueuedTurnEdit() {
+    if (!editingQueuedTurn) return
+    const { conversationId, original } = editingQueuedTurn
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(
+        current[conversationId] ?? [], original.id,
+        (turn) => turn.phase === 'editing' ? original : turn,
+      ),
+    }))
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
+    setEditingQueuedTurn(null)
+  }
+
+  function steerQueuedHead() {
+    const conversationId = selectedConversationId
+    const turn = queuedTurns[0]
+    const run = activeRun
+    if (!conversationId || !run || run.status !== 'running' || !turn
+        || turn.phase === 'dispatching' || turn.phase === 'editing'
+        || turn.steerRunId || (turn.attachmentIds?.length ?? 0) > 0
+        || steeringQueuedTurnId) return
+    void steerQueuedTurn(turn, run.id)
+  }
+
+  async function steerQueuedTurn(turn: QueuedTurn, runId: string) {
+    const conversationId = selectedConversationId
+    if (!conversationId || queuedTurns[0]?.id !== turn.id
+        || turn.phase === 'dispatching' || turn.phase === 'editing'
+        || (turn.attachmentIds?.length ?? 0) > 0 || steeringQueuedTurnId) return
+    setSteeringQueuedTurnId(turn.id)
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(
+        current[conversationId] ?? [], turn.id,
+        (item) => transitionQueuedTurn(
+          item, 'dispatching', undefined, undefined, runId),
+      ),
+    }))
+    try {
+      const result = await api<SteerRunResponse>(
+        `/api/runs/${runId}/steer`,
+        jsonRequest({ content: turn.content, requestId: turn.id }),
+      )
+      if (result.disposition === 'steered') {
+        setQueuedTurnsByConversation((current) => ({
+          ...current,
+          [conversationId]: removeDispatchedHead(
+            current[conversationId] ?? [], turn.id),
+        }))
+        try {
+          const refreshed = await api<Message[]>(
+            `/api/conversations/${conversationId}/messages`)
+          if (selectedConversationIdRef.current === conversationId)
+            setMessages((current) => mergeOrdered(current, refreshed))
+        } catch { /* The durable SSE snapshot remains the fallback. */ }
+      } else {
+        setQueuedTurnsByConversation((current) => ({
+          ...current,
+          [conversationId]: updateQueuedTurn(
+            current[conversationId] ?? [], turn.id,
+            (item) => transitionQueuedTurn(item, 'pending'),
+          ),
+        }))
+        try {
+          const cancelled = await api<Run>(`/api/runs/${runId}`)
+          if (selectedConversationIdRef.current === conversationId)
+            setRuns((current) => mergeOrdered(current, [cancelled]))
+        } catch { /* The accepted restart and durable SSE snapshot remain authoritative. */ }
+      }
+      setChannelError('mutation', null)
+    } catch (reason) {
+      const sendAsNextTurn = reason instanceof ApiError
+        && reason.status === 409
+        && (reason.code === 'run_terminal' || reason.code === 'transcript_limit')
+      setQueuedTurnsByConversation((current) => ({
+        ...current,
+        [conversationId]: updateQueuedTurn(
+          current[conversationId] ?? [], turn.id,
+          (item) => transitionQueuedTurn(
+            item,
+            sendAsNextTurn ? 'pending' : 'failed',
+            undefined,
+            sendAsNextTurn
+              ? undefined
+              : reason instanceof Error ? reason.message : 'Could not steer the active run.',
+            sendAsNextTurn ? undefined : runId,
+          ),
+        ),
+      }))
+      try {
+        const observed = await api<Run>(`/api/runs/${runId}`)
+        if (selectedConversationIdRef.current === conversationId)
+          setRuns((current) => mergeOrdered(current, [observed]))
+      } catch { /* SSE or the normal refresh remains the fallback. */ }
+    } finally {
+      setSteeringQueuedTurnId((current) => current === turn.id ? null : current)
     }
   }
 
@@ -3394,6 +3584,13 @@ export function App() {
           {selectedConversation && (
             <form className="message-form" onSubmit={postMessage}>
               <label htmlFor="message">{messageLabel}</label>
+              {editedQueuedTurn && (
+                <div className="queue-edit-banner" role="status">
+                  Editing queued message {queuedTurns.findIndex((turn) =>
+                    turn.id === editedQueuedTurn.id) + 1}; saving keeps its queue position.
+                  <button onClick={cancelQueuedTurnEdit} type="button">Cancel edit</button>
+                </div>
+              )}
               <textarea
                 aria-describedby="message-queue-status"
                 aria-keyshortcuts="Enter"
@@ -3421,13 +3618,14 @@ export function App() {
                 <input
                   aria-label="Choose files"
                   className="attachment-input"
+                  disabled={Boolean(editedQueuedTurn)}
                   multiple
                   onChange={(event) => void uploadAttachments(event.target.files)}
                   ref={attachmentInputRef}
                   type="file"
                 />
                 <button
-                  disabled={uploadingAttachments || stagedAttachments.length >= 8}
+                  disabled={Boolean(editedQueuedTurn) || uploadingAttachments || stagedAttachments.length >= 8}
                   onClick={() => attachmentInputRef.current?.click()}
                   type="button"
                 >
@@ -3484,33 +3682,61 @@ export function App() {
                 )}
               </div>
               {queuedTurns.length > 0 && (
-                <ol aria-label="Locally queued turns" className="queued-turn-list">
+                <ol aria-label="Queued turns" className="queued-turn-list">
                   {queuedTurns.map((turn, index) => (
-                    <li key={turn.id}>
+                    <li className={turn.phase === 'editing' ? 'editing' : undefined} key={turn.id}>
                       <span className="queued-turn-preview">
                         {index + 1}. {queuedTurnPreview(turn.content)}{(turn.attachmentIds?.length ?? 0) > 0
                           ? ` · ${turn.attachmentIds!.length} file${turn.attachmentIds!.length === 1 ? '' : 's'}`
                           : ''}
                       </span>
                       <span className="queued-turn-phase">
-                        {turn.phase === 'dispatching' ? 'Sending' : turn.phase === 'failed' ? 'Failed' : 'Waiting'}
+                        {steeringQueuedTurnId === turn.id
+                          ? 'Steering'
+                          : turn.phase === 'dispatching'
+                            ? 'Sending'
+                            : turn.phase === 'editing'
+                              ? 'Editing'
+                              : turn.phase === 'failed' ? 'Failed' : 'Waiting'}
                       </span>
                       {turn.phase !== 'dispatching' && (
-                        <button
-                          aria-label={`Discard queued turn ${index + 1}`}
-                          className="queue-discard"
-                          onClick={() => discardQueuedTurn(turn.id)}
-                          type="button"
-                        >
-                          Discard
-                        </button>
+                        <span className="queued-turn-actions">
+                          {index === 0 && activeRun?.status === 'running'
+                            && turn.phase !== 'editing' && !turn.steerRunId && (
+                              <button
+                                aria-label="Steer active run with first queued turn"
+                                className="queue-steer"
+                                disabled={Boolean(steeringQueuedTurnId)
+                                  || (turn.attachmentIds?.length ?? 0) > 0}
+                                onClick={() => void steerQueuedHead()}
+                                title={(turn.attachmentIds?.length ?? 0) > 0
+                                  ? 'Queued messages with files run as normal turns so attachments are preserved.'
+                                  : 'Send this queued message into the active run now.'}
+                                type="button"
+                              >Steer</button>
+                            )}
+                          {turn.phase !== 'editing' && !turn.steerRunId && (
+                            <button
+                              aria-label={`Edit queued turn ${index + 1}`}
+                              className="queue-edit"
+                              onClick={() => beginQueuedTurnEdit(turn)}
+                              type="button"
+                            >Edit</button>
+                          )}
+                          <button
+                            aria-label={`Delete queued turn ${index + 1}`}
+                            className="queue-discard"
+                            onClick={() => discardQueuedTurn(turn.id)}
+                            type="button"
+                          >Delete</button>
+                        </span>
                       )}
                     </li>
                   ))}
                 </ol>
               )}
-              <button className="message-submit" disabled={uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0)} type="submit">
-                {composerActionLabel(Boolean(activeRun), queuedTurns.length)}
+              <button className="message-submit" disabled={uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
+                {editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
               </button>
             </form>
           )}

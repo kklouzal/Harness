@@ -10,7 +10,9 @@ internal enum ConversationTurnAdmissionStatus
     ProviderDisabled,
     ProviderUnsupported,
     Busy,
-    RequestConflict
+    RequestConflict,
+    SourceRemoved,
+    SourceChanged
 }
 
 internal sealed record ConversationTurnAdmissionOutcome(

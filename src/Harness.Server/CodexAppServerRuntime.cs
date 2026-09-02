@@ -12,7 +12,8 @@ internal sealed record CodexAppServerExecution(
     string? ReasoningEffort = null,
     string? DeveloperInstructions = null,
     IReadOnlyList<JsonElement>? HistoryItems = null,
-    Func<HarnessSubagentActivity, ValueTask>? SubagentActivityCallback = null);
+    Func<HarnessSubagentActivity, ValueTask>? SubagentActivityCallback = null,
+    IRunSteeringSource? Steering = null);
 
 internal sealed record CodexAppServerEvent(
     string Kind,
@@ -232,11 +233,53 @@ internal sealed class CodexAppServerRuntime(
             if (!string.Equals(startedTurn.Status, "inProgress", StringComparison.Ordinal))
                 throw new CodexAppServerProtocolException("Codex app-server turn/start returned a non-running turn.");
 
-            var result = await CollectAsync(
-                connection, notifications, threadId, turnId, null,
-                orderedDynamicToolHandler, onContentDelta, onReasoningDelta,
-                execution.SubagentActivityCallback,
-                executionTimeout, cancellationToken);
+            using var steeringLifetime = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken);
+            Exception? steeringFailure = null;
+            var steeringTask = execution.Steering is null
+                ? Task.CompletedTask
+                : PumpSteeringAsync(
+                    connection, execution.Steering, threadId, turnId,
+                    executionTimeout, steeringLifetime.Token).ContinueWith(task =>
+                    {
+                        if (task.Exception is { } failure)
+                        {
+                            steeringFailure = failure.GetBaseException();
+                            // Do not let the obsolete, unsteered provider turn
+                            // continue consuming tools/tokens until it happens
+                            // to finish. Collect observes this linked cancellation.
+                            steeringLifetime.Cancel();
+                        }
+                    }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            CodexAppServerResult result;
+            try
+            {
+                result = await CollectAsync(
+                    connection, notifications, threadId, turnId, null,
+                    orderedDynamicToolHandler, onContentDelta, onReasoningDelta,
+                    execution.SubagentActivityCallback,
+                    executionTimeout, steeringLifetime.Token);
+            }
+            catch (OperationCanceledException) when (steeringFailure is not null)
+            {
+                await TryInterruptAsync(connection, threadId, turnId);
+                throw new CodexAppServerProtocolException(
+                    "Codex app-server could not apply an in-flight steering update.",
+                    steeringFailure);
+            }
+            finally
+            {
+                await steeringLifetime.CancelAsync();
+                await steeringTask;
+            }
+            if (steeringFailure is not null)
+            {
+                await TryInterruptAsync(connection, threadId, turnId);
+                throw new CodexAppServerProtocolException(
+                    "Codex app-server could not apply an in-flight steering update.",
+                    steeringFailure);
+            }
             return result;
         }
         catch (TimeoutException)
@@ -257,6 +300,46 @@ internal sealed class CodexAppServerRuntime(
     }
 
     public ValueTask DisposeAsync() => connectionHost.DisposeAsync();
+
+    private static async Task PumpSteeringAsync(
+        CodexAppServerConnection connection,
+        IRunSteeringSource steering,
+        string threadId,
+        string turnId,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        RunSteeringInstruction? current = null;
+        try
+        {
+            await foreach (var instruction in steering.ReadAllAsync(cancellationToken))
+            {
+                current = instruction;
+                var response = await connection.RequestAsync<
+                    CodexAppServerProtocol.TurnSteerResponse>(
+                    CodexAppServerProtocol.TurnSteerMethod,
+                    new CodexAppServerProtocol.TurnSteerParams(
+                        threadId,
+                        [CodexAppServerProtocol.TextUserInput.FromText(instruction.Content)],
+                        turnId),
+                    timeout,
+                    cancellationToken);
+                RequireMatchingId(response.TurnId, turnId, "steered turn");
+                instruction.Accept();
+                current = null;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The provider turn ended; its steering lane ends with it.
+            current?.Close();
+        }
+        catch (Exception exception)
+        {
+            current?.Reject(exception);
+            throw;
+        }
+    }
 
     private static async Task<CodexAppServerResult> CollectAsync(
         CodexAppServerConnection connection,

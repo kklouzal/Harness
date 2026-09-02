@@ -38,6 +38,7 @@ internal sealed class CodexProviderAdapter(
     IProviderNativeContinuationCapability,
     IProviderInlineToolExecutionCapability,
     IProviderPromptCachingCapability,
+    IProviderRunSteeringCapability,
     IProviderAuthenticationCapability,
     IProviderInteractiveAuthenticationCapability
 {
@@ -52,7 +53,8 @@ internal sealed class CodexProviderAdapter(
         ProviderCapabilities.ModelCatalog | ProviderCapabilities.Health |
         ProviderCapabilities.Authentication |
         ProviderCapabilities.InteractiveAuthentication |
-        ProviderCapabilities.PromptCaching,
+        ProviderCapabilities.PromptCaching |
+        ProviderCapabilities.RunSteering,
         []);
 
     public string ProviderType => ProviderTypes.Codex;
@@ -310,7 +312,8 @@ internal sealed class CodexProviderAdapter(
                 ReasoningEffort: request.ReasoningEffort,
                 DeveloperInstructions: input.DeveloperInstructions,
                 HistoryItems: input.HistoryItems,
-                SubagentActivityCallback: request.SubagentActivityCallback);
+                SubagentActivityCallback: request.SubagentActivityCallback,
+                Steering: request.Steering);
 
         async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleLegacyAsync(
             CodexAppServerProtocol.DynamicToolCallParams call,

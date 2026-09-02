@@ -3,10 +3,13 @@ import type { QueuedTurn } from './composerQueue.ts'
 // Keep the deployed key stable; payload versions migrate in decodeComposerSession.
 export const COMPOSER_SESSION_KEY = 'harness.composer-session.v1'
 export const AMBIGUOUS_DISPATCH_ERROR = 'Delivery status is unknown after reload. Inspect conversation history before retrying.'
+export const AMBIGUOUS_EDIT_ERROR = 'More than one queued edit was recovered. Review this item before retrying it.'
 const MAX_CONTENT_LENGTH = 20_000
 const MAX_ID_LENGTH = 200
 const MAX_TITLE_LENGTH = 200
-const phases = new Set<QueuedTurn['phase']>(['pending', 'dispatching', 'waiting-for-terminal', 'failed'])
+const phases = new Set<QueuedTurn['phase']>([
+  'pending', 'editing', 'dispatching', 'waiting-for-terminal', 'failed',
+])
 
 export type ComposerConversationMetadata = { agentId: string; title: string }
 export type ComposerSessionState = {
@@ -75,6 +78,7 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
   if (record.drafts && typeof record.drafts === 'object' && !Array.isArray(record.drafts))
     for (const [id, content] of Object.entries(record.drafts)) if (validKey(id) && typeof content === 'string' && content.length <= MAX_CONTENT_LENGTH) drafts[id] = content
   const queues: Record<string, QueuedTurn[]> = {}
+  let editingTurnRecovered = false
   if (record.queues && typeof record.queues === 'object' && !Array.isArray(record.queues)) for (const [id, candidate] of Object.entries(record.queues)) {
     if (!validKey(id) || !Array.isArray(candidate)) continue
     const queue: QueuedTurn[] = []
@@ -86,10 +90,16 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
         : []
       if (!validKey(turn.id) || typeof turn.content !== 'string' || (!turn.content.trim() && attachmentIds.length === 0) || turn.content.length > MAX_CONTENT_LENGTH || !phases.has(turn.phase as QueuedTurn['phase'])) continue
       if (turn.retryAfterRunId !== undefined && turn.retryAfterRunId !== null && !validKey(turn.retryAfterRunId)) continue
+      if (turn.steerRunId !== undefined && !validKey(turn.steerRunId)) continue
       if (turn.error !== undefined && (typeof turn.error !== 'string' || turn.error.length > 1000)) continue
-      let phase = turn.phase as QueuedTurn['phase']; let error = turn.error as string | undefined; let retryAfterRunId = turn.retryAfterRunId as string | null | undefined
+      let phase = turn.phase as QueuedTurn['phase']; let error = turn.error as string | undefined; let retryAfterRunId = turn.retryAfterRunId as string | null | undefined; const steerRunId = turn.steerRunId as string | undefined
       if (phase === 'dispatching') { phase = 'failed'; error = AMBIGUOUS_DISPATCH_ERROR; retryAfterRunId = undefined }
-      queue.push({ id: turn.id, content: turn.content, ...(attachmentIds.length ? { attachmentIds } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(error !== undefined ? { error } : {}) })
+      if (phase === 'editing') {
+        if (editingTurnRecovered) {
+          phase = 'failed'; error = AMBIGUOUS_EDIT_ERROR; retryAfterRunId = undefined
+        } else editingTurnRecovered = true
+      }
+      queue.push({ id: turn.id, content: turn.content, ...(attachmentIds.length ? { attachmentIds } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(steerRunId !== undefined ? { steerRunId } : {}), ...(error !== undefined ? { error } : {}) })
     }
     if (queue.length) queues[id] = queue
   }

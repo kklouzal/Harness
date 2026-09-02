@@ -1222,6 +1222,32 @@ internal sealed class DatabaseInitializer(
             ON runs (conversation_id, request_id)
             WHERE request_id IS NOT NULL;
 
+        -- User-originated in-flight steering is idempotent and auditable. A pending
+        -- row closes the small commit-to-provider delivery gap: an identical retry
+        -- may safely re-offer the instruction without appending it to history twice.
+        CREATE TABLE IF NOT EXISTS run_steering_requests (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            conversation_id uuid NOT NULL,
+            run_id uuid NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
+            request_id text NOT NULL CHECK (
+                request_id=btrim(request_id)
+                AND char_length(request_id) BETWEEN 1 AND 200),
+            content text NOT NULL CHECK (
+                btrim(content) <> '' AND char_length(content) <= 20000),
+            disposition text NOT NULL CHECK (disposition IN ('steer','restart')),
+            delivery_status text NOT NULL CHECK (
+                delivery_status IN ('pending','delivered')),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            delivered_at timestamp with time zone,
+            UNIQUE (run_id, request_id),
+            CHECK ((delivery_status='pending' AND delivered_at IS NULL)
+                   OR (delivery_status='delivered' AND delivered_at IS NOT NULL))
+        );
+
+        CREATE INDEX IF NOT EXISTS run_steering_requests_conversation_time_idx
+            ON run_steering_requests (conversation_id, created_at, id);
+
         DO $migration$
         BEGIN
             IF NOT EXISTS (
@@ -1242,6 +1268,22 @@ internal sealed class DatabaseInitializer(
                 ALTER TABLE runs
                     ADD CONSTRAINT runs_id_owner_conversation_key
                     UNIQUE (id, owner_user_id, conversation_id);
+            END IF;
+        END
+        $migration$;
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'run_steering_requests'::regclass
+                  AND conname = 'run_steering_requests_run_identity_fkey'
+            ) THEN
+                ALTER TABLE run_steering_requests
+                    ADD CONSTRAINT run_steering_requests_run_identity_fkey
+                    FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                    REFERENCES runs (id, owner_user_id, conversation_id)
+                    ON DELETE CASCADE;
             END IF;
         END
         $migration$;
@@ -3558,6 +3600,9 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS native_attachments jsonb NOT NULL DEFAULT '[]'::jsonb;
         ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS turn_revision integer NOT NULL DEFAULT 0
+                CHECK (turn_revision >= 0);
+        ALTER TABLE channel_inbound_events
             DROP CONSTRAINT IF EXISTS channel_inbound_events_native_metadata_check;
         ALTER TABLE channel_inbound_events
             ADD CONSTRAINT channel_inbound_events_native_metadata_check CHECK (
@@ -3582,12 +3627,76 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_inbound_events_work_idx
             ON channel_inbound_events (available_at, created_at, id)
             WHERE status IN ('received', 'processing');
+        CREATE INDEX IF NOT EXISTS channel_inbound_events_native_route_order_idx
+            ON channel_inbound_events (
+                owner_user_id, account_id, native_scope_id, native_conversation_id,
+                native_thread_id, created_at, id)
+            WHERE kind='message' AND status IN ('received','processing');
         CREATE INDEX IF NOT EXISTS channel_inbound_events_run_idx
             ON channel_inbound_events (run_id) WHERE run_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS channel_inbound_events_payload_cleanup_idx
             ON channel_inbound_events (created_at, id)
             WHERE content IS NOT NULL AND status IN ('admitted', 'ignored')
               AND activity_reaction_cleanup_required=FALSE;
+
+        -- Edit/delete hooks carry no trusted author. Core correlates them to an
+        -- immutable original receipt and records the exact lifecycle decision.
+        CREATE TABLE IF NOT EXISTS channel_message_mutations (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            account_id uuid NOT NULL,
+            event_key text NOT NULL CHECK (
+                event_key=btrim(event_key)
+                AND char_length(event_key) BETWEEN 1 AND 500),
+            kind text NOT NULL CHECK (kind IN ('edit','delete')),
+            native_message_id text NOT NULL CHECK (
+                char_length(native_message_id) BETWEEN 1 AND 500),
+            native_scope_id text CHECK (
+                native_scope_id IS NULL
+                OR char_length(native_scope_id) BETWEEN 1 AND 500),
+            native_conversation_id text NOT NULL CHECK (
+                char_length(native_conversation_id) BETWEEN 1 AND 500),
+            content text CHECK (
+                content IS NULL OR char_length(content) BETWEEN 1 AND 20000),
+            attachments jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (
+                jsonb_typeof(attachments)='array'
+                AND jsonb_array_length(attachments) <= 8
+                AND octet_length(attachments::text) <= 65536),
+            source_event_id uuid REFERENCES channel_inbound_events (id)
+                ON DELETE SET NULL,
+            run_id uuid,
+            status text NOT NULL DEFAULT 'received' CHECK (
+                status IN ('received','applied','ignored','failed')),
+            disposition text CHECK (
+                disposition IS NULL OR char_length(disposition) BETWEEN 1 AND 100),
+            error text CHECK (error IS NULL OR char_length(error) <= 1000),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (account_id, owner_user_id)
+                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (owner_user_id, account_id, event_key),
+            CHECK ((kind='edit' AND content IS NOT NULL)
+                   OR (kind='delete' AND content IS NULL)),
+            CHECK (updated_at >= created_at)
+        );
+
+        ALTER TABLE channel_message_mutations
+            ADD COLUMN IF NOT EXISTS attachments jsonb NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE channel_message_mutations
+            DROP CONSTRAINT IF EXISTS channel_message_mutations_attachments_check;
+        ALTER TABLE channel_message_mutations
+            ADD CONSTRAINT channel_message_mutations_attachments_check CHECK (
+                jsonb_typeof(attachments)='array'
+                AND jsonb_array_length(attachments) <= 8
+                AND octet_length(attachments::text) <= 65536
+                AND (kind='edit' OR jsonb_array_length(attachments)=0));
+
+        CREATE INDEX IF NOT EXISTS channel_message_mutations_source_idx
+            ON channel_message_mutations (source_event_id, created_at, id)
+            WHERE source_event_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS channel_message_mutations_cleanup_idx
+            ON channel_message_mutations (created_at, id)
+            WHERE status IN ('applied','ignored');
 
         -- A queued row means Core has committed the exact plaintext that should
         -- cross the adapter boundary. "indeterminate" is deliberately terminal:
@@ -3598,6 +3707,7 @@ internal sealed class DatabaseInitializer(
             account_id uuid NOT NULL,
             source_event_id uuid NOT NULL UNIQUE
                 REFERENCES channel_inbound_events (id) ON DELETE CASCADE,
+            source_message_id uuid REFERENCES messages (id) ON DELETE SET NULL,
             conversation_kind text NOT NULL CHECK (
                 conversation_kind IN ('direct', 'group')),
             native_scope_id text,
@@ -3633,6 +3743,9 @@ internal sealed class DatabaseInitializer(
         -- validate their own requirements (Cloak groups still require a server ID).
         ALTER TABLE channel_outbox
             DROP CONSTRAINT IF EXISTS channel_outbox_check;
+        ALTER TABLE channel_outbox
+            ADD COLUMN IF NOT EXISTS source_message_id uuid REFERENCES messages (id)
+                ON DELETE SET NULL;
         ALTER TABLE channel_outbox
             DROP CONSTRAINT IF EXISTS channel_outbox_topology_check;
         ALTER TABLE channel_outbox

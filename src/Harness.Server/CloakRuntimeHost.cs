@@ -234,12 +234,69 @@ internal static class CloakTopologyMapper
     }
 }
 
+internal static class CloakMessageMutationMapper
+{
+    internal static ChannelMessageMutationEnvelope Parse(JsonElement value)
+    {
+        var kind = Required(value, "kind", 20);
+        if (kind is not ("edit" or "delete"))
+            throw new ChannelProtocolException(
+                "Cloak bridge returned an unknown message mutation kind.");
+        var scopeId = Optional(value, "scopeId", 500);
+        var conversationId = Required(value, "conversationId", 500);
+        return ChannelMessageMutationContract.Validate(new(
+            Required(value, "eventKey", 500),
+            kind,
+            Required(value, "messageId", 500),
+            scopeId,
+            conversationId,
+            Optional(value, "content", 20_000),
+            ReadAttachments(value)));
+    }
+
+    private static IReadOnlyList<ChannelMessageMutationAttachment> ReadAttachments(
+        JsonElement value)
+    {
+        if (!value.TryGetProperty("attachments", out var attachments)
+            || attachments.ValueKind == JsonValueKind.Null)
+            return Array.Empty<ChannelMessageMutationAttachment>();
+        if (attachments.ValueKind != JsonValueKind.Array
+            || attachments.GetArrayLength() > AttachmentLimits.MaxFilesPerTurn)
+            throw new ChannelProtocolException(
+                "Cloak bridge returned invalid edited-message attachments.");
+        return attachments.EnumerateArray().Select(attachment =>
+            new ChannelMessageMutationAttachment(
+                Required(attachment, "nativeId", 500),
+                Required(attachment, "fileName", 255),
+                Required(attachment, "kind", 20),
+                Optional(attachment, "mediaType", 200))).ToArray();
+    }
+
+    private static string Required(JsonElement value, string name, int maximum) =>
+        Optional(value, name, maximum)
+        ?? throw new ChannelProtocolException(
+            $"Cloak bridge returned an invalid mutation {name} field.");
+
+    private static string? Optional(JsonElement value, string name, int maximum)
+    {
+        if (!value.TryGetProperty(name, out var property)
+            || property.ValueKind == JsonValueKind.Null) return null;
+        if (property.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(property.GetString())
+            || property.GetString()!.Length > maximum)
+            throw new ChannelProtocolException(
+                $"Cloak bridge returned an invalid mutation {name} field.");
+        return property.GetString();
+    }
+}
+
 internal sealed class CloakRuntimeHost(
     IConfiguration configuration,
     DatabaseInitializationReadiness readiness,
     CloakCredentialStore credentials,
     ICloakBridgeLauncher bridge,
     ChannelInboxStore inbox,
+    ChannelMessageMutationService messageMutations,
     ChannelOutboxStore outbox,
     ChannelTopologyStore topology,
     ChannelVoiceIngressQueue voiceIngress,
@@ -567,6 +624,7 @@ internal sealed class CloakRuntimeHost(
                 {
                     if (!TryReadPermissions(value, out var serverId,
                         out var viewText, out var messageSend,
+                        out var uploadFile,
                         out var sendInThread, out var reactionAdd,
                         out var messageReadHistory,
                         out var commands,
@@ -579,14 +637,15 @@ internal sealed class CloakRuntimeHost(
                     {
                         if (!_permissionWarnings.TryGetValue(account.Id, out var warnings))
                             _permissionWarnings[account.Id] = warnings = [];
-                        if (viewText && messageSend && sendInThread && reactionAdd
+                        if (viewText && messageSend && uploadFile && sendInThread && reactionAdd
                             && messageReadHistory && commands && voiceConnect && voiceSpeak)
                             warnings.Remove(serverId!);
                         else
                         {
-                            var missing = new List<string>(8);
+                            var missing = new List<string>(9);
                             if (!viewText) missing.Add("view_text");
                             if (!messageSend) missing.Add("message_send");
+                            if (!uploadFile) missing.Add("upload_file");
                             if (!sendInThread) missing.Add("send_in_thread");
                             if (!reactionAdd) missing.Add("reaction_add");
                             if (!messageReadHistory) missing.Add("message_read_history");
@@ -608,6 +667,11 @@ internal sealed class CloakRuntimeHost(
             case "inbound":
                 await inbox.ReceiveAsync(
                     account, CloakInboundMapper.Parse(value), CancellationToken.None);
+                break;
+            case "message_mutation":
+                await messageMutations.ReceiveAsync(
+                    account, CloakMessageMutationMapper.Parse(value),
+                    CancellationToken.None);
                 break;
             case "topology":
                 await topology.ReceiveAsync(
@@ -943,6 +1007,7 @@ internal sealed class CloakRuntimeHost(
         out string? serverId,
         out bool viewText,
         out bool messageSend,
+        out bool uploadFile,
         out bool sendInThread,
         out bool reactionAdd,
         out bool messageReadHistory,
@@ -953,6 +1018,7 @@ internal sealed class CloakRuntimeHost(
         serverId = null;
         viewText = false;
         messageSend = false;
+        uploadFile = false;
         sendInThread = false;
         reactionAdd = false;
         messageReadHistory = false;
@@ -967,6 +1033,8 @@ internal sealed class CloakRuntimeHost(
             || view.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("messageSend", out var send)
             || send.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("uploadFile", out var upload)
+            || upload.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("sendInThread", out var threadSend)
             || threadSend.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("reactionAdd", out var react)
@@ -983,6 +1051,7 @@ internal sealed class CloakRuntimeHost(
         serverId = server.GetString();
         viewText = view.GetBoolean();
         messageSend = send.GetBoolean();
+        uploadFile = upload.GetBoolean();
         sendInThread = threadSend.GetBoolean();
         reactionAdd = react.GetBoolean();
         messageReadHistory = history.GetBoolean();

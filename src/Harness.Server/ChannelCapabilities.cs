@@ -197,13 +197,6 @@ internal sealed record ChannelAttachmentUpload(
     long ByteLength,
     Func<CancellationToken, Task<Stream>> OpenReadAsync);
 
-internal sealed record ChannelAttachmentReceipt(
-    string NativeId,
-    string FileName,
-    string Kind,
-    string? MediaType,
-    long ByteLength);
-
 internal interface IChannelInboundAttachmentsCapability
 {
     Task DownloadAsync(
@@ -213,14 +206,10 @@ internal interface IChannelInboundAttachmentsCapability
         CancellationToken cancellationToken);
 }
 
-internal interface IChannelOutboundAttachmentsCapability
-{
-    Task<ChannelAttachmentReceipt> UploadAsync(
-        ChannelAccountContext account,
-        ChannelNativeAddress address,
-        ChannelAttachmentUpload attachment,
-        CancellationToken cancellationToken);
-}
+// Outbound attachments are part of one durable ChannelDelivery. Providers such
+// as Cloak atomically upload/grant/send and cannot truthfully expose a separate
+// upload receipt, so the capability is intentionally a marker on that path.
+internal interface IChannelOutboundAttachmentsCapability;
 internal interface IChannelInboundReactionsCapability;
 internal enum ChannelTurnPhase
 {
@@ -259,6 +248,58 @@ internal interface IChannelInboundMessageEditsCapability;
 internal interface IChannelOutboundMessageEditsCapability;
 internal interface IChannelInboundMessageDeletesCapability;
 internal interface IChannelOutboundMessageDeletesCapability;
+
+internal sealed record ChannelMessageMutationEnvelope(
+    string EventKey,
+    string Kind,
+    string NativeMessageId,
+    string? NativeScopeId,
+    string NativeConversationId,
+    string? Content = null,
+    IReadOnlyList<ChannelMessageMutationAttachment>? Attachments = null);
+
+internal sealed record ChannelMessageMutationAttachment(
+    string NativeId,
+    string FileName,
+    string Kind,
+    string? MediaType = null);
+
+internal static class ChannelMessageMutationContract
+{
+    internal static ChannelMessageMutationEnvelope Validate(
+        ChannelMessageMutationEnvelope value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        var attachments = value.Attachments ?? Array.Empty<ChannelMessageMutationAttachment>();
+        if (!Valid(value.EventKey, 500)
+            || value.Kind is not ("edit" or "delete")
+            || !Valid(value.NativeMessageId, 500)
+            || value.NativeScopeId is not null && !Valid(value.NativeScopeId, 500)
+            || !Valid(value.NativeConversationId, 500)
+            || value.Kind == "edit" && !Valid(value.Content, 20_000)
+            || value.Kind == "delete" && (value.Content is not null || attachments.Count > 0)
+            || attachments.Count > AttachmentLimits.MaxFilesPerTurn)
+            throw new ChannelProtocolException(
+                "Channel adapter returned an invalid message mutation.");
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var normalized = new List<ChannelMessageMutationAttachment>(attachments.Count);
+        foreach (var attachment in attachments)
+        {
+            if (!Valid(attachment.NativeId, 500) || !ids.Add(attachment.NativeId)
+                || !AttachmentEndpoints.TryFileName(attachment.FileName, out var fileName)
+                || attachment.Kind is not ("file" or "image" or "video" or "audio")
+                || attachment.MediaType is { Length: > 200 }
+                || attachment.MediaType?.Any(char.IsControl) == true)
+                throw new ChannelProtocolException(
+                    "Channel adapter returned invalid edited-message attachments.");
+            normalized.Add(attachment with { FileName = fileName });
+        }
+        return value with { Attachments = normalized.AsReadOnly() };
+    }
+
+    private static bool Valid(string? value, int maximum) =>
+        !string.IsNullOrWhiteSpace(value) && value.Length <= maximum;
+}
 internal interface IChannelInboundReadReceiptsCapability;
 internal interface IChannelOutboundReadReceiptsCapability;
 internal sealed record ChannelTypingIndicator(
@@ -577,7 +618,8 @@ internal sealed record ChannelDelivery(
     string? GroupId,
     string Content,
     ChannelNativeReply? ReplyTo = null,
-    IReadOnlyList<ChannelMentionTarget>? Mentions = null);
+    IReadOnlyList<ChannelMentionTarget>? Mentions = null,
+    IReadOnlyList<ChannelAttachmentUpload>? Attachments = null);
 
 internal enum ChannelSendOutcome
 {

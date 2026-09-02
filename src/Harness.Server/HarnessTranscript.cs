@@ -140,7 +140,8 @@ internal sealed record HarnessTurnRequest(
     Func<HarnessToolCallStart, ValueTask>? ToolCallStartedCallback = null,
     Func<HarnessProviderProgress, ValueTask>? ProviderProgressCallback = null,
     Func<HarnessSubagentActivity, ValueTask>? SubagentActivityCallback = null,
-    HarnessPromptCaching PromptCaching = HarnessPromptCaching.PreferReuse);
+    HarnessPromptCaching PromptCaching = HarnessPromptCaching.PreferReuse,
+    IRunSteeringSource? Steering = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,

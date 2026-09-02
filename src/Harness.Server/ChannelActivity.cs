@@ -122,7 +122,7 @@ internal sealed class RunActivityTracker(
 
 internal sealed record ChannelActivityProjection(
     Guid EventId,
-    Guid RunId,
+    Guid? RunId,
     ChannelAccountContext Account,
     ChannelActivityTarget Target,
     string RunStatus,
@@ -244,7 +244,9 @@ internal sealed class ChannelActivityWorker(
 
     internal ChannelTurnActivity DesiredActivity(ChannelActivityProjection projection)
     {
-        var live = liveActivity.Read(projection.RunId);
+        var live = projection.RunId is { } runId
+            ? liveActivity.Read(runId)
+            : new LiveRunActivity(false, null, false, 0);
         ChannelTurnPhase? phase = projection.RunStatus switch
         {
             "queued" => ChannelTurnPhase.Seen,
@@ -275,7 +277,7 @@ internal sealed class ChannelActivityWorker(
                    e.conversation_kind, e.native_scope_id,
                    e.native_conversation_id, e.native_thread_id,
                    e.native_user_id, e.native_message_id, e.native_group_id,
-                   e.occurred_at, r.status,
+                   e.occurred_at, COALESCE(r.status, 'cancelled'),
                    EXISTS (
                        SELECT 1 FROM tool_executions t
                        WHERE t.run_id=r.id AND t.owner_user_id=r.owner_user_id
@@ -287,15 +289,18 @@ internal sealed class ChannelActivityWorker(
                          AND cc.status='pending'),
                    o.status
             FROM channel_inbound_events e
-            INNER JOIN runs r
+            LEFT JOIN runs r
               ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
             INNER JOIN channel_accounts a
               ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
             LEFT JOIN channel_outbox o ON o.source_event_id=e.id
-            WHERE e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
-              AND (r.status IN ('queued','running')
-                   OR e.activity_reaction_cleanup_required
-                   OR o.status IN ('queued','sending'))
+            WHERE e.kind='message' AND e.channel_mode='text'
+              AND ((e.status='admitted' AND r.id IS NOT NULL
+                    AND (r.status IN ('queued','running')
+                         OR e.activity_reaction_cleanup_required
+                         OR o.status IN ('queued','sending')))
+                   OR (e.status IN ('ignored','failed')
+                       AND e.activity_reaction_cleanup_required))
               AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated')
             ORDER BY e.created_at, e.id;
@@ -319,7 +324,7 @@ internal sealed class ChannelActivityWorker(
                 reader.GetString(10), reader.GetString(11),
                 reader.IsDBNull(12) ? null : reader.GetString(12),
                 reader.IsDBNull(13) ? null : reader.GetDateTime(13));
-            result.Add(new(eventId, reader.GetGuid(1), account, target,
+            result.Add(new(eventId, reader.IsDBNull(1) ? null : reader.GetGuid(1), account, target,
                 reader.GetString(14), reader.GetBoolean(15), reader.GetBoolean(16),
                 reader.IsDBNull(17) ? null : reader.GetString(17)));
         }

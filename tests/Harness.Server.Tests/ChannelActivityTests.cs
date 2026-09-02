@@ -55,21 +55,21 @@ public sealed class ChannelActivityTests
         var projection = Projection("queued");
 
         Assert.Equal(new(ChannelTurnPhase.Seen), worker.DesiredActivity(projection));
-        tracker.BeginProviderTurn(projection.RunId);
+        tracker.BeginProviderTurn(projection.RunId!.Value);
         Assert.Equal(new(ChannelTurnPhase.Thinking),
             worker.DesiredActivity(projection with { RunStatus = "running" }));
         time.Advance(TimeSpan.FromSeconds(20));
         Assert.Equal(new(ChannelTurnPhase.Thinking, IsProviderDelayed: true),
             worker.DesiredActivity(projection with { RunStatus = "running" }));
 
-        tracker.ProviderProgress(projection.RunId, responding: true);
+        tracker.ProviderProgress(projection.RunId!.Value, responding: true);
         Assert.Equal(new(ChannelTurnPhase.Responding),
             worker.DesiredActivity(projection with { RunStatus = "running" }));
         time.Advance(TimeSpan.FromSeconds(20));
         Assert.Equal(new(ChannelTurnPhase.Responding, IsProviderDelayed: true),
             worker.DesiredActivity(projection with { RunStatus = "running" }));
 
-        tracker.ApplySubagent(projection.RunId,
+        tracker.ApplySubagent(projection.RunId!.Value,
             new("agent", HarnessSubagentActivityKind.Started));
         Assert.Equal(new(ChannelTurnPhase.UsingTools, false, 1),
             worker.DesiredActivity(projection with
@@ -85,7 +85,7 @@ public sealed class ChannelActivityTests
                 IsCompacting = true
             }));
 
-        tracker.Complete(projection.RunId);
+        tracker.Complete(projection.RunId!.Value);
         Assert.Equal(new(ChannelTurnPhase.Responding),
             worker.DesiredActivity(projection with
             {
@@ -101,6 +101,13 @@ public sealed class ChannelActivityTests
         Assert.Equal(ChannelTurnActivity.None,
             worker.DesiredActivity(projection with
             {
+                RunStatus = "cancelled",
+                DeliveryStatus = null
+            }));
+        Assert.Equal(ChannelTurnActivity.None,
+            worker.DesiredActivity(projection with
+            {
+                RunId = null,
                 RunStatus = "cancelled",
                 DeliveryStatus = null
             }));

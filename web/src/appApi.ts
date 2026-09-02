@@ -1,5 +1,9 @@
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string | null = null,
+  ) {
     super(message)
   }
 }
@@ -8,13 +12,15 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init)
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`
+    let code: string | null = null
     try {
-      const body = (await response.json()) as { error?: unknown }
+      const body = (await response.json()) as { error?: unknown; code?: unknown }
       if (typeof body.error === 'string') detail = body.error
+      if (typeof body.code === 'string') code = body.code
     } catch {
       // Keep the HTTP status when the response has no JSON body.
     }
-    throw new ApiError(detail, response.status)
+    throw new ApiError(detail, response.status, code)
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>

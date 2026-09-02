@@ -302,6 +302,17 @@ public sealed class ProviderCapabilityTests
                 new DescriptorOnlyPlugin(interactiveWithoutStatus)
             ])).Message, StringComparison.Ordinal);
 
+        var steeringWithoutChat = descriptor with
+        {
+            Type = "steering-without-chat",
+            DisplayName = "Steering without chat",
+            Capabilities = ProviderCapabilities.RunSteering
+        };
+        Assert.Contains("requires Chat", Assert.Throws<InvalidOperationException>(() =>
+            new ProviderPluginDescriptorCatalog([
+                new DescriptorOnlyPlugin(steeringWithoutChat)
+            ])).Message, StringComparison.Ordinal);
+
         var invalidProjection = descriptor with
         {
             Type = "invalid-projection",

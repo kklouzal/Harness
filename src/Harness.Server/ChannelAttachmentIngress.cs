@@ -17,6 +17,11 @@ internal sealed class ChannelAttachmentIngressService(
         CancellationToken cancellationToken)
     {
         if (receipt.Attachments.Count == 0) return Array.Empty<Guid>();
+        // An edited message may reuse a native file ID with changed display or
+        // media metadata. Remove any conflicting unclaimed copy before the
+        // unique native-source key is reused.
+        await DiscardExceptAsync(
+            receipt.OwnerUserId, receipt.Id, receipt.Attachments, cancellationToken);
         var account = await ReadAccountAsync(receipt, cancellationToken);
         var capability = adapters.ResolveCapability<IChannelInboundAttachmentsCapability>(
             account.Type);
@@ -24,7 +29,7 @@ internal sealed class ChannelAttachmentIngressService(
         long totalBytes = 0;
         foreach (var reference in receipt.Attachments)
         {
-            if (await ReadExistingAsync(receipt, reference.NativeId,
+            if (await ReadExistingAsync(receipt, reference,
                     cancellationToken) is { } existing)
             {
                 if (existing.ConversationId != conversationId)
@@ -57,10 +62,20 @@ internal sealed class ChannelAttachmentIngressService(
 
     internal async Task DiscardAsync(
         ChannelInboundReceipt receipt,
+        CancellationToken cancellationToken) =>
+        await DiscardExceptAsync(
+            receipt.OwnerUserId, receipt.Id,
+            Array.Empty<ChannelAttachmentReference>(), cancellationToken);
+
+    internal async Task DiscardExceptAsync(
+        Guid ownerUserId,
+        Guid sourceEventId,
+        IReadOnlyList<ChannelAttachmentReference> retainedAttachments,
         CancellationToken cancellationToken)
     {
         const string selectSql = """
-            SELECT id, agent_id, workspace_relative_path
+            SELECT id, agent_id, workspace_relative_path,
+                   native_source_attachment_id, original_file_name, kind, media_type
             FROM message_attachments
             WHERE owner_user_id=@owner AND source_channel_event_id=@event
               AND message_id IS NULL
@@ -73,11 +88,27 @@ internal sealed class ChannelAttachmentIngressService(
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using (var select = new NpgsqlCommand(selectSql, connection, transaction))
         {
-            select.Parameters.AddWithValue("owner", receipt.OwnerUserId);
-            select.Parameters.AddWithValue("event", receipt.Id);
+            select.Parameters.AddWithValue("owner", ownerUserId);
+            select.Parameters.AddWithValue("event", sourceEventId);
             await using var reader = await select.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
-                candidates.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2)));
+            {
+                var nativeId = reader.GetString(3);
+                var fileName = reader.GetString(4);
+                var kind = reader.GetString(5);
+                var mediaType = reader.IsDBNull(6) ? null : reader.GetString(6);
+                var retained = retainedAttachments.Any(attachment =>
+                {
+                    var classified = AttachmentMedia.Classify(
+                        attachment.MediaType, attachment.FileName);
+                    return attachment.NativeId == nativeId
+                           && attachment.FileName == fileName
+                           && classified.Kind == kind
+                           && classified.MediaType == mediaType;
+                });
+                if (!retained)
+                    candidates.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2)));
+            }
         }
         if (candidates.Count == 0)
         {
@@ -99,8 +130,8 @@ internal sealed class ChannelAttachmentIngressService(
                   AND source_channel_event_id=@event AND message_id IS NULL;
                 """, connection, transaction);
             delete.Parameters.AddWithValue("id", candidate.Id);
-            delete.Parameters.AddWithValue("owner", receipt.OwnerUserId);
-            delete.Parameters.AddWithValue("event", receipt.Id);
+            delete.Parameters.AddWithValue("owner", ownerUserId);
+            delete.Parameters.AddWithValue("event", sourceEventId);
             await delete.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
@@ -132,11 +163,12 @@ internal sealed class ChannelAttachmentIngressService(
 
     private async Task<(Guid Id, long ByteLength, Guid ConversationId)?> ReadExistingAsync(
         ChannelInboundReceipt receipt,
-        string nativeId,
+        ChannelAttachmentReference reference,
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT id, byte_length, conversation_id
+            SELECT id, byte_length, conversation_id,
+                   original_file_name, kind, media_type
             FROM message_attachments
             WHERE owner_user_id=@owner AND source_channel_event_id=@event
               AND native_source_attachment_id=@native_id;
@@ -146,11 +178,18 @@ internal sealed class ChannelAttachmentIngressService(
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         command.Parameters.AddWithValue("event", receipt.Id);
-        command.Parameters.AddWithValue("native_id", nativeId);
+        command.Parameters.AddWithValue("native_id", reference.NativeId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken)
-            ? (reader.GetGuid(0), reader.GetInt64(1), reader.GetGuid(2))
-            : null;
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var classified = AttachmentMedia.Classify(
+            reference.MediaType, reference.FileName);
+        if (reader.GetString(3) != reference.FileName
+            || reader.GetString(4) != classified.Kind
+            || (reader.IsDBNull(5) ? null : reader.GetString(5)) != classified.MediaType)
+            throw new ChannelAttachmentUnavailableException(
+                "A stale edited-message attachment copy could not be retired yet.",
+                retryable: true);
+        return (reader.GetGuid(0), reader.GetInt64(1), reader.GetGuid(2));
     }
 
     private async Task<Guid> InsertAsync(

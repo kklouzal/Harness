@@ -392,6 +392,8 @@ internal sealed class ProviderAdapterCatalog
         ValidateCapability<IProviderDeferredToolExecutionCapability>(plugin, descriptor, ProviderCapabilities.DeferredToolExecution);
         ValidateCapability<IProviderInlineToolExecutionCapability>(plugin, descriptor, ProviderCapabilities.InlineToolExecution);
         ValidateCapability<IProviderPromptCachingCapability>(plugin, descriptor, ProviderCapabilities.PromptCaching);
+        ValidateCapability<IProviderRunSteeringCapability>(
+            plugin, descriptor, ProviderCapabilities.RunSteering);
         ValidateCapability<IProviderAuthenticationCapability>(plugin, descriptor, ProviderCapabilities.Authentication);
         ValidateCapability<IProviderInteractiveAuthenticationCapability>(
             plugin, descriptor, ProviderCapabilities.InteractiveAuthentication);

@@ -7,6 +7,24 @@ namespace Harness.Server.Tests;
 public sealed class CloakChannelAdapterTests
 {
     [Fact]
+    public async Task OutboundAttachmentSpoolingRequiresTheExactDeclaredLength()
+    {
+        await using var exact = new MemoryStream();
+        await CloakBridgeProcess.CopyExactAsync(
+            new MemoryStream([1, 2, 3]), exact, 3, CancellationToken.None);
+        Assert.Equal(new byte[] { 1, 2, 3 }, exact.ToArray());
+
+        await Assert.ThrowsAsync<ChannelProtocolException>(() =>
+            CloakBridgeProcess.CopyExactAsync(
+                new MemoryStream([1, 2]), new MemoryStream(), 3,
+                CancellationToken.None));
+        await Assert.ThrowsAsync<ChannelProtocolException>(() =>
+            CloakBridgeProcess.CopyExactAsync(
+                new MemoryStream([1, 2, 3]), new MemoryStream(), 2,
+                CancellationToken.None));
+    }
+
+    [Fact]
     public void InboundMapperPreservesCloakTopologyAndRejectsContradictions()
     {
         var group = CloakInboundMapper.Parse(JsonSerializer.SerializeToElement(new
@@ -123,6 +141,35 @@ public sealed class CloakChannelAdapterTests
                 eventKey = "topology:bad",
                 kind = "conversation_unavailable",
                 scopeId = "server"
+            })));
+    }
+
+    [Fact]
+    public void MessageMutationMapperPreservesOnlyCorrelationAndReplacementContent()
+    {
+        var edit = CloakMessageMutationMapper.Parse(JsonSerializer.SerializeToElement(new
+        {
+            type = "message_mutation",
+            eventKey = "message_edit:m1:hash",
+            kind = "edit",
+            messageId = "m1",
+            scopeId = "server",
+            conversationId = "channel",
+            content = "replacement"
+        }));
+        Assert.Equal("edit", edit.Kind);
+        Assert.Equal("replacement", edit.Content);
+        Assert.Equal("server", edit.NativeScopeId);
+
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakMessageMutationMapper.Parse(JsonSerializer.SerializeToElement(new
+            {
+                eventKey = "message_delete:m1",
+                kind = "delete",
+                messageId = "m1",
+                scopeId = "server",
+                conversationId = "channel",
+                content = "must not be present"
             })));
     }
 
@@ -329,6 +376,7 @@ public sealed class CloakChannelAdapterTests
             serverId = "server-1",
             viewText = true,
             messageSend = false,
+            uploadFile = true,
             sendInThread = true,
             reactionAdd = true,
             messageReadHistory = true,
@@ -338,11 +386,13 @@ public sealed class CloakChannelAdapterTests
         });
         Assert.True(CloakRuntimeHost.TryReadPermissions(
             value, out var serverId, out var viewText, out var messageSend,
+            out var uploadFile,
             out var sendInThread, out var reactionAdd, out var messageReadHistory,
             out var commands, out var voiceConnect, out var voiceSpeak));
         Assert.Equal("server-1", serverId);
         Assert.True(viewText);
         Assert.False(messageSend);
+        Assert.True(uploadFile);
         Assert.True(sendInThread);
         Assert.True(reactionAdd);
         Assert.True(messageReadHistory);
@@ -354,7 +404,7 @@ public sealed class CloakChannelAdapterTests
             {
                 serverId = "server-1",
                 viewText = true
-            }), out _, out _, out _, out _, out _, out _, out _, out _, out _));
+            }), out _, out _, out _, out _, out _, out _, out _, out _, out _, out _));
     }
 
     [Fact]

@@ -1,0 +1,334 @@
+using Npgsql;
+
+internal enum RunSteeringRequestStatus
+{
+    Steered,
+    Restart,
+    NotFound,
+    Terminal,
+    ContentConflict,
+    TranscriptLimit
+}
+
+internal sealed record RunSteeringRequestOutcome(
+    RunSteeringRequestStatus Status,
+    Guid? ConversationId = null);
+
+// Provider-neutral policy for an explicit in-flight user instruction. Native
+// steering is used only when the claimed provider advertises it; every other
+// active state is cancelled so the caller can promote the instruction as a
+// normal next turn without provider-specific branching.
+internal sealed class RunSteeringService(
+    IConfiguration configuration,
+    ProviderPluginDescriptorCatalog providerPlugins,
+    RunSteeringCoordinator steeringCoordinator,
+    RunCancellationCoordinator cancellationCoordinator,
+    AssistantDeltaBroadcaster broadcaster)
+{
+    private const int MaxTranscriptBytes = 1_048_576;
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException(
+            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    internal async Task<RunSteeringRequestOutcome> ApplyAsync(
+        Guid ownerUserId,
+        Guid runId,
+        string requestId,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        const string stateSql = """
+            SELECT r.conversation_id, r.status, COALESCE(r.provider_type, p.type),
+                   (SELECT octet_length(m.content)
+                    FROM messages m WHERE m.run_id=r.id AND m.role='user')
+            FROM runs r
+            INNER JOIN conversations c
+              ON c.id=r.conversation_id AND c.owner_user_id=r.owner_user_id
+            INNER JOIN providers p
+              ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            WHERE r.id=@run AND r.owner_user_id=@owner
+            FOR UPDATE OF r;
+            """;
+        Guid conversationId;
+        string runStatus;
+        string providerType;
+        int transcriptBytes;
+        await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
+        {
+            state.Parameters.AddWithValue("run", runId);
+            state.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await state.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                return new(RunSteeringRequestStatus.NotFound);
+            conversationId = reader.GetGuid(0);
+            runStatus = reader.GetString(1);
+            providerType = reader.GetString(2);
+            transcriptBytes = reader.GetInt32(3);
+        }
+
+        const string replaySql = """
+            SELECT content, disposition, delivery_status
+            FROM run_steering_requests
+            WHERE run_id=@run AND request_id=@request_id;
+            """;
+        string? replayDisposition = null;
+        string? replayDeliveryStatus = null;
+        await using (var replay = new NpgsqlCommand(replaySql, connection, transaction))
+        {
+            replay.Parameters.AddWithValue("run", runId);
+            replay.Parameters.AddWithValue("request_id", requestId);
+            await using var reader = await replay.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                if (!string.Equals(reader.GetString(0), content, StringComparison.Ordinal))
+                    return new(RunSteeringRequestStatus.ContentConflict, conversationId);
+                replayDisposition = reader.GetString(1);
+                replayDeliveryStatus = reader.GetString(2);
+            }
+        }
+
+        if (replayDisposition == "restart")
+        {
+            await transaction.CommitAsync(cancellationToken);
+            broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+            return new(RunSteeringRequestStatus.Restart, conversationId);
+        }
+        if (replayDisposition == "steer" && replayDeliveryStatus == "delivered")
+        {
+            await transaction.CommitAsync(cancellationToken);
+            broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+            return new(RunSteeringRequestStatus.Steered, conversationId);
+        }
+        if (runStatus is not ("queued" or "running"))
+        {
+            if (replayDisposition == "steer" && replayDeliveryStatus == "pending")
+            {
+                await ConvertPendingToRestartAsync(
+                    connection, transaction, runId, requestId, cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                return new(RunSteeringRequestStatus.Restart, conversationId);
+            }
+            return new(RunSteeringRequestStatus.Terminal, conversationId);
+        }
+
+        var canSteer = runStatus == "running"
+            && providerPlugins.TryGet(providerType, out var descriptor)
+            && descriptor.Supports(ProviderCapabilities.RunSteering);
+        if (!canSteer)
+        {
+            var cancellation = await RunCancellationPersistence.CancelInTransactionAsync(
+                connection, transaction, ownerUserId, runId, cancellationToken);
+            if (cancellation is null)
+                return new(RunSteeringRequestStatus.Terminal, conversationId);
+            if (replayDisposition == "steer")
+                await ConvertPendingToRestartAsync(
+                    connection, transaction, runId, requestId, cancellationToken);
+            else
+                await InsertRequestAsync(
+                    connection, transaction, ownerUserId, conversationId, runId,
+                    requestId, content, "restart", "delivered", cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            if (cancellation.StartedAt is not null)
+                cancellationCoordinator.Cancel(runId);
+            broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+            broadcaster.Complete(ownerUserId, conversationId, runId);
+            return new(RunSteeringRequestStatus.Restart, conversationId);
+        }
+
+        if (replayDisposition is null)
+        {
+            // The run row lock serializes admissions, but this separate command
+            // is also important under READ COMMITTED: after waiting for that
+            // lock it receives a fresh snapshot containing earlier pending
+            // reservations. Count them before accepting another addition.
+            const string pendingBytesSql = """
+                SELECT COALESCE(sum(octet_length(
+                    E'\n\n[User steering follow-up]\n' || content)), 0)::bigint
+                FROM run_steering_requests
+                WHERE run_id=@run AND disposition='steer'
+                  AND delivery_status='pending';
+                """;
+            long pendingBytes;
+            await using (var pending = new NpgsqlCommand(
+                             pendingBytesSql, connection, transaction))
+            {
+                pending.Parameters.AddWithValue("run", runId);
+                pendingBytes = (long)(await pending.ExecuteScalarAsync(
+                    cancellationToken))!;
+            }
+            var additionBytes = System.Text.Encoding.UTF8.GetByteCount(
+                "\n\n[User steering follow-up]\n" + content);
+            if (transcriptBytes + pendingBytes > MaxTranscriptBytes - additionBytes)
+                return new(RunSteeringRequestStatus.TranscriptLimit, conversationId);
+            await InsertRequestAsync(
+                connection, transaction, ownerUserId, conversationId, runId,
+                requestId, content, "steer", "pending", cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+
+        bool accepted;
+        using (var delivery = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+        {
+            try
+            {
+                accepted = await steeringCoordinator.TrySteerAsync(
+                    runId, requestId,
+                    "The user sent an additional instruction while this run was in progress. " +
+                    "Incorporate it into the current work:\n\n" + content,
+                    delivery.Token);
+            }
+            catch (Exception)
+            {
+                accepted = false;
+            }
+        }
+        if (!accepted)
+        {
+            using var fallbackCommit =
+                new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await FallbackPendingToRestartAsync(
+                ownerUserId, conversationId, runId, requestId,
+                fallbackCommit.Token);
+            return new(RunSteeringRequestStatus.Restart, conversationId);
+        }
+        // The native provider acknowledged the exact active turn. Finish its
+        // durable receipt even if the HTTP client disconnected during handoff.
+        using var deliveryCommit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await MarkDeliveredAsync(runId, requestId, content, deliveryCommit.Token);
+        broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+        return new(RunSteeringRequestStatus.Steered, conversationId);
+    }
+
+    private static async Task InsertRequestAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid conversationId,
+        Guid runId,
+        string requestId,
+        string content,
+        string disposition,
+        string deliveryStatus,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            INSERT INTO run_steering_requests (
+                id, owner_user_id, conversation_id, run_id, request_id, content,
+                disposition, delivery_status, delivered_at)
+            VALUES (gen_random_uuid(), @owner, @conversation, @run, @request_id,
+                    @content, @disposition, @delivery_status,
+                    CASE WHEN @delivery_status='delivered'
+                         THEN clock_timestamp() ELSE NULL END)
+            ON CONFLICT (run_id, request_id) DO NOTHING;
+            """;
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("request_id", requestId);
+        command.Parameters.AddWithValue("content", content);
+        command.Parameters.AddWithValue("disposition", disposition);
+        command.Parameters.AddWithValue("delivery_status", deliveryStatus);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private async Task MarkDeliveredAsync(
+        Guid runId,
+        string requestId,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            WITH delivered AS (
+                UPDATE run_steering_requests
+                SET delivery_status='delivered', delivered_at=clock_timestamp()
+                WHERE run_id=@run AND request_id=@request_id
+                  AND disposition='steer' AND delivery_status='pending'
+                RETURNING run_id
+            )
+            UPDATE messages message
+            SET content=message.content || @addition
+            FROM delivered
+            WHERE message.run_id=delivered.run_id AND message.role='user';
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("request_id", requestId);
+        command.Parameters.AddWithValue(
+            "addition", "\n\n[User steering follow-up]\n" + content);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            // A delivered replay has already performed this exact append.
+            const string replaySql = """
+                SELECT delivery_status='delivered'
+                FROM run_steering_requests
+                WHERE run_id=@run AND request_id=@request_id
+                  AND disposition='steer';
+                """;
+            await using var replay = new NpgsqlCommand(replaySql, connection);
+            replay.Parameters.AddWithValue("run", runId);
+            replay.Parameters.AddWithValue("request_id", requestId);
+            if (await replay.ExecuteScalarAsync(cancellationToken) is not true)
+                throw new InvalidOperationException(
+                    "Steering delivery could not be committed to the transcript.");
+        }
+    }
+
+    private static async Task ConvertPendingToRestartAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid runId,
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE run_steering_requests
+            SET disposition='restart', delivery_status='delivered',
+                delivered_at=clock_timestamp()
+            WHERE run_id=@run AND request_id=@request_id
+              AND disposition='steer' AND delivery_status='pending';
+            """;
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("request_id", requestId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) return;
+        await using var replay = new NpgsqlCommand("""
+            SELECT disposition='restart' AND delivery_status='delivered'
+            FROM run_steering_requests
+            WHERE run_id=@run AND request_id=@request_id;
+            """, connection, transaction);
+        replay.Parameters.AddWithValue("run", runId);
+        replay.Parameters.AddWithValue("request_id", requestId);
+        if (await replay.ExecuteScalarAsync(cancellationToken) is not true)
+            throw new InvalidOperationException(
+                "Pending steering request could not transition to restart fallback.");
+    }
+
+    private async Task FallbackPendingToRestartAsync(
+        Guid ownerUserId,
+        Guid conversationId,
+        Guid runId,
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var cancellation = await RunCancellationPersistence.CancelInTransactionAsync(
+            connection, transaction, ownerUserId, runId, cancellationToken);
+        await ConvertPendingToRestartAsync(
+            connection, transaction, runId, requestId, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        if (cancellation?.StartedAt is not null)
+            cancellationCoordinator.Cancel(runId);
+        broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+        broadcaster.Complete(ownerUserId, conversationId, runId);
+    }
+}

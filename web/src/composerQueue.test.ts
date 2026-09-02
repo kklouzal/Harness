@@ -8,6 +8,7 @@ import {
   removeDispatchedHead,
   removeFailedHead,
   removeLocalQueuedTurn,
+  restoreEditingQueuedTurn,
   queuedTurnPreview,
   shouldWaitForTerminalAfterConflict,
   transitionQueuedTurn,
@@ -41,6 +42,22 @@ test('active run prevents premature dispatch', () => {
   }), null)
 })
 
+test('an in-place queue edit holds its FIFO position until the edit is saved', () => {
+  const editing = { ...queued('first'), phase: 'editing' as const }
+  const queue = [editing, queued('second')]
+  assert.equal(dispatchableHead(queue, {
+    activeRun: false,
+    latestRun: terminalRun,
+  }), null)
+  const saved = updateQueuedTurn(queue, 'first', (turn) =>
+    transitionQueuedTurn({ ...turn, content: 'edited first' }, 'pending'))
+  assert.deepEqual(saved.map((turn) => turn.id), ['first', 'second'])
+  assert.equal(dispatchableHead(saved, {
+    activeRun: false,
+    latestRun: terminalRun,
+  })?.content, 'edited first')
+})
+
 test('409 race waits while the raced run is active, then dispatches when that run is terminal', () => {
   const waiting = updateQueuedTurn(
     [queued('first'), queued('second')],
@@ -61,6 +78,23 @@ test('409 race waits while the raced run is active, then dispatches when that ru
       latestRun: { id: 'run-raced', status },
     })?.id, 'first')
   }
+})
+
+test('an editing row can recover the exact state Cancel edit must restore', () => {
+  assert.deepEqual(restoreEditingQueuedTurn({
+    id: 'pending', content: 'one', phase: 'editing',
+  }), { id: 'pending', content: 'one', phase: 'pending' })
+  assert.deepEqual(restoreEditingQueuedTurn({
+    id: 'waiting', content: 'two', phase: 'editing', retryAfterRunId: 'run-1',
+  }), {
+    id: 'waiting', content: 'two', phase: 'waiting-for-terminal',
+    retryAfterRunId: 'run-1',
+  })
+  assert.deepEqual(restoreEditingQueuedTurn({
+    id: 'failed', content: 'three', phase: 'editing', error: 'retry me',
+  }), {
+    id: 'failed', content: 'three', phase: 'failed', error: 'retry me',
+  })
 })
 
 test('waiting head does not dispatch without the recorded raced run in a safe terminal state', () => {
@@ -173,9 +207,19 @@ test('queue transitions clear stale failure and conflict metadata', () => {
   const failed: QueuedTurn = {
     ...queued('first', 'failed'),
     retryAfterRunId: 'run-old',
+    steerRunId: 'run-steer',
     error: 'old failure',
   }
   assert.deepEqual(transitionQueuedTurn(failed, 'pending'), queued('first'))
+  assert.deepEqual(
+    transitionQueuedTurn(
+      failed, 'failed', undefined, 'still ambiguous', 'run-steer'),
+    {
+      ...queued('first', 'failed'),
+      steerRunId: 'run-steer',
+      error: 'still ambiguous',
+    },
+  )
   assert.deepEqual(
     transitionQueuedTurn(failed, 'waiting-for-terminal', 'run-new'),
     { ...queued('first', 'waiting-for-terminal'), retryAfterRunId: 'run-new' },

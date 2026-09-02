@@ -111,6 +111,9 @@ public sealed class StorageGovernancePostgreSqlTests
         var oldTopology = Guid.NewGuid();
         var recentTopology = Guid.NewGuid();
         var failedTopology = Guid.NewGuid();
+        var oldMutation = Guid.NewGuid();
+        var recentMutation = Guid.NewGuid();
+        var failedMutation = Guid.NewGuid();
         var workspaceRoot = Path.Combine(Path.GetTempPath(), $"harness-governance-{Guid.NewGuid():N}");
         try
         {
@@ -158,6 +161,20 @@ public sealed class StorageGovernancePostgreSqlTests
                        'scope_changed', 'server', 'applied', @recent, @recent, @recent),
                       (@failed_topology, @owner, @account, 'failed-topology',
                        'scope_changed', 'server', 'failed', @old, @old, @old);
+                    INSERT INTO channel_message_mutations (
+                        id, owner_user_id, account_id, event_key, kind,
+                        native_message_id, native_conversation_id, content,
+                        status, disposition, error, created_at, updated_at)
+                    VALUES
+                      (@old_mutation, @owner, @account, 'old-mutation', 'edit',
+                       'old-message', 'room', 'corrected', 'applied',
+                       'queued_message_edited', NULL, @old, @old),
+                      (@recent_mutation, @owner, @account, 'recent-mutation', 'delete',
+                       'recent-message', 'room', NULL, 'ignored',
+                       'source_not_found', NULL, @recent, @recent),
+                      (@failed_mutation, @owner, @account, 'failed-mutation', 'delete',
+                       'failed-message', 'room', NULL, 'failed',
+                       'ambiguous_source', 'retained diagnostic', @old, @old);
                     INSERT INTO message_attachments (
                         id, owner_user_id, agent_id, conversation_id, message_id, ordinal,
                         original_file_name, kind, media_type, byte_length, sha256, content,
@@ -190,6 +207,9 @@ public sealed class StorageGovernancePostgreSqlTests
                 command.Parameters.AddWithValue("old_topology", oldTopology);
                 command.Parameters.AddWithValue("recent_topology", recentTopology);
                 command.Parameters.AddWithValue("failed_topology", failedTopology);
+                command.Parameters.AddWithValue("old_mutation", oldMutation);
+                command.Parameters.AddWithValue("recent_mutation", recentMutation);
+                command.Parameters.AddWithValue("failed_mutation", failedMutation);
                 command.Parameters.AddWithValue("old_path", $"inbox/{oldStaged:D}/old.txt");
                 command.Parameters.AddWithValue("unmanaged_path",
                     $"not-inbox/{unmanagedStaged:D}/unmanaged.txt");
@@ -205,6 +225,7 @@ public sealed class StorageGovernancePostgreSqlTests
             Assert.Equal(1, await store.RemoveAbandonedStagedFilesAsync());
             Assert.Equal(1, await store.PruneDuplicateChannelPayloadsAsync());
             Assert.Equal(1, await store.RemoveAppliedChannelTopologyEventsAsync());
+            Assert.Equal(1, await store.RemoveTerminalChannelMessageMutationsAsync());
 
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync();
@@ -225,6 +246,12 @@ public sealed class StorageGovernancePostgreSqlTests
                 "SELECT count(*) FROM channel_topology_events WHERE id=@id", recentTopology));
             Assert.Equal(1L, await ScalarAsync(verify,
                 "SELECT count(*) FROM channel_topology_events WHERE id=@id", failedTopology));
+            Assert.Equal(0L, await ScalarAsync(verify,
+                "SELECT count(*) FROM channel_message_mutations WHERE id=@id", oldMutation));
+            Assert.Equal(1L, await ScalarAsync(verify,
+                "SELECT count(*) FROM channel_message_mutations WHERE id=@id", recentMutation));
+            Assert.Equal(1L, await ScalarAsync(verify,
+                "SELECT count(*) FROM channel_message_mutations WHERE id=@id", failedMutation));
             Assert.False(File.Exists(Path.Combine(workspaceRoot, agent.ToString("D"),
                 "inbox", oldStaged.ToString("D"), "old.txt")));
             Assert.True(File.Exists(Path.Combine(workspaceRoot, agent.ToString("D"),

@@ -7,8 +7,9 @@ export type QueuedTurn = {
   id: string
   content: string
   attachmentIds?: string[]
-  phase: 'pending' | 'dispatching' | 'waiting-for-terminal' | 'failed'
+  phase: 'pending' | 'editing' | 'dispatching' | 'waiting-for-terminal' | 'failed'
   retryAfterRunId?: string | null
+  steerRunId?: string
   error?: string
 }
 
@@ -38,13 +39,27 @@ export function transitionQueuedTurn(
   phase: QueuedTurn['phase'],
   retryAfterRunId?: string | null,
   error?: string,
+  steerRunId?: string,
 ): QueuedTurn {
   const result: QueuedTurn = { ...turn, phase }
   delete result.retryAfterRunId
+  delete result.steerRunId
   delete result.error
   if (retryAfterRunId !== undefined) result.retryAfterRunId = retryAfterRunId
   if (error !== undefined) result.error = error
+  if (steerRunId !== undefined) result.steerRunId = steerRunId
   return result
+}
+
+// Editing is a UI-only phase. The persisted row retains the fields that identify
+// its prior state, so a reload can still make Cancel edit restore it safely.
+export function restoreEditingQueuedTurn(turn: QueuedTurn): QueuedTurn {
+  if (turn.phase !== 'editing') return turn
+  if (turn.retryAfterRunId)
+    return transitionQueuedTurn(turn, 'waiting-for-terminal', turn.retryAfterRunId)
+  if (turn.error)
+    return transitionQueuedTurn(turn, 'failed', undefined, turn.error)
+  return transitionQueuedTurn(turn, 'pending')
 }
 
 export function removeDispatchedHead(queue: QueuedTurn[], turnId: string): QueuedTurn[] {

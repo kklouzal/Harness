@@ -31,7 +31,8 @@ internal enum ProviderCapabilities
     InteractiveAuthentication = 1 << 14,
     PromptCaching = 1 << 15,
     SpeechToText = 1 << 16,
-    TextToSpeech = 1 << 17
+    TextToSpeech = 1 << 17,
+    RunSteering = 1 << 18
 }
 
 internal sealed record ProviderPluginDescriptor(
@@ -58,7 +59,8 @@ internal sealed record ProviderPluginDescriptor(
         ProviderCapabilities.InteractiveAuthentication |
         ProviderCapabilities.PromptCaching |
         ProviderCapabilities.SpeechToText |
-        ProviderCapabilities.TextToSpeech;
+        ProviderCapabilities.TextToSpeech |
+        ProviderCapabilities.RunSteering;
 
     public IReadOnlyList<string> CapabilityNames => CapabilityNamesFor(Capabilities);
 
@@ -257,6 +259,10 @@ internal interface IProviderNativeContinuationCapability
 internal interface IProviderDeferredToolExecutionCapability;
 internal interface IProviderInlineToolExecutionCapability;
 internal interface IProviderPromptCachingCapability;
+// Same-turn steering is optional provider functionality. Core supplies a
+// ordered stream of replacement instructions; capable providers translate it
+// to their native in-flight turn operation.
+internal interface IProviderRunSteeringCapability;
 internal interface IProviderRuntimeSystemMessageCapability
 {
     Task<bool> ProbeRuntimeSystemMessageAsync(
@@ -579,10 +585,11 @@ internal sealed class ProviderPluginDescriptorCatalog
             throw new InvalidOperationException(
                 $"Provider plugin '{descriptor.Type}' requires authentication status when interactive authentication is advertised.");
         if ((descriptor.Supports(ProviderCapabilities.Streaming)
-             || descriptor.Supports(ProviderCapabilities.Tools))
+             || descriptor.Supports(ProviderCapabilities.Tools)
+             || descriptor.Supports(ProviderCapabilities.RunSteering))
             && !descriptor.Supports(ProviderCapabilities.Chat))
             throw new InvalidOperationException(
-                $"Provider plugin '{descriptor.Type}' requires Chat when Streaming or Tools is advertised.");
+                $"Provider plugin '{descriptor.Type}' requires Chat when Streaming, Tools, or RunSteering is advertised.");
         ProviderConfiguration.ValidateDescriptor(descriptor);
     }
 }

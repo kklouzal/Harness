@@ -14,6 +14,7 @@ internal sealed class RunWorker(
     CronJobStore cronJobStore,
     IProviderRegistryReader providerRegistry,
     RunCancellationCoordinator cancellationCoordinator,
+    RunSteeringCoordinator steeringCoordinator,
     DatabaseInitializationReadiness readiness,
     MemoryStore memoryStore,
     MemoryWikiStore memoryWikiStore,
@@ -129,6 +130,10 @@ internal sealed class RunWorker(
                     providerPlugin as IProviderNativeContinuationCapability;
                 var providerRuntimeSystemMessage =
                     providerPlugin as IProviderRuntimeSystemMessageCapability;
+                using var steering = providerDescriptor.Supports(
+                        ProviderCapabilities.RunSteering)
+                    ? steeringCoordinator.Register(claim.Id)
+                    : null;
                 if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
                     throw new InvalidOperationException(
                         "Assistant delta stream could not start for the active run.");
@@ -148,7 +153,8 @@ internal sealed class RunWorker(
                     providerRegistry,
                     cronJobWakeSignal,
                     timeProvider,
-                    activityTracker);
+                    activityTracker,
+                    steering);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -176,6 +182,7 @@ internal sealed class RunWorker(
             }
             finally
             {
+                steeringCoordinator.Complete(claim.Id);
                 activityTracker.Complete(claim.Id);
                 cronJobWakeSignal.Signal();
                 using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(7));
@@ -345,7 +352,8 @@ internal sealed class RunWorker(
         IProviderRegistryReader? providerRegistry = null,
         CronJobWakeSignal? cronJobWakeSignal = null,
         TimeProvider? timeProvider = null,
-        RunActivityTracker? activityTracker = null)
+        RunActivityTracker? activityTracker = null,
+        IRunSteeringSource? steering = null)
     {
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -407,7 +415,8 @@ internal sealed class RunWorker(
                 providerRegistry,
                 cronJobWakeSignal,
                 timeProvider,
-                activityTracker);
+                activityTracker,
+                steering);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -518,7 +527,8 @@ internal sealed class RunWorker(
                             return ValueTask.CompletedTask;
                         },
                         ResponseProgress: ResetProviderInactivityDeadline,
-                        PromptCaching: HarnessPromptCaching.PreferReuse),
+                        PromptCaching: HarnessPromptCaching.PreferReuse,
+                        Steering: steering),
                     providerTimeout.Token);
                 requireToolOnNextTurn = false;
             }
@@ -751,7 +761,8 @@ internal sealed class RunWorker(
         IProviderRegistryReader? providerRegistry,
         CronJobWakeSignal? cronJobWakeSignal,
         TimeProvider? timeProvider,
-        RunActivityTracker? activityTracker)
+        RunActivityTracker? activityTracker,
+        IRunSteeringSource? steering)
     {
         var continuationId = supportsNativeContinuation
             ? context.ProviderContinuationId
@@ -959,7 +970,8 @@ internal sealed class RunWorker(
                             activityTracker?.ApplySubagent(claim.Id, activity);
                             return ValueTask.CompletedTask;
                         },
-                        PromptCaching: HarnessPromptCaching.PreferReuse),
+                        PromptCaching: HarnessPromptCaching.PreferReuse,
+                        Steering: steering),
                     cancellationToken);
             }
             catch (Exception exception) when (

@@ -331,6 +331,28 @@ internal sealed class StorageGovernanceStore
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    internal async Task<int> RemoveTerminalChannelMessageMutationsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            DELETE FROM channel_message_mutations mutation
+            WHERE mutation.id IN (
+                SELECT candidate.id
+                FROM channel_message_mutations candidate
+                WHERE candidate.status IN ('applied','ignored')
+                  AND candidate.created_at < @cutoff
+                ORDER BY candidate.created_at, candidate.id
+                FOR UPDATE SKIP LOCKED
+                LIMIT @limit);
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("cutoff", Cutoff());
+        command.Parameters.AddWithValue("limit", CleanupBatchSize);
+        return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private DateTime Cutoff() =>
         _timeProvider.GetUtcNow().UtcDateTime.AddDays(-MinimumAgeDays);
 
@@ -382,10 +404,14 @@ internal sealed class StorageGovernanceWorker(
                     "channel-payload", store.PruneDuplicateChannelPayloadsAsync);
                 var topology = await RunClassAsync(
                     "channel-topology", store.RemoveAppliedChannelTopologyEventsAsync);
-                if (retired > 0 || staged > 0 || channel > 0 || topology > 0)
+                var mutations = await RunClassAsync(
+                    "channel-message-mutations",
+                    store.RemoveTerminalChannelMessageMutationsAsync);
+                if (retired > 0 || staged > 0 || channel > 0 || topology > 0
+                    || mutations > 0)
                     logger.LogInformation(
-                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, and removed {RemovedTopologyEvents} applied channel topology events",
-                        retired, staged, channel, topology);
+                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, and removed {RemovedMessageMutations} terminal channel message mutations",
+                        retired, staged, channel, topology, mutations);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

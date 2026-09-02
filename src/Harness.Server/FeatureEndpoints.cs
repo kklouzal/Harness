@@ -37,6 +37,7 @@ internal static class FeatureEndpoints
         app.MapPost("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}/cancel", CancelExecJobAsync);
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);
         app.MapPost("/api/runs/{runId:guid}/cancel", CancelRunAsync);
+        app.MapPost("/api/runs/{runId:guid}/steer", SteerRunAsync);
         app.MapGet("/api/runs/{runId:guid}/tool-executions", ListToolExecutionsAsync);
         app.MapGet("/api/providers", ListProvidersAsync);
         app.MapPost("/api/providers", CreateProviderAsync);
@@ -1898,6 +1899,52 @@ internal static class FeatureEndpoints
         return Results.Ok(response);
     }
 
+    private static async Task<IResult> SteerRunAsync(
+        Guid runId,
+        SteerRunRequest request,
+        CurrentIdentity currentIdentity,
+        RunSteeringService steeringService,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.Content)
+            || request.Content.Length > MaxMessageLength)
+            return Invalid($"Content must contain 1 to {MaxMessageLength} characters.");
+        if (string.IsNullOrWhiteSpace(request.RequestId)
+            || request.RequestId.Length > MaxTurnRequestIdLength
+            || request.RequestId != request.RequestId.Trim())
+            return Invalid(
+                $"Request ID must contain 1 to {MaxTurnRequestIdLength} characters without leading or trailing whitespace.");
+
+        var outcome = await steeringService.ApplyAsync(
+            currentIdentity.User.Id, runId, request.RequestId, request.Content,
+            cancellationToken);
+        return outcome.Status switch
+        {
+            RunSteeringRequestStatus.Steered => Results.Accepted(
+                $"/api/runs/{runId}", new { disposition = "steered" }),
+            RunSteeringRequestStatus.Restart => Results.Accepted(
+                $"/api/runs/{runId}", new { disposition = "restart" }),
+            RunSteeringRequestStatus.NotFound => Results.NotFound(),
+            RunSteeringRequestStatus.Terminal => Results.Conflict(new
+            {
+                error = "This run is already terminal; send the queued message as a new turn.",
+                code = "run_terminal"
+            }),
+            RunSteeringRequestStatus.ContentConflict => Results.Conflict(new
+            {
+                error = "This request ID was already used with different steering content.",
+                code = "request_content_conflict"
+            }),
+            RunSteeringRequestStatus.TranscriptLimit => Results.Conflict(new
+            {
+                error = "The current turn cannot accept more steering text; send the queued message as a new turn.",
+                code = "transcript_limit"
+            }),
+            _ => throw new InvalidOperationException(
+                $"Unexpected run steering outcome '{outcome.Status}'.")
+        };
+    }
+
     private static async Task<IResult> ListExecJobsAsync(
         Guid conversationId, IConfiguration configuration, CurrentIdentity identity,
         CancellationToken cancellationToken)
@@ -2067,6 +2114,7 @@ internal static class FeatureEndpoints
     private sealed record CreateMessageRequest(string? Content);
     private sealed record CreateTurnRequest(
         string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds);
+    private sealed record SteerRunRequest(string? Content, string? RequestId);
     private sealed record ConversationProviderSelectionRequest(Guid ProviderId, string? Model, string? ReasoningEffort);
     private sealed record ContextEstimateRequest(string? CandidateMessage);
     private sealed record ProviderMutationRequest(
