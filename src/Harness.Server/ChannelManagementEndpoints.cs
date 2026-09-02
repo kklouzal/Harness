@@ -803,6 +803,8 @@ internal static class ChannelManagementEndpoints
                 native_thread_id = @native_thread_id,
                 routing_mode = @routing_mode,
                 channel_mode = @channel_mode,
+                show_thinking = COALESCE(@show_thinking, show_thinking),
+                show_token_usage = COALESCE(@show_token_usage, show_token_usage),
                 enabled = @enabled,
                 native_available = TRUE,
                 native_availability_reason = NULL,
@@ -1149,7 +1151,7 @@ internal static class ChannelManagementEndpoints
             }
             input = new(
                 displayName, kind, routingMode, channelMode, address, request.Enabled,
-                users.AsReadOnly());
+                request.ShowThinking, request.ShowTokenUsage, users.AsReadOnly());
             error = null;
             return true;
         }
@@ -1547,12 +1549,13 @@ internal static class ChannelManagementEndpoints
                 id, owner_user_id, account_id, agent_id, conversation_id,
                 display_name, conversation_kind, native_scope_id,
                 native_conversation_id, native_thread_id, routing_mode,
-                channel_mode, enabled)
+                channel_mode, show_thinking, show_token_usage, enabled)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
                 @native_conversation_id, @native_thread_id, @routing_mode,
-                @channel_mode, @enabled);
+                @channel_mode, COALESCE(@show_thinking, TRUE),
+                COALESCE(@show_token_usage, TRUE), @enabled);
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
         AddBindingParameters(
@@ -1582,6 +1585,10 @@ internal static class ChannelManagementEndpoints
             "native_thread_id", (object?)input.Address.ThreadId ?? DBNull.Value);
         command.Parameters.AddWithValue("routing_mode", input.RoutingMode);
         command.Parameters.AddWithValue("channel_mode", input.ChannelMode);
+        command.Parameters.Add("show_thinking", NpgsqlDbType.Boolean).Value =
+            (object?)input.ShowThinking ?? DBNull.Value;
+        command.Parameters.Add("show_token_usage", NpgsqlDbType.Boolean).Value =
+            (object?)input.ShowTokenUsage ?? DBNull.Value;
         command.Parameters.AddWithValue("enabled", input.Enabled);
     }
 
@@ -1633,7 +1640,8 @@ internal static class ChannelManagementEndpoints
             SELECT b.id, b.account_id, a.name, a.type, b.agent_id, g.name,
                    b.conversation_id, b.display_name, b.conversation_kind,
                    b.native_scope_id, b.native_conversation_id, b.native_thread_id,
-                   b.routing_mode, b.channel_mode, b.enabled, b.revision,
+                   b.routing_mode, b.channel_mode, b.show_thinking,
+                   b.show_token_usage, b.enabled, b.revision,
                    b.created_at, b.updated_at,
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                    b.native_available, b.native_availability_reason,
@@ -1675,12 +1683,13 @@ internal static class ChannelManagementEndpoints
                 reader.GetString(8), reader.IsDBNull(9) ? null : reader.GetString(9),
                 reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11),
                 reader.GetString(12), reader.GetString(13), reader.GetBoolean(14),
-                reader.GetInt64(15), reader.GetDateTime(16), reader.GetDateTime(17),
-                reader.GetGuid(18), reader.GetString(19), reader.GetString(20),
-                reader.IsDBNull(21) ? null : reader.GetString(21),
-                reader.GetBoolean(22),
+                reader.GetBoolean(15), reader.GetBoolean(16), reader.GetInt64(17),
+                reader.GetDateTime(18), reader.GetDateTime(19), reader.GetGuid(20),
+                reader.GetString(21), reader.GetString(22),
                 reader.IsDBNull(23) ? null : reader.GetString(23),
-                reader.IsDBNull(24) ? null : reader.GetDateTime(24)));
+                reader.GetBoolean(24),
+                reader.IsDBNull(25) ? null : reader.GetString(25),
+                reader.IsDBNull(26) ? null : reader.GetDateTime(26)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -1696,7 +1705,8 @@ internal static class ChannelManagementEndpoints
             row.Id, row.AccountId, row.AccountName, row.ChannelType,
             row.AgentId, row.AgentName, row.ConversationId, row.DisplayName,
             row.ConversationKind, row.NativeScopeId, row.NativeConversationId,
-            row.NativeThreadId, row.RoutingMode, row.ChannelMode, row.Enabled,
+            row.NativeThreadId, row.RoutingMode, row.ChannelMode,
+            row.ShowThinking, row.ShowTokenUsage, row.Enabled,
             row.Revision, row.CreatedAt, row.UpdatedAt, row.ProviderId,
             row.ProviderName, row.SelectedModel,
             row.ReasoningEffort,
@@ -1888,7 +1898,9 @@ internal static class ChannelManagementEndpoints
         long? ExpectedRevision = null,
         Guid? ProviderId = null,
         string? Model = null,
-        string? ReasoningEffort = null);
+        string? ReasoningEffort = null,
+        bool? ShowThinking = null,
+        bool? ShowTokenUsage = null);
 
     private sealed record SaveAllowedUserRequest(
         string? NativeUserId,
@@ -1902,6 +1914,8 @@ internal static class ChannelManagementEndpoints
         string ChannelMode,
         ChannelNativeAddress Address,
         bool Enabled,
+        bool? ShowThinking,
+        bool? ShowTokenUsage,
         IReadOnlyList<NormalizedAllowedUser> AllowedUsers);
 
     private sealed record NormalizedAllowedUser(
@@ -1951,6 +1965,8 @@ internal static class ChannelManagementEndpoints
         string? NativeThreadId,
         string RoutingMode,
         string ChannelMode,
+        bool ShowThinking,
+        bool ShowTokenUsage,
         bool Enabled,
         long Revision,
         DateTime CreatedAt,
@@ -2000,6 +2016,8 @@ internal static class ChannelManagementEndpoints
         string? NativeThreadId,
         string RoutingMode,
         string ChannelMode,
+        bool ShowThinking,
+        bool ShowTokenUsage,
         bool Enabled,
         long Revision,
         DateTime CreatedAt,

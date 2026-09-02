@@ -225,13 +225,18 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         const string sql = """
             INSERT INTO channel_voice_outbox (
                 id, owner_user_id, account_id, binding_id, source_event_id,
-                native_scope_id, native_conversation_id, content)
+                source_run_id,
+                native_scope_id, native_conversation_id, content, created_at)
             SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.binding_id, e.id,
+                   r.id,
                    e.native_scope_id, e.native_conversation_id,
                    CASE WHEN r.status='succeeded' THEN terminal.content
-                        ELSE 'Harness could not complete that request.' END
-            FROM channel_inbound_events e
-            INNER JOIN runs r ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
+                        ELSE 'Harness could not complete that request.' END,
+                   r.created_at
+            FROM runs r
+            INNER JOIN channel_inbound_events e
+              ON e.id=r.channel_origin_event_id
+             AND e.owner_user_id=r.owner_user_id
             LEFT JOIN LATERAL (
                 SELECT content FROM messages
                 WHERE run_id=r.id AND owner_user_id=r.owner_user_id AND role='assistant'
@@ -240,7 +245,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
             WHERE e.status='admitted' AND e.kind='message' AND e.channel_mode='voice'
               AND r.status IN ('succeeded','failed')
               AND (r.status <> 'succeeded' OR terminal.content IS NOT NULL)
-            ON CONFLICT (source_event_id) DO NOTHING;
+            ON CONFLICT DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -269,7 +274,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                 INNER JOIN channel_bindings b
                   ON b.id=o.binding_id AND b.owner_user_id=o.owner_user_id
                 WHERE o.status='queued'
-                ORDER BY o.created_at, o.id
+                ORDER BY o.created_at, o.source_run_id NULLS FIRST, o.id
                 FOR UPDATE OF o SKIP LOCKED LIMIT 1
             )
             UPDATE channel_voice_outbox o

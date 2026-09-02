@@ -118,6 +118,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     displayName: 'support / triage', conversationKind: 'group', nativeScopeId: 'guild',
     nativeConversationId: 'channel', nativeThreadId: 'thread', routingMode: 'single',
     channelMode: 'text',
+    showThinking: false, showTokenUsage: true,
     enabled: true,
     nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: timestamp,
     revision: 1, createdAt: timestamp, updatedAt: timestamp,
@@ -126,9 +127,11 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
   assert.ok(binding)
   assert.deepEqual(
     [binding.nativeScopeId, binding.nativeConversationId, binding.nativeThreadId,
-      binding.agentId, binding.providerId, binding.selectedModel, binding.reasoningEffort],
-    ['guild', 'channel', 'thread', 'agent', 'provider', 'model', 'high'],
+      binding.agentId, binding.providerId, binding.selectedModel, binding.reasoningEffort,
+      binding.showThinking, binding.showTokenUsage],
+    ['guild', 'channel', 'thread', 'agent', 'provider', 'model', 'high', false, true],
   )
+  assert.throws(() => decodeChannelBindings([{ ...binding, showThinking: 'yes' }]))
   assert.throws(() => decodeChannelBindings([{ ...binding, allowedUsers: [
     binding.allowedUsers[0], binding.allowedUsers[0],
   ] }]))

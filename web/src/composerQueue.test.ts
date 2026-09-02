@@ -80,6 +80,46 @@ test('409 race waits while the raced run is active, then dispatches when that ru
   }
 })
 
+test('a hidden internal wake conflict waits for a newer run to finish', () => {
+  const waiting: QueuedTurn[] = [{
+    ...queued('first', 'waiting-for-terminal'),
+    retryAfterRunId: 'run-before-wake',
+    waitForInternalWake: true,
+  }]
+  assert.equal(dispatchableHead(waiting, {
+    activeRun: false,
+    latestRun: { id: 'run-before-wake', status: 'succeeded' },
+  }), null)
+  assert.equal(dispatchableHead(waiting, {
+    activeRun: true,
+    latestRun: { id: 'hidden-wake', status: 'running' },
+  }), null)
+  assert.equal(dispatchableHead(waiting, {
+    activeRun: false,
+    latestRun: { id: 'hidden-wake', status: 'succeeded' },
+  })?.id, 'first')
+  assert.equal(dispatchableHead([{
+    ...waiting[0], retryAfterRunId: null,
+  }], {
+    activeRun: false,
+    latestRun: { id: 'first-hidden-wake', status: 'failed' },
+  })?.id, 'first')
+})
+
+test('an internal wake wait survives edit cancellation and clears on a new send', () => {
+  const editing: QueuedTurn = {
+    ...queued('first', 'editing'),
+    retryAfterRunId: null,
+    waitForInternalWake: true,
+  }
+  assert.deepEqual(restoreEditingQueuedTurn(editing), {
+    ...queued('first', 'waiting-for-terminal'),
+    retryAfterRunId: null,
+    waitForInternalWake: true,
+  })
+  assert.deepEqual(transitionQueuedTurn(editing, 'pending'), queued('first'))
+})
+
 test('an editing row can recover the exact state Cancel edit must restore', () => {
   assert.deepEqual(restoreEditingQueuedTurn({
     id: 'pending', content: 'one', phase: 'editing',

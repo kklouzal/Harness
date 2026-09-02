@@ -1645,6 +1645,12 @@ internal static class FeatureEndpoints
                 {
                     error = "This conversation already has a queued or running run."
                 });
+            case ConversationTurnAdmissionStatus.WakePending:
+                return Results.Conflict(new
+                {
+                    error = "A ready internal conversation event has priority over this queued turn.",
+                    code = "conversation_wake_pending"
+                });
             case ConversationTurnAdmissionStatus.RequestConflict:
                 return Results.Conflict(new
                 {

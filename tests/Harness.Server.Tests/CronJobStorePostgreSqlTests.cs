@@ -201,13 +201,37 @@ public sealed class CronJobStorePostgreSqlTests
                     SET status='failed', started_at=created_at, completed_at=clock_timestamp(),
                         error='Expected test failure.'
                     WHERE id=@run_id;
+                    INSERT INTO conversation_wakes (
+                        id, owner_user_id, conversation_id, kind, source_id,
+                        content, wake_at)
+                    SELECT @wake_id, owner_user_id, conversation_id, 'exec_job',
+                           gen_random_uuid(), '[Harness scheduled continuation]', @wake_at
+                    FROM cron_jobs WHERE id=@job_id;
                     """, connection);
                 command.Parameters.AddWithValue("job_id", oneShot.Job.Id);
                 command.Parameters.AddWithValue("run_id", queued.QueuedRunId!.Value);
+                command.Parameters.AddWithValue("wake_id", Guid.NewGuid());
+                command.Parameters.AddWithValue("wake_at", now.AddSeconds(-1));
                 Assert.Equal(
                     queued.QueuedRunId,
                     (Guid?)await command.ExecuteScalarAsync(TestContext.Current.CancellationToken));
             }
+
+            Assert.False((await store.ProcessOneAsync(
+                now, TestContext.Current.CancellationToken)).Progressed);
+
+            using var wakeSignal = new ConversationWakeSignal();
+            var wakeStore = new ConversationWakeStore(configuration, wakeSignal);
+            var continuation = await wakeStore.TryQueueDueRunAsync(
+                owner.Id, queued.ConversationId!.Value, provider.Type, null, now,
+                TestContext.Current.CancellationToken);
+            Assert.NotNull(continuation);
+            var continuationClaim = await RunWorker.ClaimAsync(
+                connectionString, TestContext.Current.CancellationToken);
+            Assert.NotNull(continuationClaim);
+            Assert.Equal(continuation!.RunId, continuationClaim!.Id);
+            Assert.True(continuationClaim.Isolated);
+            await SetRunTerminal(connectionString, continuation.RunId);
 
             Assert.True((await store.ProcessOneAsync(
                 now, TestContext.Current.CancellationToken)).Progressed);

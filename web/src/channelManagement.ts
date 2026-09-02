@@ -113,6 +113,8 @@ export type ChannelBinding = {
   nativeThreadId: string | null
   routingMode: 'single' | 'subconversation'
   channelMode: 'text' | 'voice'
+  showThinking: boolean
+  showTokenUsage: boolean
   enabled: boolean
   nativeAvailable: boolean
   nativeAvailabilityReason: string | null
@@ -409,6 +411,8 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || !nullableString(item.nativeThreadId)
         || !['single', 'subconversation'].includes(String(item.routingMode))
         || !['text', 'voice'].includes(String(item.channelMode))
+        || typeof item.showThinking !== 'boolean'
+        || typeof item.showTokenUsage !== 'boolean'
         || typeof item.enabled !== 'boolean'
         || typeof item.nativeAvailable !== 'boolean'
         || !nullableString(item.nativeAvailabilityReason, 100)
@@ -455,6 +459,8 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       nativeThreadId: item.nativeThreadId,
       routingMode: item.routingMode as ChannelBinding['routingMode'],
       channelMode: item.channelMode as ChannelBinding['channelMode'],
+      showThinking: item.showThinking,
+      showTokenUsage: item.showTokenUsage,
       enabled: item.enabled,
       nativeAvailable: item.nativeAvailable,
       nativeAvailabilityReason: item.nativeAvailabilityReason,

@@ -1,0 +1,90 @@
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class YieldUntilToolTests
+{
+    [Fact]
+    public void ParsesRelativeAndAbsoluteSchedulesWithExactlyOneClockSource()
+    {
+        Assert.True(YieldUntilTool.TryParseArguments(
+            """{"delay_seconds":90,"reason":"Check the deployment."}""",
+            out var relative,
+            out var relativeError),
+            relativeError);
+        Assert.Equal(90, relative!.DelaySeconds);
+        Assert.Null(relative.WakeAtUtc);
+
+        Assert.True(YieldUntilTool.TryParseArguments(
+            """{"wake_at_utc":"2026-09-02T18:30:00.125Z","reason":"Resume the review."}""",
+            out var absolute,
+            out var absoluteError),
+            absoluteError);
+        Assert.Null(absolute!.DelaySeconds);
+        Assert.Equal(
+            new DateTime(2026, 9, 2, 18, 30, 0, 125, DateTimeKind.Utc),
+            absolute.WakeAtUtc);
+
+        Assert.False(YieldUntilTool.TryParseArguments(
+            """{"reason":"No time."}""", out _, out _));
+        Assert.False(YieldUntilTool.TryParseArguments(
+            """{"delay_seconds":1,"wake_at_utc":"2026-09-02T18:30:00Z","reason":"Two times."}""",
+            out _, out _));
+        Assert.False(YieldUntilTool.TryParseArguments(
+            """{"wake_at_utc":"2026-02-30T18:30:00Z","reason":"Impossible."}""",
+            out _, out _));
+        Assert.False(YieldUntilTool.TryParseArguments(
+            """{"wake_at_utc":"2026-09-02T18:30:00+00:00","reason":"Offset."}""",
+            out _, out _));
+    }
+
+    [Fact]
+    public void ResolvesAgainstHarnessTimeAndRejectsPastOrExcessiveDeadlines()
+    {
+        var now = new DateTime(2026, 9, 2, 12, 0, 0, DateTimeKind.Utc);
+        var relative = new YieldUntilTool.Arguments(30, null, "Resume.");
+        Assert.True(YieldUntilTool.TryResolveWakeAt(
+            relative, now, out var wakeAt, out var error), error);
+        Assert.Equal(now.AddSeconds(30), wakeAt);
+
+        Assert.False(YieldUntilTool.TryResolveWakeAt(
+            new(null, now, "Past."), now, out _, out var pastError));
+        Assert.Contains(YieldUntilTool.FormatUtc(now), pastError, StringComparison.Ordinal);
+        Assert.False(YieldUntilTool.TryResolveWakeAt(
+            new(null, now.AddSeconds(YieldUntilTool.MaximumDelaySeconds + 1L), "Too far."),
+            now, out _, out _));
+    }
+
+    [Fact]
+    public void ProviderAndWakeContentAreBoundedReceiptsWithoutPollingInstructions()
+    {
+        var id = Guid.NewGuid();
+        var wakeAt = new DateTime(2026, 9, 2, 12, 1, 0, DateTimeKind.Utc);
+        using var result = JsonDocument.Parse(YieldUntilTool.ProviderResult(id, wakeAt));
+        Assert.Equal("scheduled", result.RootElement.GetProperty("status").GetString());
+        Assert.Equal(id, result.RootElement.GetProperty("wake_id").GetGuid());
+        Assert.Contains("Stop now", result.RootElement.GetProperty("instruction").GetString(),
+            StringComparison.Ordinal);
+
+        var content = YieldUntilTool.WakeContent(id, wakeAt, "Check the job.");
+        Assert.Contains("Harness timer elapsed", content, StringComparison.Ordinal);
+        Assert.Contains("Check the job.", content, StringComparison.Ordinal);
+        Assert.DoesNotContain("poll", content, StringComparison.OrdinalIgnoreCase);
+        Assert.InRange(content.Length, 1, ConversationWakeStore.MaximumContentCharacters);
+    }
+
+    [Fact]
+    public void SteeredWakeRespectsTheDurableUtf8MessageBoundary()
+    {
+        const string content = "Resume with café health checks.";
+        var additionBytes = Encoding.UTF8.GetByteCount(
+            "\n\n[Harness event delivered during this turn]\n" + content);
+
+        Assert.True(ConversationWakeStore.FitsActiveUserMessage(
+            ConversationWakeStore.MaximumMessageBytes - additionBytes, content));
+        Assert.False(ConversationWakeStore.FitsActiveUserMessage(
+            ConversationWakeStore.MaximumMessageBytes - additionBytes + 1L, content));
+    }
+}

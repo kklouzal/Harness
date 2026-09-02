@@ -255,6 +255,7 @@ public sealed class OpenAiCompatibleContextServiceTests
             MemoryTools.EditName,
             CronTools.ListName,
             CronTools.EditName,
+            YieldUntilTool.Name,
             AskUserTool.Name
         }, tools.Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
         Assert.Equal(

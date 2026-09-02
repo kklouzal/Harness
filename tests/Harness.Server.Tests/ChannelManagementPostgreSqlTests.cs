@@ -142,6 +142,8 @@ public sealed class ChannelManagementPostgreSqlTests
                     providerId = provider.Id,
                     model = provider.Model,
                     reasoningEffort = (string?)null,
+                    showThinking = false,
+                    showTokenUsage = true,
                     enabled = true,
                     allowedUsers = new[]
                     {
@@ -160,6 +162,8 @@ public sealed class ChannelManagementPostgreSqlTests
             Assert.Equal(JsonValueKind.Null,
                 binding.GetProperty("reasoningEffort").ValueKind);
             Assert.Equal("text", binding.GetProperty("channelMode").GetString());
+            Assert.False(binding.GetProperty("showThinking").GetBoolean());
+            Assert.True(binding.GetProperty("showTokenUsage").GetBoolean());
             Assert.StartsWith("Guild / support / triage · ",
                 await ConversationTitle(connectionString, owner.Id, firstConversation));
 
@@ -302,6 +306,8 @@ public sealed class ChannelManagementPostgreSqlTests
                     providerId = provider.Id,
                     model = provider.Model,
                     reasoningEffort = (string?)null,
+                    showThinking = true,
+                    showTokenUsage = false,
                     enabled = true,
                     allowedUsers = new[]
                     {
@@ -316,6 +322,8 @@ public sealed class ChannelManagementPostgreSqlTests
                 await ConversationTitle(connectionString, owner.Id, managedConversation));
             Assert.Equal(provider.Model,
                 renamedBinding.GetProperty("selectedModel").GetString());
+            Assert.True(renamedBinding.GetProperty("showThinking").GetBoolean());
+            Assert.False(renamedBinding.GetProperty("showTokenUsage").GetBoolean());
             await AssertConversationSelection(
                 connectionString, owner.Id, managedConversation,
                 provider.Id, provider.Model, null);
@@ -407,6 +415,8 @@ public sealed class ChannelManagementPostgreSqlTests
                 });
             Assert.Equal(HttpStatusCode.OK, successfulReassign.StatusCode);
             var reassigned = await Json(successfulReassign);
+            Assert.True(reassigned.GetProperty("showThinking").GetBoolean());
+            Assert.False(reassigned.GetProperty("showTokenUsage").GetBoolean());
             var secondConversation = reassigned.GetProperty("conversationId").GetGuid();
             Assert.NotEqual(firstConversation, secondConversation);
             await AssertConversationSelection(

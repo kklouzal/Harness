@@ -9,7 +9,9 @@ internal sealed class ExecJobWorker(
     DatabaseInitializationReadiness readiness,
     AssistantDeltaBroadcaster deltaBroadcaster,
     IExecRuntime execRuntime,
-    ILogger<ExecJobWorker> logger) : BackgroundService
+    ILogger<ExecJobWorker> logger,
+    ConversationWakeStore? conversationWakeStore = null,
+    ConversationWakeSignal? conversationWakeSignal = null) : BackgroundService
 {
     internal const int MaxConcurrency = 2;
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
@@ -46,18 +48,45 @@ internal sealed class ExecJobWorker(
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
         await using var command = new NpgsqlCommand("""
             UPDATE exec_jobs SET status = 'interrupted',
                 completed_at = GREATEST(clock_timestamp(), started_at),
                 error = 'Server restarted while this background command was executing.'
             WHERE status = 'running'
-            RETURNING id;
-            """, connection);
-        var interrupted = new List<Guid>();
+            RETURNING id, owner_user_id, conversation_id, command, status,
+                      completed_at, exit_code, error, stdout_bytes, stderr_bytes;
+            """, connection, transaction);
+        var interrupted = new List<CompletedJob>();
         await using var reader = await command.ExecuteReaderAsync(token);
-        while (await reader.ReadAsync(token)) interrupted.Add(reader.GetGuid(0));
+        while (await reader.ReadAsync(token))
+        {
+            interrupted.Add(new(
+                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
+                reader.GetString(3), reader.GetString(4), reader.GetDateTime(5),
+                reader.IsDBNull(6) ? null : reader.GetInt32(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7),
+                reader.GetInt64(8), reader.GetInt64(9)));
+        }
         await reader.DisposeAsync();
-        foreach (var jobId in interrupted) wakeSignal.SignalCompleted(jobId);
+        if (conversationWakeStore is not null)
+        {
+            foreach (var job in interrupted)
+            {
+                await conversationWakeStore.EnqueueExecCompletionAsync(
+                    connection, transaction, job.Id, job.OwnerUserId, job.ConversationId,
+                    job.Command, job.Status, job.CompletedAt, job.ExitCode, job.Error,
+                    job.StdoutBytes, job.StderrBytes, token);
+            }
+        }
+        await transaction.CommitAsync(token);
+        foreach (var job in interrupted)
+        {
+            wakeSignal.SignalCompleted(job.Id);
+            deltaBroadcaster.NotifyDurableStateChanged(
+                job.OwnerUserId, job.ConversationId);
+        }
+        if (interrupted.Count > 0) conversationWakeSignal?.Signal();
     }
 
     internal async Task<JobClaim?> ClaimAsync(CancellationToken token = default)
@@ -188,6 +217,7 @@ internal sealed class ExecJobWorker(
         string stdoutPath, string stderrPath, long stdoutBytes, long stderrBytes, CancellationToken token)
     {
         await using var connection = new NpgsqlConnection(_connectionString); await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
         await using var command = new NpgsqlCommand("""
             UPDATE exec_jobs SET status=CASE WHEN status='cancelled' THEN status ELSE @status END,
                 completed_at=GREATEST(completed_at, clock_timestamp(), started_at),
@@ -195,15 +225,38 @@ internal sealed class ExecJobWorker(
                 error=CASE WHEN status='cancelled' THEN error ELSE @error END,
                 stdout_path=@stdout_path, stderr_path=@stderr_path,
                 stdout_bytes=@stdout_bytes, stderr_bytes=@stderr_bytes
-            WHERE id=@id AND status IN ('running', 'cancelled') AND started_at IS NOT NULL;
-            """, connection);
+            WHERE id=@id AND status IN ('running', 'cancelled') AND started_at IS NOT NULL
+            RETURNING status, completed_at, exit_code, error, stdout_bytes, stderr_bytes;
+            """, connection, transaction);
         command.Parameters.AddWithValue("id", claim.Id); command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("exit", NpgsqlDbType.Integer, (object?)exitCode ?? DBNull.Value);
         command.Parameters.AddWithValue("error", NpgsqlDbType.Text, (object?)error ?? DBNull.Value);
         command.Parameters.AddWithValue("stdout_path", stdoutPath); command.Parameters.AddWithValue("stderr_path", stderrPath);
         command.Parameters.AddWithValue("stdout_bytes", stdoutBytes); command.Parameters.AddWithValue("stderr_bytes", stderrBytes);
-        await command.ExecuteNonQueryAsync(token);
+        CompletedJob? completed = null;
+        await using (var reader = await command.ExecuteReaderAsync(token))
+        {
+            if (await reader.ReadAsync(token))
+            {
+                completed = new(
+                    claim.Id, claim.OwnerId, claim.ConversationId, claim.Command,
+                    reader.GetString(0), reader.GetDateTime(1),
+                    reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3),
+                    reader.GetInt64(4), reader.GetInt64(5));
+            }
+        }
+        if (completed is not null && conversationWakeStore is not null)
+        {
+            await conversationWakeStore.EnqueueExecCompletionAsync(
+                connection, transaction, completed.Id, completed.OwnerUserId,
+                completed.ConversationId, completed.Command, completed.Status,
+                completed.CompletedAt, completed.ExitCode, completed.Error,
+                completed.StdoutBytes, completed.StderrBytes, token);
+        }
+        await transaction.CommitAsync(token);
         wakeSignal.SignalCompleted(claim.Id);
+        if (completed is not null) conversationWakeSignal?.Signal();
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
     }
 
@@ -211,4 +264,15 @@ internal sealed class ExecJobWorker(
     internal sealed record JobClaim(
         Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command,
         string TimeoutPolicy, int TimeoutSeconds);
+    private sealed record CompletedJob(
+        Guid Id,
+        Guid OwnerUserId,
+        Guid ConversationId,
+        string Command,
+        string Status,
+        DateTime CompletedAt,
+        int? ExitCode,
+        string? Error,
+        long StdoutBytes,
+        long StderrBytes);
 }

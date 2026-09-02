@@ -505,7 +505,17 @@ internal sealed class CronJobStore(IConfiguration configuration)
             WHERE (j.one_shot_run_id IS NOT NULL AND EXISTS (
                     SELECT 1 FROM runs terminal_run
                     WHERE terminal_run.id=j.one_shot_run_id
-                      AND terminal_run.status IN ('succeeded','failed','cancelled')))
+                      AND terminal_run.status IN ('succeeded','failed','cancelled'))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM exec_jobs execution
+                       WHERE execution.conversation_id=j.conversation_id
+                         AND execution.owner_user_id=j.owner_user_id
+                         AND execution.status IN ('queued','running'))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conversation_wakes wake
+                       WHERE wake.conversation_id=j.conversation_id
+                         AND wake.owner_user_id=j.owner_user_id
+                         AND wake.delivered_at IS NULL))
                OR EXISTS (
                     SELECT 1
                     FROM cron_job_runs cr
@@ -521,6 +531,12 @@ internal sealed class CronJobStore(IConfiguration configuration)
                OR (p.enabled
                    AND j.one_shot_run_id IS NULL
                    AND (j.pending_due_at IS NOT NULL OR j.next_run_at <= @now)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conversation_wakes wake
+                       WHERE wake.conversation_id=j.conversation_id
+                         AND wake.owner_user_id=j.owner_user_id
+                         AND wake.delivered_at IS NULL
+                         AND wake.wake_at <= @now)
                    AND NOT EXISTS (
                        SELECT 1
                        FROM cron_job_runs cr
@@ -641,12 +657,33 @@ internal sealed class CronJobStore(IConfiguration configuration)
             INNER JOIN providers p
                 ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
             WHERE c.id=@conversation_id AND c.owner_user_id=@owner_user_id
-            FOR SHARE OF c, p;
+            FOR UPDATE OF c
+            FOR SHARE OF p;
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
             command.Parameters.AddWithValue("owner_user_id", ownerUserId);
             if (await command.ExecuteScalarAsync(cancellationToken) is not true)
+            {
+                await transaction.CommitAsync(cancellationToken);
+                return new(false);
+            }
+        }
+
+        await using (var command = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM conversation_wakes wake
+                WHERE wake.conversation_id=@conversation_id
+                  AND wake.owner_user_id=@owner_user_id
+                  AND wake.delivered_at IS NULL
+                  AND wake.wake_at <= @now);
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
+            if (await command.ExecuteScalarAsync(cancellationToken) is true)
             {
                 await transaction.CommitAsync(cancellationToken);
                 return new(false);
@@ -724,7 +761,13 @@ internal sealed class CronJobStore(IConfiguration configuration)
                     ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
                 INNER JOIN providers p
                     ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
-                WHERE (p.enabled AND j.one_shot_run_id IS NULL)
+                WHERE (p.enabled AND j.one_shot_run_id IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM conversation_wakes wake
+                           WHERE wake.conversation_id=j.conversation_id
+                             AND wake.owner_user_id=j.owner_user_id
+                             AND wake.delivered_at IS NULL
+                             AND wake.wake_at <= @now))
                    OR (NOT j.one_shot AND EXISTS (
                     SELECT 1
                     FROM cron_job_runs cr
@@ -736,6 +779,16 @@ internal sealed class CronJobStore(IConfiguration configuration)
                 FROM cron_jobs j
                 INNER JOIN runs r ON r.id=j.one_shot_run_id
                 WHERE r.status IN ('succeeded','failed','cancelled')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM exec_jobs execution
+                      WHERE execution.conversation_id=j.conversation_id
+                        AND execution.owner_user_id=j.owner_user_id
+                        AND execution.status IN ('queued','running'))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM conversation_wakes wake
+                      WHERE wake.conversation_id=j.conversation_id
+                        AND wake.owner_user_id=j.owner_user_id
+                        AND wake.delivered_at IS NULL)
                 UNION ALL
                 SELECT r.started_at
                     + make_interval(secs => j.max_run_duration_seconds) AS wake_at
@@ -749,6 +802,7 @@ internal sealed class CronJobStore(IConfiguration configuration)
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
         var value = await command.ExecuteScalarAsync(cancellationToken);
         if (value is null or DBNull) return maximumDelay;
         var delay = (DateTime)value - utcNow;

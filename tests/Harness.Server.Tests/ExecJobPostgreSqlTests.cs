@@ -61,8 +61,16 @@ public sealed class ExecJobPostgreSqlTests
             using var broadcaster = new AssistantDeltaBroadcaster();
             using var cancellations = new ExecJobCancellationCoordinator();
             var wake = new ExecJobWakeSignal();
-            var store = Store(fixture, workspace, wake, broadcaster, cancellations);
-            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
+            using var conversationWakeSignal = new ConversationWakeSignal();
+            var conversationWakeStore = new ConversationWakeStore(
+                PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
+                conversationWakeSignal);
+            var store = Store(
+                fixture, workspace, wake, broadcaster, cancellations,
+                conversationWakeStore, conversationWakeSignal);
+            var worker = Worker(
+                fixture, workspace, wake, cancellations, broadcaster,
+                conversationWakeStore, conversationWakeSignal);
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
@@ -105,6 +113,15 @@ public sealed class ExecJobPostgreSqlTests
             Assert.Equal(expectedHome, await File.ReadAllTextAsync(Path.Combine(agentWorkspace, job.StdoutPath!)));
             Assert.Equal("exact-err", await File.ReadAllTextAsync(Path.Combine(agentWorkspace, job.StderrPath!)));
             Assert.Equal("persistent", await File.ReadAllTextAsync(Path.Combine(expectedHome, "background-state")));
+
+            var completionWake = await Scalar<string>(fixture.ConnectionString, """
+                SELECT content FROM conversation_wakes
+                WHERE kind='exec_job' AND source_id=@id AND delivered_at IS NULL;
+                """, job.Id);
+            Assert.Contains($"Job ID: {job.Id:D}", completionWake, StringComparison.Ordinal);
+            Assert.Contains("Status: failed", completionWake, StringComparison.Ordinal);
+            Assert.Contains("Captured output:", completionWake, StringComparison.Ordinal);
+            Assert.DoesNotContain(expectedHome, completionWake, StringComparison.Ordinal);
 
             var payload = JsonSerializer.Serialize(await store.GetProviderPayloadAsync(
                 fixture.UserId, fixture.ConversationId, job.Id, CancellationToken.None));
@@ -554,13 +571,18 @@ public sealed class ExecJobPostgreSqlTests
 
     private static ExecJobStore Store(Fixture fixture, WorkspaceSettings workspace,
         ExecJobWakeSignal wake, AssistantDeltaBroadcaster broadcaster,
-        ExecJobCancellationCoordinator cancellations) => new(
+        ExecJobCancellationCoordinator cancellations,
+        ConversationWakeStore? conversationWakeStore = null,
+        ConversationWakeSignal? conversationWakeSignal = null) => new(
         PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-        workspace, wake, broadcaster, cancellations);
+        workspace, wake, broadcaster, cancellations,
+        conversationWakeStore, conversationWakeSignal);
 
     private static ExecJobWorker Worker(Fixture fixture, WorkspaceSettings workspace,
         ExecJobWakeSignal wake, ExecJobCancellationCoordinator cancellations,
-        AssistantDeltaBroadcaster broadcaster)
+        AssistantDeltaBroadcaster broadcaster,
+        ConversationWakeStore? conversationWakeStore = null,
+        ConversationWakeSignal? conversationWakeSignal = null)
     {
         var readiness = new DatabaseInitializationReadiness();
         readiness.MarkReady();
@@ -568,7 +590,9 @@ public sealed class ExecJobPostgreSqlTests
             PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
             workspace, wake, cancellations, readiness, broadcaster,
             new TestExecRuntime(workspace),
-            NullLogger<ExecJobWorker>.Instance);
+            NullLogger<ExecJobWorker>.Instance,
+            conversationWakeStore,
+            conversationWakeSignal);
     }
 
     private static WorkspaceSettings Workspace(Fixture fixture)

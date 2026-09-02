@@ -11,6 +11,7 @@ export type QueuedTurn = {
   phase: 'pending' | 'editing' | 'dispatching' | 'waiting-for-terminal' | 'failed'
   retryAfterRunId?: string | null
   steerRunId?: string
+  waitForInternalWake?: boolean
   error?: string
 }
 
@@ -45,10 +46,13 @@ export function transitionQueuedTurn(
   const result: QueuedTurn = { ...turn, phase }
   delete result.retryAfterRunId
   delete result.steerRunId
+  delete result.waitForInternalWake
   delete result.error
   if (retryAfterRunId !== undefined) result.retryAfterRunId = retryAfterRunId
   if (error !== undefined) result.error = error
   if (steerRunId !== undefined) result.steerRunId = steerRunId
+  if (phase === 'waiting-for-terminal' && turn.waitForInternalWake)
+    result.waitForInternalWake = true
   return result
 }
 
@@ -56,6 +60,9 @@ export function transitionQueuedTurn(
 // its prior state, so a reload can still make Cancel edit restore it safely.
 export function restoreEditingQueuedTurn(turn: QueuedTurn): QueuedTurn {
   if (turn.phase !== 'editing') return turn
+  if (turn.waitForInternalWake)
+    return transitionQueuedTurn(
+      turn, 'waiting-for-terminal', turn.retryAfterRunId)
   if (turn.retryAfterRunId)
     return transitionQueuedTurn(turn, 'waiting-for-terminal', turn.retryAfterRunId)
   if (turn.error)
@@ -95,7 +102,13 @@ export function dispatchableHead(
   if (head.phase !== 'waiting-for-terminal') return null
 
   const latest = observation.latestRun
-  if (!latest || !head.retryAfterRunId || latest.id !== head.retryAfterRunId) return null
+  if (!latest) return null
+  if (head.waitForInternalWake) {
+    if (latest.id === head.retryAfterRunId) return null
+    return latest.status === 'succeeded' || latest.status === 'failed'
+      || latest.status === 'cancelled' ? head : null
+  }
+  if (!head.retryAfterRunId || latest.id !== head.retryAfterRunId) return null
   return latest.status === 'succeeded' || latest.status === 'failed' || latest.status === 'cancelled'
     ? head
     : null

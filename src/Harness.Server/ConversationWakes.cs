@@ -1,0 +1,720 @@
+using System.Text;
+using Npgsql;
+using NpgsqlTypes;
+
+internal sealed class ConversationWakeSignal : CoalescingWakeSignal;
+
+internal sealed record ConversationWakeRecord(
+    Guid Id,
+    string Kind,
+    string Content,
+    DateTime WakeAt,
+    Guid? ChannelOriginEventId = null,
+    Guid? OriginatingRunId = null);
+
+internal sealed record ConversationWakeCandidate(
+    Guid OwnerUserId,
+    Guid ConversationId,
+    string ProviderType,
+    Guid? ActiveRunId,
+    string? ActiveRunStatus,
+    long? ActiveUserMessageBytes,
+    Guid? ChannelOriginEventId,
+    IReadOnlyList<ConversationWakeRecord> Wakes);
+
+internal sealed record ConversationWakeQueuedRun(
+    Guid RunId,
+    Guid OwnerUserId,
+    Guid ConversationId);
+
+internal sealed class ConversationWakeStore(
+    IConfiguration configuration,
+    ConversationWakeSignal wakeSignal)
+{
+    internal const int MaximumBatchSize = 16;
+    internal const int MaximumContentCharacters = 2_000;
+    internal const int MaximumMessageBytes = 1_048_576;
+    internal static readonly TimeSpan ExecCompletionGracePeriod = TimeSpan.FromSeconds(1);
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException(
+            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    internal async Task<(Guid WakeId, DateTime WakeAtUtc, string ProviderResult)> ScheduleYieldAsync(
+        RunWorker.RunClaim claim,
+        Guid toolExecutionId,
+        YieldUntilTool.Arguments arguments,
+        DateTime utcNow,
+        CancellationToken cancellationToken)
+    {
+        if (!YieldUntilTool.TryResolveWakeAt(
+                arguments, utcNow, out var wakeAtUtc, out var error))
+            throw new InvalidOperationException(error);
+
+        var wakeId = Guid.NewGuid();
+        var content = YieldUntilTool.WakeContent(wakeId, wakeAtUtc, arguments.Reason);
+        EnsureContent(content);
+        var providerResult = YieldUntilTool.ProviderResult(wakeId, wakeAtUtc);
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var insert = new NpgsqlCommand("""
+            INSERT INTO conversation_wakes (
+                id, owner_user_id, conversation_id, kind, source_id,
+                content, wake_at, channel_origin_event_id)
+            SELECT @id, r.owner_user_id, r.conversation_id, 'timer', @source_id,
+                   @content, @wake_at, r.channel_origin_event_id
+            FROM runs r
+            INNER JOIN tool_executions execution
+                ON execution.id=@source_id
+               AND execution.run_id=r.id
+               AND execution.owner_user_id=r.owner_user_id
+               AND execution.conversation_id=r.conversation_id
+            WHERE r.id=@run_id AND r.owner_user_id=@owner_user_id
+              AND r.conversation_id=@conversation_id AND r.status='running'
+              AND execution.status='running';
+            """, connection, transaction))
+        {
+            AddRunIdentity(insert, claim);
+            insert.Parameters.AddWithValue("id", wakeId);
+            insert.Parameters.AddWithValue("source_id", toolExecutionId);
+            insert.Parameters.AddWithValue("content", content);
+            insert.Parameters.AddWithValue("wake_at", NpgsqlDbType.TimestampTz, wakeAtUtc);
+            if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException(
+                    "yield_until lost its active run or tool execution while scheduling the wake.");
+        }
+
+        await using (var complete = new NpgsqlCommand("""
+            UPDATE tool_executions
+            SET status='succeeded', stdout='', exit_code=0,
+                provider_result_content=@provider_result,
+                completed_at=GREATEST(clock_timestamp(), started_at)
+            WHERE id=@source_id AND run_id=@run_id
+              AND owner_user_id=@owner_user_id
+              AND conversation_id=@conversation_id AND status='running';
+            """, connection, transaction))
+        {
+            AddRunIdentity(complete, claim);
+            complete.Parameters.AddWithValue("source_id", toolExecutionId);
+            complete.Parameters.AddWithValue("provider_result", providerResult);
+            if (await complete.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException(
+                    "yield_until lost its active tool execution while saving the schedule.");
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        wakeSignal.Signal();
+        return (wakeId, wakeAtUtc, providerResult);
+    }
+
+    internal async Task EnqueueExecCompletionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid jobId,
+        Guid ownerUserId,
+        Guid conversationId,
+        string command,
+        string status,
+        DateTime completedAt,
+        int? exitCode,
+        string? error,
+        long stdoutBytes,
+        long stderrBytes,
+        CancellationToken cancellationToken)
+    {
+        var content = ExecCompletionContent(
+            jobId, command, status, completedAt, exitCode, error,
+            stdoutBytes, stderrBytes);
+        EnsureContent(content);
+        await using var insert = new NpgsqlCommand("""
+            INSERT INTO conversation_wakes (
+                id, owner_user_id, conversation_id, kind, source_id,
+                content, wake_at, channel_origin_event_id)
+            VALUES (
+                @id, @owner_user_id, @conversation_id, 'exec_job', @source_id,
+                @content, @wake_at,
+                (SELECT origin.channel_origin_event_id
+                 FROM exec_jobs job
+                 INNER JOIN runs origin
+                   ON origin.id=job.originating_run_id
+                  AND origin.owner_user_id=job.owner_user_id
+                  AND origin.conversation_id=job.conversation_id
+                 WHERE job.id=@source_id
+                   AND job.owner_user_id=@owner_user_id
+                   AND job.conversation_id=@conversation_id))
+            ON CONFLICT (kind, source_id) DO UPDATE
+            SET content=EXCLUDED.content,
+                channel_origin_event_id=EXCLUDED.channel_origin_event_id
+            WHERE conversation_wakes.delivered_at IS NULL;
+            """, connection, transaction);
+        insert.Parameters.AddWithValue("id", Guid.NewGuid());
+        insert.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        insert.Parameters.AddWithValue("conversation_id", conversationId);
+        insert.Parameters.AddWithValue("source_id", jobId);
+        insert.Parameters.AddWithValue("content", content);
+        insert.Parameters.AddWithValue(
+            "wake_at", NpgsqlDbType.TimestampTz,
+            completedAt.Add(ExecCompletionGracePeriod));
+        await insert.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task SuppressExecCompletionAsync(
+        Guid jobId,
+        Guid observingRunId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE conversation_wakes wake
+            SET delivered_at=clock_timestamp(), delivery_kind='observed',
+                delivered_run_id=@run_id
+            FROM runs observing
+            WHERE wake.kind='exec_job' AND wake.source_id=@job_id
+              AND wake.delivered_at IS NULL
+              AND observing.id=@run_id
+              AND observing.owner_user_id=wake.owner_user_id
+              AND observing.conversation_id=wake.conversation_id;
+            """, connection);
+        command.Parameters.AddWithValue("job_id", jobId);
+        command.Parameters.AddWithValue("run_id", observingRunId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task<ConversationWakeCandidate?> PeekDueAsync(
+        DateTime utcNow,
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<Guid>? excludedConversationIds = null)
+    {
+        const string sql = """
+            WITH active AS (
+                SELECT run.id, run.owner_user_id, run.conversation_id,
+                       run.status, run.provider_type,
+                       run.channel_origin_event_id,
+                       message.user_message_bytes
+                FROM runs run
+                INNER JOIN LATERAL (
+                    SELECT octet_length(content)::bigint AS user_message_bytes
+                    FROM messages
+                    WHERE run_id=run.id AND role='user'
+                    LIMIT 1
+                ) message ON TRUE
+                WHERE run.status IN ('queued','running')
+            ), candidate AS (
+                SELECT wake.conversation_id, wake.channel_origin_event_id,
+                       MIN(wake.wake_at) AS first_wake_at
+                FROM conversation_wakes wake
+                INNER JOIN conversations conversation
+                    ON conversation.id=wake.conversation_id
+                   AND conversation.owner_user_id=wake.owner_user_id
+                INNER JOIN providers provider
+                    ON provider.id=conversation.provider_id
+                   AND provider.owner_user_id=conversation.owner_user_id
+                LEFT JOIN active
+                    ON active.conversation_id=wake.conversation_id
+                   AND active.owner_user_id=wake.owner_user_id
+                WHERE wake.delivered_at IS NULL AND wake.wake_at <= @now
+                  AND provider.enabled
+                  AND NOT (wake.conversation_id=ANY(@excluded_conversation_ids))
+                  AND (active.id IS NULL
+                       OR wake.channel_origin_event_id
+                          IS NOT DISTINCT FROM active.channel_origin_event_id)
+                GROUP BY wake.conversation_id, wake.channel_origin_event_id
+                ORDER BY MIN(wake.wake_at), wake.conversation_id
+                LIMIT 1
+            )
+            SELECT wake.id, wake.owner_user_id, wake.conversation_id,
+                   COALESCE(active.provider_type, provider.type),
+                   active.id, active.status,
+                   wake.kind, wake.content, wake.wake_at,
+                   timer_source.run_id, active.user_message_bytes,
+                   wake.channel_origin_event_id
+            FROM candidate
+            INNER JOIN conversation_wakes wake
+                ON wake.conversation_id=candidate.conversation_id
+               AND wake.channel_origin_event_id
+                   IS NOT DISTINCT FROM candidate.channel_origin_event_id
+               AND wake.delivered_at IS NULL AND wake.wake_at <= @now
+            INNER JOIN conversations conversation
+                ON conversation.id=wake.conversation_id
+               AND conversation.owner_user_id=wake.owner_user_id
+            INNER JOIN providers provider
+                ON provider.id=conversation.provider_id
+               AND provider.owner_user_id=conversation.owner_user_id
+               AND provider.enabled
+            LEFT JOIN active
+                ON active.conversation_id=wake.conversation_id
+               AND active.owner_user_id=wake.owner_user_id
+            LEFT JOIN tool_executions timer_source
+                ON wake.kind='timer' AND timer_source.id=wake.source_id
+            ORDER BY wake.wake_at, wake.created_at, wake.id
+            LIMIT @limit;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
+        command.Parameters.AddWithValue("limit", MaximumBatchSize);
+        command.Parameters.AddWithValue(
+            "excluded_conversation_ids",
+            excludedConversationIds?.ToArray() ?? []);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        Guid ownerUserId = default;
+        Guid conversationId = default;
+        string? providerType = null;
+        Guid? activeRunId = null;
+        string? activeStatus = null;
+        long? activeUserMessageBytes = null;
+        var wakes = new List<ConversationWakeRecord>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            if (wakes.Count == 0)
+            {
+                ownerUserId = reader.GetGuid(1);
+                conversationId = reader.GetGuid(2);
+                providerType = reader.GetString(3);
+                activeRunId = reader.IsDBNull(4) ? null : reader.GetGuid(4);
+                activeStatus = reader.IsDBNull(5) ? null : reader.GetString(5);
+                activeUserMessageBytes = reader.IsDBNull(10) ? null : reader.GetInt64(10);
+            }
+            wakes.Add(new(
+                reader.GetGuid(0), reader.GetString(6), reader.GetString(7),
+                reader.GetDateTime(8),
+                reader.IsDBNull(11) ? null : reader.GetGuid(11),
+                reader.IsDBNull(9) ? null : reader.GetGuid(9)));
+        }
+        return wakes.Count == 0
+            ? null
+            : new(ownerUserId, conversationId, providerType!, activeRunId,
+                activeStatus, activeUserMessageBytes,
+                wakes[0].ChannelOriginEventId, wakes.AsReadOnly());
+    }
+
+    internal async Task MarkSteeredAsync(
+        Guid wakeId,
+        Guid runId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        string? content;
+        await using (var deliver = new NpgsqlCommand("""
+            UPDATE conversation_wakes wake
+            SET delivered_at=clock_timestamp(), delivery_kind='steer',
+                delivered_run_id=@run_id
+            FROM runs run
+            WHERE wake.id=@id AND wake.delivered_at IS NULL
+              AND run.id=@run_id
+              AND wake.owner_user_id=run.owner_user_id
+              AND wake.conversation_id=run.conversation_id
+              AND wake.channel_origin_event_id
+                  IS NOT DISTINCT FROM run.channel_origin_event_id
+            RETURNING wake.content;
+            """, connection, transaction))
+        {
+            deliver.Parameters.AddWithValue("id", wakeId);
+            deliver.Parameters.AddWithValue("run_id", runId);
+            content = (string?)await deliver.ExecuteScalarAsync(cancellationToken);
+        }
+        if (content is null)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return;
+        }
+        await using (var append = new NpgsqlCommand("""
+            UPDATE messages
+            SET content=content || @addition
+            WHERE run_id=@run_id AND role='user';
+            """, connection, transaction))
+        {
+            append.Parameters.AddWithValue("run_id", runId);
+            append.Parameters.AddWithValue("addition", SteeredAddition(content));
+            if (await append.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException(
+                    "A steered conversation wake could not be committed to the run transcript.");
+        }
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    internal async Task<ConversationWakeQueuedRun?> TryQueueDueRunAsync(
+        Guid ownerUserId,
+        Guid conversationId,
+        string expectedProviderType,
+        Guid? channelOriginEventId,
+        DateTime utcNow,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // Cron scheduling locks its job before its private conversation. Match
+        // that order before this method later records cron_job_runs, otherwise a
+        // due wake and scheduler tick could each hold the row the other needs.
+        await using (var cronOwnership = new NpgsqlCommand("""
+            SELECT id
+            FROM cron_jobs
+            WHERE conversation_id=@conversation_id
+              AND owner_user_id=@owner_user_id
+            ORDER BY id
+            FOR KEY SHARE;
+            """, connection, transaction))
+        {
+            cronOwnership.Parameters.AddWithValue("conversation_id", conversationId);
+            cronOwnership.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            await using var reader = await cronOwnership.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) { }
+        }
+        await using (var conversation = new NpgsqlCommand("""
+            SELECT provider.type
+            FROM conversations conversation
+            INNER JOIN providers provider
+                ON provider.id=conversation.provider_id
+               AND provider.owner_user_id=conversation.owner_user_id
+            WHERE conversation.id=@conversation_id
+              AND conversation.owner_user_id=@owner_user_id
+              AND provider.enabled
+            FOR UPDATE OF conversation;
+            """, connection, transaction))
+        {
+            conversation.Parameters.AddWithValue("conversation_id", conversationId);
+            conversation.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            if (await conversation.ExecuteScalarAsync(cancellationToken) is not string providerType
+                || providerType != expectedProviderType)
+                return null;
+        }
+
+        await using (var active = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1 FROM runs
+                WHERE conversation_id=@conversation_id
+                  AND owner_user_id=@owner_user_id
+                  AND status IN ('queued','running'));
+            """, connection, transaction))
+        {
+            active.Parameters.AddWithValue("conversation_id", conversationId);
+            active.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            if (await active.ExecuteScalarAsync(cancellationToken) is true)
+                return null;
+        }
+
+        var wakes = new List<ConversationWakeRecord>();
+        await using (var due = new NpgsqlCommand("""
+            SELECT id, kind, content, wake_at, channel_origin_event_id
+            FROM conversation_wakes
+            WHERE conversation_id=@conversation_id
+              AND owner_user_id=@owner_user_id
+              AND delivered_at IS NULL AND wake_at <= @now
+              AND channel_origin_event_id IS NOT DISTINCT FROM @channel_origin_event_id
+            ORDER BY wake_at, created_at, id
+            FOR UPDATE
+            LIMIT @limit;
+            """, connection, transaction))
+        {
+            due.Parameters.AddWithValue("conversation_id", conversationId);
+            due.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            due.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
+            due.Parameters.AddWithValue("limit", MaximumBatchSize);
+            due.Parameters.Add("channel_origin_event_id", NpgsqlDbType.Uuid).Value =
+                (object?)channelOriginEventId ?? DBNull.Value;
+            await using var reader = await due.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                wakes.Add(new(
+                    reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+                    reader.GetDateTime(3),
+                    reader.IsDBNull(4) ? null : reader.GetGuid(4)));
+            }
+        }
+        if (wakes.Count == 0) return null;
+
+        var runId = Guid.NewGuid();
+        var content = BatchContent(wakes);
+        await using (var queue = new NpgsqlCommand("""
+            INSERT INTO runs (
+                id, owner_user_id, conversation_id, request_id, status,
+                channel_origin_event_id)
+            SELECT @run_id, conversation.owner_user_id, conversation.id,
+                   @request_id, 'queued', @channel_origin_event_id
+            FROM conversations conversation
+            INNER JOIN providers provider
+                ON provider.id=conversation.provider_id
+               AND provider.owner_user_id=conversation.owner_user_id
+            WHERE conversation.id=@conversation_id
+              AND conversation.owner_user_id=@owner_user_id
+              AND provider.enabled;
+
+            INSERT INTO messages (
+                id, owner_user_id, conversation_id, run_id,
+                run_sequence, role, content)
+            SELECT @message_id, @owner_user_id, @conversation_id,
+                   @run_id, 0, 'user', @content
+            WHERE EXISTS (
+                SELECT 1 FROM runs WHERE id=@run_id AND status='queued');
+
+            INSERT INTO cron_job_runs (
+                cron_job_id, run_id, owner_user_id, agent_id, conversation_id,
+                scheduled_for)
+            SELECT job.id, @run_id, job.owner_user_id, job.agent_id,
+                   job.conversation_id, @scheduled_for
+            FROM cron_jobs job
+            WHERE job.conversation_id=@conversation_id
+              AND job.owner_user_id=@owner_user_id
+              AND EXISTS (
+                  SELECT 1 FROM runs WHERE id=@run_id AND status='queued')
+            ON CONFLICT (run_id) DO NOTHING;
+
+            UPDATE conversation_wakes
+            SET delivered_at=clock_timestamp(), delivery_kind='turn',
+                delivered_run_id=@run_id
+            WHERE id=ANY(@wake_ids) AND delivered_at IS NULL
+              AND EXISTS (
+                SELECT 1 FROM runs WHERE id=@run_id AND status='queued');
+            """, connection, transaction))
+        {
+            queue.Parameters.AddWithValue("run_id", runId);
+            queue.Parameters.AddWithValue("message_id", Guid.NewGuid());
+            queue.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            queue.Parameters.AddWithValue("conversation_id", conversationId);
+            queue.Parameters.AddWithValue("request_id", $"wake:{Guid.NewGuid():N}");
+            queue.Parameters.AddWithValue("content", content);
+            queue.Parameters.AddWithValue("wake_ids", wakes.Select(wake => wake.Id).ToArray());
+            queue.Parameters.AddWithValue(
+                "scheduled_for", NpgsqlDbType.TimestampTz,
+                wakes.Min(wake => wake.WakeAt));
+            queue.Parameters.Add("channel_origin_event_id", NpgsqlDbType.Uuid).Value =
+                (object?)channelOriginEventId ?? DBNull.Value;
+            var affected = await queue.ExecuteNonQueryAsync(cancellationToken);
+            if (affected != 2 + wakes.Count
+                && affected != 3 + wakes.Count)
+                return null;
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return new(runId, ownerUserId, conversationId);
+    }
+
+    internal async Task<TimeSpan> NextWakeDelayAsync(
+        DateTime utcNow,
+        TimeSpan maximumDelay,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT MIN(wake.wake_at)
+            FROM conversation_wakes wake
+            INNER JOIN conversations conversation
+                ON conversation.id=wake.conversation_id
+               AND conversation.owner_user_id=wake.owner_user_id
+            INNER JOIN providers provider
+                ON provider.id=conversation.provider_id
+               AND provider.owner_user_id=conversation.owner_user_id
+            WHERE wake.delivered_at IS NULL AND provider.enabled;
+            """, connection);
+        var value = await command.ExecuteScalarAsync(cancellationToken);
+        if (value is null or DBNull) return maximumDelay;
+        var delay = (DateTime)value - utcNow;
+        if (delay <= TimeSpan.Zero) return TimeSpan.Zero;
+        return delay < maximumDelay ? delay : maximumDelay;
+    }
+
+    private static string BatchContent(IReadOnlyList<ConversationWakeRecord> wakes)
+    {
+        if (wakes.Count == 1) return wakes[0].Content;
+        return $"[Harness events: {wakes.Count} became ready]\n\n" +
+               string.Join("\n\n---\n\n", wakes.Select(wake => wake.Content)) +
+               "\n\nHandle the relevant events together. Do not merely acknowledge them.";
+    }
+
+    internal static bool FitsActiveUserMessage(long existingBytes, string content) =>
+        existingBytes <= MaximumMessageBytes -
+            Encoding.UTF8.GetByteCount(SteeredAddition(content));
+
+    private static string SteeredAddition(string content) =>
+        "\n\n[Harness event delivered during this turn]\n" + content;
+
+    private static string ExecCompletionContent(
+        Guid jobId,
+        string command,
+        string status,
+        DateTime completedAt,
+        int? exitCode,
+        string? error,
+        long stdoutBytes,
+        long stderrBytes)
+    {
+        var compactCommand = string.Join(' ', command.Split(
+            (char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (compactCommand.Length > 300) compactCommand = compactCommand[..299] + "…";
+        var compactError = error is null
+            ? null
+            : string.Join(' ', error.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (compactError?.Length > 300) compactError = compactError[..299] + "…";
+        return "[Harness background job completed]\n" +
+               $"Job ID: {jobId:D}\n" +
+               $"Status: {status}\n" +
+               $"Command: {compactCommand}\n" +
+               $"Completed at: {YieldUntilTool.FormatUtc(completedAt)}\n" +
+               (exitCode is null ? "" : $"Exit code: {exitCode}\n") +
+               (compactError is null ? "" : $"Error: {compactError}\n") +
+               $"Captured output: stdout {stdoutBytes} bytes; stderr {stderrBytes} bytes\n\n" +
+               $"Use exec_status with job_id {jobId:D} only if the output is relevant. " +
+               "Continue the existing task; do not merely acknowledge this event.";
+    }
+
+    private static void EnsureContent(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content) || content.Length > MaximumContentCharacters)
+            throw new InvalidOperationException("Conversation wake content exceeded its durable bound.");
+    }
+
+    private static void AddRunIdentity(NpgsqlCommand command, RunWorker.RunClaim claim)
+    {
+        command.Parameters.AddWithValue("run_id", claim.Id);
+        command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
+    }
+}
+
+internal sealed class ConversationWakeWorker(
+    ConversationWakeStore store,
+    ConversationWakeSignal wakeSignal,
+    RunWorkerWakeSignal runWorkerWakeSignal,
+    RunSteeringCoordinator steeringCoordinator,
+    ProviderPluginDescriptorCatalog providerPlugins,
+    AssistantDeltaBroadcaster deltaBroadcaster,
+    DatabaseInitializationReadiness readiness,
+    TimeProvider timeProvider,
+    ILogger<ConversationWakeWorker> logger) : BackgroundService
+{
+    private static readonly TimeSpan FallbackInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan BlockedInterval = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan SteeringHandoffTimeout = TimeSpan.FromSeconds(15);
+    private const int MaximumActionsPerSweep = 256;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            await readiness.WaitAsync(stoppingToken);
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                var progressed = false;
+                var blockedConversations = new HashSet<Guid>();
+                for (var index = 0; index < MaximumActionsPerSweep; index++)
+                {
+                    var candidate = await store.PeekDueAsync(
+                        timeProvider.GetUtcNow().UtcDateTime,
+                        stoppingToken,
+                        blockedConversations);
+                    if (candidate is null) break;
+                    if (!providerPlugins.TryGet(candidate.ProviderType, out var descriptor)
+                        || !descriptor.Supports(ProviderPurpose.Chat))
+                    {
+                        blockedConversations.Add(candidate.ConversationId);
+                        continue;
+                    }
+
+                    if (candidate.ActiveRunId is Guid activeRunId)
+                    {
+                        if (candidate.ActiveRunStatus != "running"
+                            || !descriptor.Supports(ProviderCapabilities.RunSteering))
+                        {
+                            blockedConversations.Add(candidate.ConversationId);
+                            continue;
+                        }
+                        // A timer must end its own originating turn before it can wake
+                        // that conversation. Other due events may still steer that run.
+                        var wake = candidate.Wakes.FirstOrDefault(item =>
+                            (item.Kind != "timer" || item.OriginatingRunId != activeRunId)
+                            && candidate.ActiveUserMessageBytes is long bytes
+                            && ConversationWakeStore.FitsActiveUserMessage(bytes, item.Content));
+                        if (wake is null)
+                        {
+                            blockedConversations.Add(candidate.ConversationId);
+                            continue;
+                        }
+                        var accepted = false;
+                        using (var handoff = CancellationTokenSource.CreateLinkedTokenSource(
+                                   stoppingToken))
+                        {
+                            handoff.CancelAfter(SteeringHandoffTimeout);
+                            try
+                            {
+                                accepted = await steeringCoordinator.TrySteerAsync(
+                                    activeRunId,
+                                    $"wake:{wake.Id:N}",
+                                    wake.Content,
+                                    handoff.Token);
+                            }
+                            catch (OperationCanceledException)
+                                when (!stoppingToken.IsCancellationRequested)
+                            {
+                                logger.LogWarning(
+                                    "Conversation wake {WakeId} timed out while steering run {RunId}",
+                                    wake.Id, activeRunId);
+                            }
+                            catch (Exception exception)
+                                when (!stoppingToken.IsCancellationRequested)
+                            {
+                                logger.LogWarning(
+                                    exception,
+                                    "Conversation wake {WakeId} could not steer run {RunId}",
+                                    wake.Id, activeRunId);
+                            }
+                        }
+                        if (!accepted)
+                        {
+                            blockedConversations.Add(candidate.ConversationId);
+                            continue;
+                        }
+                        await store.MarkSteeredAsync(wake.Id, activeRunId, stoppingToken);
+                        deltaBroadcaster.NotifyDurableStateChanged(
+                            candidate.OwnerUserId, candidate.ConversationId);
+                        progressed = true;
+                        continue;
+                    }
+
+                    var queued = await store.TryQueueDueRunAsync(
+                        candidate.OwnerUserId,
+                        candidate.ConversationId,
+                        candidate.ProviderType,
+                        candidate.ChannelOriginEventId,
+                        timeProvider.GetUtcNow().UtcDateTime,
+                        stoppingToken);
+                    if (queued is null)
+                    {
+                        blockedConversations.Add(candidate.ConversationId);
+                        continue;
+                    }
+                    runWorkerWakeSignal.Signal();
+                    deltaBroadcaster.NotifyDurableStateChanged(
+                        queued.OwnerUserId, queued.ConversationId);
+                    progressed = true;
+                }
+
+                if (progressed)
+                {
+                    await Task.Yield();
+                    continue;
+                }
+                var delay = await store.NextWakeDelayAsync(
+                    timeProvider.GetUtcNow().UtcDateTime,
+                    FallbackInterval,
+                    stoppingToken);
+                if (delay <= TimeSpan.Zero) delay = BlockedInterval;
+                await wakeSignal.WaitAsync(delay, stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Normal hosted-service shutdown.
+        }
+        catch (Exception exception)
+        {
+            logger.LogCritical(exception, "Conversation wake scheduler stopped unexpectedly");
+            throw;
+        }
+    }
+}

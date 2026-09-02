@@ -10,6 +10,7 @@ internal enum ConversationTurnAdmissionStatus
     ProviderDisabled,
     ProviderUnsupported,
     Busy,
+    WakePending,
     RequestConflict,
     SourceRemoved,
     SourceChanged
@@ -106,6 +107,7 @@ internal sealed class ConversationTurnAdmissionService(
               AND r.request_id = @request_id;
             """;
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
+        const string dueWakeSql = "SELECT EXISTS (SELECT 1 FROM conversation_wakes WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp())";
         const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, request_id, status) VALUES (@id, @owner_user_id, @conversation_id, @request_id, 'queued')";
         const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content)";
 
@@ -160,6 +162,16 @@ internal sealed class ConversationTurnAdmissionService(
             active.Parameters.AddWithValue("conversation_id", conversationId);
             if ((bool)(await active.ExecuteScalarAsync(cancellationToken))!)
                 return new(ConversationTurnAdmissionStatus.Busy);
+        }
+        // Due internal wakes have priority over user/channel queues, but remain
+        // invisible to those queue surfaces. The shared conversation row lock
+        // makes this check serialize with wake-run admission.
+        await using (var dueWake = new NpgsqlCommand(dueWakeSql, connection, transaction))
+        {
+            dueWake.Parameters.AddWithValue("conversation_id", conversationId);
+            dueWake.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            if ((bool)(await dueWake.ExecuteScalarAsync(cancellationToken))!)
+                return new(ConversationTurnAdmissionStatus.WakePending);
         }
 
         if (attachments.Length > 0)

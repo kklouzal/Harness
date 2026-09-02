@@ -15,6 +15,8 @@ internal sealed class RunWorker(
     IProviderRegistryReader providerRegistry,
     RunCancellationCoordinator cancellationCoordinator,
     RunSteeringCoordinator steeringCoordinator,
+    ConversationWakeStore conversationWakeStore,
+    ConversationWakeSignal conversationWakeSignal,
     DatabaseInitializationReadiness readiness,
     MemoryStore memoryStore,
     MemoryWikiStore memoryWikiStore,
@@ -134,6 +136,7 @@ internal sealed class RunWorker(
                         ProviderCapabilities.RunSteering)
                     ? steeringCoordinator.Register(claim.Id)
                     : null;
+                conversationWakeSignal.Signal();
                 if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
                     throw new InvalidOperationException(
                         "Assistant delta stream could not start for the active run.");
@@ -154,7 +157,8 @@ internal sealed class RunWorker(
                     cronJobWakeSignal,
                     timeProvider,
                     activityTracker,
-                    steering);
+                    steering,
+                    conversationWakeStore);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -185,6 +189,7 @@ internal sealed class RunWorker(
                 steeringCoordinator.Complete(claim.Id);
                 activityTracker.Complete(claim.Id);
                 cronJobWakeSignal.Signal();
+                conversationWakeSignal.Signal();
                 using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(7));
                 try
                 {
@@ -353,7 +358,8 @@ internal sealed class RunWorker(
         CronJobWakeSignal? cronJobWakeSignal = null,
         TimeProvider? timeProvider = null,
         RunActivityTracker? activityTracker = null,
-        IRunSteeringSource? steering = null)
+        IRunSteeringSource? steering = null,
+        ConversationWakeStore? conversationWakeStore = null)
     {
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -416,7 +422,8 @@ internal sealed class RunWorker(
                 cronJobWakeSignal,
                 timeProvider,
                 activityTracker,
-                steering);
+                steering,
+                conversationWakeStore);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -637,7 +644,7 @@ internal sealed class RunWorker(
                 .ToList();
             var acceptedCalls = parsedCalls.Select(parsedCall =>
                 parsedCall with { ExecutionId = Guid.NewGuid() }).ToArray();
-            RejectNonTerminalAskUserCalls(acceptedCalls);
+            RejectNonTerminalCalls(acceptedCalls);
             var reasoningSequence = !string.IsNullOrWhiteSpace(turn.ReasoningContent)
                 ? runSequence++
                 : (int?)null;
@@ -691,7 +698,8 @@ internal sealed class RunWorker(
                 cronJobStore,
                 providerRegistry,
                 cronJobWakeSignal,
-                timeProvider ?? TimeProvider.System);
+                timeProvider ?? TimeProvider.System,
+                conversationWakeStore);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -730,11 +738,11 @@ internal sealed class RunWorker(
 
                 var result = await ExecuteAcceptedToolAsync(
                     toolContext, parsedCall, cancellationToken);
-                if (result.Question is not null)
+                if (result.TerminalContent is not null)
                 {
                     await PersistSuccessAsync(
                         connectionString, claim, runSequence,
-                        AskUserTool.AssistantContent(result.Question), cancellationToken);
+                        result.TerminalContent, cancellationToken);
                     return;
                 }
                 messages.Add(ToolResultMessage(
@@ -770,7 +778,8 @@ internal sealed class RunWorker(
         CronJobWakeSignal? cronJobWakeSignal,
         TimeProvider? timeProvider,
         RunActivityTracker? activityTracker,
-        IRunSteeringSource? steering)
+        IRunSteeringSource? steering,
+        ConversationWakeStore? conversationWakeStore)
     {
         var continuationId = supportsNativeContinuation
             ? context.ProviderContinuationId
@@ -822,7 +831,7 @@ internal sealed class RunWorker(
         var usageAccumulator = new RunUsageAccumulator();
         var toolSequence = 0;
         var runSequence = 1;
-        UserQuestion? pendingQuestion = null;
+        string? pendingTerminalContent = null;
         var toolContext = new ToolExecutionContext(
             connectionString,
             claim,
@@ -840,7 +849,8 @@ internal sealed class RunWorker(
             cronJobStore,
             providerRegistry,
             cronJobWakeSignal,
-            timeProvider ?? TimeProvider.System);
+            timeProvider ?? TimeProvider.System,
+            conversationWakeStore);
         while (true)
         {
             int? maxCompletionTokens = null;
@@ -878,12 +888,12 @@ internal sealed class RunWorker(
                     {
                         ExecutionId = Guid.NewGuid()
                     };
-                    if (pendingQuestion is not null)
+                    if (pendingTerminalContent is not null)
                     {
                         parsedCall = parsedCall with
                         {
                             ArgumentError =
-                                "ask_user is terminal and must be the final tool call in a turn."
+                                "A terminal tool was already called and must be the final tool call in a turn."
                         };
                     }
                     var precedingOutput = invocation.PrecedingOutput
@@ -917,8 +927,10 @@ internal sealed class RunWorker(
                     }
                     var toolResult = await ExecuteAcceptedToolAsync(
                         toolContext, parsedCall, callbackCancellationToken);
-                    if (toolResult.Question is not null)
-                        pendingQuestion = toolResult.Question;
+                    if (toolResult.TerminalContent is not null)
+                    {
+                        pendingTerminalContent = toolResult.TerminalContent;
+                    }
                     activityTracker?.ProviderProgress(claim.Id);
                     return new HarnessToolResult(
                         toolResult.Content, toolResult.Success);
@@ -1038,8 +1050,8 @@ internal sealed class RunWorker(
                 : string.Join('\n', result.OrderedOutput
                     .Where(item => !item.Reasoning && !string.IsNullOrWhiteSpace(item.Content))
                     .Select(item => item.Content));
-            if (pendingQuestion is not null)
-                terminalAssistantContent = AskUserTool.AssistantContent(pendingQuestion);
+            if (pendingTerminalContent is not null)
+                terminalAssistantContent = pendingTerminalContent;
             if (string.IsNullOrWhiteSpace(terminalAssistantContent))
                 throw new InvalidOperationException("Provider returned an empty terminal assistant response.");
             if (Encoding.UTF8.GetByteCount(terminalAssistantContent) > MaxAssistantContentBytes)
@@ -1050,7 +1062,7 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException(
                     $"Provider reasoning content exceeded the {MaxReasoningContentBytes}-byte UTF-8 limit.");
 
-            if (pendingQuestion is null && IsToolFreeActionPreamble(
+            if (pendingTerminalContent is null && IsToolFreeActionPreamble(
                     terminalAssistantContent,
                     context.Messages))
             {
@@ -1073,7 +1085,7 @@ internal sealed class RunWorker(
                 continue;
             }
 
-            if (pendingQuestion is not null)
+            if (pendingTerminalContent is not null)
             {
                 // Any provider prose after the terminal tool is transient. Core owns the
                 // durable question so every provider and channel observes one contract.
@@ -1083,9 +1095,9 @@ internal sealed class RunWorker(
             await PersistInlineSuccessAsync(
                 connectionString, claim, continuationId, nativeTurnId,
                 runSequence,
-                pendingQuestion is null ? result.ReasoningContent : null,
+                pendingTerminalContent is null ? result.ReasoningContent : null,
                 terminalAssistantContent,
-                pendingQuestion is null ? result.OrderedOutput : null,
+                pendingTerminalContent is null ? result.OrderedOutput : null,
                 continuationFingerprint, systemPrompt,
                 cancellationToken);
             return;
@@ -1244,6 +1256,15 @@ internal sealed class RunWorker(
                     AskUser: arguments)
                 : Malformed(error);
         }
+        if (call.Name == YieldUntilTool.Name)
+        {
+            return YieldUntilTool.TryParseArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    YieldUntil: arguments)
+                : Malformed(error);
+        }
         return Malformed(
             $"{providerLabel} requested unknown tool '{Bound(call.Name, 100)}'.");
 
@@ -1252,15 +1273,15 @@ internal sealed class RunWorker(
                 ArgumentError: error ?? "Tool arguments were invalid.");
     }
 
-    private static void RejectNonTerminalAskUserCalls(ParsedToolCall[] calls)
+    private static void RejectNonTerminalCalls(ParsedToolCall[] calls)
     {
         for (var index = 0; index < calls.Length - 1; index++)
         {
-            if (calls[index].AskUser is null) continue;
+            if (calls[index].AskUser is null && calls[index].YieldUntil is null) continue;
             calls[index] = calls[index] with
             {
                 ArgumentError =
-                    "ask_user is terminal and must be the final tool call in a turn."
+                    $"{calls[index].Call.Name} is terminal and must be the final tool call in a turn."
             };
         }
     }
@@ -1306,6 +1327,25 @@ internal sealed class RunWorker(
                 context.DeltaBroadcaster?.NotifyDurableStateChanged(
                     context.Claim.OwnerUserId, context.Claim.ConversationId);
                 return new(content, Success: true);
+            }
+
+            if (call.YieldUntil is not null)
+            {
+                if (context.ConversationWakeStore is null)
+                    throw new InvalidOperationException(
+                        "Conversation wake scheduling is unavailable for this run.");
+                var scheduled = await context.ConversationWakeStore.ScheduleYieldAsync(
+                    context.Claim,
+                    call.ExecutionId,
+                    call.YieldUntil,
+                    context.TimeProvider.GetUtcNow().UtcDateTime,
+                    cancellationToken);
+                NotifyChanged();
+                return new(
+                    scheduled.ProviderResult,
+                    Success: true,
+                    TerminalContent: YieldUntilTool.AssistantContent(
+                        scheduled.WakeAtUtc, call.YieldUntil.Reason));
             }
 
             if (call.Command is not null)
@@ -1385,6 +1425,11 @@ internal sealed class RunWorker(
                     statusJobId,
                     cancellationToken,
                     TimeSpan.FromSeconds(call.ExecStatusWaitSeconds));
+                if (context.ConversationWakeStore is not null)
+                {
+                    await context.ConversationWakeStore.SuppressExecCompletionAsync(
+                        statusJobId, context.Claim.Id, cancellationToken);
+                }
                 content = JsonSerializer.Serialize(payload);
                 status = "succeeded";
                 error = null;
@@ -1411,6 +1456,11 @@ internal sealed class RunWorker(
                     context.Claim.ConversationId,
                     cancelJobId,
                     cancellationToken);
+                if (cancellation.Found && context.ConversationWakeStore is not null)
+                {
+                    await context.ConversationWakeStore.SuppressExecCompletionAsync(
+                        cancelJobId, context.Claim.Id, cancellationToken);
+                }
                 var payload = cancellation.Cancelled
                     ? new { job_id = cancelJobId, status = cancellation.Status, error = (string?)null }
                     : cancellation.Found
@@ -1662,7 +1712,11 @@ internal sealed class RunWorker(
             var question = status == "succeeded" && call.AskUser is not null
                 ? AskUserTool.ToQuestion(call.ExecutionId, call.AskUser)
                 : null;
-            return new(content, status == "succeeded", question);
+            return new(
+                content,
+                status == "succeeded",
+                question,
+                question is null ? null : AskUserTool.AssistantContent(question));
         }
         catch (OperationCanceledException)
         {
@@ -1689,6 +1743,14 @@ internal sealed class RunWorker(
                     call.Call.Name,
                     context.Claim.Id);
                 publicError = "Scheduled-job operation failed.";
+            }
+            else if (call.Call.Name == YieldUntilTool.Name)
+            {
+                context.Logger?.LogWarning(
+                    exception,
+                    "Conversation wake tool failed for run {RunId}",
+                    context.Claim.Id);
+                publicError = exception.Message;
             }
             var failure = new ExecTool.ExecResult(
                 "execution_failed", "", "", null,
@@ -3245,11 +3307,13 @@ internal sealed class RunWorker(
         CronTools.EditArguments? CronEdit = null,
         FileTools.ListFileArguments? FileList = null,
         FileTools.SearchFileArguments? FileSearch = null,
-        AskUserTool.Arguments? AskUser = null);
+        AskUserTool.Arguments? AskUser = null,
+        YieldUntilTool.Arguments? YieldUntil = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
-        UserQuestion? Question = null);
+        UserQuestion? Question = null,
+        string? TerminalContent = null);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(
@@ -3269,5 +3333,6 @@ internal sealed class RunWorker(
         CronJobStore? CronJobStore,
         IProviderRegistryReader? ProviderRegistry,
         CronJobWakeSignal? CronJobWakeSignal,
-        TimeProvider TimeProvider);
+        TimeProvider TimeProvider,
+        ConversationWakeStore? ConversationWakeStore);
 }

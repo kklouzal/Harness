@@ -747,7 +747,7 @@ public sealed class RunWorkerPostgreSqlTests
                         "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                         "file_list", "file_search", "file_read", "file_edit", "file_create",
                         "memory_search", "memory_get", "memory_edit",
-                        "cron_list", "cron_edit", "ask_user"
+                        "cron_list", "cron_edit", "yield_until", "ask_user"
                     },
                     request.Tools!.Select(tool => tool.Name));
                 Assert.NotNull(request.ToolCallback);
@@ -1472,7 +1472,7 @@ public sealed class RunWorkerPostgreSqlTests
                 "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "memory_search", "memory_get", "memory_edit", "cron_list", "cron_edit",
-                "ask_user"
+                "yield_until", "ask_user"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());
@@ -3078,6 +3078,83 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task YieldUntilDurablySchedulesAndEndsWithoutAnotherProviderTurn()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            var now = new DateTimeOffset(2026, 9, 2, 12, 0, 0, TimeSpan.Zero);
+            using var wakeSignal = new ConversationWakeSignal();
+            var wakeStore = new ConversationWakeStore(
+                PostgresTestSupport.Configuration(
+                    fixture.ConnectionString, "unused", "unused"),
+                wakeSignal);
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
+                ++providerCalls == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream(
+                        "yield_1",
+                        YieldUntilTool.Name,
+                        """{"delay_seconds":90,"reason":"Check the rollout health."}"""))
+                    : throw new InvalidOperationException(
+                        "yield_until made an unnecessary follow-up provider request."))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(
+                    new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture),
+                client,
+                claim,
+                providerContextService: CreateProviderContextService(),
+                timeProvider: new StaticTimeProvider(now),
+                conversationWakeStore: wakeStore);
+
+            Assert.Equal(1, providerCalls);
+            var execution = Assert.Single(
+                await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal(YieldUntilTool.Name, execution.Command);
+            Assert.Equal("succeeded", execution.Status);
+            using var result = JsonDocument.Parse(execution.ProviderResultContent!);
+            Assert.Equal("scheduled", result.RootElement.GetProperty("status").GetString());
+            Assert.Equal("2026-09-02T12:01:30.000Z",
+                result.RootElement.GetProperty("wake_at_utc").GetString());
+
+            var state = await ReadState(
+                fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Equal(
+                "Paused until 2026-09-02T12:01:30.000Z. Harness will wake this conversation then.\n\n" +
+                "Reason: Check the rollout health.",
+                state.Messages[^1]);
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(TestContext.Current.CancellationToken);
+            await using var command = new NpgsqlCommand("""
+                SELECT kind, wake_at, delivered_at, content
+                FROM conversation_wakes
+                WHERE source_id=(
+                    SELECT id FROM tool_executions
+                    WHERE run_id=@run_id AND command='yield_until');
+                """, connection);
+            command.Parameters.AddWithValue("run_id", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync(
+                TestContext.Current.CancellationToken);
+            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+            Assert.Equal("timer", reader.GetString(0));
+            Assert.Equal(now.UtcDateTime.AddSeconds(90), reader.GetDateTime(1));
+            Assert.True(reader.IsDBNull(2));
+            Assert.Contains("Check the rollout health.", reader.GetString(3),
+                StringComparison.Ordinal);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task AskUserMustBeTheFinalDeferredToolCallBeforeItCanEndTheRun()
     {
         var fixture = await CreateFixture();
@@ -3187,6 +3264,70 @@ public sealed class RunWorkerPostgreSqlTests
                 "2. Stable\n\n" +
                 "Reply with one number.",
                 state.Messages[^1]);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task InlineYieldUntilAcceptsAnEmptyProviderTailAndPersistsWake()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var now = new DateTimeOffset(2026, 9, 2, 14, 0, 0, TimeSpan.Zero);
+            using var wakeSignal = new ConversationWakeSignal();
+            var wakeStore = new ConversationWakeStore(
+                PostgresTestSupport.Configuration(
+                    fixture.ConnectionString, "unused", "unused"),
+                wakeSignal);
+            var providerCalls = 0;
+            var executor = new DelegateTurnExecutor(async (_, request, cancellationToken) =>
+            {
+                providerCalls++;
+                var result = await request.OrderedToolCallback!(new HarnessToolInvocation(
+                    new HarnessToolCall(
+                        "inline_yield_1",
+                        YieldUntilTool.Name,
+                        """{"wake_at_utc":"2026-09-02T14:05:00Z","reason":"Recheck the canary."}"""),
+                    []), cancellationToken);
+                Assert.True(result.Success);
+                using var content = JsonDocument.Parse(result.Content);
+                Assert.Equal("scheduled", content.RootElement.GetProperty("status").GetString());
+                return new HarnessTurnResult(
+                    "thread-inline-yield", "turn-inline-yield", null, null, [],
+                    new HarnessTurnUsage(null, null, null),
+                    HarnessFinishReason.Completed, []);
+            });
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                null,
+                Workspace(fixture),
+                null,
+                claim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation
+                    | ProviderCapabilities.InlineToolExecution,
+                timeProvider: new StaticTimeProvider(now),
+                conversationWakeStore: wakeStore);
+
+            Assert.Equal(1, providerCalls);
+            var state = await ReadState(
+                fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Equal(
+                "Paused until 2026-09-02T14:05:00.000Z. Harness will wake this conversation then.\n\n" +
+                "Reason: Recheck the canary.",
+                state.Messages[^1]);
+            var execution = Assert.Single(
+                await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal(YieldUntilTool.Name, execution.Command);
+            Assert.Equal("succeeded", execution.Status);
         }
         finally
         {
@@ -4829,7 +4970,8 @@ public sealed class RunWorkerPostgreSqlTests
         CronJobStore? cronJobStore = null,
         IProviderRegistryReader? providerRegistry = null,
         CronJobWakeSignal? cronJobWakeSignal = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        ConversationWakeStore? conversationWakeStore = null)
     {
         ProviderPluginDescriptor? descriptor = null;
         if (providerTurnExecutor is null)
@@ -4866,7 +5008,8 @@ public sealed class RunWorkerPostgreSqlTests
             toolPairCompactionMaintenance, maintenanceAsOf, execJobStore, logger,
             runtimeSettingsAccessor, providerDisplayName, nativeContinuation,
             execRuntime, null, runtimeContextStatusService, providerRuntimeSystemMessage,
-            cronJobStore, providerRegistry, cronJobWakeSignal, timeProvider);
+            cronJobStore, providerRegistry, cronJobWakeSignal, timeProvider,
+            conversationWakeStore: conversationWakeStore);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
@@ -5446,6 +5589,11 @@ public sealed class RunWorkerPostgreSqlTests
     };
 
     private sealed record Fixture(string ConnectionString, Guid UserId, Guid AgentId, Guid ConversationId, Guid RunId);
+
+    private sealed class StaticTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
+    }
     private sealed record State(string Status, string[] Messages, int AssistantCount,
         Guid? PersistedAssistantRunId, long? PromptTokens, long? CompletionTokens,
         long? TotalTokens, long? CachedPromptTokens, long? CacheWritePromptTokens);

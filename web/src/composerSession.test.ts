@@ -51,6 +51,8 @@ const state = {
     { id: 'one', content: 'first', phase: 'pending' as const },
     { id: 'two', content: 'second', phase: 'waiting-for-terminal' as const, retryAfterRunId: 'run-1' },
     { id: 'three', content: 'third', phase: 'failed' as const, error: 'failed before reload' },
+    { id: 'four', content: 'after wake', phase: 'waiting-for-terminal' as const,
+      retryAfterRunId: null, waitForInternalWake: true },
   ] },
 }
 

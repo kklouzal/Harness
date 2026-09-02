@@ -2050,6 +2050,7 @@ export function App() {
     }).catch((reason: unknown) => {
       const conflict = reason instanceof ApiError && reason.status === 409
       if (conflict) {
+        const wakePending = reason.code === 'conversation_wake_pending'
         const conflictedRunId = latestRun?.id ?? null
         void api<Run[]>(`/api/conversations/${conversationId}/runs`).then((observedRuns) => {
           const observedLatest = observedRuns.at(-1) ?? null
@@ -2062,18 +2063,24 @@ export function App() {
             [conversationId]: updateQueuedTurn(
               current[conversationId] ?? [],
               turn.id,
-              (item) => transitionQueuedTurn(
-                item,
-                disposition.wait
-                  ? 'waiting-for-terminal'
-                  : observedLatest?.id !== conflictedRunId
-                    ? 'pending'
-                    : 'failed',
-                disposition.wait ? disposition.retryAfterRunId : undefined,
-                disposition.wait || observedLatest?.id !== conflictedRunId
-                  ? undefined
-                  : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
-              ),
+              (item) => wakePending
+                ? {
+                    ...transitionQueuedTurn(
+                      item, 'waiting-for-terminal', conflictedRunId),
+                    waitForInternalWake: true,
+                  }
+                : transitionQueuedTurn(
+                    item,
+                    disposition.wait
+                      ? 'waiting-for-terminal'
+                      : observedLatest?.id !== conflictedRunId
+                        ? 'pending'
+                        : 'failed',
+                    disposition.wait ? disposition.retryAfterRunId : undefined,
+                    disposition.wait || observedLatest?.id !== conflictedRunId
+                      ? undefined
+                      : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
+                  ),
             ),
           }))
         }).catch((refreshReason: unknown) => {

@@ -8,7 +8,9 @@ internal sealed class ExecJobStore(
     WorkspaceSettings workspaceSettings,
     ExecJobWakeSignal wakeSignal,
     AssistantDeltaBroadcaster deltaBroadcaster,
-    ExecJobCancellationCoordinator cancellationCoordinator)
+    ExecJobCancellationCoordinator cancellationCoordinator,
+    ConversationWakeStore? conversationWakeStore = null,
+    ConversationWakeSignal? conversationWakeSignal = null)
 {
     internal const int TailBytes = 32_768;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -45,7 +47,9 @@ internal sealed class ExecJobStore(
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
-        await using var command = new NpgsqlCommand("""
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        CancelResult? result = null;
+        await using (var command = new NpgsqlCommand("""
             UPDATE exec_jobs SET status='cancelled',
                 completed_at=GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
                 error=CASE status WHEN 'queued' THEN 'Background command was cancelled before execution.'
@@ -54,35 +58,53 @@ internal sealed class ExecJobStore(
               AND status IN ('queued', 'running')
             RETURNING id, command, status, created_at, started_at, completed_at, exit_code, error,
                       stdout_bytes, stderr_bytes, stdout_path, stderr_path;
-            """, connection);
-        command.Parameters.AddWithValue("id", jobId);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        command.Parameters.AddWithValue("owner", ownerId);
-        await using var reader = await command.ExecuteReaderAsync(token);
-        if (await reader.ReadAsync(token))
+            """, connection, transaction))
         {
-            var result = ReadCancelResult(reader);
-            // Signal while the UPDATE still holds its row lock. This prevents a naturally exiting
-            // worker from completing and unregistering between the durable cancellation and this
-            // in-memory signal. A non-null start time also covers the claim/register race by
-            // leaving a short-lived tombstone that Register observes immediately.
+            command.Parameters.AddWithValue("id", jobId);
+            command.Parameters.AddWithValue("conversation", conversationId);
+            command.Parameters.AddWithValue("owner", ownerId);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            if (await reader.ReadAsync(token)) result = ReadCancelResult(reader);
+        }
+        if (result is not null)
+        {
+            if (conversationWakeStore is not null)
+            {
+                await conversationWakeStore.EnqueueExecCompletionAsync(
+                    connection,
+                    transaction,
+                    result.JobId,
+                    ownerId,
+                    conversationId,
+                    result.Command!,
+                    result.Status,
+                    result.CompletedAt!.Value,
+                    result.ExitCode,
+                    result.Error,
+                    result.StdoutBytes,
+                    result.StderrBytes,
+                    token);
+            }
+            // Signal while the UPDATE still holds its row lock. This prevents a naturally
+            // exiting worker from unregistering between durable cancellation and the signal.
             if (result.StartedAt is not null) cancellationCoordinator.Cancel(jobId);
-            await reader.DisposeAsync();
+            await transaction.CommitAsync(token);
             wakeSignal.SignalCompleted(jobId);
             wakeSignal.Signal();
+            conversationWakeSignal?.Signal();
             deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
             return result;
         }
-        await reader.DisposeAsync();
 
         await using var existing = new NpgsqlCommand("""
             SELECT status FROM exec_jobs
             WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner;
-            """, connection);
+            """, connection, transaction);
         existing.Parameters.AddWithValue("id", jobId);
         existing.Parameters.AddWithValue("conversation", conversationId);
         existing.Parameters.AddWithValue("owner", ownerId);
         var status = await existing.ExecuteScalarAsync(token);
+        await transaction.CommitAsync(token);
         return status is null
             ? new(jobId, Found: false, Cancelled: false, Status: "not_found")
             : new(jobId, Found: true, Cancelled: false, Status: (string)status);

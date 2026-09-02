@@ -103,7 +103,7 @@ public sealed class CodexProviderAdapterTests
             [ExecTool.Name, ExecInteractiveTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
              FileTools.ListName, FileTools.SearchName, FileTools.ReadName, FileTools.EditName, FileTools.CreateName,
              MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.EditName,
-             CronTools.ListName, CronTools.EditName, AskUserTool.Name],
+             CronTools.ListName, CronTools.EditName, YieldUntilTool.Name, AskUserTool.Name],
             tools.Select(tool => tool.Name));
         Assert.All(tools, tool =>
         {

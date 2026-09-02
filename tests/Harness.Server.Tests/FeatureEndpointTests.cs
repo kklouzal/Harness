@@ -1143,12 +1143,13 @@ public sealed class FeatureEndpointTests
                         id, owner_user_id, agent_id, conversation_id, run_id,
                         sequence, run_sequence, provider_call_id, provider_turn_id,
                         provider_tool_name, provider_arguments_json, command,
-                        status, stdout, stderr, exit_code, completed_at)
+                        status, stdout, stderr, exit_code, requested_at, completed_at)
                     VALUES (
                         @id, @owner, @agent, @conversation, @run,
                         1, 1, 'ask-call', @provider_turn, 'ask_user',
                         '{"prompt":"Where should this deploy?","choices":[{"label":"Staging","description":"Verify first."},{"label":"Production"}],"allow_custom_response":true}',
-                        'ask_user', 'succeeded', '', '', 0, clock_timestamp());
+                        'ask_user', 'succeeded', '', '', 0,
+                        transaction_timestamp(), transaction_timestamp());
                     """, connection);
                 command.Parameters.AddWithValue("id", executionId);
                 command.Parameters.AddWithValue("owner", user.Id);

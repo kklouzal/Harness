@@ -1006,6 +1006,11 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_continuation_id text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_native_turn_id text;
+        -- Nullable channel provenance is deliberately stored on Core runs rather
+        -- than inferred from an adapter outbox. It lets internally-generated
+        -- follow-up turns return to their originating channel without making
+        -- Web/cron turns visible outside their own conversation surface.
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS channel_origin_event_id uuid;
         DO $migration$
         DECLARE
             has_thread_id boolean;
@@ -1266,6 +1271,45 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS run_steering_requests_conversation_time_idx
             ON run_steering_requests (conversation_id, created_at, id);
 
+        -- Provider-neutral, conversation-local wakeups. The producer records one
+        -- bounded event; the wake worker either steers a compatible active run or
+        -- admits the event as the next ordinary turn. A nullable delivered_at keeps
+        -- the lifecycle intentionally small and restart-safe.
+        CREATE TABLE IF NOT EXISTS conversation_wakes (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            conversation_id uuid NOT NULL,
+            kind text NOT NULL CHECK (kind IN ('exec_job','timer')),
+            source_id uuid NOT NULL,
+            content text NOT NULL CHECK (
+                content=btrim(content) AND char_length(content) BETWEEN 1 AND 2000),
+            wake_at timestamp with time zone NOT NULL,
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            delivered_at timestamp with time zone,
+            delivery_kind text CHECK (
+                delivery_kind IS NULL OR delivery_kind IN ('steer','turn','observed')),
+            delivered_run_id uuid,
+            channel_origin_event_id uuid,
+            FOREIGN KEY (conversation_id, owner_user_id)
+                REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (kind, source_id),
+            CHECK ((delivered_at IS NULL AND delivery_kind IS NULL
+                    AND delivered_run_id IS NULL)
+                   OR (delivered_at IS NOT NULL AND delivery_kind IS NOT NULL
+                       AND delivered_run_id IS NOT NULL)),
+            CHECK (delivered_at IS NULL OR delivered_at >= created_at)
+        );
+
+        ALTER TABLE conversation_wakes
+            ADD COLUMN IF NOT EXISTS channel_origin_event_id uuid;
+
+        CREATE INDEX IF NOT EXISTS conversation_wakes_due_idx
+            ON conversation_wakes (wake_at, created_at, id)
+            WHERE delivered_at IS NULL;
+        CREATE INDEX IF NOT EXISTS conversation_wakes_conversation_due_idx
+            ON conversation_wakes (conversation_id, wake_at, created_at, id)
+            WHERE delivered_at IS NULL;
+
         DO $migration$
         BEGIN
             IF NOT EXISTS (
@@ -1300,6 +1344,17 @@ internal sealed class DatabaseInitializer(
                 ALTER TABLE run_steering_requests
                     ADD CONSTRAINT run_steering_requests_run_identity_fkey
                     FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                    REFERENCES runs (id, owner_user_id, conversation_id)
+                    ON DELETE CASCADE;
+            END IF;
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'conversation_wakes'::regclass
+                  AND conname = 'conversation_wakes_delivered_run_identity_fkey'
+            ) THEN
+                ALTER TABLE conversation_wakes
+                    ADD CONSTRAINT conversation_wakes_delivered_run_identity_fkey
+                    FOREIGN KEY (delivered_run_id, owner_user_id, conversation_id)
                     REFERENCES runs (id, owner_user_id, conversation_id)
                     ON DELETE CASCADE;
             END IF;
@@ -3349,6 +3404,8 @@ internal sealed class DatabaseInitializer(
                 routing_mode IN ('single', 'subconversation')),
             channel_mode text NOT NULL DEFAULT 'text' CHECK (
                 channel_mode IN ('text', 'voice')),
+            show_thinking boolean NOT NULL DEFAULT TRUE,
+            show_token_usage boolean NOT NULL DEFAULT TRUE,
             enabled boolean NOT NULL DEFAULT TRUE,
             revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
@@ -3378,6 +3435,10 @@ internal sealed class DatabaseInitializer(
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_bindings
             ADD COLUMN IF NOT EXISTS channel_mode text NOT NULL DEFAULT 'text';
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS show_thinking boolean NOT NULL DEFAULT TRUE;
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS show_token_usage boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE channel_bindings
             ADD COLUMN IF NOT EXISTS native_available boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE channel_bindings
@@ -3657,6 +3718,44 @@ internal sealed class DatabaseInitializer(
             WHERE content IS NOT NULL AND status IN ('admitted', 'ignored')
               AND activity_reaction_cleanup_required=FALSE;
 
+        -- Backfill and index channel provenance after inbound events exist. These
+        -- are intentionally soft references: deleting a channel account must not
+        -- delete or block deletion of the user's durable conversation history.
+        UPDATE runs r
+        SET channel_origin_event_id=e.id
+        FROM channel_inbound_events e
+        WHERE e.run_id=r.id
+          AND e.owner_user_id=r.owner_user_id
+          AND r.channel_origin_event_id IS NULL;
+
+        UPDATE conversation_wakes wake
+        SET channel_origin_event_id=origin.channel_origin_event_id
+        FROM (
+            SELECT wake_source.id AS wake_id,
+                   CASE wake_source.kind
+                       WHEN 'timer' THEN timer_run.channel_origin_event_id
+                       WHEN 'exec_job' THEN job_run.channel_origin_event_id
+                   END AS channel_origin_event_id
+            FROM conversation_wakes wake_source
+            LEFT JOIN tool_executions timer
+              ON wake_source.kind='timer' AND timer.id=wake_source.source_id
+            LEFT JOIN runs timer_run ON timer_run.id=timer.run_id
+            LEFT JOIN exec_jobs job
+              ON wake_source.kind='exec_job' AND job.id=wake_source.source_id
+            LEFT JOIN runs job_run ON job_run.id=job.originating_run_id
+        ) origin
+        WHERE wake.id=origin.wake_id
+          AND wake.channel_origin_event_id IS NULL
+          AND origin.channel_origin_event_id IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS runs_channel_origin_event_idx
+            ON runs (channel_origin_event_id, created_at, id)
+            WHERE channel_origin_event_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS conversation_wakes_channel_origin_due_idx
+            ON conversation_wakes (
+                conversation_id, channel_origin_event_id, wake_at, created_at, id)
+            WHERE delivered_at IS NULL;
+
         -- Edit/delete hooks carry no trusted author. Core correlates them to an
         -- immutable original receipt and records the exact lifecycle decision.
         CREATE TABLE IF NOT EXISTS channel_message_mutations (
@@ -3725,6 +3824,7 @@ internal sealed class DatabaseInitializer(
             account_id uuid NOT NULL,
             source_event_id uuid NOT NULL UNIQUE
                 REFERENCES channel_inbound_events (id) ON DELETE CASCADE,
+            source_run_id uuid REFERENCES runs (id) ON DELETE CASCADE,
             source_message_id uuid REFERENCES messages (id) ON DELETE SET NULL,
             conversation_kind text NOT NULL CHECK (
                 conversation_kind IN ('direct', 'group')),
@@ -3765,6 +3865,9 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS source_message_id uuid REFERENCES messages (id)
                 ON DELETE SET NULL;
         ALTER TABLE channel_outbox
+            ADD COLUMN IF NOT EXISTS source_run_id uuid REFERENCES runs (id)
+                ON DELETE CASCADE;
+        ALTER TABLE channel_outbox
             ADD COLUMN IF NOT EXISTS presentation jsonb;
         ALTER TABLE channel_outbox
             ADD COLUMN IF NOT EXISTS presentation_pending boolean NOT NULL DEFAULT false;
@@ -3793,6 +3896,23 @@ internal sealed class DatabaseInitializer(
                 OR (conversation_kind = 'direct'
                     AND native_target_user_id IS NOT NULL));
 
+        UPDATE channel_outbox o
+        SET source_run_id=e.run_id
+        FROM channel_inbound_events e
+        WHERE e.id=o.source_event_id
+          AND e.kind='message' AND e.status='admitted'
+          AND e.run_id IS NOT NULL
+          AND o.source_run_id IS NULL;
+
+        ALTER TABLE channel_outbox
+            DROP CONSTRAINT IF EXISTS channel_outbox_source_event_id_key;
+        CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_event_notice_idx
+            ON channel_outbox (source_event_id)
+            WHERE source_run_id IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_run_idx
+            ON channel_outbox (source_run_id)
+            WHERE source_run_id IS NOT NULL;
+
         CREATE INDEX IF NOT EXISTS channel_outbox_work_idx
             ON channel_outbox (available_at, created_at, id)
             WHERE status IN ('queued', 'sending');
@@ -3806,6 +3926,7 @@ internal sealed class DatabaseInitializer(
             binding_id uuid NOT NULL,
             source_event_id uuid NOT NULL UNIQUE
                 REFERENCES channel_inbound_events (id) ON DELETE CASCADE,
+            source_run_id uuid REFERENCES runs (id) ON DELETE CASCADE,
             native_scope_id text NOT NULL,
             native_conversation_id text NOT NULL,
             content text NOT NULL CHECK (char_length(content) BETWEEN 1 AND 1048576),
@@ -3824,6 +3945,24 @@ internal sealed class DatabaseInitializer(
             CHECK (updated_at >= created_at),
             CHECK (completed_at IS NULL OR completed_at >= created_at)
         );
+
+        ALTER TABLE channel_voice_outbox
+            ADD COLUMN IF NOT EXISTS source_run_id uuid REFERENCES runs (id)
+                ON DELETE CASCADE;
+        UPDATE channel_voice_outbox o
+        SET source_run_id=e.run_id
+        FROM channel_inbound_events e
+        WHERE e.id=o.source_event_id
+          AND e.run_id IS NOT NULL
+          AND o.source_run_id IS NULL;
+        ALTER TABLE channel_voice_outbox
+            DROP CONSTRAINT IF EXISTS channel_voice_outbox_source_event_id_key;
+        CREATE UNIQUE INDEX IF NOT EXISTS channel_voice_outbox_source_event_notice_idx
+            ON channel_voice_outbox (source_event_id)
+            WHERE source_run_id IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS channel_voice_outbox_source_run_idx
+            ON channel_voice_outbox (source_run_id)
+            WHERE source_run_id IS NOT NULL;
 
         CREATE INDEX IF NOT EXISTS channel_voice_outbox_work_idx
             ON channel_voice_outbox (created_at, id)

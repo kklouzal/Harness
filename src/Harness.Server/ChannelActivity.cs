@@ -272,33 +272,60 @@ internal sealed class ChannelActivityWorker(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT e.id, e.run_id,
+            SELECT e.id, projection.id,
                    a.id, a.owner_user_id, a.type, a.configuration::text,
                    e.conversation_kind, e.native_scope_id,
                    e.native_conversation_id, e.native_thread_id,
                    e.native_user_id, e.native_message_id, e.native_group_id,
-                   e.occurred_at, COALESCE(r.status, 'cancelled'),
-                   EXISTS (
-                       SELECT 1 FROM tool_executions t
-                       WHERE t.run_id=r.id AND t.owner_user_id=r.owner_user_id
-                         AND t.status IN ('pending','running')),
-                   EXISTS (
-                       SELECT 1 FROM conversation_compactions cc
-                       WHERE cc.trigger_run_id=r.id
-                         AND cc.owner_user_id=r.owner_user_id
-                         AND cc.status='pending'),
-                   o.status
+                   e.occurred_at, COALESCE(projection.status, 'cancelled'),
+                   COALESCE(projection.has_active_tools, FALSE),
+                   COALESCE(projection.is_compacting, FALSE),
+                   projection.delivery_status
             FROM channel_inbound_events e
-            LEFT JOIN runs r
-              ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
             INNER JOIN channel_accounts a
               ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
-            LEFT JOIN channel_outbox o ON o.source_event_id=e.id
+            LEFT JOIN LATERAL (
+                SELECT r.id, r.status,
+                       EXISTS (
+                           SELECT 1 FROM tool_executions t
+                           WHERE t.run_id=r.id
+                             AND t.owner_user_id=r.owner_user_id
+                             AND t.status IN ('pending','running'))
+                           AS has_active_tools,
+                       EXISTS (
+                           SELECT 1 FROM conversation_compactions cc
+                           WHERE cc.trigger_run_id=r.id
+                             AND cc.owner_user_id=r.owner_user_id
+                             AND cc.status='pending')
+                           AS is_compacting,
+                       delivery.status AS delivery_status
+                FROM runs r
+                LEFT JOIN LATERAL (
+                    SELECT o.id, o.status
+                    FROM channel_outbox o
+                    WHERE o.source_run_id=r.id
+                    ORDER BY o.created_at DESC, o.id DESC
+                    LIMIT 1
+                ) delivery ON TRUE
+                WHERE r.channel_origin_event_id=e.id
+                  AND r.owner_user_id=e.owner_user_id
+                ORDER BY CASE
+                             WHEN r.status IN ('queued','running') THEN 0
+                             WHEN r.status IN ('succeeded','failed')
+                                  AND delivery.id IS NULL THEN 1
+                             WHEN delivery.status IN ('queued','sending') THEN 2
+                             ELSE 3
+                         END,
+                         r.created_at DESC, r.id DESC
+                LIMIT 1
+            ) projection ON TRUE
             WHERE e.kind='message' AND e.channel_mode='text'
-              AND ((e.status='admitted' AND r.id IS NOT NULL
-                    AND (r.status IN ('queued','running')
+              AND ((e.status='admitted' AND projection.id IS NOT NULL
+                    AND (projection.status IN ('queued','running')
                          OR e.activity_reaction_cleanup_required
-                         OR o.status IN ('queued','sending')))
+                         OR projection.delivery_status IN ('queued','sending')
+                         OR (projection.status IN ('succeeded','failed')
+                             AND projection.delivery_status IS NULL)))
                    OR (e.status IN ('ignored','failed')
                        AND e.activity_reaction_cleanup_required))
               AND a.enabled

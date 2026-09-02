@@ -78,6 +78,7 @@ internal static class HarnessToolCatalog
         MemoryTools.EditToolDefinition,
         CronTools.ListToolDefinition,
         CronTools.EditToolDefinition,
+        YieldUntilTool.ToolDefinition,
         AskUserTool.ToolDefinition
     });
 

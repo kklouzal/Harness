@@ -208,7 +208,7 @@ internal sealed class ChannelInboxStore(
                    CASE WHEN conversation_kind='direct' THEN native_user_id ELSE NULL END,
                    native_group_id, @content, true
             FROM finished
-            ON CONFLICT (source_event_id) DO NOTHING;
+            ON CONFLICT DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -468,6 +468,10 @@ internal sealed class ChannelInboxWorker(
                 await store.RequeueAsync(receipt.Id, TimeSpan.FromSeconds(1),
                     "waiting_for_active_run", cancellationToken);
                 break;
+            case ConversationTurnAdmissionStatus.WakePending:
+                await store.RequeueAsync(receipt.Id, TimeSpan.FromSeconds(1),
+                    "waiting_for_conversation_wake", cancellationToken);
+                break;
             case ConversationTurnAdmissionStatus.NotFound:
                 await DiscardAttachmentsAsync(receipt, cancellationToken);
                 await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
@@ -534,7 +538,25 @@ internal sealed class ChannelInboxWorker(
               AND u.native_user_id = @user_id AND u.enabled
             FOR UPDATE OF b, c;
             """;
-        const string admitSql = "UPDATE channel_inbound_events SET status='admitted', disposition='turn_admitted', binding_id=@binding_id, conversation_id=@conversation_id, run_id=@run_id, lease_until=NULL, error=NULL, updated_at=clock_timestamp() WHERE id=@id AND status='processing'";
+        const string admitSql = """
+            WITH admitted AS (
+                UPDATE channel_inbound_events
+                SET status='admitted', disposition='turn_admitted',
+                    binding_id=@binding_id, conversation_id=@conversation_id,
+                    run_id=@run_id, lease_until=NULL, error=NULL,
+                    updated_at=clock_timestamp()
+                WHERE id=@id AND status='processing'
+                RETURNING id, owner_user_id
+            )
+            UPDATE runs r
+            SET channel_origin_event_id=admitted.id
+            FROM admitted
+            WHERE r.id=@run_id
+              AND r.owner_user_id=admitted.owner_user_id
+              AND r.conversation_id=@conversation_id
+              AND (r.channel_origin_event_id IS NULL
+                   OR r.channel_origin_event_id=admitted.id);
+            """;
 
         await using var connection = new NpgsqlConnection(store.ConnectionString);
         await connection.OpenAsync(cancellationToken);
@@ -708,7 +730,8 @@ internal sealed class ChannelTypingWorker(
                    e.native_conversation_id, e.native_thread_id, e.native_group_id
             FROM channel_inbound_events e
             INNER JOIN runs r
-              ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
+              ON r.channel_origin_event_id=e.id
+             AND r.owner_user_id=e.owner_user_id
             INNER JOIN channel_accounts a
               ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
             WHERE e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
@@ -803,7 +826,7 @@ internal sealed class ChannelOutboxStore(
                    CASE WHEN conversation_kind='direct' THEN native_user_id ELSE NULL END,
                    native_group_id, @content, true
             FROM channel_inbound_events WHERE id=@event_id
-            ON CONFLICT (source_event_id) DO NOTHING;
+            ON CONFLICT DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -821,12 +844,13 @@ internal sealed class ChannelOutboxStore(
     {
         const string sql = """
             INSERT INTO channel_outbox (
-                id, owner_user_id, account_id, source_event_id, source_message_id,
+                id, owner_user_id, account_id, source_event_id, source_run_id,
+                source_message_id,
                 conversation_kind,
                 native_scope_id, native_conversation_id, native_thread_id,
                 native_target_user_id, native_group_id, content,
-                presentation_pending)
-            SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id,
+                presentation_pending, available_at, created_at)
+            SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, r.id,
                    CASE WHEN r.status='succeeded' THEN terminal.id ELSE NULL END,
                    e.conversation_kind, e.native_scope_id, e.native_conversation_id,
                    e.native_thread_id,
@@ -834,9 +858,11 @@ internal sealed class ChannelOutboxStore(
                    e.native_group_id,
                    CASE WHEN r.status='succeeded' THEN terminal.content
                         ELSE 'Harness could not complete that request.' END,
-                   true
-            FROM channel_inbound_events e
-            INNER JOIN runs r ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
+                   true, r.created_at, r.created_at
+            FROM runs r
+            INNER JOIN channel_inbound_events e
+              ON e.id=r.channel_origin_event_id
+             AND e.owner_user_id=r.owner_user_id
             LEFT JOIN LATERAL (
                 SELECT id, content FROM messages
                 WHERE run_id=r.id AND owner_user_id=r.owner_user_id AND role='assistant'
@@ -845,7 +871,7 @@ internal sealed class ChannelOutboxStore(
             WHERE e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
               AND r.status IN ('succeeded','failed')
               AND (r.status <> 'succeeded' OR terminal.content IS NOT NULL)
-            ON CONFLICT (source_event_id) DO NOTHING;
+            ON CONFLICT DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -866,19 +892,24 @@ internal sealed class ChannelOutboxStore(
         CancellationToken cancellationToken)
     {
         const string selectSql = """
-            SELECT o.id, o.content, e.kind, e.disposition, e.run_id,
-                   e.owner_user_id, r.status
+            SELECT o.id, o.content, e.kind, e.disposition, o.source_run_id,
+                   e.owner_user_id, r.status,
+                   COALESCE(b.show_thinking, TRUE),
+                   COALESCE(b.show_token_usage, TRUE)
             FROM channel_outbox o
             INNER JOIN channel_accounts a
               ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
             INNER JOIN channel_inbound_events e ON e.id=o.source_event_id
+            LEFT JOIN channel_bindings b
+              ON b.id=e.binding_id AND b.owner_user_id=e.owner_user_id
             LEFT JOIN runs r
-              ON r.id=e.run_id AND r.owner_user_id=e.owner_user_id
+              ON r.id=o.source_run_id AND r.owner_user_id=e.owner_user_id
             WHERE o.status='queued' AND o.presentation_pending
               AND o.available_at <= clock_timestamp()
               AND a.enabled
               AND a.authentication_state IN ('not_required', 'authenticated')
-            ORDER BY o.available_at, o.created_at, o.id
+            ORDER BY o.available_at, o.created_at,
+                     o.source_run_id NULLS FIRST, o.id
             LIMIT 1;
             """;
         ChannelPresentationSource? source = null;
@@ -892,7 +923,8 @@ internal sealed class ChannelOutboxStore(
                     reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
                     reader.IsDBNull(3) ? null : reader.GetString(3),
                     reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetGuid(5),
-                    reader.IsDBNull(6) ? null : reader.GetString(6));
+                    reader.IsDBNull(6) ? null : reader.GetString(6),
+                    reader.GetBoolean(7), reader.GetBoolean(8));
         }
         if (source is null) return false;
 
@@ -932,8 +964,10 @@ internal sealed class ChannelOutboxStore(
 
         var question = await ReadQuestionAsync(
             source.OwnerUserId, runId, cancellationToken);
-        var metric = await TryReadContextMetricAsync(
-            source.OwnerUserId, runId, cancellationToken);
+        var metric = source.ShowTokenUsage
+            ? await TryReadContextMetricAsync(
+                source.OwnerUserId, runId, cancellationToken)
+            : new ContextMetricProjection([], null);
         if (question is not null)
         {
             var fallback = ChannelPresentationContract.QuestionFallback(question);
@@ -948,8 +982,10 @@ internal sealed class ChannelOutboxStore(
                 metric.Footer));
         }
 
-        var reasoning = await ReadReasoningExcerptAsync(
-            source.OwnerUserId, runId, cancellationToken);
+        var reasoning = source.ShowThinking
+            ? await ReadReasoningExcerptAsync(
+                source.OwnerUserId, runId, cancellationToken)
+            : null;
         var sections = new List<ChannelPresentationSection>();
         if (reasoning is not null)
             sections.Add(new(
@@ -1213,7 +1249,8 @@ internal sealed class ChannelOutboxStore(
                   AND a.authentication_state IN ('not_required', 'authenticated')
                   AND o.available_at <= clock_timestamp()
                   AND o.status='queued' AND NOT o.presentation_pending
-                ORDER BY o.available_at, o.created_at, o.id
+                ORDER BY o.available_at, o.created_at,
+                         o.source_run_id NULLS FIRST, o.id
                 FOR UPDATE OF o SKIP LOCKED LIMIT 1
             ), claimed AS (
                 UPDATE channel_outbox o
@@ -1405,7 +1442,9 @@ internal sealed class ChannelOutboxStore(
         string? Disposition,
         Guid? RunId,
         Guid OwnerUserId,
-        string? RunStatus);
+        string? RunStatus,
+        bool ShowThinking,
+        bool ShowTokenUsage);
 
     private sealed record ChannelPresentationProjection(
         string Content,
