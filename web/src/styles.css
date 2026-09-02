@@ -269,6 +269,8 @@ h3 { margin: 0; color: #c7d5d1; font-size: 0.78rem; letter-spacing: 0.08em; text
 .wiki-maintenance > div { display: flex; justify-content: space-between; gap: 0.75rem; }
 .wiki-maintenance span, .wiki-maintenance small { color: var(--color-muted); }
 .wiki-maintenance small { line-height: 1.35; }
+.wiki-maintenance details { color: var(--color-muted); }
+.wiki-maintenance details small { display: block; margin-top: 0.2rem; }
 .wiki-maintenance-refresh { margin-left: 0.35rem; padding: 0; border: 0; background: transparent; color: var(--color-accent-soft); font: inherit; text-decoration: underline; }
 .wiki-search label { margin-bottom: 0.35rem; }
 .wiki-search > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.4rem; }

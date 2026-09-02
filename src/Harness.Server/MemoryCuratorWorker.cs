@@ -46,12 +46,24 @@ internal sealed class MemoryCuratorWorker(
             try
             {
                 await ProcessAvailableAsync(stoppingToken);
-                for (var unit = 0; unit < MaxMaintenanceUnitsPerSweep; unit++)
+                while (!stoppingToken.IsCancellationRequested)
                 {
-                    var maintenanceResult = await maintenance.ProcessOneAsync(stoppingToken);
-                    if (!maintenanceResult.Claimed) break;
-                    if (maintenanceResult.GeneratedCandidates)
-                        await ProcessAvailableAsync(stoppingToken);
+                    var claimed = false;
+                    for (var unit = 0; unit < MaxMaintenanceUnitsPerSweep; unit++)
+                    {
+                        var maintenanceResult = await maintenance.ProcessOneAsync(stoppingToken);
+                        if (!maintenanceResult.Claimed) break;
+                        claimed = true;
+                        if (maintenanceResult.GeneratedCandidates)
+                            await ProcessAvailableAsync(stoppingToken);
+                    }
+                    if (!claimed) break;
+                    // A Dreaming attempt can commit successful page segments before
+                    // later work in the same drain fails. Sweep unconditionally at
+                    // each cooperative boundary so those candidates, and newly
+                    // arrived explicit edits, are not delayed until the next cadence.
+                    await ProcessAvailableAsync(stoppingToken);
+                    await Task.Yield();
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -121,12 +133,13 @@ internal sealed class MemoryCuratorWorker(
         string category,
         CancellationToken cancellationToken)
     {
-        // A lease is one atomic work item. If any member reaches the terminal threshold,
-        // the whole lease fails; otherwise every member receives one retry and its own
-        // attempt-based backoff. Exact scope and lease guards make a stale transition a no-op.
-        var transitioned = requests.Max(request => request.Attempts) + 1 >= MaxAttempts
-            ? await queue.FailBatchAsync(requests, category, cancellationToken)
-            : await queue.RetryBatchAsync(requests, category, cancellationToken);
+        // A lease is one atomic work item. If any surviving member reaches the
+        // terminal threshold, the whole surviving lease fails; otherwise every
+        // member receives one retry and its own attempt-based backoff. The store
+        // chooses from the still-current lease rows so an invalidated member
+        // cannot fail unrelated survivors with its stale attempt count.
+        var transitioned = await queue.RetryOrFailBatchAsync(
+            requests, category, MaxAttempts, cancellationToken);
         if (!transitioned)
             logger.LogInformation(
                 "Memory curator failure transition was stale for lease {LeaseId} and requests {RequestIds}",

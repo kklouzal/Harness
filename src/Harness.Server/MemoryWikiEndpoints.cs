@@ -35,16 +35,34 @@ internal static class MemoryWikiEndpoints
             {
                 "pending" => run.AvailableAt,
                 "processing" => run.UpdatedAt + TimeSpan.FromMinutes(30),
+                "failed" =>
+                    (run.CompletedAt ?? run.UpdatedAt) + MemoryMaintenanceStore.CycleInterval,
+                "succeeded" when kind == "consolidate" =>
+                    (run.CompletedAt ?? run.UpdatedAt) + MemoryMaintenanceStore.CycleInterval,
                 _ => run.CutoffAt + MemoryMaintenanceStore.CycleInterval
             };
             return new
             {
                 run.Status,
+                run.ConversationId,
                 run.CutoffAt,
                 run.ProviderCalls,
-                callLimit = MemoryMaintenanceStore.MaxProviderCallsPerCycle,
+                callLimit = kind == "dream"
+                    ? (int?)null
+                    : run.ProviderCallLimit,
                 run.ProcessedCount,
                 run.SkippedCount,
+                run.TargetRevision,
+                run.TargetPageCount,
+                run.DatabasePages,
+                databasePageLimit = kind == "consolidate"
+                    ? MemoryMaintenanceStore.MaxConsolidationDatabasePagesPerDay
+                    : (int?)null,
+                run.CandidateCount,
+                run.AmbiguousCount,
+                run.ChunkCount,
+                run.ConsolidationComplete,
+                run.EmbeddingUnavailable,
                 run.Attempts,
                 run.LastError,
                 run.CreatedAt,
@@ -57,10 +75,52 @@ internal static class MemoryWikiEndpoints
             };
         }
 
+        var consolidation = status.Consolidation;
+        var estimatedCatchUpDays = consolidation is null ? 0L
+            : (long)Math.Ceiling(consolidation.DirtyIndexPages
+                / (double)MemoryMaintenanceStore.MaxConsolidationDatabasePagesPerDay)
+              + (long)Math.Ceiling(consolidation.PendingReviewPages
+                / (double)MemoryMaintenanceStore.MaxConsolidationProviderCallsPerDay);
+        var throughputWarning = consolidation is not null
+            && consolidation.PendingReviewPages > 0
+            && (estimatedCatchUpDays > MemoryMaintenanceStore.ConsolidationAssuranceInterval.TotalDays
+                || consolidation.WikiChangesLastSevenDays
+                    > consolidation.PagesReviewedLastSevenDays);
+
         return Results.Ok(new
         {
             status.PageCount,
             status.DreamBacklog,
+            status.PendingDreamPages,
+            status.DelayedDreamPages,
+            status.StageOnePages,
+            status.StageTwoPages,
+            status.StageThreePages,
+            status.ActiveDreamTranscripts,
+            idleTailHours = (int)MemoryMaintenanceStore.IdleTailDelay.TotalHours,
+            stageDelayHours = (int)MemoryMaintenanceStore.DreamStageDelay.TotalHours,
+            consolidationAssuranceDays = (int)MemoryMaintenanceStore
+                .ConsolidationAssuranceInterval.TotalDays,
+            consolidationTargetCatchUpDays = MemoryMaintenanceStore
+                .ConsolidationCatchUpTargetDays,
+            consolidationHardCallLimit = MemoryMaintenanceStore
+                .MaxConsolidationProviderCallsPerDay,
+            consolidationProgress = consolidation is null ? null : new
+            {
+                consolidation.CurrentRevision,
+                consolidation.LastConsolidatedRevision,
+                consolidation.LastFullSweepAt,
+                consolidation.DirtyIndexPages,
+                consolidation.PendingReviewPages,
+                consolidation.EmbeddedPages,
+                consolidation.ActiveChunkPages,
+                consolidation.OldestUnreviewedAt,
+                consolidation.WikiChangesLastSevenDays,
+                consolidation.PagesReviewedLastSevenDays,
+                estimatedCatchUpDays,
+                throughputWarning
+            },
+            transcripts = status.Transcripts,
             dream = Routine("dream"),
             consolidation = Routine("consolidate")
         });

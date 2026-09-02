@@ -423,15 +423,18 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS created_at timestamp with time zone;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS updated_at timestamp with time zone;
 
-        -- Replace legacy active-content indexes that used a bytea expression or predated
-        -- action-aware deduplication. A current index remains untouched on later startups.
+        -- Replace legacy active-content indexes that used a bytea expression or
+        -- deduplicated dreamed work across independent transcript pages.
         DO $migration$
         BEGIN
             IF EXISTS (
                 SELECT 1
                 FROM pg_index candidate_index
                 WHERE candidate_index.indexrelid = to_regclass('memory_write_candidates_active_content_idx')
-                  AND (candidate_index.indexprs IS NOT NULL OR NOT EXISTS (
+                  AND (candidate_index.indexprs IS NOT NULL
+                    OR pg_get_expr(candidate_index.indpred, candidate_index.indrelid)
+                        NOT ILIKE '%explicit%'
+                    OR NOT EXISTS (
                       SELECT 1
                       FROM unnest(candidate_index.indkey) AS indexed_column(attnum)
                       JOIN pg_attribute attribute
@@ -648,7 +651,7 @@ internal sealed class DatabaseInitializer(
                 PARTITION BY owner_user_id, agent_id, origin, action, content
                 ORDER BY created_at, id) AS duplicate_rank
             FROM memory_write_candidates
-            WHERE status IN ('pending', 'processing')
+            WHERE status IN ('pending', 'processing') AND origin='explicit'
         )
         DELETE FROM memory_write_candidates queued
         USING ranked_duplicates duplicate
@@ -661,7 +664,7 @@ internal sealed class DatabaseInitializer(
                 origin,
                 action,
                 content_hash)
-            WHERE status IN ('pending', 'processing');
+            WHERE status IN ('pending', 'processing') AND origin='explicit';
 
         CREATE TABLE IF NOT EXISTS conversations (
             id uuid PRIMARY KEY,
@@ -3239,9 +3242,7 @@ internal sealed class DatabaseInitializer(
             CHECK (updated_at >= created_at)
         );
 
-        CREATE UNIQUE INDEX IF NOT EXISTS memory_maintenance_runs_active_idx
-            ON memory_maintenance_runs (owner_user_id, agent_id, kind)
-            WHERE status IN ('pending', 'processing');
+        DROP INDEX IF EXISTS memory_maintenance_runs_active_idx;
         CREATE INDEX IF NOT EXISTS memory_maintenance_runs_claim_idx
             ON memory_maintenance_runs (available_at, created_at, id)
             WHERE status = 'pending';
@@ -3253,7 +3254,7 @@ internal sealed class DatabaseInitializer(
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             agent_id uuid NOT NULL,
             maintenance_run_id uuid NOT NULL,
-            outcome text NOT NULL CHECK (outcome IN ('processed', 'skipped_oversized')),
+            outcome text NOT NULL CHECK (outcome='processed'),
             content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
             projection_version integer NOT NULL DEFAULT 2 CHECK (projection_version >= 1),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
@@ -3319,6 +3320,619 @@ internal sealed class DatabaseInitializer(
             ON memory_write_candidates USING gin (evidence_message_ids)
             WHERE origin = 'dream';
 
+        -- Dreaming is a durable, conversation-scoped three-stage pipeline. Legacy
+        -- receipts are retained as stage-one evidence and are lazily grouped into
+        -- provider-sized pages when their second stage becomes due.
+        CREATE UNIQUE INDEX IF NOT EXISTS conversations_id_owner_agent_idx
+            ON conversations (id, owner_user_id, agent_id);
+        ALTER TABLE memory_maintenance_runs ADD COLUMN IF NOT EXISTS conversation_id uuid;
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS dream_idle_tail_eligible boolean NOT NULL DEFAULT FALSE;
+        DROP INDEX IF EXISTS memory_maintenance_runs_active_idx;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid='memory_maintenance_runs'::regclass
+                  AND conname='memory_maintenance_runs_provider_calls_check'
+                  AND pg_get_constraintdef(oid)='CHECK ((provider_calls >= 0))') THEN
+                ALTER TABLE memory_maintenance_runs
+                    DROP CONSTRAINT IF EXISTS memory_maintenance_runs_provider_calls_check;
+                ALTER TABLE memory_maintenance_runs
+                    ADD CONSTRAINT memory_maintenance_runs_provider_calls_check
+                    CHECK (provider_calls >= 0);
+            END IF;
+        END
+        $migration$;
+        DO $$ BEGIN
+            ALTER TABLE memory_maintenance_runs
+                ADD CONSTRAINT memory_maintenance_runs_conversation_fkey
+                FOREIGN KEY (conversation_id, owner_user_id)
+                REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE memory_maintenance_runs
+                ADD CONSTRAINT memory_maintenance_runs_conversation_scope_fkey
+                FOREIGN KEY (conversation_id, owner_user_id, agent_id)
+                REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='memory_maintenance_runs'::regclass
+                  AND conname='memory_maintenance_runs_dream_idle_tail_check') THEN
+                ALTER TABLE memory_maintenance_runs
+                    ADD CONSTRAINT memory_maintenance_runs_dream_idle_tail_check
+                    CHECK (kind='dream' OR NOT dream_idle_tail_eligible);
+            END IF;
+        END
+        $migration$;
+        UPDATE memory_maintenance_runs
+        SET status='succeeded', completed_at=clock_timestamp(), locked_at=NULL,
+            lease_id=NULL, updated_at=clock_timestamp()
+        WHERE kind='dream' AND conversation_id IS NULL
+          AND status IN ('pending', 'processing');
+        CREATE UNIQUE INDEX IF NOT EXISTS memory_maintenance_runs_active_dream_idx
+            ON memory_maintenance_runs (owner_user_id, conversation_id)
+            WHERE kind='dream' AND conversation_id IS NOT NULL
+              AND status IN ('pending', 'processing');
+        CREATE UNIQUE INDEX IF NOT EXISTS memory_maintenance_runs_active_consolidate_idx
+            ON memory_maintenance_runs (owner_user_id, agent_id)
+            WHERE kind='consolidate' AND status IN ('pending', 'processing');
+        CREATE INDEX IF NOT EXISTS memory_maintenance_runs_dream_history_idx
+            ON memory_maintenance_runs (
+                owner_user_id, conversation_id, cutoff_at DESC, created_at DESC)
+            WHERE kind='dream' AND conversation_id IS NOT NULL;
+
+        -- Wiki revisions make consolidation snapshots independent of wall-clock
+        -- precision and path changes. Every page mutation advances one monotonic
+        -- per-agent revision, including deletion.
+        CREATE TABLE IF NOT EXISTS agent_memory_wiki_state (
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            current_revision bigint NOT NULL DEFAULT 0 CHECK (current_revision >= 0),
+            last_consolidated_revision bigint NOT NULL DEFAULT 0
+                CHECK (last_consolidated_revision >= 0),
+            last_full_sweep_at timestamp with time zone,
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY (owner_user_id, agent_id),
+            FOREIGN KEY (agent_id, owner_user_id)
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
+            CHECK (last_consolidated_revision <= current_revision)
+        );
+        INSERT INTO agent_memory_wiki_state (owner_user_id, agent_id)
+        SELECT owner_user_id, id FROM agents
+        ON CONFLICT (owner_user_id, agent_id) DO NOTHING;
+
+        ALTER TABLE agent_memory_wiki_pages ADD COLUMN IF NOT EXISTS revision bigint;
+        -- A prior startup may have been interrupted between adding and filling
+        -- the nullable column. Repair null or duplicate values above both the
+        -- durable state cursor and every retained page revision; moving a page
+        -- forward is conservative with respect to an already-frozen snapshot.
+        WITH ranked AS (
+            SELECT id, owner_user_id, agent_id, revision,
+                   row_number() OVER (
+                       PARTITION BY owner_user_id, agent_id, revision
+                       ORDER BY updated_at, path, id) AS duplicate_ordinal
+            FROM agent_memory_wiki_pages
+        ), repair AS (
+            SELECT ranked.id, ranked.owner_user_id, ranked.agent_id
+            FROM ranked
+            WHERE ranked.revision IS NULL OR ranked.duplicate_ordinal > 1
+        ), bases AS (
+            SELECT repair.owner_user_id, repair.agent_id,
+                   GREATEST(state.current_revision,
+                       COALESCE(max(page.revision), 0)) AS base_revision
+            FROM repair
+            JOIN agent_memory_wiki_state state
+              ON state.owner_user_id=repair.owner_user_id
+             AND state.agent_id=repair.agent_id
+            LEFT JOIN agent_memory_wiki_pages page
+              ON page.owner_user_id=repair.owner_user_id
+             AND page.agent_id=repair.agent_id
+            GROUP BY repair.owner_user_id, repair.agent_id, state.current_revision
+        ), numbered AS (
+            SELECT repair.id,
+                   bases.base_revision + row_number() OVER (
+                       PARTITION BY repair.owner_user_id, repair.agent_id
+                       ORDER BY page.updated_at, page.path, page.id) AS revision
+            FROM repair
+            JOIN bases USING (owner_user_id, agent_id)
+            JOIN agent_memory_wiki_pages page ON page.id=repair.id
+        )
+        UPDATE agent_memory_wiki_pages page
+        SET revision=numbered.revision
+        FROM numbered
+        WHERE page.id=numbered.id;
+        UPDATE agent_memory_wiki_state state
+        SET current_revision=GREATEST(state.current_revision, observed.maximum_revision),
+            updated_at=clock_timestamp()
+        FROM (
+            SELECT owner_user_id, agent_id, COALESCE(max(revision), 0) AS maximum_revision
+            FROM agent_memory_wiki_pages
+            GROUP BY owner_user_id, agent_id
+        ) observed
+        WHERE state.owner_user_id=observed.owner_user_id
+          AND state.agent_id=observed.agent_id;
+        ALTER TABLE agent_memory_wiki_pages ALTER COLUMN revision SET NOT NULL;
+        ALTER TABLE agent_memory_wiki_pages ALTER COLUMN revision SET DEFAULT 0;
+        DO $$ BEGIN
+            ALTER TABLE agent_memory_wiki_pages
+                ADD CONSTRAINT agent_memory_wiki_pages_revision_check CHECK (revision > 0);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+        CREATE OR REPLACE FUNCTION harness_advance_wiki_revision()
+        RETURNS trigger LANGUAGE plpgsql AS $function$
+        DECLARE next_revision bigint;
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                UPDATE agent_memory_wiki_state
+                SET current_revision=current_revision + 1,
+                    updated_at=clock_timestamp()
+                WHERE owner_user_id=OLD.owner_user_id AND agent_id=OLD.agent_id;
+                RETURN OLD;
+            END IF;
+            INSERT INTO agent_memory_wiki_state (
+                owner_user_id, agent_id, current_revision, updated_at)
+            VALUES (NEW.owner_user_id, NEW.agent_id, 1, clock_timestamp())
+            ON CONFLICT (owner_user_id, agent_id) DO UPDATE
+            SET current_revision=agent_memory_wiki_state.current_revision + 1,
+                updated_at=clock_timestamp()
+            RETURNING current_revision INTO next_revision;
+            NEW.revision := next_revision;
+            RETURN NEW;
+        END
+        $function$;
+        DROP TRIGGER IF EXISTS agent_memory_wiki_pages_revision_write
+            ON agent_memory_wiki_pages;
+        CREATE TRIGGER agent_memory_wiki_pages_revision_write
+            BEFORE INSERT OR UPDATE ON agent_memory_wiki_pages
+            FOR EACH ROW EXECUTE FUNCTION harness_advance_wiki_revision();
+        DROP TRIGGER IF EXISTS agent_memory_wiki_pages_revision_delete
+            ON agent_memory_wiki_pages;
+        CREATE TRIGGER agent_memory_wiki_pages_revision_delete
+            AFTER DELETE ON agent_memory_wiki_pages
+            FOR EACH ROW EXECUTE FUNCTION harness_advance_wiki_revision();
+        CREATE INDEX IF NOT EXISTS agent_memory_wiki_pages_scope_revision_idx
+            ON agent_memory_wiki_pages (owner_user_id, agent_id, revision, id);
+        CREATE UNIQUE INDEX IF NOT EXISTS agent_memory_wiki_pages_scope_revision_unique_idx
+            ON agent_memory_wiki_pages (owner_user_id, agent_id, revision);
+
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS target_revision bigint;
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS target_page_count integer NOT NULL DEFAULT 0;
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS provider_call_limit integer NOT NULL DEFAULT 6;
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS database_pages integer NOT NULL DEFAULT 0;
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS candidate_count integer NOT NULL DEFAULT 0;
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS ambiguous_count integer NOT NULL DEFAULT 0;
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS chunk_count integer NOT NULL DEFAULT 0;
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS consolidation_complete boolean NOT NULL DEFAULT FALSE;
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS embedding_unavailable boolean NOT NULL DEFAULT FALSE;
+        -- Only legacy rows still have no target revision. Capture their old
+        -- end-of-scan marker before assigning the migrated snapshot revision;
+        -- later budget-ended runs deliberately remain incomplete across restarts.
+        UPDATE memory_maintenance_runs
+        SET consolidation_complete=(cursor_path IS NULL)
+        WHERE kind='consolidate' AND status='succeeded'
+          AND target_revision IS NULL;
+        UPDATE memory_maintenance_runs run
+        SET target_revision=state.current_revision,
+            target_page_count=(SELECT count(*) FROM agent_memory_wiki_pages page
+                WHERE page.owner_user_id=run.owner_user_id
+                  AND page.agent_id=run.agent_id)
+        FROM agent_memory_wiki_state state
+        WHERE run.kind='consolidate' AND run.target_revision IS NULL
+          AND state.owner_user_id=run.owner_user_id
+          AND state.agent_id=run.agent_id;
+        DO $$ BEGIN
+            ALTER TABLE memory_maintenance_runs
+                ADD CONSTRAINT memory_maintenance_runs_target_revision_check
+                CHECK (target_revision IS NULL OR target_revision >= 0);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE memory_maintenance_runs
+                ADD CONSTRAINT memory_maintenance_runs_target_page_count_check
+                CHECK (target_page_count >= 0);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE memory_maintenance_runs
+                ADD CONSTRAINT memory_maintenance_runs_provider_call_limit_check
+                CHECK (provider_call_limit BETWEEN 6 AND 24);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE memory_maintenance_runs
+                ADD CONSTRAINT memory_maintenance_runs_consolidation_counters_check
+                CHECK (database_pages >= 0 AND candidate_count >= 0
+                    AND ambiguous_count >= 0 AND chunk_count >= 0);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        ALTER TABLE memory_maintenance_runs
+            DROP CONSTRAINT IF EXISTS memory_maintenance_runs_consolidation_shape_check;
+        -- This compact routing index is derived without a model call. Embeddings
+        -- are optional and use the owner's existing provider-neutral embedding
+        -- capability; full page content remains authoritative for every deletion.
+        CREATE TABLE IF NOT EXISTS memory_consolidation_page_state (
+            page_id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            indexed_revision bigint NOT NULL CHECK (indexed_revision > 0),
+            content_hash bytea NOT NULL CHECK (octet_length(content_hash)=32),
+            normalized_hash bytea NOT NULL CHECK (octet_length(normalized_hash)=32),
+            routing_text text NOT NULL CHECK (octet_length(routing_text) <= 65536),
+            search_vector tsvector NOT NULL,
+            embedding public.vector,
+            embedding_provider text,
+            embedding_model text,
+            embedding_dimensions integer,
+            embedding_revision bigint,
+            last_reviewed_revision bigint NOT NULL DEFAULT 0
+                CHECK (last_reviewed_revision >= 0),
+            last_reviewed_at timestamp with time zone,
+            chunk_offset integer NOT NULL DEFAULT 0 CHECK (chunk_offset >= 0),
+            chunk_keep_page_id uuid,
+            chunk_keep_revision bigint,
+            chunk_snapshot_revision bigint,
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (page_id, owner_user_id, agent_id)
+                REFERENCES agent_memory_wiki_pages (id, owner_user_id, agent_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY (agent_id, owner_user_id)
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
+            CHECK ((embedding IS NULL AND embedding_provider IS NULL
+                    AND embedding_model IS NULL AND embedding_dimensions IS NULL
+                    AND embedding_revision IS NULL)
+                OR (embedding IS NOT NULL
+                    AND embedding_provider IS NOT NULL
+                    AND embedding_provider=btrim(embedding_provider)
+                    AND char_length(embedding_provider) BETWEEN 1 AND 2000
+                    AND embedding_model IS NOT NULL
+                    AND embedding_model=btrim(embedding_model)
+                    AND char_length(embedding_model) BETWEEN 1 AND 500
+                    AND embedding_dimensions BETWEEN 1 AND 4096
+                    AND public.vector_dims(embedding)=embedding_dimensions
+                    AND embedding_revision > 0)),
+            CHECK ((chunk_offset=0 AND chunk_keep_page_id IS NULL
+                    AND chunk_keep_revision IS NULL AND chunk_snapshot_revision IS NULL)
+                OR (chunk_offset > 0 AND chunk_keep_page_id IS NOT NULL
+                    AND chunk_keep_revision > 0 AND chunk_snapshot_revision >= indexed_revision))
+        );
+        CREATE INDEX IF NOT EXISTS memory_consolidation_page_state_review_idx
+            ON memory_consolidation_page_state (
+                owner_user_id, agent_id, last_reviewed_at, indexed_revision, page_id);
+        CREATE INDEX IF NOT EXISTS memory_consolidation_page_state_hash_idx
+            ON memory_consolidation_page_state (
+                owner_user_id, agent_id, normalized_hash, page_id);
+        CREATE INDEX IF NOT EXISTS memory_consolidation_page_state_search_idx
+            ON memory_consolidation_page_state USING gin (search_vector);
+
+        CREATE TABLE IF NOT EXISTS memory_dream_transcript_cursors (
+            conversation_id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            last_message_created_at timestamp with time zone,
+            last_message_id uuid,
+            last_projection_changed_at timestamp with time zone,
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (conversation_id, owner_user_id, agent_id)
+                REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
+            CHECK ((last_message_created_at IS NULL) = (last_message_id IS NULL))
+        );
+        ALTER TABLE memory_dream_transcript_cursors
+            ADD COLUMN IF NOT EXISTS last_projection_changed_at timestamp with time zone;
+
+        CREATE OR REPLACE FUNCTION harness_note_dream_projection_change(source_id uuid)
+        RETURNS void
+        LANGUAGE sql
+        AS $function$
+            INSERT INTO memory_dream_transcript_cursors (
+                conversation_id, owner_user_id, agent_id, last_projection_changed_at)
+            SELECT message.conversation_id, message.owner_user_id, conversation.agent_id,
+                   clock_timestamp()
+            FROM messages message
+            JOIN conversations conversation
+              ON conversation.id=message.conversation_id
+             AND conversation.owner_user_id=message.owner_user_id
+            WHERE message.id=source_id
+            ON CONFLICT (conversation_id) DO UPDATE
+            SET last_projection_changed_at=GREATEST(
+                    COALESCE(memory_dream_transcript_cursors.last_projection_changed_at,
+                             '-infinity'::timestamptz),
+                    EXCLUDED.last_projection_changed_at),
+                updated_at=clock_timestamp();
+        $function$;
+
+        CREATE TABLE IF NOT EXISTS memory_dream_pages (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            current_stage smallint NOT NULL DEFAULT 1 CHECK (current_stage BETWEEN 1 AND 3),
+            stage_item_cursor integer NOT NULL DEFAULT 0 CHECK (stage_item_cursor >= 0),
+            stage_character_offset integer NOT NULL DEFAULT 0 CHECK (stage_character_offset >= 0),
+            stage_one_completed_at timestamp with time zone,
+            stage_two_completed_at timestamp with time zone,
+            stage_three_completed_at timestamp with time zone,
+            available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (conversation_id, owner_user_id, agent_id)
+                REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
+            UNIQUE (id, owner_user_id, agent_id),
+            CHECK (updated_at >= created_at),
+            CHECK (stage_two_completed_at IS NULL OR stage_one_completed_at IS NOT NULL),
+            CHECK (stage_three_completed_at IS NULL OR stage_two_completed_at IS NOT NULL),
+            CONSTRAINT memory_dream_pages_stage_state_check CHECK (
+                (current_stage=1 AND stage_one_completed_at IS NULL
+                    AND stage_two_completed_at IS NULL AND stage_three_completed_at IS NULL)
+                OR (current_stage=2 AND stage_one_completed_at IS NOT NULL
+                    AND stage_two_completed_at IS NULL AND stage_three_completed_at IS NULL)
+                OR (current_stage=3 AND stage_one_completed_at IS NOT NULL
+                    AND stage_two_completed_at IS NOT NULL))
+        );
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='memory_dream_pages'::regclass
+                  AND conname='memory_dream_pages_stage_state_check') THEN
+                ALTER TABLE memory_dream_pages
+                    ADD CONSTRAINT memory_dream_pages_stage_state_check CHECK (
+                        (current_stage=1 AND stage_one_completed_at IS NULL
+                            AND stage_two_completed_at IS NULL
+                            AND stage_three_completed_at IS NULL)
+                        OR (current_stage=2 AND stage_one_completed_at IS NOT NULL
+                            AND stage_two_completed_at IS NULL
+                            AND stage_three_completed_at IS NULL)
+                        OR (current_stage=3 AND stage_one_completed_at IS NOT NULL
+                            AND stage_two_completed_at IS NOT NULL));
+            END IF;
+        END
+        $migration$;
+        CREATE INDEX IF NOT EXISTS memory_dream_pages_due_idx
+            ON memory_dream_pages (available_at, created_at, id)
+            WHERE stage_three_completed_at IS NULL;
+        CREATE INDEX IF NOT EXISTS memory_dream_pages_scope_idx
+            ON memory_dream_pages (
+                owner_user_id, agent_id, conversation_id, created_at, id);
+        CREATE INDEX IF NOT EXISTS memory_dream_pages_conversation_due_idx
+            ON memory_dream_pages (
+                owner_user_id, conversation_id, available_at, created_at, id)
+            WHERE stage_three_completed_at IS NULL;
+
+        CREATE TABLE IF NOT EXISTS memory_dream_page_messages (
+            page_id uuid NOT NULL REFERENCES memory_dream_pages (id) ON DELETE CASCADE,
+            ordinal integer NOT NULL CHECK (ordinal >= 0),
+            source_message_id uuid NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+            PRIMARY KEY (page_id, ordinal),
+            UNIQUE (page_id, source_message_id),
+            UNIQUE (source_message_id)
+        );
+        -- UNIQUE (source_message_id) already supplies the source lookup used by
+        -- scheduling and invalidation; do not maintain a duplicate index.
+        DROP INDEX IF EXISTS memory_dream_page_messages_source_idx;
+
+        ALTER TABLE memory_dream_receipts
+            ADD COLUMN IF NOT EXISTS stage smallint NOT NULL DEFAULT 1;
+        ALTER TABLE memory_dream_receipts ADD COLUMN IF NOT EXISTS page_id uuid;
+        -- The old implementation could mark an oversized message without ever
+        -- presenting it to the model. Deterministic segmentation now makes those
+        -- messages ordinary stage-one work instead of treating the skip as evidence.
+        DELETE FROM memory_dream_receipts WHERE outcome='skipped_oversized';
+        DO $migration$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='memory_dream_receipts'::regclass
+                  AND conname='memory_dream_receipts_outcome_check'
+                  AND pg_get_constraintdef(oid) ILIKE '%skipped_oversized%') THEN
+                ALTER TABLE memory_dream_receipts
+                    DROP CONSTRAINT memory_dream_receipts_outcome_check;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='memory_dream_receipts'::regclass
+                  AND conname='memory_dream_receipts_outcome_check') THEN
+                ALTER TABLE memory_dream_receipts
+                    ADD CONSTRAINT memory_dream_receipts_outcome_check
+                    CHECK (outcome='processed');
+            END IF;
+        END
+        $migration$;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                FROM pg_constraint constraint_record
+                JOIN pg_attribute source_column
+                  ON source_column.attrelid=constraint_record.conrelid
+                 AND source_column.attnum=constraint_record.conkey[1]
+                JOIN pg_attribute stage_column
+                  ON stage_column.attrelid=constraint_record.conrelid
+                 AND stage_column.attnum=constraint_record.conkey[2]
+                WHERE constraint_record.conrelid='memory_dream_receipts'::regclass
+                  AND constraint_record.contype='p'
+                  AND cardinality(constraint_record.conkey)=2
+                  AND source_column.attname='source_message_id'
+                  AND stage_column.attname='stage') THEN
+                ALTER TABLE memory_dream_receipts
+                    DROP CONSTRAINT IF EXISTS memory_dream_receipts_pkey;
+                ALTER TABLE memory_dream_receipts
+                    ADD CONSTRAINT memory_dream_receipts_pkey
+                    PRIMARY KEY (source_message_id, stage);
+            END IF;
+        END
+        $migration$;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid='memory_dream_receipts'::regclass
+                  AND conname='memory_dream_receipts_stage_check') THEN
+                ALTER TABLE memory_dream_receipts
+                    ADD CONSTRAINT memory_dream_receipts_stage_check
+                    CHECK (stage BETWEEN 1 AND 3);
+            END IF;
+        END
+        $migration$;
+        -- The scoped and membership foreign keys below both imply page
+        -- existence, so an additional page-only foreign key is redundant.
+        ALTER TABLE memory_dream_receipts
+            DROP CONSTRAINT IF EXISTS memory_dream_receipts_page_fkey;
+        DO $$ BEGIN
+            ALTER TABLE memory_dream_receipts
+                ADD CONSTRAINT memory_dream_receipts_page_scope_fkey
+                FOREIGN KEY (page_id, owner_user_id, agent_id)
+                REFERENCES memory_dream_pages (id, owner_user_id, agent_id)
+                ON DELETE CASCADE;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE memory_dream_receipts
+                ADD CONSTRAINT memory_dream_receipts_page_message_fkey
+                FOREIGN KEY (page_id, source_message_id)
+                REFERENCES memory_dream_page_messages (page_id, source_message_id)
+                ON DELETE CASCADE;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='memory_dream_receipts'::regclass
+                  AND conname='memory_dream_receipts_stage_page_check') THEN
+                ALTER TABLE memory_dream_receipts
+                    ADD CONSTRAINT memory_dream_receipts_stage_page_check
+                    CHECK (stage=1 OR page_id IS NOT NULL);
+            END IF;
+        END
+        $migration$;
+        CREATE INDEX IF NOT EXISTS memory_dream_receipts_stage_scope_idx
+            ON memory_dream_receipts (
+                owner_user_id, agent_id, stage, created_at, source_message_id);
+
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS dream_page_id uuid;
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS dream_stage smallint;
+        DO $$ BEGIN
+            ALTER TABLE memory_write_candidates
+                ADD CONSTRAINT memory_write_candidates_dream_page_fkey
+                FOREIGN KEY (dream_page_id) REFERENCES memory_dream_pages (id) ON DELETE SET NULL;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid='memory_write_candidates'::regclass
+                  AND conname='memory_write_candidates_dream_stage_check') THEN
+                ALTER TABLE memory_write_candidates
+                    ADD CONSTRAINT memory_write_candidates_dream_stage_check CHECK (
+                        (origin='explicit' AND dream_stage IS NULL AND dream_page_id IS NULL)
+                        OR (origin='dream' AND (dream_stage IS NULL OR dream_stage BETWEEN 1 AND 3)));
+            END IF;
+        END
+        $migration$;
+        CREATE INDEX IF NOT EXISTS memory_write_candidates_dream_page_idx
+            ON memory_write_candidates (dream_page_id, dream_stage, updated_at)
+            WHERE origin='dream' AND dream_page_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS memory_write_candidates_active_dream_page_content_idx
+            ON memory_write_candidates (
+                owner_user_id, agent_id, origin, action, content_hash, dream_page_id)
+            WHERE status IN ('pending', 'processing')
+              AND origin='dream' AND dream_page_id IS NOT NULL;
+
+        CREATE OR REPLACE FUNCTION harness_discard_uncurated_dream_page_candidates()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $function$
+        BEGIN
+            INSERT INTO memory_index_jobs (source_message_id, memory_id)
+            SELECT item.source_message_id, retirement.memory_id
+            FROM memory_dream_page_messages item
+            JOIN memory_index_retirements retirement
+              ON retirement.source_message_id=item.source_message_id
+            WHERE item.page_id=OLD.id
+            ON CONFLICT (source_message_id) DO UPDATE
+            SET available_at=clock_timestamp(),
+                memory_id=COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
+                locked_at=NULL, lease_id=NULL, last_error=NULL,
+                updated_at=clock_timestamp();
+            DELETE FROM memory_index_retirements retirement
+            USING memory_dream_page_messages item
+            WHERE item.page_id=OLD.id
+              AND retirement.source_message_id=item.source_message_id;
+            DELETE FROM memory_write_candidates candidate
+            WHERE candidate.dream_page_id=OLD.id
+              AND candidate.status IN ('pending', 'processing', 'failed');
+            RETURN OLD;
+        END
+        $function$;
+
+        DROP TRIGGER IF EXISTS memory_dream_pages_discard_uncurated_candidates
+            ON memory_dream_pages;
+        CREATE TRIGGER memory_dream_pages_discard_uncurated_candidates
+        BEFORE DELETE ON memory_dream_pages
+        FOR EACH ROW EXECUTE FUNCTION harness_discard_uncurated_dream_page_candidates();
+
+        -- Content and evidence projection changes invalidate the whole frozen page.
+        -- Successfully curated candidates remain as audit history; uncurated or
+        -- failed work is discarded so stale evidence cannot reach or block the wiki.
+        CREATE OR REPLACE FUNCTION harness_enqueue_memory_index()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $function$
+        BEGIN
+            IF TG_OP='UPDATE'
+               AND NEW.content IS NOT DISTINCT FROM OLD.content
+               AND NEW.role IS NOT DISTINCT FROM OLD.role
+               AND NEW.conversation_id IS NOT DISTINCT FROM OLD.conversation_id
+               AND NEW.owner_user_id IS NOT DISTINCT FROM OLD.owner_user_id THEN
+                RETURN NEW;
+            END IF;
+            IF TG_OP='UPDATE' THEN
+                PERFORM harness_note_dream_projection_change(NEW.id);
+            END IF;
+            DELETE FROM memory_dream_pages page
+            WHERE EXISTS (
+                SELECT 1 FROM memory_dream_page_messages item
+                WHERE item.page_id=page.id AND item.source_message_id=NEW.id);
+            DELETE FROM memory_dream_receipts
+            WHERE source_message_id = NEW.id;
+            IF NEW.role IN ('user', 'assistant') THEN
+                INSERT INTO memory_index_jobs (source_message_id, memory_id)
+                SELECT NEW.id, COALESCE(
+                    (SELECT memory_id FROM agent_memories WHERE source_message_id=NEW.id),
+                    (SELECT memory_id FROM memory_index_retirements WHERE source_message_id=NEW.id))
+                ON CONFLICT (source_message_id) DO UPDATE
+                SET available_at = clock_timestamp(),
+                    memory_id = COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
+                    locked_at = NULL, lease_id = NULL, last_error = NULL,
+                    updated_at = clock_timestamp();
+                DELETE FROM memory_index_retirements
+                WHERE source_message_id = NEW.id;
+            END IF;
+            RETURN NEW;
+        END
+        $function$;
+
+        CREATE OR REPLACE FUNCTION harness_invalidate_deleted_message_dream()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $function$
+        BEGIN
+            PERFORM harness_note_dream_projection_change(OLD.id);
+            DELETE FROM memory_dream_pages page
+            WHERE EXISTS (
+                SELECT 1 FROM memory_dream_page_messages item
+                WHERE item.page_id=page.id AND item.source_message_id=OLD.id);
+            RETURN OLD;
+        END
+        $function$;
+
+        DROP TRIGGER IF EXISTS messages_invalidate_deleted_dream ON messages;
+        CREATE TRIGGER messages_invalidate_deleted_dream
+        BEFORE DELETE ON messages
+        FOR EACH ROW EXECUTE FUNCTION harness_invalidate_deleted_message_dream();
+
         -- A retired vector is a reconstructible cold-tier cache entry, not a
         -- deletion of its canonical message or curated wiki knowledge.
         CREATE TABLE IF NOT EXISTS memory_index_retirements (
@@ -3374,9 +3988,6 @@ internal sealed class DatabaseInitializer(
 
         CREATE INDEX IF NOT EXISTS channel_accounts_owner_name_idx
             ON channel_accounts (owner_user_id, name, id);
-
-        CREATE UNIQUE INDEX IF NOT EXISTS conversations_id_owner_agent_idx
-            ON conversations (id, owner_user_id, agent_id);
 
         CREATE TABLE IF NOT EXISTS channel_bindings (
             id uuid PRIMARY KEY,
@@ -4129,6 +4740,30 @@ internal sealed class DatabaseInitializer(
             ON message_attachments (owner_user_id, conversation_id, created_at, id);
         CREATE INDEX IF NOT EXISTS message_attachments_staged_cleanup_idx
             ON message_attachments (created_at, id) WHERE message_id IS NULL;
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid='message_attachments'::regclass
+                  AND conname='message_attachments_conversation_scope_fkey') THEN
+                ALTER TABLE message_attachments
+                    ADD CONSTRAINT message_attachments_conversation_scope_fkey
+                    FOREIGN KEY (conversation_id, owner_user_id, agent_id)
+                    REFERENCES conversations (id, owner_user_id, agent_id)
+                    ON DELETE CASCADE;
+            END IF;
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid='message_attachments'::regclass
+                  AND conname='message_attachments_message_scope_fkey') THEN
+                ALTER TABLE message_attachments
+                    ADD CONSTRAINT message_attachments_message_scope_fkey
+                    FOREIGN KEY (message_id, owner_user_id, conversation_id)
+                    REFERENCES messages (id, owner_user_id, conversation_id)
+                    ON DELETE CASCADE;
+            END IF;
+        END
+        $migration$;
         ALTER TABLE message_attachments
             ADD COLUMN IF NOT EXISTS source_channel_event_id uuid;
         ALTER TABLE message_attachments
@@ -4171,8 +4806,21 @@ internal sealed class DatabaseInitializer(
         DECLARE
             source_id uuid;
         BEGIN
-            source_id := COALESCE(NEW.message_id, OLD.message_id);
+            IF TG_OP='UPDATE'
+               AND ROW(NEW.message_id, NEW.ordinal, NEW.original_file_name, NEW.kind,
+                       NEW.media_type, NEW.byte_length, NEW.sha256, NEW.content)
+                   IS NOT DISTINCT FROM
+                   ROW(OLD.message_id, OLD.ordinal, OLD.original_file_name, OLD.kind,
+                       OLD.media_type, OLD.byte_length, OLD.sha256, OLD.content) THEN
+                RETURN NEW;
+            END IF;
+            source_id := CASE WHEN TG_OP='DELETE' THEN OLD.message_id ELSE NEW.message_id END;
             IF source_id IS NOT NULL THEN
+                PERFORM harness_note_dream_projection_change(source_id);
+                DELETE FROM memory_dream_pages page
+                WHERE EXISTS (
+                    SELECT 1 FROM memory_dream_page_messages item
+                    WHERE item.page_id=page.id AND item.source_message_id=source_id);
                 DELETE FROM memory_dream_receipts
                 WHERE source_message_id = source_id;
                 INSERT INTO memory_index_jobs (source_message_id, memory_id)
@@ -4190,6 +4838,11 @@ internal sealed class DatabaseInitializer(
             END IF;
             IF TG_OP = 'UPDATE' AND OLD.message_id IS NOT NULL
                AND OLD.message_id IS DISTINCT FROM NEW.message_id THEN
+                PERFORM harness_note_dream_projection_change(OLD.message_id);
+                DELETE FROM memory_dream_pages page
+                WHERE EXISTS (
+                    SELECT 1 FROM memory_dream_page_messages item
+                    WHERE item.page_id=page.id AND item.source_message_id=OLD.message_id);
                 DELETE FROM memory_dream_receipts
                 WHERE source_message_id = OLD.message_id;
                 INSERT INTO memory_index_jobs (source_message_id, memory_id)

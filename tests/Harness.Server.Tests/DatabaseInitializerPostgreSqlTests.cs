@@ -6,6 +6,59 @@ namespace Harness.Server.Tests;
 public sealed class DatabaseInitializerPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task FreshSchemaInitializationCreatesDreamAndConsolidationDependenciesInOrder()
+    {
+        var baseConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"harness_fresh_{Guid.NewGuid():N}";
+        await using (var connection = new NpgsqlConnection(baseConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var create = new NpgsqlCommand($"CREATE SCHEMA \"{schema}\";", connection);
+            await create.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            var builder = new NpgsqlConnectionStringBuilder(baseConnectionString)
+            {
+                SearchPath = $"{schema},public"
+            };
+            var configuration = PostgresTestSupport.Configuration(
+                builder.ConnectionString, $"fresh-schema-{Guid.NewGuid():N}",
+                "Fresh Schema User");
+            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+
+            await using var verifyConnection = new NpgsqlConnection(builder.ConnectionString);
+            await verifyConnection.OpenAsync();
+            await using var verify = new NpgsqlCommand("""
+                SELECT
+                  to_regclass('memory_maintenance_runs') IS NOT NULL,
+                  to_regclass('memory_dream_pages') IS NOT NULL,
+                  to_regclass('memory_consolidation_page_state') IS NOT NULL,
+                  EXISTS (SELECT 1 FROM users WHERE id=@owner),
+                  EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid='memory_maintenance_runs'::regclass
+                      AND conname='memory_maintenance_runs_conversation_scope_fkey');
+                """, verifyConnection);
+            verify.Parameters.AddWithValue("owner", owner.Id);
+            await using var reader = await verify.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.True(reader.GetBoolean(0));
+            Assert.True(reader.GetBoolean(1));
+            Assert.True(reader.GetBoolean(2));
+            Assert.True(reader.GetBoolean(3));
+            Assert.True(reader.GetBoolean(4));
+        }
+        finally
+        {
+            await using var connection = new NpgsqlConnection(baseConnectionString);
+            await connection.OpenAsync();
+            await using var drop = new NpgsqlCommand($"DROP SCHEMA \"{schema}\" CASCADE;", connection);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task InitializationCanonicalizesHistoricalFileToolNames()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

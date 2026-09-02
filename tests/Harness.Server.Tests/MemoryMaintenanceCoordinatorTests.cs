@@ -115,6 +115,21 @@ public sealed class MemoryMaintenanceCoordinatorTests
     }
 
     [Fact]
+    public void ConsolidationChunkDecisionRequiresOneExactBoolean()
+    {
+        Assert.True(MemoryMaintenanceCoordinator.ParseConsolidationChunkDecision(
+            "{\"covered\":true}"));
+        Assert.False(MemoryMaintenanceCoordinator.ParseConsolidationChunkDecision(
+            "{\"covered\":false}"));
+        Assert.Throws<ProviderProtocolException>(() =>
+            MemoryMaintenanceCoordinator.ParseConsolidationChunkDecision(
+                "{\"covered\":true,\"extra\":false}"));
+        Assert.Throws<ProviderProtocolException>(() =>
+            MemoryMaintenanceCoordinator.ParseConsolidationChunkDecision(
+                "{\"covered\":\"yes\"}"));
+    }
+
+    [Fact]
     public void ExactDuplicateDetectionKeepsOldestAndRequiresSameTitleAndBody()
     {
         var timestamp = DateTime.UtcNow;
@@ -144,6 +159,27 @@ public sealed class MemoryMaintenanceCoordinatorTests
             new string('x', MemoryMaintenanceCoordinator.MaxSourceUtf8Bytes));
         Assert.Equal([page.Id], MemoryMaintenanceCoordinator.LargestByteBoundedPagePrefix(
             [page, oversizedPage]).Select(item => item.Id));
+    }
+
+    [Fact]
+    public void PageBoundariesKeepACompleteRunTogetherWhenEarlierWorkFits()
+    {
+        var firstRun = Guid.NewGuid();
+        var secondRun = Guid.NewGuid();
+        var messages = new[]
+        {
+            Message("user", "first") with { RunId = firstRun },
+            Message("assistant", "answer") with { RunId = firstRun },
+            Message("user", "second") with { RunId = secondRun },
+            Message("assistant", "answer") with { RunId = secondRun }
+        };
+
+        Assert.Equal(2,
+            MemoryMaintenanceCoordinator.PreserveCompleteTurnBoundary(messages, 3));
+        Assert.Equal(1,
+            MemoryMaintenanceCoordinator.PreserveCompleteTurnBoundary(messages[2..], 1));
+        Assert.Equal(4,
+            MemoryMaintenanceCoordinator.PreserveCompleteTurnBoundary(messages, 4));
     }
 
     private static MemoryMaintenanceStore.DreamMessage Message(string role, string content) =>

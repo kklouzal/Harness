@@ -8,6 +8,28 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
         ProviderConfig provider,
         string input,
         int expectedDimensions,
+        CancellationToken cancellationToken) =>
+        (await SendAsync(
+            provider, input, expectedDimensions, 1, cancellationToken))[0];
+
+    internal async Task<IReadOnlyList<float[]>> EmbedBatchAsync(
+        ProviderConfig provider,
+        IReadOnlyList<string> inputs,
+        int expectedDimensions,
+        CancellationToken cancellationToken)
+    {
+        if (inputs.Count is < 1 or > 32 || inputs.Any(string.IsNullOrWhiteSpace))
+            throw new ArgumentException(
+                "Embedding batches require 1 to 32 nonblank inputs.", nameof(inputs));
+        return await SendAsync(
+            provider, inputs, expectedDimensions, inputs.Count, cancellationToken);
+    }
+
+    private async Task<IReadOnlyList<float[]>> SendAsync(
+        ProviderConfig provider,
+        object input,
+        int expectedDimensions,
+        int expectedCount,
         CancellationToken cancellationToken)
     {
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
@@ -33,7 +55,8 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
 
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
         using var document = await ReadBoundedJsonAsync(stream, timeout.Token);
-        return ParseEmbeddingResponse(document.RootElement, expectedDimensions);
+        return ParseEmbeddingBatchResponse(
+            document.RootElement, expectedDimensions, expectedCount);
     }
 
     private static async Task<JsonDocument> ReadBoundedJsonAsync(
@@ -68,35 +91,55 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
     }
 
     internal static float[] ParseEmbeddingResponse(JsonElement root, int expectedDimensions)
+        => ParseEmbeddingBatchResponse(root, expectedDimensions, 1)[0];
+
+    internal static IReadOnlyList<float[]> ParseEmbeddingBatchResponse(
+        JsonElement root,
+        int expectedDimensions,
+        int expectedCount)
     {
-        if (!root.TryGetProperty("data", out var data)
-            || data.ValueKind != JsonValueKind.Array
-            || data.GetArrayLength() != 1
-            || data[0].ValueKind != JsonValueKind.Object
-            || !data[0].TryGetProperty("index", out var index)
-            || !index.TryGetInt32(out var indexValue)
-            || indexValue != 0
-            || !data[0].TryGetProperty("embedding", out var embeddingValue)
-            || embeddingValue.ValueKind != JsonValueKind.Array)
+        ProviderResultContract.ValidateEmbeddingDimensions(expectedDimensions);
+        if (expectedCount is < 1 or > 32)
             throw new ProviderProtocolException(
                 "Embedding provider returned an invalid embedding response.");
-
-        var actualDimensions = embeddingValue.GetArrayLength();
-        if (actualDimensions != expectedDimensions)
+        if (!root.TryGetProperty("data", out var data)
+            || data.ValueKind != JsonValueKind.Array
+            || data.GetArrayLength() != expectedCount)
             throw new ProviderProtocolException(
-                $"Embedding provider returned an embedding with {actualDimensions} dimensions; expected {expectedDimensions}.");
-
-        var embedding = new float[expectedDimensions];
-        var offset = 0;
-        foreach (var value in embeddingValue.EnumerateArray())
+                "Embedding provider returned an invalid embedding response.");
+        var results = new float[expectedCount][];
+        var seen = new bool[expectedCount];
+        foreach (var item in data.EnumerateArray())
         {
-            if (value.ValueKind != JsonValueKind.Number
-                || !value.TryGetSingle(out var component)
-                || !float.IsFinite(component))
+            if (item.ValueKind != JsonValueKind.Object
+                || !item.TryGetProperty("index", out var index)
+                || !index.TryGetInt32(out var indexValue)
+                || indexValue < 0 || indexValue >= expectedCount || seen[indexValue]
+                || !item.TryGetProperty("embedding", out var embeddingValue)
+                || embeddingValue.ValueKind != JsonValueKind.Array)
                 throw new ProviderProtocolException(
-                    "Embedding provider returned an invalid embedding component.");
-            embedding[offset++] = component;
+                    "Embedding provider returned an invalid embedding response.");
+            var actualDimensions = embeddingValue.GetArrayLength();
+            if (actualDimensions != expectedDimensions)
+                throw new ProviderProtocolException(
+                    $"Embedding provider returned an embedding with {actualDimensions} dimensions; expected {expectedDimensions}.");
+            var embedding = new float[expectedDimensions];
+            var offset = 0;
+            foreach (var value in embeddingValue.EnumerateArray())
+            {
+                if (value.ValueKind != JsonValueKind.Number
+                    || !value.TryGetSingle(out var component)
+                    || !float.IsFinite(component))
+                    throw new ProviderProtocolException(
+                        "Embedding provider returned an invalid embedding component.");
+                embedding[offset++] = component;
+            }
+            results[indexValue] = embedding;
+            seen[indexValue] = true;
         }
-        return embedding;
+        if (seen.Any(value => !value))
+            throw new ProviderProtocolException(
+                "Embedding provider returned an incomplete embedding response.");
+        return results;
     }
 }

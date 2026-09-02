@@ -194,6 +194,32 @@ public sealed class MemoryToolsTests
         Assert.Equal("Embedding provider returned an invalid embedding response.", exception.Message);
     }
 
+    [Fact]
+    public void EmbeddingBatchResponseRestoresInputOrderAndRejectsDuplicateIndexes()
+    {
+        using var document = JsonDocument.Parse("""
+            {"data":[
+              {"index":1,"embedding":[0.3,0.4]},
+              {"index":0,"embedding":[0.1,0.2]}
+            ]}
+            """);
+        var values = OpenAiEmbeddingTransport.ParseEmbeddingBatchResponse(
+            document.RootElement, 2, 2);
+
+        Assert.Equal([0.1f, 0.2f], values[0]);
+        Assert.Equal([0.3f, 0.4f], values[1]);
+
+        using var duplicate = JsonDocument.Parse("""
+            {"data":[
+              {"index":0,"embedding":[0.1,0.2]},
+              {"index":0,"embedding":[0.3,0.4]}
+            ]}
+            """);
+        Assert.Throws<ProviderProtocolException>(() =>
+            OpenAiEmbeddingTransport.ParseEmbeddingBatchResponse(
+                duplicate.RootElement, 2, 2));
+    }
+
     private static IConfiguration Configuration(string url, string model, string dimensions, string timeout) =>
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {

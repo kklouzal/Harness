@@ -662,6 +662,53 @@ public sealed class MemoryWikiStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task BatchTransitionReleasesSurvivorsAfterDreamInvalidationDeletesAMember()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-queue-invalidation-{Guid.NewGuid():N}",
+            "Memory Queue Invalidation"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "queue-invalidation-agent");
+            var queue = new MemoryEditQueue(connectionString);
+            var first = await queue.EnqueueAsync(
+                owner.Id, agent, MemoryEditAction.Remember, "first survivor");
+            var invalidated = await queue.EnqueueAsync(
+                owner.Id, agent, MemoryEditAction.Remember, "invalidated member");
+            await SetAttempts(
+                connectionString, [invalidated.Id], MemoryCuratorWorker.MaxAttempts - 1);
+            var claims = await queue.ClaimBatchAsync(10);
+            Assert.Equal(2, claims.Count);
+            Assert.Contains(claims, item => item.Id == first.Id);
+            Assert.Contains(claims, item => item.Id == invalidated.Id);
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var delete = new NpgsqlCommand(
+                    "DELETE FROM memory_write_candidates WHERE id=@id;", connection);
+                delete.Parameters.AddWithValue("id", invalidated.Id);
+                Assert.Equal(1, await delete.ExecuteNonQueryAsync());
+            }
+
+            Assert.True(await queue.RetryOrFailBatchAsync(
+                claims, "member invalidated", MemoryCuratorWorker.MaxAttempts));
+            Assert.Equal(1L, await CandidateCount(
+                connectionString, [first.Id, invalidated.Id], "pending"));
+            Assert.Equal(0L, await CandidateCount(
+                connectionString, [first.Id, invalidated.Id], "processing"));
+            await AssertCandidateState(
+                connectionString, [first.Id], "pending", 1, "member invalidated");
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task CuratorBatchAppliesAndCompletesAtomicallyWithOptimisticPageGuards()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

@@ -8,6 +8,66 @@ namespace Harness.Server.Tests;
 public sealed class StorageGovernancePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task AttachedProjectionCannotCrossConversationOrAgentScope()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"attachment-scope-{Guid.NewGuid():N}", "Attachment Scope"));
+        var firstAgent = Guid.NewGuid();
+        var secondAgent = Guid.NewGuid();
+        var firstConversation = Guid.NewGuid();
+        var secondConversation = Guid.NewGuid();
+        var message = Guid.NewGuid();
+        try
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using (var seed = new NpgsqlCommand("""
+                INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                VALUES (@first_agent, @owner, 'first', ''),
+                       (@second_agent, @owner, 'second', '');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES (@first_conversation, @owner, @first_agent, 'first'),
+                       (@second_conversation, @owner, @second_agent, 'second');
+                INSERT INTO messages (
+                    id, owner_user_id, conversation_id, role, content)
+                VALUES (@message, @owner, @first_conversation, 'user', 'scoped evidence');
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("first_agent", firstAgent);
+                seed.Parameters.AddWithValue("second_agent", secondAgent);
+                seed.Parameters.AddWithValue("first_conversation", firstConversation);
+                seed.Parameters.AddWithValue("second_conversation", secondConversation);
+                seed.Parameters.AddWithValue("message", message);
+                Assert.Equal(5, await seed.ExecuteNonQueryAsync());
+            }
+
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO message_attachments (
+                    id, owner_user_id, agent_id, conversation_id, message_id, ordinal,
+                    original_file_name, kind, media_type, byte_length, sha256, content,
+                    workspace_relative_path, attached_at)
+                VALUES (gen_random_uuid(), @owner, @second_agent, @second_conversation,
+                    @message, 0, 'cross-scope.txt', 'file', 'text/plain', 1,
+                    sha256(convert_to('x', 'UTF8')), convert_to('x', 'UTF8'),
+                    'inbox/cross-scope.txt', clock_timestamp());
+                """, connection);
+            insert.Parameters.AddWithValue("owner", owner.Id);
+            insert.Parameters.AddWithValue("second_agent", secondAgent);
+            insert.Parameters.AddWithValue("second_conversation", secondConversation);
+            insert.Parameters.AddWithValue("message", message);
+            var exception = await Assert.ThrowsAsync<PostgresException>(() =>
+                insert.ExecuteNonQueryAsync());
+            Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, exception.SqlState);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task AttachmentDreamReceiptProjectionMigrationRunsOnlyOnce()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -267,7 +327,7 @@ public sealed class StorageGovernancePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task RetirementRequiresAgeDreamHashCurationAndLaterConsolidation()
+    public async Task RetirementUsesCompletedStageEvenWhenLaterWorkFailedTheDrain()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
@@ -275,9 +335,13 @@ public sealed class StorageGovernancePostgreSqlTests
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
         var eligible = Guid.NewGuid();
+        var eligibleSibling = Guid.NewGuid();
         var recent = Guid.NewGuid();
         var blocked = Guid.NewGuid();
+        var blockedSibling = Guid.NewGuid();
         var dream = Guid.NewGuid();
+        var dreamPage = Guid.NewGuid();
+        var blockedDreamPage = Guid.NewGuid();
         var consolidation = Guid.NewGuid();
         var now = DateTime.UtcNow;
         try
@@ -293,8 +357,12 @@ public sealed class StorageGovernancePostgreSqlTests
                     INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
                     VALUES
                       (@eligible, @owner, @conversation, 'user', 'durable eligible fact', @old),
+                      (@eligible_sibling, @owner, @conversation, 'user',
+                       'durable eligible sibling fact', @old),
                       (@recent, @owner, @conversation, 'user', 'durable recent fact', @recent_at),
-                      (@blocked, @owner, @conversation, 'user', 'durable blocked fact', @old);
+                      (@blocked, @owner, @conversation, 'user', 'durable blocked fact', @old),
+                      (@blocked_sibling, @owner, @conversation, 'user',
+                       'durable sibling on the blocked page', @old);
                     INSERT INTO agent_memories (
                         memory_id, owner_user_id, agent_id, conversation_id, source_message_id,
                         role, content, content_hash, embedding, embedding_provider,
@@ -302,36 +370,69 @@ public sealed class StorageGovernancePostgreSqlTests
                     SELECT gen_random_uuid(), @owner, @agent, @conversation, message.id,
                            message.role, message.content, sha256(convert_to(message.content, 'UTF8')),
                            '[1,0,0]'::public.vector, 'test', 'test', 3, 2, message.created_at
-                    FROM messages message WHERE message.id IN (@eligible, @recent, @blocked);
+                    FROM messages message
+                    WHERE message.id IN (
+                        @eligible, @eligible_sibling, @recent, @blocked, @blocked_sibling);
                     INSERT INTO memory_maintenance_runs (
-                        id, owner_user_id, agent_id, kind, status, cutoff_at,
-                        completed_at, created_at, updated_at)
+                        id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at,
+                        completed_at, created_at, updated_at, target_revision,
+                        target_page_count, provider_call_limit, consolidation_complete)
                     VALUES
-                      (@dream, @owner, @agent, 'dream', 'succeeded', @dream_at,
-                       @dream_at, @dream_at, @dream_at),
-                      (@consolidation, @owner, @agent, 'consolidate', 'succeeded', @consolidated_at,
-                       @consolidated_at, @consolidated_at, @consolidated_at);
+                      (@dream, @owner, @agent, @conversation, 'dream', 'failed', @dream_at,
+                       @dream_at, @dream_at, @dream_at, NULL, 0, 6, FALSE),
+                      (@consolidation, @owner, @agent, NULL, 'consolidate', 'succeeded', @consolidated_at,
+                       @consolidated_at, @consolidated_at, @consolidated_at,
+                       0, 0, 6, TRUE);
+                    INSERT INTO memory_dream_pages (
+                        id, owner_user_id, agent_id, conversation_id, current_stage,
+                        stage_one_completed_at, stage_two_completed_at,
+                        stage_three_completed_at, available_at, created_at, updated_at)
+                    VALUES
+                      (@dream_page, @owner, @agent, @conversation, 3,
+                       @dream_at - interval '2 days', @dream_at - interval '1 day',
+                       @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at),
+                      (@blocked_dream_page, @owner, @agent, @conversation, 3,
+                       @dream_at - interval '2 days', @dream_at - interval '1 day',
+                       @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at);
+                    INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
+                    VALUES (@dream_page, 0, @eligible),
+                           (@dream_page, 1, @eligible_sibling),
+                           (@dream_page, 2, @recent),
+                           (@blocked_dream_page, 0, @blocked),
+                           (@blocked_dream_page, 1, @blocked_sibling);
                     INSERT INTO memory_dream_receipts (
                         source_message_id, owner_user_id, agent_id, maintenance_run_id,
-                        outcome, content_hash, created_at)
+                        outcome, content_hash, created_at, stage, page_id)
                     SELECT message.id, @owner, @agent, @dream, 'processed',
-                           sha256(convert_to(message.content, 'UTF8')), @dream_at
-                    FROM messages message WHERE message.id IN (@eligible, @recent, @blocked);
+                           sha256(convert_to(message.content, 'UTF8')),
+                           @dream_at, stage,
+                           CASE WHEN message.id IN (@blocked, @blocked_sibling)
+                                THEN @blocked_dream_page ELSE @dream_page END
+                    FROM messages message
+                    CROSS JOIN generate_series(1, 3) stage
+                    WHERE message.id IN (
+                        @eligible, @eligible_sibling, @recent, @blocked, @blocked_sibling);
                     INSERT INTO memory_write_candidates (
                         id, owner_user_id, agent_id, action, content, content_hash, origin,
                         effective_at, evidence_message_ids, status, attempts, available_at,
-                        created_at, updated_at, dream_maintenance_run_id)
+                        created_at, updated_at, dream_maintenance_run_id,
+                        dream_page_id, dream_stage)
                     VALUES (gen_random_uuid(), @owner, @agent, 'remember', 'unresolved fact',
                         sha256(convert_to('unresolved fact', 'UTF8')), 'dream', @dream_at,
-                        ARRAY[@blocked]::uuid[], 'failed', 5, @dream_at, @dream_at, @dream_at, @dream);
+                        ARRAY[@blocked]::uuid[], 'failed', 5, @dream_at, @dream_at, @dream_at,
+                        @dream, @blocked_dream_page, 3);
                     """, connection);
                 command.Parameters.AddWithValue("owner", owner.Id);
                 command.Parameters.AddWithValue("agent", agent);
                 command.Parameters.AddWithValue("conversation", conversation);
                 command.Parameters.AddWithValue("eligible", eligible);
+                command.Parameters.AddWithValue("eligible_sibling", eligibleSibling);
                 command.Parameters.AddWithValue("recent", recent);
                 command.Parameters.AddWithValue("blocked", blocked);
+                command.Parameters.AddWithValue("blocked_sibling", blockedSibling);
                 command.Parameters.AddWithValue("dream", dream);
+                command.Parameters.AddWithValue("dream_page", dreamPage);
+                command.Parameters.AddWithValue("blocked_dream_page", blockedDreamPage);
                 command.Parameters.AddWithValue("consolidation", consolidation);
                 command.Parameters.AddWithValue("old", now.AddDays(-121));
                 command.Parameters.AddWithValue("recent_at", now.AddDays(-119));
@@ -346,10 +447,58 @@ public sealed class StorageGovernancePostgreSqlTests
             {
                 var store = new StorageGovernanceStore(
                     connectionString, new WorkspaceSettings(workspace), TimeProvider.System);
-                Assert.Equal(1, await store.RetireSemanticIndexesAsync());
+                await using (var skippedPass = new NpgsqlConnection(connectionString))
+                {
+                    await skippedPass.OpenAsync();
+                    await using var markSkipped = new NpgsqlCommand("""
+                        UPDATE memory_maintenance_runs SET skipped_count=1
+                        WHERE id=@consolidation;
+                        """, skippedPass);
+                    markSkipped.Parameters.AddWithValue("consolidation", consolidation);
+                    Assert.Equal(1, await markSkipped.ExecuteNonQueryAsync());
+                }
+                Assert.Equal(0, await store.RetireSemanticIndexesAsync());
+                await using (var completePass = new NpgsqlConnection(connectionString))
+                {
+                    await completePass.OpenAsync();
+                    await using var clearSkipped = new NpgsqlCommand("""
+                        UPDATE memory_maintenance_runs SET skipped_count=0
+                        WHERE id=@consolidation;
+                        INSERT INTO agent_memory_wiki_pages (
+                            id, owner_user_id, agent_id, path, title, markdown,
+                            created_at, updated_at)
+                        VALUES (gen_random_uuid(), @owner, @agent, 'facts/concurrent',
+                            'Concurrent', 'Concurrently committed durable fact', @old, @old);
+                        """, completePass);
+                    clearSkipped.Parameters.AddWithValue("consolidation", consolidation);
+                    clearSkipped.Parameters.AddWithValue("owner", owner.Id);
+                    clearSkipped.Parameters.AddWithValue("agent", agent);
+                    clearSkipped.Parameters.AddWithValue("old", now.AddDays(-121));
+                    Assert.Equal(2, await clearSkipped.ExecuteNonQueryAsync());
+                }
+                // Its timestamp predates the completed run, but its monotonic
+                // revision proves it was not part of that frozen Wiki snapshot.
+                Assert.Equal(0, await store.RetireSemanticIndexesAsync());
+                await using (var newerPass = new NpgsqlConnection(connectionString))
+                {
+                    await newerPass.OpenAsync();
+                    await using var includeNewPage = new NpgsqlCommand("""
+                        UPDATE memory_maintenance_runs
+                        SET target_revision=(SELECT revision
+                            FROM agent_memory_wiki_pages
+                            WHERE owner_user_id=@owner AND agent_id=@agent
+                              AND path='facts/concurrent')
+                        WHERE id=@consolidation;
+                        """, newerPass);
+                    includeNewPage.Parameters.AddWithValue("consolidation", consolidation);
+                    includeNewPage.Parameters.AddWithValue("owner", owner.Id);
+                    includeNewPage.Parameters.AddWithValue("agent", agent);
+                    Assert.Equal(1, await includeNewPage.ExecuteNonQueryAsync());
+                }
+                Assert.Equal(2, await store.RetireSemanticIndexesAsync());
                 var status = await store.GetStatusAsync(owner.Id);
                 Assert.Equal(StorageGovernanceStore.MinimumAgeDays, status.MinimumAgeDays);
-                Assert.Equal(1L, status.RetiredSemanticIndexCount);
+                Assert.Equal(2L, status.RetiredSemanticIndexCount);
                 Assert.False(status.CanonicalHistoryAutomaticDeletion);
 
                 await using var verify = new NpgsqlConnection(connectionString);
@@ -360,10 +509,19 @@ public sealed class StorageGovernancePostgreSqlTests
                     "SELECT count(*) FROM memory_index_retirements WHERE source_message_id=@id", eligible));
                 Assert.Equal(1L, await ScalarAsync(verify,
                     "SELECT count(*) FROM messages WHERE id=@id", eligible));
+                Assert.Equal(0L, await ScalarAsync(verify,
+                    "SELECT count(*) FROM agent_memories WHERE source_message_id=@id",
+                    eligibleSibling));
+                Assert.Equal(1L, await ScalarAsync(verify,
+                    "SELECT count(*) FROM memory_index_retirements WHERE source_message_id=@id",
+                    eligibleSibling));
                 Assert.Equal(1L, await ScalarAsync(verify,
                     "SELECT count(*) FROM agent_memories WHERE source_message_id=@id", recent));
                 Assert.Equal(1L, await ScalarAsync(verify,
                     "SELECT count(*) FROM agent_memories WHERE source_message_id=@id", blocked));
+                Assert.Equal(1L, await ScalarAsync(verify,
+                    "SELECT count(*) FROM agent_memories WHERE source_message_id=@id",
+                    blockedSibling));
                 await using (var change = new NpgsqlCommand(
                     "UPDATE messages SET content='durable eligible fact corrected' WHERE id=@id",
                     verify))
@@ -377,6 +535,15 @@ public sealed class StorageGovernancePostgreSqlTests
                     "SELECT count(*) FROM memory_dream_receipts WHERE source_message_id=@id", eligible));
                 Assert.Equal(1L, await ScalarAsync(verify,
                     "SELECT count(*) FROM memory_index_jobs WHERE source_message_id=@id", eligible));
+                Assert.Equal(0L, await ScalarAsync(verify,
+                    "SELECT count(*) FROM memory_index_retirements WHERE source_message_id=@id",
+                    eligibleSibling));
+                Assert.Equal(0L, await ScalarAsync(verify,
+                    "SELECT count(*) FROM memory_dream_receipts WHERE source_message_id=@id",
+                    eligibleSibling));
+                Assert.Equal(1L, await ScalarAsync(verify,
+                    "SELECT count(*) FROM memory_index_jobs WHERE source_message_id=@id",
+                    eligibleSibling));
             }
             finally
             {

@@ -5,9 +5,20 @@ using NpgsqlTypes;
 
 internal sealed class MemoryMaintenanceStore
 {
-    internal const int MaxProviderCallsPerCycle = 6;
+    internal const int BaselineConsolidationProviderCalls = 6;
+    internal const int MaxConsolidationProviderCallsPerDay = 24;
+    internal const int ConsolidationCatchUpTargetDays = 7;
+    internal const int MaxConsolidationDatabasePagesPerDay = 2_048;
+    internal const int ConsolidationIndexBatchSize = 256;
+    internal const int ConsolidationEmbeddingBatchSize = 32;
+    internal const int MaxConsolidationEmbeddingInputUtf8Bytes = 512 * 1024;
+    internal const int MaxConsolidationNeighbors = 8;
     internal const int MaxAttempts = 5;
     internal static readonly TimeSpan CycleInterval = TimeSpan.FromDays(1);
+    internal static readonly TimeSpan ConsolidationAssuranceInterval = TimeSpan.FromDays(30);
+    internal static readonly TimeSpan ConsolidationOverdueInterval = TimeSpan.FromHours(6);
+    internal static readonly TimeSpan DreamStageDelay = TimeSpan.FromHours(24);
+    internal static readonly TimeSpan IdleTailDelay = TimeSpan.FromHours(168);
     private readonly string _connectionString;
 
     internal MemoryMaintenanceStore(IConfiguration configuration)
@@ -23,39 +34,176 @@ internal sealed class MemoryMaintenanceStore
     {
         const string sql = """
             INSERT INTO memory_maintenance_runs (
-                id, owner_user_id, agent_id, kind, cutoff_at, cursor_path)
-            SELECT gen_random_uuid(), agent.owner_user_id, agent.id, kind.value, clock_timestamp(),
-                   CASE WHEN kind.value = 'consolidate' THEN (
-                       SELECT previous.cursor_path
-                       FROM memory_maintenance_runs previous
-                       WHERE previous.owner_user_id = agent.owner_user_id
-                         AND previous.agent_id = agent.id
-                         AND previous.kind = kind.value
-                       ORDER BY previous.cutoff_at DESC, previous.created_at DESC, previous.id DESC
-                       LIMIT 1)
-                   END
+                id, owner_user_id, agent_id, conversation_id, kind, cutoff_at,
+                dream_idle_tail_eligible)
+            SELECT gen_random_uuid(), conversation.owner_user_id, conversation.agent_id,
+                   conversation.id, 'dream', clock_timestamp(), tail.is_eligible
+            FROM conversations conversation
+            LEFT JOIN LATERAL (
+                SELECT
+                  max(previous.cutoff_at) FILTER (
+                    WHERE previous.status IN ('succeeded','failed')) AS last_assessment_at,
+                  max(previous.cutoff_at) FILTER (
+                    WHERE previous.status IN ('succeeded','failed')
+                      AND (previous.provider_calls > 0 OR previous.processed_count > 0))
+                    AS last_substantive_at,
+                  max(COALESCE(previous.completed_at, previous.cutoff_at)) FILTER (
+                    WHERE previous.status='failed') AS last_failure_at
+                FROM memory_maintenance_runs previous
+                WHERE previous.owner_user_id=conversation.owner_user_id
+                  AND previous.conversation_id=conversation.id
+                  AND previous.kind='dream'
+            ) schedule ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT NOT EXISTS (
+                           SELECT 1 FROM runs active_run
+                           WHERE active_run.owner_user_id=conversation.owner_user_id
+                             AND active_run.conversation_id=conversation.id
+                             AND active_run.status IN ('queued','running'))
+                   AND COALESCE((
+                           SELECT max(activity_at) FROM (
+                               SELECT max(activity_message.created_at) AS activity_at
+                               FROM messages activity_message
+                               WHERE activity_message.owner_user_id=conversation.owner_user_id
+                                 AND activity_message.conversation_id=conversation.id
+                               UNION ALL
+                               SELECT max(COALESCE(activity_run.completed_at,
+                                                   activity_run.started_at,
+                                                   activity_run.created_at))
+                               FROM runs activity_run
+                               WHERE activity_run.owner_user_id=conversation.owner_user_id
+                                 AND activity_run.conversation_id=conversation.id
+                               UNION ALL
+                               SELECT max(cursor.last_projection_changed_at)
+                               FROM memory_dream_transcript_cursors cursor
+                               WHERE cursor.owner_user_id=conversation.owner_user_id
+                                 AND cursor.conversation_id=conversation.id
+                           ) activity), '-infinity'::timestamptz)
+                       <= clock_timestamp() - interval '168 hours' AS is_eligible
+            ) tail ON TRUE
+            WHERE NOT EXISTS (
+                    SELECT 1 FROM memory_maintenance_runs active
+                    WHERE active.owner_user_id=conversation.owner_user_id
+                      AND active.conversation_id=conversation.id
+                      AND active.kind='dream'
+                      AND active.status IN ('pending','processing'))
+              AND COALESCE(schedule.last_failure_at, '-infinity'::timestamptz)
+                    <= clock_timestamp() - interval '24 hours'
+              AND (
+                    ((EXISTS (
+                        SELECT 1 FROM memory_dream_pages page
+                        WHERE page.owner_user_id=conversation.owner_user_id
+                          AND page.conversation_id=conversation.id
+                          AND page.stage_three_completed_at IS NULL
+                          AND page.available_at <= clock_timestamp())
+                      OR EXISTS (
+                        SELECT 1 FROM memory_dream_receipts receipt
+                        JOIN messages message ON message.id=receipt.source_message_id
+                        WHERE receipt.owner_user_id=conversation.owner_user_id
+                          AND message.conversation_id=conversation.id
+                          AND receipt.stage=1
+                          AND receipt.created_at <= clock_timestamp() - interval '24 hours'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM memory_dream_receipts later
+                              WHERE later.source_message_id=receipt.source_message_id
+                                AND later.stage=2)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM memory_dream_page_messages item
+                              WHERE item.source_message_id=receipt.source_message_id)))
+                     AND COALESCE(schedule.last_substantive_at, '-infinity'::timestamptz)
+                         <= clock_timestamp() - interval '24 hours')
+                    OR (EXISTS (
+                        SELECT 1 FROM messages message
+                        LEFT JOIN runs source_run ON source_run.id=message.run_id
+                        WHERE message.owner_user_id=conversation.owner_user_id
+                          AND message.conversation_id=conversation.id
+                          AND message.role IN ('user','assistant')
+                          AND (message.run_id IS NULL
+                            OR (source_run.completed_at IS NOT NULL AND (
+                                (message.role='user' AND source_run.status IN (
+                                    'succeeded','failed','cancelled'))
+                                OR (message.role='assistant'
+                                    AND source_run.status='succeeded'))))
+                          AND NOT EXISTS (
+                              SELECT 1 FROM memory_dream_receipts receipt
+                              WHERE receipt.source_message_id=message.id AND receipt.stage=1)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM memory_dream_page_messages item
+                              WHERE item.source_message_id=message.id))
+                      AND ((tail.is_eligible
+                            AND COALESCE(schedule.last_substantive_at,
+                                         '-infinity'::timestamptz)
+                                <= clock_timestamp() - interval '24 hours')
+                        OR COALESCE(schedule.last_assessment_at,
+                                    '-infinity'::timestamptz)
+                            <= clock_timestamp() - interval '24 hours')))
+            ON CONFLICT (owner_user_id, conversation_id)
+                WHERE kind='dream' AND conversation_id IS NOT NULL
+                  AND status IN ('pending','processing')
+            DO NOTHING;
+
+            INSERT INTO agent_memory_wiki_state (owner_user_id, agent_id)
+            SELECT owner_user_id, id FROM agents
+            ON CONFLICT (owner_user_id, agent_id) DO NOTHING;
+
+            INSERT INTO memory_maintenance_runs (
+                id, owner_user_id, agent_id, kind, cutoff_at, target_revision,
+                target_page_count, provider_call_limit)
+            SELECT gen_random_uuid(), agent.owner_user_id, agent.id, 'consolidate',
+                   CASE WHEN continuation.incomplete
+                        THEN continuation.cutoff_at ELSE clock_timestamp() END,
+                   CASE WHEN continuation.incomplete
+                        THEN continuation.target_revision ELSE wiki.current_revision END,
+                   CASE WHEN continuation.incomplete
+                        THEN continuation.target_page_count ELSE page_count.value END,
+                   GREATEST(@baseline_calls, LEAST(@maximum_calls,
+                       CEIL((CASE WHEN continuation.incomplete
+                                  THEN continuation.target_page_count
+                                  ELSE page_count.value END)::numeric
+                           / @catch_up_days)::integer))
             FROM agents agent
-            CROSS JOIN (VALUES ('dream'), ('consolidate')) AS kind(value)
+            JOIN agent_memory_wiki_state wiki
+              ON wiki.owner_user_id=agent.owner_user_id AND wiki.agent_id=agent.id
+            CROSS JOIN LATERAL (
+                SELECT count(*)::integer AS value
+                FROM agent_memory_wiki_pages page
+                WHERE page.owner_user_id=agent.owner_user_id
+                  AND page.agent_id=agent.id
+            ) page_count
+            LEFT JOIN LATERAL (
+                SELECT NOT previous.consolidation_complete AS incomplete,
+                       previous.cutoff_at, previous.target_revision,
+                       previous.target_page_count
+                FROM memory_maintenance_runs previous
+                WHERE previous.owner_user_id = agent.owner_user_id
+                  AND previous.agent_id = agent.id
+                  AND previous.kind = 'consolidate'
+                ORDER BY previous.created_at DESC, previous.id DESC
+                LIMIT 1
+            ) continuation ON TRUE
             WHERE NOT EXISTS (
                 SELECT 1 FROM memory_maintenance_runs active
                 WHERE active.owner_user_id = agent.owner_user_id
                   AND active.agent_id = agent.id
-                  AND active.kind = kind.value
+                  AND active.kind = 'consolidate'
                   AND active.status IN ('pending', 'processing'))
               AND COALESCE((
-                    SELECT max(previous.cutoff_at)
+                    SELECT max(COALESCE(previous.completed_at, previous.created_at))
                     FROM memory_maintenance_runs previous
                     WHERE previous.owner_user_id = agent.owner_user_id
                       AND previous.agent_id = agent.id
-                      AND previous.kind = kind.value), '-infinity'::timestamptz)
+                      AND previous.kind = 'consolidate'), '-infinity'::timestamptz)
                   <= clock_timestamp() - interval '1 day'
-            ON CONFLICT (owner_user_id, agent_id, kind)
-                WHERE status IN ('pending', 'processing')
+            ON CONFLICT (owner_user_id, agent_id)
+                WHERE kind='consolidate' AND status IN ('pending', 'processing')
             DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("baseline_calls", BaselineConsolidationProviderCalls);
+        command.Parameters.AddWithValue("maximum_calls", MaxConsolidationProviderCallsPerDay);
+        command.Parameters.AddWithValue("catch_up_days", ConsolidationCatchUpTargetDays);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -69,15 +217,39 @@ internal sealed class MemoryMaintenanceStore
                         AND queued.available_at <= clock_timestamp())
                     OR (queued.status = 'processing'
                         AND queued.locked_at < clock_timestamp() - interval '30 minutes'))
-                  AND (queued.kind = 'dream' OR NOT EXISTS (
-                      SELECT 1
-                      FROM memory_maintenance_runs dream
-                      WHERE dream.owner_user_id = queued.owner_user_id
-                        AND dream.agent_id = queued.agent_id
-                        AND dream.kind = 'dream'
-                        AND dream.status IN ('pending', 'processing')))
-                ORDER BY queued.created_at,
-                         CASE queued.kind WHEN 'dream' THEN 0 ELSE 1 END,
+                  AND (queued.kind='dream' OR NOT EXISTS (
+                      SELECT 1 FROM memory_write_candidates edit
+                      WHERE edit.owner_user_id=queued.owner_user_id
+                        AND edit.agent_id=queued.agent_id
+                        AND edit.status IN ('pending', 'processing')))
+                  AND ((queued.kind='dream' AND NOT EXISTS (
+                        SELECT 1 FROM memory_maintenance_runs consolidation
+                        WHERE consolidation.owner_user_id=queued.owner_user_id
+                          AND consolidation.agent_id=queued.agent_id
+                          AND consolidation.kind='consolidate'
+                          AND consolidation.status='processing'))
+                    OR (queued.kind='consolidate'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM memory_maintenance_runs dream
+                        WHERE dream.owner_user_id=queued.owner_user_id
+                          AND dream.agent_id=queued.agent_id
+                          AND dream.kind='dream' AND dream.status='processing')
+                      AND (queued.created_at
+                              <= clock_timestamp() - @consolidation_overdue
+                        OR NOT EXISTS (
+                          SELECT 1 FROM memory_maintenance_runs dream
+                          WHERE dream.owner_user_id=queued.owner_user_id
+                            AND dream.agent_id=queued.agent_id
+                            AND dream.kind='dream'
+                            AND dream.status IN ('pending', 'processing')))))
+                ORDER BY CASE
+                             WHEN queued.kind='consolidate'
+                               AND queued.created_at <= clock_timestamp() - @consolidation_overdue
+                               THEN 0
+                             WHEN queued.kind='dream' THEN 1
+                             ELSE 2
+                         END,
+                         queued.available_at, queued.created_at,
                          queued.id
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
@@ -87,31 +259,53 @@ internal sealed class MemoryMaintenanceStore
                 updated_at = clock_timestamp()
             FROM candidate, lease
             WHERE run.id = candidate.id
-            RETURNING run.id, run.owner_user_id, run.agent_id, run.kind,
+            RETURNING run.id, run.owner_user_id, run.agent_id, run.conversation_id,
+                      run.dream_idle_tail_eligible, run.kind,
                       run.cutoff_at, run.cursor_path, run.provider_calls,
-                      run.processed_count, run.skipped_count, run.attempts, run.lease_id;
+                      run.processed_count, run.skipped_count, run.attempts, run.lease_id,
+                      run.target_revision, run.target_page_count, run.provider_call_limit,
+                      run.database_pages, run.candidate_count, run.ambiguous_count,
+                      run.chunk_count, run.consolidation_complete,
+                      run.embedding_unavailable;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("consolidation_overdue", ConsolidationOverdueInterval);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new MaintenanceRun(
             reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
-            reader.GetString(3) == "dream" ? MaintenanceKind.Dream : MaintenanceKind.Consolidate,
-            reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetString(5),
-            reader.GetInt32(6), reader.GetInt32(7), reader.GetInt32(8),
-            reader.GetInt32(9), reader.GetGuid(10));
+            reader.IsDBNull(3) ? null : reader.GetGuid(3),
+            reader.GetBoolean(4),
+            reader.GetString(5) == "dream" ? MaintenanceKind.Dream : MaintenanceKind.Consolidate,
+            reader.GetDateTime(6), reader.IsDBNull(7) ? null : reader.GetString(7),
+            reader.GetInt32(8), reader.GetInt32(9), reader.GetInt32(10),
+            reader.GetInt32(11), reader.GetGuid(12),
+            reader.IsDBNull(13) ? null : reader.GetInt64(13), reader.GetInt32(14),
+            reader.GetInt32(15), reader.GetInt32(16), reader.GetInt32(17),
+            reader.GetInt32(18), reader.GetInt32(19), reader.GetBoolean(20),
+            reader.GetBoolean(21));
     }
 
-    internal async Task<IReadOnlyList<DreamMessage>> LoadDreamMessagesAsync(
+    internal async Task<DreamMessageBatch> LoadDreamMessageBatchAsync(
         MaintenanceRun run,
         int limit,
+        DateTime? afterCreatedAt = null,
+        Guid? afterId = null,
+        bool legacyStageOne = false,
         CancellationToken cancellationToken = default)
     {
+        if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null)
+            return new([], false);
         const string sql = """
             SELECT message.id, message.conversation_id, message.role,
-                   message.content, message.created_at
+                   message.content, message.created_at, message.run_id,
+                   CASE WHEN @legacy_stage_one THEN (
+                       SELECT receipt.created_at
+                       FROM memory_dream_receipts receipt
+                       WHERE receipt.source_message_id=message.id AND receipt.stage=1)
+                   ELSE NULL END
             FROM messages message
             JOIN conversations conversation
               ON conversation.id = message.conversation_id
@@ -122,15 +316,29 @@ internal sealed class MemoryMaintenanceStore
              AND run.conversation_id = message.conversation_id
             WHERE message.owner_user_id = @owner_user_id
               AND conversation.agent_id = @agent_id
+              AND conversation.id = @conversation_id
               AND message.created_at <= @cutoff_at
-              AND (message.role = 'user'
-                   OR (message.role = 'assistant'
-                       AND (message.run_id IS NULL OR run.status = 'succeeded')))
-              AND NOT EXISTS (
-                  SELECT 1 FROM memory_dream_receipts receipt
-                  WHERE receipt.source_message_id = message.id)
+              AND message.role IN ('user','assistant')
+              AND (message.run_id IS NULL
+                   OR (run.completed_at <= @cutoff_at AND (
+                       (message.role='user' AND run.status IN ('succeeded','failed','cancelled'))
+                       OR (message.role='assistant' AND run.status='succeeded'))))
+              AND (@after_created_at::timestamptz IS NULL
+                   OR (message.created_at, message.id) > (@after_created_at, @after_id))
+              AND NOT EXISTS (SELECT 1 FROM memory_dream_page_messages item
+                              WHERE item.source_message_id=message.id)
+              AND ((@legacy_stage_one AND EXISTS (
+                       SELECT 1 FROM memory_dream_receipts receipt
+                       WHERE receipt.source_message_id=message.id AND receipt.stage=1
+                         AND receipt.created_at <= @stage_cutoff)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM memory_dream_receipts receipt
+                       WHERE receipt.source_message_id=message.id AND receipt.stage=2))
+                   OR (NOT @legacy_stage_one AND NOT EXISTS (
+                       SELECT 1 FROM memory_dream_receipts receipt
+                       WHERE receipt.source_message_id=message.id AND receipt.stage=1)))
             ORDER BY message.created_at, message.id
-            LIMIT @limit;
+            LIMIT @fetch_limit;
             """;
         var messages = new List<DreamMessage>();
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -138,27 +346,1555 @@ internal sealed class MemoryMaintenanceStore
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
         command.Parameters.AddWithValue("agent_id", run.AgentId);
+        command.Parameters.AddWithValue("conversation_id", run.ConversationId.Value);
         command.Parameters.AddWithValue("cutoff_at", run.CutoffAt);
-        command.Parameters.AddWithValue("limit", limit);
+        command.Parameters.AddWithValue("stage_cutoff", run.CutoffAt - DreamStageDelay);
+        command.Parameters.AddWithValue("legacy_stage_one", legacyStageOne);
+        command.Parameters.AddWithValue("after_created_at", NpgsqlDbType.TimestampTz,
+            (object?)afterCreatedAt ?? DBNull.Value);
+        command.Parameters.AddWithValue("after_id", NpgsqlDbType.Uuid,
+            (object?)afterId ?? DBNull.Value);
+        command.Parameters.AddWithValue("fetch_limit", limit + 1);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+        while (messages.Count <= limit && await reader.ReadAsync(cancellationToken))
             messages.Add(new DreamMessage(reader.GetGuid(0), reader.GetGuid(1),
-                reader.GetString(2), reader.GetString(3), reader.GetDateTime(4)));
+                reader.GetString(2), reader.GetString(3), reader.GetDateTime(4),
+                reader.IsDBNull(5) ? null : reader.GetGuid(5),
+                reader.IsDBNull(6) ? null : reader.GetDateTime(6)));
+        var hasMore = messages.Count > limit;
+        if (hasMore) messages.RemoveAt(messages.Count - 1);
         await reader.DisposeAsync();
-        if (messages.Count == 0) return messages;
+        if (messages.Count == 0) return new(messages, hasMore);
 
         var attachments = messages.ToDictionary(message => message.Id,
             _ => new List<AttachmentIndexSource>());
         await using var attachmentCommand = new NpgsqlCommand("""
             SELECT message_id, original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'),
-                   CASE WHEN lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'text/%'
-                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) IN (
+                   CASE WHEN btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'text/%'
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) IN (
                                   'application/json', 'application/ld+json',
                                   'application/xml', 'application/yaml', 'application/x-yaml',
                                   'application/javascript', 'application/x-javascript')
-                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'application/%+json'
-                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'application/%+xml'
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+json'
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+xml'
+                        THEN substring(content from 1 for @text_prefix_bytes)
+                        ELSE NULL END,
+                   octet_length(content) > @text_prefix_bytes
+            FROM message_attachments
+            WHERE message_id = ANY(@message_ids)
+            ORDER BY message_id, ordinal, id;
+            """, connection);
+        attachmentCommand.Parameters.AddWithValue("message_ids", messages.Select(message => message.Id).ToArray());
+        attachmentCommand.Parameters.AddWithValue("text_prefix_bytes",
+            AttachmentIndexProjection.MaxTextBytesPerAttachment);
+        await using var attachmentReader = await attachmentCommand.ExecuteReaderAsync(cancellationToken);
+        while (await attachmentReader.ReadAsync(cancellationToken))
+        {
+            if (!attachments.TryGetValue(attachmentReader.GetGuid(0), out var sources)) continue;
+            sources.Add(new AttachmentIndexSource(
+                attachmentReader.GetString(1), attachmentReader.GetString(2),
+                attachmentReader.IsDBNull(3) ? null : attachmentReader.GetString(3),
+                attachmentReader.GetInt64(4), attachmentReader.GetString(5),
+                attachmentReader.IsDBNull(6) ? null : attachmentReader.GetFieldValue<byte[]>(6),
+                attachmentReader.GetBoolean(7)));
+        }
+        return new(messages.Select(message => message with
+        {
+            Content = AttachmentIndexProjection.Build(message.Content, attachments[message.Id])
+        }).ToArray(), hasMore);
+    }
+
+    internal async Task<IReadOnlyList<DreamMessage>> LoadDreamMessagesAsync(
+        MaintenanceRun run,
+        int limit,
+        CancellationToken cancellationToken = default) =>
+        (await LoadDreamMessageBatchAsync(
+            run, limit, cancellationToken: cancellationToken)).Messages;
+
+    internal async Task<DreamPage?> LoadDueDreamPageAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null) return null;
+        const string pageSql = """
+            SELECT id, current_stage, stage_item_cursor, stage_character_offset,
+                   stage_one_completed_at, stage_two_completed_at, stage_three_completed_at,
+                   available_at
+            FROM memory_dream_pages
+            WHERE owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND conversation_id=@conversation_id
+              AND stage_three_completed_at IS NULL
+              AND available_at <= @cutoff_at
+            ORDER BY available_at, created_at, id
+            LIMIT 1;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(pageSql, connection);
+        command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+        command.Parameters.AddWithValue("agent_id", run.AgentId);
+        command.Parameters.AddWithValue("conversation_id", run.ConversationId.Value);
+        command.Parameters.AddWithValue("cutoff_at", run.CutoffAt);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var page = new DreamPage(
+            reader.GetGuid(0), run.ConversationId.Value, reader.GetInt16(1),
+            reader.GetInt32(2), reader.GetInt32(3),
+            reader.IsDBNull(4) ? null : reader.GetDateTime(4),
+            reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+            reader.IsDBNull(6) ? null : reader.GetDateTime(6),
+            reader.GetDateTime(7), []);
+        await reader.DisposeAsync();
+        var messages = await LoadPageMessagesAsync(connection, page.Id, cancellationToken);
+        if (messages.Count == 0)
+        {
+            await using var exists = new NpgsqlCommand(
+                "SELECT EXISTS (SELECT 1 FROM memory_dream_pages WHERE id=@page_id);",
+                connection);
+            exists.Parameters.AddWithValue("page_id", page.Id);
+            if (await exists.ExecuteScalarAsync(cancellationToken) is true)
+                throw new InvalidOperationException(
+                    "A persisted Dreaming page had no transcript membership.");
+            throw new DreamProjectionChangedException();
+        }
+        return page with { Messages = messages };
+    }
+
+    internal async Task<bool> CreateDreamPageAsync(
+        MaintenanceRun run,
+        IReadOnlyList<DreamMessage> messages,
+        int initialStage,
+        DateTime? stageOneCompletedAt,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null
+            || messages.Count == 0 || initialStage is < 1 or > 2
+            || (initialStage == 2) != (stageOneCompletedAt is not null)
+            || messages.Any(message => message.ConversationId != run.ConversationId)) return false;
+        var pageId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        if (!await ValidateDreamPageMessagesAsync(
+                connection, transaction, run, messages, initialStage, cancellationToken))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            throw new DreamProjectionChangedException();
+        }
+        await using (var page = new NpgsqlCommand("""
+            INSERT INTO memory_dream_pages (
+                id, owner_user_id, agent_id, conversation_id, current_stage,
+                stage_one_completed_at, available_at)
+            VALUES (@page, @owner, @agent, @conversation, @stage,
+                    @stage_one_completed_at,
+                    CASE WHEN @stage=2
+                         THEN @stage_one_completed_at + interval '24 hours'
+                         ELSE @run_cutoff END);
+            """, connection, transaction))
+        {
+            page.Parameters.AddWithValue("page", pageId);
+            page.Parameters.AddWithValue("owner", run.OwnerUserId);
+            page.Parameters.AddWithValue("agent", run.AgentId);
+            page.Parameters.AddWithValue("conversation", run.ConversationId.Value);
+            page.Parameters.AddWithValue("stage", initialStage);
+            page.Parameters.AddWithValue("run_cutoff", run.CutoffAt);
+            page.Parameters.AddWithValue("stage_one_completed_at", NpgsqlDbType.TimestampTz,
+                (object?)stageOneCompletedAt ?? DBNull.Value);
+            await page.ExecuteNonQueryAsync(cancellationToken);
+        }
+        for (var ordinal = 0; ordinal < messages.Count; ordinal++)
+        {
+            await using var item = new NpgsqlCommand("""
+                INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
+                VALUES (@page, @ordinal, @message);
+                """, connection, transaction);
+            item.Parameters.AddWithValue("page", pageId);
+            item.Parameters.AddWithValue("ordinal", ordinal);
+            item.Parameters.AddWithValue("message", messages[ordinal].Id);
+            await item.ExecuteNonQueryAsync(cancellationToken);
+        }
+        var last = messages[^1];
+        await using (var cursor = new NpgsqlCommand("""
+            INSERT INTO memory_dream_transcript_cursors (
+                conversation_id, owner_user_id, agent_id,
+                last_message_created_at, last_message_id)
+            VALUES (@conversation, @owner, @agent, @created_at, @message)
+            ON CONFLICT (conversation_id) DO UPDATE
+            SET last_message_created_at=EXCLUDED.last_message_created_at,
+                last_message_id=EXCLUDED.last_message_id,
+                updated_at=clock_timestamp()
+            WHERE memory_dream_transcript_cursors.last_message_created_at IS NULL
+               OR (memory_dream_transcript_cursors.last_message_created_at,
+                   memory_dream_transcript_cursors.last_message_id)
+                  < (EXCLUDED.last_message_created_at, EXCLUDED.last_message_id);
+            """, connection, transaction))
+        {
+            cursor.Parameters.AddWithValue("conversation", run.ConversationId.Value);
+            cursor.Parameters.AddWithValue("owner", run.OwnerUserId);
+            cursor.Parameters.AddWithValue("agent", run.AgentId);
+            cursor.Parameters.AddWithValue("created_at", last.CreatedAt);
+            cursor.Parameters.AddWithValue("message", last.Id);
+            await cursor.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    internal Task<bool> IsConversationIdleAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(run.Kind == MaintenanceKind.Dream
+            && run.ConversationId is not null
+            && run.DreamIdleTailEligible);
+    }
+
+    internal async Task<MaintenanceRun?> RegisterProviderCallAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            UPDATE memory_maintenance_runs
+            SET provider_calls = provider_calls + 1, locked_at = clock_timestamp(),
+                updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
+              AND status = 'processing' AND lease_id = @lease_id
+              AND (kind='dream' OR provider_calls < provider_call_limit)
+            RETURNING provider_calls;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        AddScopeParameters(command, run);
+        var result = await command.ExecuteScalarAsync(cancellationToken);
+        return result is int providerCalls ? run with { ProviderCalls = providerCalls } : null;
+    }
+
+    internal async Task<bool> IsDreamPageCurrentAsync(
+        MaintenanceRun run,
+        DreamPage page,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null
+            || page.ConversationId != run.ConversationId) return false;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1 FROM memory_dream_pages current
+                WHERE current.id=@page_id
+                  AND current.owner_user_id=@owner_user_id
+                  AND current.agent_id=@agent_id
+                  AND current.conversation_id=@conversation_id
+                  AND current.current_stage=@stage
+                  AND current.stage_item_cursor=@item_cursor
+                  AND current.stage_character_offset=@character_offset
+                  AND (SELECT count(*) FROM memory_dream_page_messages item
+                       WHERE item.page_id=current.id)=@message_count);
+            """, connection);
+        command.Parameters.AddWithValue("page_id", page.Id);
+        command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+        command.Parameters.AddWithValue("agent_id", run.AgentId);
+        command.Parameters.AddWithValue("conversation_id", run.ConversationId.Value);
+        command.Parameters.AddWithValue("stage", page.Stage);
+        command.Parameters.AddWithValue("item_cursor", page.StageItemCursor);
+        command.Parameters.AddWithValue("character_offset", page.StageCharacterOffset);
+        command.Parameters.AddWithValue("message_count", page.Messages.Count);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    internal async Task<bool> ResetFailureStreakAfterBenignDreamRaceAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Dream) return false;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE memory_maintenance_runs
+            SET attempts=0, last_error=NULL, locked_at=clock_timestamp(),
+                updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND kind='dream' AND status='processing' AND lease_id=@lease_id;
+            """, connection);
+        AddScopeParameters(command, run);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    internal async Task<bool> RecordDreamProgressAsync(
+        MaintenanceRun run,
+        DreamPage page,
+        IReadOnlyList<DreamMessage> suppliedMessages,
+        IReadOnlyList<DreamEdit> edits,
+        int nextItemCursor,
+        int nextCharacterOffset,
+        bool stageComplete,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null
+            || page.ConversationId != run.ConversationId || suppliedMessages.Count == 0
+            || page.StageItemCursor >= page.Messages.Count
+            || suppliedMessages.Count > page.Messages.Count - page.StageItemCursor
+            || nextItemCursor < page.StageItemCursor
+            || nextItemCursor > page.Messages.Count || nextCharacterOffset < 0
+            || stageComplete != (nextItemCursor == page.Messages.Count
+                && nextCharacterOffset == 0)) return false;
+        var itemAdvance = nextItemCursor - page.StageItemCursor;
+        if ((itemAdvance == 0 && (suppliedMessages.Count != 1
+                || nextCharacterOffset <= page.StageCharacterOffset
+                || nextCharacterOffset >= page.Messages[page.StageItemCursor].Content.Length))
+            || (itemAdvance > 0 && (nextCharacterOffset != 0
+                || suppliedMessages.Count != itemAdvance))
+            || suppliedMessages.Where((message, index) =>
+                    message.Id != page.Messages[page.StageItemCursor + index].Id)
+                .Any()) return false;
+        var evidence = suppliedMessages.GroupBy(message => message.Id)
+            .ToDictionary(group => group.Key, group => group.First());
+        if (edits.Any(edit => edit.EvidenceMessageIds.Count == 0
+                || edit.EvidenceMessageIds.Any(id => !evidence.ContainsKey(id))))
+            return false;
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        await using (var lockPage = new NpgsqlCommand("""
+            SELECT id
+            FROM memory_dream_pages
+            WHERE id=@page_id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND conversation_id=@conversation_id AND current_stage=@stage
+              AND stage_item_cursor=@old_item_cursor
+              AND stage_character_offset=@old_character_offset
+            FOR UPDATE;
+            """, connection, transaction))
+        {
+            lockPage.Parameters.AddWithValue("page_id", page.Id);
+            lockPage.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            lockPage.Parameters.AddWithValue("agent_id", run.AgentId);
+            lockPage.Parameters.AddWithValue("conversation_id", run.ConversationId.Value);
+            lockPage.Parameters.AddWithValue("stage", page.Stage);
+            lockPage.Parameters.AddWithValue("old_item_cursor", page.StageItemCursor);
+            lockPage.Parameters.AddWithValue("old_character_offset", page.StageCharacterOffset);
+            if (await lockPage.ExecuteScalarAsync(cancellationToken) is not Guid)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                throw new DreamProjectionChangedException();
+            }
+        }
+
+        foreach (var edit in edits)
+        {
+            var effectiveAt = edit.EvidenceMessageIds.Max(id => evidence[id].CreatedAt);
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO memory_write_candidates (
+                    id, owner_user_id, agent_id, action, content, content_hash,
+                    origin, effective_at, evidence_message_ids, dream_maintenance_run_id,
+                    dream_page_id, dream_stage)
+                VALUES (gen_random_uuid(), @owner_user_id, @agent_id, @action, @content,
+                    @content_hash, 'dream', @effective_at, @evidence_message_ids, @run_id,
+                    @page_id, @stage)
+                ON CONFLICT (
+                    owner_user_id, agent_id, origin, action, content_hash, dream_page_id)
+                    WHERE status IN ('pending', 'processing')
+                      AND origin='dream' AND dream_page_id IS NOT NULL
+                DO NOTHING;
+                """, connection, transaction);
+            insert.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            insert.Parameters.AddWithValue("agent_id", run.AgentId);
+            insert.Parameters.AddWithValue("run_id", run.Id);
+            insert.Parameters.AddWithValue("page_id", page.Id);
+            insert.Parameters.AddWithValue("stage", page.Stage);
+            insert.Parameters.AddWithValue("action", edit.Action.ToContractValue());
+            insert.Parameters.AddWithValue("content", edit.Content);
+            insert.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea,
+                SHA256.HashData(Encoding.UTF8.GetBytes(edit.Content)));
+            insert.Parameters.AddWithValue("effective_at", effectiveAt);
+            insert.Parameters.AddWithValue("evidence_message_ids", edit.EvidenceMessageIds.ToArray());
+            await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (stageComplete && await InsertReceiptsAsync(
+                connection, transaction, run, page, cancellationToken) != page.Messages.Count)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+        await using (var updatePage = new NpgsqlCommand("""
+            UPDATE memory_dream_pages
+            SET current_stage=CASE
+                    WHEN @stage_complete AND current_stage < 3 THEN current_stage + 1
+                    ELSE current_stage END,
+                stage_item_cursor=CASE WHEN @stage_complete THEN 0 ELSE @next_item_cursor END,
+                stage_character_offset=CASE WHEN @stage_complete THEN 0 ELSE @next_character_offset END,
+                stage_one_completed_at=CASE
+                    WHEN @stage_complete AND current_stage=1 THEN clock_timestamp()
+                    ELSE stage_one_completed_at END,
+                stage_two_completed_at=CASE
+                    WHEN @stage_complete AND current_stage=2 THEN clock_timestamp()
+                    ELSE stage_two_completed_at END,
+                stage_three_completed_at=CASE
+                    WHEN @stage_complete AND current_stage=3 THEN clock_timestamp()
+                    ELSE stage_three_completed_at END,
+                available_at=CASE
+                    WHEN @stage_complete AND current_stage < 3
+                        THEN clock_timestamp() + interval '24 hours'
+                    WHEN @stage_complete THEN available_at
+                    ELSE available_at END,
+                updated_at=clock_timestamp()
+            WHERE id=@page_id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND conversation_id=@conversation_id AND current_stage=@stage
+              AND stage_item_cursor=@old_item_cursor
+              AND stage_character_offset=@old_character_offset;
+            """, connection, transaction))
+        {
+            updatePage.Parameters.AddWithValue("stage_complete", stageComplete);
+            updatePage.Parameters.AddWithValue("next_item_cursor", nextItemCursor);
+            updatePage.Parameters.AddWithValue("next_character_offset", nextCharacterOffset);
+            updatePage.Parameters.AddWithValue("page_id", page.Id);
+            updatePage.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            updatePage.Parameters.AddWithValue("agent_id", run.AgentId);
+            updatePage.Parameters.AddWithValue("conversation_id", run.ConversationId.Value);
+            updatePage.Parameters.AddWithValue("stage", page.Stage);
+            updatePage.Parameters.AddWithValue("old_item_cursor", page.StageItemCursor);
+            updatePage.Parameters.AddWithValue("old_character_offset", page.StageCharacterOffset);
+            if (await updatePage.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
+        }
+        await using (var updateRun = new NpgsqlCommand("""
+            UPDATE memory_maintenance_runs
+            SET processed_count=processed_count + @processed,
+                attempts=0, last_error=NULL, locked_at=clock_timestamp(),
+                updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND status='processing' AND lease_id=@lease_id;
+            """, connection, transaction))
+        {
+            AddScopeParameters(updateRun, run);
+            updateRun.Parameters.AddWithValue("processed", stageComplete ? page.Messages.Count : 0);
+            if (await updateRun.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    // Retained for focused store callers while the page-aware coordinator uses
+    // the explicit create/progress operations above.
+    internal async Task<bool> RecordDreamChunkAsync(
+        MaintenanceRun run,
+        IReadOnlyList<DreamMessage> messages,
+        IReadOnlyList<DreamEdit> edits,
+        CancellationToken cancellationToken = default)
+    {
+        if (!await CreateDreamPageAsync(
+                run, messages, 1, null, cancellationToken)) return false;
+        var page = await LoadDueDreamPageAsync(run, cancellationToken);
+        return page is not null && await RecordDreamProgressAsync(
+            run, page, messages, edits, page.Messages.Count, 0,
+            stageComplete: true, cancellationToken);
+    }
+
+    internal async Task<int> RefreshConsolidationIndexAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Consolidate || run.TargetRevision is null
+            || run.DatabasePages >= MaxConsolidationDatabasePagesPerDay) return 0;
+        var remaining = Math.Min(ConsolidationIndexBatchSize,
+            MaxConsolidationDatabasePagesPerDay - run.DatabasePages);
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return 0;
+        await using var command = new NpgsqlCommand("""
+            WITH dirty AS (
+                SELECT page.id, page.owner_user_id, page.agent_id, page.revision,
+                       page.path, page.title, page.markdown
+                FROM agent_memory_wiki_pages page
+                LEFT JOIN memory_consolidation_page_state state ON state.page_id=page.id
+                WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                  AND page.revision <= @target_revision
+                  AND (state.page_id IS NULL OR state.indexed_revision <> page.revision)
+                ORDER BY page.revision, page.id
+                FOR SHARE OF page
+                LIMIT @limit
+            ), indexed AS (
+                INSERT INTO memory_consolidation_page_state (
+                    page_id, owner_user_id, agent_id, indexed_revision,
+                    content_hash, normalized_hash, routing_text, search_vector)
+                SELECT dirty.id, dirty.owner_user_id, dirty.agent_id, dirty.revision,
+                       sha256(convert_to(dirty.path || chr(31) || dirty.title || chr(31)
+                           || dirty.markdown, 'UTF8')),
+                       sha256(convert_to(upper(btrim(dirty.title)) || chr(31)
+                           || btrim(replace(replace(dirty.markdown, E'\r\n', E'\n'),
+                                            E'\r', E'\n')), 'UTF8')),
+                       left(dirty.path || E'\n' || dirty.title || E'\n' || dirty.markdown,
+                            16000),
+                       to_tsvector('simple', left(dirty.path || E'\n' || dirty.title
+                           || E'\n' || dirty.markdown, 16000))
+                FROM dirty
+                ON CONFLICT (page_id) DO UPDATE
+                SET indexed_revision=EXCLUDED.indexed_revision,
+                    content_hash=EXCLUDED.content_hash,
+                    normalized_hash=EXCLUDED.normalized_hash,
+                    routing_text=EXCLUDED.routing_text,
+                    search_vector=EXCLUDED.search_vector,
+                    embedding=NULL, embedding_provider=NULL, embedding_model=NULL,
+                    embedding_dimensions=NULL, embedding_revision=NULL,
+                    chunk_offset=0, chunk_keep_page_id=NULL,
+                    chunk_keep_revision=NULL, chunk_snapshot_revision=NULL,
+                    updated_at=clock_timestamp()
+                RETURNING page_id
+            )
+            SELECT count(*) FROM indexed;
+            """, connection, transaction);
+        AddScopeParameters(command, run);
+        command.Parameters.AddWithValue("target_revision", run.TargetRevision.Value);
+        command.Parameters.AddWithValue("limit", remaining);
+        var indexed = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
+        if (indexed == 0)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return 0;
+        }
+        if (!await AdvanceConsolidationUnitAsync(
+                connection, transaction, run, processed: 0, databasePages: indexed,
+                candidateCount: 0, ambiguousCount: 0, chunkCount: 0,
+                cancellationToken)) return 0;
+        await transaction.CommitAsync(cancellationToken);
+        return indexed;
+    }
+
+    internal async Task<IReadOnlyList<ConsolidationEmbeddingPage>>
+        LoadConsolidationEmbeddingBatchAsync(
+            MaintenanceRun run,
+            string providerIdentity,
+            string model,
+            int dimensions,
+            CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Consolidate || run.TargetRevision is null
+            || run.ProviderCalls >= run.ProviderCallLimit) return [];
+        var batchLimit = Math.Min(ConsolidationEmbeddingBatchSize,
+            Math.Max(1, MemoryTools.MaxProviderResponseBytes
+                / Math.Max(1, dimensions * 24)));
+        const string sql = """
+            SELECT page.id, page.revision, state.routing_text
+            FROM agent_memory_wiki_pages page
+            JOIN memory_consolidation_page_state state ON state.page_id=page.id
+            WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+              AND page.revision <= @target_revision
+              AND state.indexed_revision=page.revision
+              AND (state.embedding IS NULL
+                OR state.embedding_revision <> page.revision
+                OR state.embedding_provider <> @embedding_provider
+                OR state.embedding_model <> @embedding_model
+                OR state.embedding_dimensions <> @embedding_dimensions)
+            ORDER BY (state.last_reviewed_revision < page.revision) DESC,
+                     state.last_reviewed_at NULLS FIRST, page.revision, page.id
+            LIMIT @limit;
+            """;
+        var pages = new List<ConsolidationEmbeddingPage>();
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+        command.Parameters.AddWithValue("agent_id", run.AgentId);
+        command.Parameters.AddWithValue("target_revision", run.TargetRevision.Value);
+        command.Parameters.AddWithValue("embedding_provider", providerIdentity);
+        command.Parameters.AddWithValue("embedding_model", model);
+        command.Parameters.AddWithValue("embedding_dimensions", dimensions);
+        command.Parameters.AddWithValue("limit", batchLimit);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var inputBytes = 0;
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var routingText = reader.GetString(2);
+            var byteLength = Encoding.UTF8.GetByteCount(routingText);
+            if (pages.Count > 0
+                && inputBytes + byteLength > MaxConsolidationEmbeddingInputUtf8Bytes) break;
+            pages.Add(new ConsolidationEmbeddingPage(
+                reader.GetGuid(0), reader.GetInt64(1), routingText));
+            inputBytes += byteLength;
+        }
+        return pages;
+    }
+
+    internal async Task<bool> ApplyConsolidationEmbeddingsAsync(
+        MaintenanceRun run,
+        IReadOnlyList<ConsolidationEmbeddingPage> pages,
+        IReadOnlyList<float[]> embeddings,
+        string providerIdentity,
+        string model,
+        int dimensions,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Consolidate || run.TargetRevision is null
+            || pages.Count == 0
+            || pages.Count != embeddings.Count || pages.Select(page => page.PageId).Distinct().Count()
+                != pages.Count || pages.Any(page => page.Revision > run.TargetRevision.Value)
+            || embeddings.Any(value => value.Length != dimensions)) return false;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        for (var index = 0; index < pages.Count; index++)
+        {
+            await using var update = new NpgsqlCommand("""
+                UPDATE memory_consolidation_page_state state
+                SET embedding=@embedding::public.vector,
+                    embedding_provider=@embedding_provider,
+                    embedding_model=@embedding_model,
+                    embedding_dimensions=@embedding_dimensions,
+                    embedding_revision=@revision,
+                    last_reviewed_revision=LEAST(
+                        state.last_reviewed_revision, @revision - 1),
+                    last_reviewed_at=NULL,
+                    updated_at=clock_timestamp()
+                FROM agent_memory_wiki_pages page
+                WHERE state.page_id=@page_id
+                  AND state.owner_user_id=@owner_user_id AND state.agent_id=@agent_id
+                  AND state.indexed_revision=@revision
+                  AND page.id=state.page_id AND page.revision=@revision;
+                """, connection, transaction);
+            update.Parameters.AddWithValue("page_id", pages[index].PageId);
+            update.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            update.Parameters.AddWithValue("agent_id", run.AgentId);
+            update.Parameters.AddWithValue("revision", pages[index].Revision);
+            update.Parameters.AddWithValue("embedding", MemoryStore.ToVectorLiteral(embeddings[index]));
+            update.Parameters.AddWithValue("embedding_provider", providerIdentity);
+            update.Parameters.AddWithValue("embedding_model", model);
+            update.Parameters.AddWithValue("embedding_dimensions", dimensions);
+            if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                throw new ConsolidationProjectionChangedException();
+            }
+        }
+        if (!await AdvanceConsolidationUnitAsync(
+                connection, transaction, run, 0, 0, 0, 0, 0, cancellationToken))
+            return false;
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    internal async Task<ConsolidationNeighborhood?> LoadConsolidationNeighborhoodAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Consolidate || run.TargetRevision is null) return null;
+        const string targetSql = """
+            SELECT page.id, page.path, page.title, page.markdown,
+                   page.created_at, page.updated_at, page.revision,
+                   state.content_hash, state.normalized_hash, state.routing_text,
+                   state.chunk_offset, state.chunk_keep_page_id,
+                   state.chunk_keep_revision, state.chunk_snapshot_revision
+            FROM agent_memory_wiki_pages page
+            JOIN memory_consolidation_page_state state ON state.page_id=page.id
+            WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+              AND page.revision <= @target_revision
+              AND state.indexed_revision=page.revision
+              AND (state.chunk_offset > 0
+                OR state.last_reviewed_revision < page.revision
+                OR state.last_reviewed_at IS NULL
+                OR state.last_reviewed_at <= @assurance_cutoff)
+            ORDER BY (state.chunk_offset > 0) DESC,
+                     (state.last_reviewed_revision < page.revision) DESC,
+                     state.last_reviewed_at NULLS FIRST,
+                     page.updated_at, page.path, page.id
+            LIMIT 1;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        ConsolidationPage? target;
+        await using (var command = new NpgsqlCommand(targetSql, connection))
+        {
+            command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            command.Parameters.AddWithValue("agent_id", run.AgentId);
+            command.Parameters.AddWithValue("target_revision", run.TargetRevision.Value);
+            command.Parameters.AddWithValue("assurance_cutoff",
+                run.CutoffAt - ConsolidationAssuranceInterval);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            target = await reader.ReadAsync(cancellationToken)
+                ? ReadConsolidationPage(reader)
+                : null;
+        }
+        if (target is null) return null;
+
+        const string candidatesSql = """
+            WITH target AS (
+                SELECT page.id, page.path, page.title,
+                       state.normalized_hash, state.routing_text, state.embedding,
+                       state.embedding_provider, state.embedding_model,
+                       state.embedding_dimensions
+                FROM agent_memory_wiki_pages page
+                JOIN memory_consolidation_page_state state ON state.page_id=page.id
+                WHERE page.id=@target_page_id AND page.owner_user_id=@owner_user_id
+                  AND page.agent_id=@agent_id AND page.revision=@target_page_revision
+                  AND state.indexed_revision=page.revision
+            ), terms AS (
+                SELECT string_agg(term, ' | ') AS value
+                FROM (
+                    SELECT DISTINCT term
+                    FROM target,
+                         regexp_split_to_table(lower(target.routing_text),
+                             '[^[:alnum:]]+') term
+                    WHERE char_length(term) >= 3
+                    ORDER BY term
+                    LIMIT 64
+                ) selected
+            ), scored AS (
+                SELECT page.id, page.path, page.title, page.markdown,
+                       page.created_at, page.updated_at, page.revision,
+                       state.content_hash, state.normalized_hash, state.routing_text,
+                       state.chunk_offset, state.chunk_keep_page_id,
+                       state.chunk_keep_revision, state.chunk_snapshot_revision,
+                       state.normalized_hash=target.normalized_hash AS exact_match,
+                       lower(btrim(page.title))=lower(btrim(target.title)) AS title_match,
+                       ts_rank_cd(state.search_vector,
+                           to_tsquery('simple', COALESCE(terms.value, ''))) AS lexical_score,
+                       CASE WHEN target.embedding IS NOT NULL
+                                  AND state.embedding IS NOT NULL
+                                  AND state.embedding_provider=target.embedding_provider
+                                  AND state.embedding_model=target.embedding_model
+                                  AND state.embedding_dimensions=target.embedding_dimensions
+                            THEN 1 - (state.embedding OPERATOR(public.<=>) target.embedding)
+                            ELSE NULL END AS semantic_score
+                FROM agent_memory_wiki_pages page
+                JOIN memory_consolidation_page_state state ON state.page_id=page.id
+                CROSS JOIN target CROSS JOIN terms
+                WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                  AND page.id <> target.id AND page.revision <= @target_revision
+                  AND state.indexed_revision=page.revision
+            )
+            SELECT id, path, title, markdown, created_at, updated_at, revision,
+                   content_hash, normalized_hash, routing_text,
+                   chunk_offset, chunk_keep_page_id, chunk_keep_revision,
+                   chunk_snapshot_revision
+            FROM scored
+            WHERE exact_match OR title_match OR lexical_score > 0.01
+               OR semantic_score > 0.35
+               OR id=@resume_keep_page_id
+            ORDER BY (id=@resume_keep_page_id) DESC, exact_match DESC,
+                     title_match DESC, semantic_score DESC NULLS LAST,
+                     lexical_score DESC, path, id
+            LIMIT @limit;
+            """;
+        var candidates = new List<ConsolidationPage>();
+        await using (var command = new NpgsqlCommand(candidatesSql, connection))
+        {
+            command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            command.Parameters.AddWithValue("agent_id", run.AgentId);
+            command.Parameters.AddWithValue("target_revision", run.TargetRevision.Value);
+            command.Parameters.AddWithValue("target_page_id", target.Page.Id);
+            command.Parameters.AddWithValue("target_page_revision", target.Page.Revision);
+            command.Parameters.AddWithValue("resume_keep_page_id", NpgsqlDbType.Uuid,
+                (object?)target.ChunkKeepPageId ?? DBNull.Value);
+            command.Parameters.AddWithValue("limit", MaxConsolidationNeighbors);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                candidates.Add(ReadConsolidationPage(reader));
+        }
+        return new ConsolidationNeighborhood(target, candidates);
+    }
+
+    internal async Task<bool> ApplyConsolidationReviewAsync(
+        MaintenanceRun run,
+        IReadOnlyList<MemoryWikiStore.WikiPage> suppliedPages,
+        IReadOnlyList<Guid> deletePageIds,
+        IReadOnlyList<Guid> reviewedPageIds,
+        int ambiguousCount,
+        bool providerCallRegistered,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Consolidate || run.TargetRevision is null
+            || suppliedPages.Count == 0
+            || suppliedPages.Select(page => page.Id).Distinct().Count() != suppliedPages.Count
+            || suppliedPages.Any(page => page.Revision > run.TargetRevision.Value)) return false;
+        var supplied = suppliedPages.ToDictionary(page => page.Id);
+        if (supplied.Values.Any(page => page.Revision <= 0)
+            || deletePageIds.Count != deletePageIds.Distinct().Count()
+            || reviewedPageIds.Count != reviewedPageIds.Distinct().Count()
+            || deletePageIds.Any(id => !supplied.ContainsKey(id))
+            || reviewedPageIds.Any(id => !supplied.ContainsKey(id))
+            || ambiguousCount < 0
+            || (!providerCallRegistered && suppliedPages.Count
+                > MaxConsolidationDatabasePagesPerDay - run.DatabasePages)) return false;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        await ValidateConsolidationPagesAsync(
+            connection, transaction, run, supplied, cancellationToken);
+        foreach (var id in deletePageIds.Order())
+        {
+            await using var delete = new NpgsqlCommand("""
+                DELETE FROM agent_memory_wiki_pages
+                WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+                  AND revision=@revision;
+                """, connection, transaction);
+            delete.Parameters.AddWithValue("id", id);
+            delete.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            delete.Parameters.AddWithValue("agent_id", run.AgentId);
+            delete.Parameters.AddWithValue("revision", supplied[id].Revision);
+            if (await delete.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new ConsolidationProjectionChangedException();
+        }
+        var processed = 0;
+        foreach (var id in reviewedPageIds.Except(deletePageIds))
+        {
+            await using var review = new NpgsqlCommand("""
+                UPDATE memory_consolidation_page_state
+                SET last_reviewed_revision=@revision,
+                    last_reviewed_at=clock_timestamp(),
+                    chunk_offset=0, chunk_keep_page_id=NULL,
+                    chunk_keep_revision=NULL, chunk_snapshot_revision=NULL,
+                    updated_at=clock_timestamp()
+                WHERE page_id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+                  AND indexed_revision=@revision;
+                """, connection, transaction);
+            review.Parameters.AddWithValue("id", id);
+            review.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            review.Parameters.AddWithValue("agent_id", run.AgentId);
+            review.Parameters.AddWithValue("revision", supplied[id].Revision);
+            processed += await review.ExecuteNonQueryAsync(cancellationToken);
+        }
+        processed += deletePageIds.Count;
+        var databasePages = providerCallRegistered ? 0 : supplied.Count;
+        if (!await AdvanceConsolidationUnitAsync(
+                connection, transaction, run, processed, databasePages,
+                Math.Max(0, supplied.Count - 1), ambiguousCount, 0,
+                cancellationToken)) return false;
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    internal async Task<bool> ApplyConsolidationChunkAsync(
+        MaintenanceRun run,
+        ConsolidationPage target,
+        ConsolidationPage keep,
+        bool covered,
+        int nextOffset,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Consolidate || run.TargetRevision is null
+            || target.Page.Id == keep.Page.Id || nextOffset <= target.ChunkOffset
+            || nextOffset > target.Page.Markdown.Length
+            || target.Page.Revision > run.TargetRevision.Value
+            || keep.Page.Revision > run.TargetRevision.Value) return false;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        await ValidateConsolidationPagesAsync(connection, transaction, run,
+            new[] { target.Page, keep.Page }.ToDictionary(page => page.Id), cancellationToken);
+
+        var finalChunk = nextOffset == target.Page.Markdown.Length;
+        var processed = 0;
+        var ambiguity = covered ? 0 : 1;
+        if (covered && !finalChunk)
+        {
+            await using var progress = new NpgsqlCommand("""
+                UPDATE memory_consolidation_page_state
+                SET chunk_offset=@next_offset,
+                    chunk_keep_page_id=@keep_page_id,
+                    chunk_keep_revision=@keep_revision,
+                    chunk_snapshot_revision=@target_revision,
+                    updated_at=clock_timestamp()
+                WHERE page_id=@target_page_id AND owner_user_id=@owner_user_id
+                  AND agent_id=@agent_id AND indexed_revision=@target_page_revision
+                  AND chunk_offset=@old_offset
+                  AND (@old_offset=0 OR (chunk_keep_page_id=@keep_page_id
+                    AND chunk_keep_revision=@keep_revision
+                    AND chunk_snapshot_revision=@target_revision));
+                """, connection, transaction);
+            progress.Parameters.AddWithValue("next_offset", nextOffset);
+            progress.Parameters.AddWithValue("keep_page_id", keep.Page.Id);
+            progress.Parameters.AddWithValue("keep_revision", keep.Page.Revision);
+            progress.Parameters.AddWithValue("target_revision", run.TargetRevision.Value);
+            progress.Parameters.AddWithValue("target_page_id", target.Page.Id);
+            progress.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            progress.Parameters.AddWithValue("agent_id", run.AgentId);
+            progress.Parameters.AddWithValue("target_page_revision", target.Page.Revision);
+            progress.Parameters.AddWithValue("old_offset", target.ChunkOffset);
+            if (await progress.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new ConsolidationProjectionChangedException();
+        }
+        else if (covered)
+        {
+            if (target.ChunkOffset > 0
+                && (target.ChunkKeepPageId != keep.Page.Id
+                    || target.ChunkKeepRevision != keep.Page.Revision
+                    || target.ChunkSnapshotRevision != run.TargetRevision))
+                throw new ConsolidationProjectionChangedException();
+            await using var delete = new NpgsqlCommand("""
+                DELETE FROM agent_memory_wiki_pages
+                WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+                  AND revision=@revision;
+                """, connection, transaction);
+            delete.Parameters.AddWithValue("id", target.Page.Id);
+            delete.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            delete.Parameters.AddWithValue("agent_id", run.AgentId);
+            delete.Parameters.AddWithValue("revision", target.Page.Revision);
+            if (await delete.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new ConsolidationProjectionChangedException();
+            processed = 1;
+        }
+        else
+        {
+            await using var retain = new NpgsqlCommand("""
+                UPDATE memory_consolidation_page_state
+                SET last_reviewed_revision=@revision,
+                    last_reviewed_at=clock_timestamp(),
+                    chunk_offset=0, chunk_keep_page_id=NULL,
+                    chunk_keep_revision=NULL, chunk_snapshot_revision=NULL,
+                    updated_at=clock_timestamp()
+                WHERE page_id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+                  AND indexed_revision=@revision AND chunk_offset=@old_offset;
+                """, connection, transaction);
+            retain.Parameters.AddWithValue("id", target.Page.Id);
+            retain.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            retain.Parameters.AddWithValue("agent_id", run.AgentId);
+            retain.Parameters.AddWithValue("revision", target.Page.Revision);
+            retain.Parameters.AddWithValue("old_offset", target.ChunkOffset);
+            if (await retain.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new ConsolidationProjectionChangedException();
+            processed = 1;
+        }
+        if (!await AdvanceConsolidationUnitAsync(
+                connection, transaction, run, processed, 0, 1, ambiguity, 1,
+                cancellationToken)) return false;
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    internal async Task<bool> DisableConsolidationEmbeddingsForRunAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Consolidate) return false;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        await using (var disable = new NpgsqlCommand("""
+            UPDATE memory_maintenance_runs
+            SET embedding_unavailable=TRUE, updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND kind='consolidate' AND status='processing' AND lease_id=@lease_id;
+            """, connection, transaction))
+        {
+            AddScopeParameters(disable, run);
+            if (await disable.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
+        }
+        if (!await AdvanceConsolidationUnitAsync(
+                connection, transaction, run, 0, 0, 0, 0, 0, cancellationToken))
+            return false;
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    internal async Task<bool> ResetStaleConsolidationChunkAsync(
+        MaintenanceRun run,
+        Guid pageId,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Consolidate) return false;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        await using (var reset = new NpgsqlCommand("""
+            UPDATE memory_consolidation_page_state
+            SET chunk_offset=0, chunk_keep_page_id=NULL,
+                chunk_keep_revision=NULL, chunk_snapshot_revision=NULL,
+                updated_at=clock_timestamp()
+            WHERE page_id=@page_id AND owner_user_id=@owner_user_id
+              AND agent_id=@agent_id AND chunk_offset > 0;
+            """, connection, transaction))
+        {
+            reset.Parameters.AddWithValue("page_id", pageId);
+            reset.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            reset.Parameters.AddWithValue("agent_id", run.AgentId);
+            await reset.ExecuteNonQueryAsync(cancellationToken);
+        }
+        if (!await AdvanceConsolidationUnitAsync(
+                connection, transaction, run, 0, 1, 0, 0, 0, cancellationToken))
+            return false;
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    internal Task<bool> CompleteAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default) =>
+        run.Kind == MaintenanceKind.Consolidate
+            ? CompleteConsolidationAsync(run, cancellationToken)
+            : TransitionAsync(run, """
+            UPDATE memory_maintenance_runs
+            SET status = 'succeeded', completed_at = clock_timestamp(), locked_at = NULL,
+                lease_id = NULL, cursor_path = NULL, attempts = 0, last_error = NULL,
+                updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
+              AND status = 'processing' AND lease_id = @lease_id;
+            """, cancellationToken);
+
+    private async Task<bool> CompleteConsolidationAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        await using (var ensureState = new NpgsqlCommand("""
+            INSERT INTO agent_memory_wiki_state (owner_user_id, agent_id)
+            VALUES (@owner_user_id, @agent_id)
+            ON CONFLICT (owner_user_id, agent_id) DO NOTHING;
+            """, connection, transaction))
+        {
+            ensureState.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            ensureState.Parameters.AddWithValue("agent_id", run.AgentId);
+            await ensureState.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await using (var command = new NpgsqlCommand("""
+            WITH completed AS (
+                UPDATE memory_maintenance_runs
+                SET status='succeeded', completed_at=clock_timestamp(), locked_at=NULL,
+                    lease_id=NULL, cursor_path=NULL, attempts=0, last_error=NULL,
+                    consolidation_complete=TRUE, updated_at=clock_timestamp()
+                WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+                  AND kind='consolidate' AND status='processing' AND lease_id=@lease_id
+                RETURNING target_revision
+            )
+            UPDATE agent_memory_wiki_state state
+            SET last_consolidated_revision=GREATEST(
+                    state.last_consolidated_revision,
+                    CASE WHEN completed.target_revision IS NULL
+                    THEN state.last_consolidated_revision
+                    WHEN EXISTS (
+                        SELECT 1 FROM agent_memory_wiki_pages page
+                        WHERE page.owner_user_id=state.owner_user_id
+                          AND page.agent_id=state.agent_id
+                          AND page.revision > completed.target_revision)
+                    THEN completed.target_revision
+                    ELSE state.current_revision END),
+                last_full_sweep_at=clock_timestamp(), updated_at=clock_timestamp()
+            FROM completed
+            WHERE state.owner_user_id=@owner_user_id AND state.agent_id=@agent_id;
+            """, connection, transaction))
+        {
+            AddScopeParameters(command, run);
+            if (await command.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    internal async Task<bool> ResetFailureStreakAfterBenignConsolidationRaceAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Consolidate) return false;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE memory_maintenance_runs
+            SET attempts=0, last_error=NULL, locked_at=clock_timestamp(),
+                updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND kind='consolidate' AND status='processing' AND lease_id=@lease_id;
+            """, connection);
+        AddScopeParameters(command, run);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    internal Task<bool> ReleaseAsync(MaintenanceRun run, CancellationToken cancellationToken = default) =>
+        TransitionAsync(run, """
+            UPDATE memory_maintenance_runs
+            SET status = 'pending', available_at = clock_timestamp(), locked_at = NULL,
+                lease_id = NULL, updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
+              AND status = 'processing' AND lease_id = @lease_id;
+            """, cancellationToken);
+
+    internal Task<bool> CloseExhaustedConsolidationWindowAsync(
+        MaintenanceRun run,
+        CancellationToken cancellationToken = default) =>
+        run.Kind != MaintenanceKind.Consolidate
+            ? Task.FromResult(false)
+            : TransitionAsync(run, """
+            UPDATE memory_maintenance_runs
+            SET status='succeeded', completed_at=clock_timestamp(), locked_at=NULL,
+                lease_id=NULL, attempts=0, updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND kind='consolidate' AND status='processing' AND lease_id=@lease_id
+              AND (provider_calls >= provider_call_limit
+                OR database_pages >= @database_page_limit);
+            """, cancellationToken, MaxConsolidationDatabasePagesPerDay);
+
+    internal async Task<bool> FailOrRetryAsync(
+        MaintenanceRun run,
+        string error,
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            UPDATE memory_maintenance_runs
+            SET status = CASE
+                    WHEN attempts + 1 >= @maximum_attempts THEN 'failed'
+                    WHEN kind='consolidate' AND provider_calls >= provider_call_limit
+                        THEN 'succeeded'
+                    ELSE 'pending'
+                END,
+                attempts = attempts + 1,
+                completed_at = CASE
+                    WHEN (kind='consolidate' AND provider_calls >= provider_call_limit)
+                      OR attempts + 1 >= @maximum_attempts THEN clock_timestamp()
+                    ELSE NULL
+                END,
+                available_at = CASE
+                    WHEN (kind='consolidate' AND provider_calls >= provider_call_limit)
+                      OR attempts + 1 >= @maximum_attempts THEN available_at
+                    ELSE clock_timestamp()
+                        + make_interval(secs => LEAST(900, (attempts + 1) * 30))
+                END,
+                locked_at = NULL, lease_id = NULL, last_error = @error,
+                updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
+              AND status = 'processing' AND lease_id = @lease_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        AddScopeParameters(command, run);
+        command.Parameters.AddWithValue("error",
+            error.Length <= 1_000 ? error : error[..1_000]);
+        command.Parameters.AddWithValue("maximum_attempts", MaxAttempts);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    internal async Task<MaintenanceStatus> GetStatusAsync(
+        Guid ownerUserId,
+        Guid agentId,
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            SELECT EXISTS (SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id);
+            SELECT
+              (SELECT count(*) FROM agent_memory_wiki_pages page
+               WHERE page.owner_user_id = @owner_user_id AND page.agent_id = @agent_id),
+              (SELECT count(*) FROM messages message
+               JOIN conversations conversation
+                 ON conversation.id = message.conversation_id
+                AND conversation.owner_user_id = message.owner_user_id
+               LEFT JOIN runs run ON run.id = message.run_id
+               WHERE message.owner_user_id = @owner_user_id
+                 AND conversation.agent_id = @agent_id
+                 AND message.role IN ('user','assistant')
+                 AND (message.run_id IS NULL
+                      OR (run.completed_at IS NOT NULL AND (
+                          (message.role='user' AND run.status IN (
+                              'succeeded','failed','cancelled'))
+                          OR (message.role='assistant' AND run.status='succeeded'))))
+                 AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
+                     WHERE receipt.source_message_id = message.id AND receipt.stage=3
+                       AND receipt.projection_version=@projection_version)),
+              (SELECT max(completed_at) FROM memory_maintenance_runs
+               WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
+                 AND kind = 'dream' AND status = 'succeeded'),
+              (SELECT max(completed_at) FROM memory_maintenance_runs
+               WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
+                 AND kind = 'consolidate' AND status = 'succeeded'),
+              (SELECT count(*) FROM memory_dream_pages page
+               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                 AND page.stage_three_completed_at IS NULL),
+              (SELECT count(*) FROM memory_dream_pages page
+               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                 AND page.stage_three_completed_at IS NULL
+                 AND page.available_at > clock_timestamp()),
+              (SELECT count(*) FROM memory_dream_pages page
+               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                 AND page.stage_three_completed_at IS NULL AND page.current_stage=1),
+              (SELECT count(*) FROM memory_dream_pages page
+               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                 AND page.stage_three_completed_at IS NULL AND page.current_stage=2),
+              (SELECT count(*) FROM memory_dream_pages page
+               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                 AND page.stage_three_completed_at IS NULL AND page.current_stage=3),
+              (SELECT count(DISTINCT conversation_id)
+               FROM memory_maintenance_runs active
+               WHERE active.owner_user_id=@owner_user_id AND active.agent_id=@agent_id
+                 AND active.kind='dream' AND active.conversation_id IS NOT NULL
+                 AND active.status IN ('pending','processing'));
+            SELECT DISTINCT ON (kind)
+                   kind, conversation_id, status, cutoff_at, provider_calls, processed_count, skipped_count,
+                   attempts, available_at, last_error, created_at, updated_at, completed_at,
+                   target_revision, target_page_count, provider_call_limit, database_pages,
+                   candidate_count, ambiguous_count, chunk_count,
+                   consolidation_complete, embedding_unavailable
+            FROM memory_maintenance_runs
+            WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
+            ORDER BY kind, created_at DESC, id DESC;
+            SELECT conversation.id, conversation.title,
+              (SELECT count(*) FROM messages message
+               LEFT JOIN runs source_run ON source_run.id=message.run_id
+               WHERE message.owner_user_id=@owner_user_id
+                 AND message.conversation_id=conversation.id
+                 AND message.role IN ('user','assistant')
+                 AND (message.run_id IS NULL
+                   OR (source_run.completed_at IS NOT NULL AND (
+                       (message.role='user' AND source_run.status IN (
+                           'succeeded','failed','cancelled'))
+                       OR (message.role='assistant' AND source_run.status='succeeded'))))
+                 AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
+                   WHERE receipt.source_message_id=message.id AND receipt.stage=3
+                     AND receipt.projection_version=@projection_version)),
+              (SELECT count(*) FROM memory_dream_pages page
+               WHERE page.owner_user_id=@owner_user_id
+                 AND page.conversation_id=conversation.id
+                 AND page.stage_three_completed_at IS NULL),
+              (SELECT count(*) FROM memory_dream_pages page
+               WHERE page.owner_user_id=@owner_user_id
+                 AND page.conversation_id=conversation.id
+                 AND page.stage_three_completed_at IS NULL AND page.current_stage=1),
+              (SELECT count(*) FROM memory_dream_pages page
+               WHERE page.owner_user_id=@owner_user_id
+                 AND page.conversation_id=conversation.id
+                 AND page.stage_three_completed_at IS NULL AND page.current_stage=2),
+              (SELECT count(*) FROM memory_dream_pages page
+               WHERE page.owner_user_id=@owner_user_id
+                 AND page.conversation_id=conversation.id
+                 AND page.stage_three_completed_at IS NULL AND page.current_stage=3),
+              (SELECT min(page.available_at) FROM memory_dream_pages page
+               WHERE page.owner_user_id=@owner_user_id
+                 AND page.conversation_id=conversation.id
+                 AND page.stage_three_completed_at IS NULL),
+              (SELECT max(dream.completed_at) FROM memory_maintenance_runs dream
+               WHERE dream.owner_user_id=@owner_user_id
+                 AND dream.conversation_id=conversation.id
+                 AND dream.kind='dream' AND dream.status='succeeded'),
+              (SELECT active.status FROM memory_maintenance_runs active
+               WHERE active.owner_user_id=@owner_user_id
+                 AND active.conversation_id=conversation.id
+                 AND active.kind='dream' AND active.status IN ('pending','processing')
+               ORDER BY active.created_at DESC, active.id DESC LIMIT 1)
+            FROM conversations conversation
+            WHERE conversation.owner_user_id=@owner_user_id
+              AND conversation.agent_id=@agent_id
+              AND (EXISTS (SELECT 1 FROM messages message
+                    LEFT JOIN runs source_run ON source_run.id=message.run_id
+                    WHERE message.owner_user_id=@owner_user_id
+                      AND message.conversation_id=conversation.id
+                      AND message.role IN ('user','assistant')
+                      AND (message.run_id IS NULL
+                        OR (source_run.completed_at IS NOT NULL AND (
+                            (message.role='user' AND source_run.status IN (
+                                'succeeded','failed','cancelled'))
+                            OR (message.role='assistant'
+                                AND source_run.status='succeeded'))))
+                      AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
+                        WHERE receipt.source_message_id=message.id AND receipt.stage=3
+                          AND receipt.projection_version=@projection_version))
+                OR EXISTS (SELECT 1 FROM memory_dream_pages page
+                    WHERE page.owner_user_id=@owner_user_id
+                      AND page.conversation_id=conversation.id
+                      AND page.stage_three_completed_at IS NULL)
+                OR EXISTS (SELECT 1 FROM memory_maintenance_runs active
+                    WHERE active.owner_user_id=@owner_user_id
+                      AND active.conversation_id=conversation.id
+                      AND active.kind='dream' AND active.status IN ('pending','processing')))
+            ORDER BY conversation.title, conversation.id
+            LIMIT 50;
+            SELECT COALESCE(state.current_revision, 0),
+                   COALESCE(state.last_consolidated_revision, 0),
+                   state.last_full_sweep_at,
+              (SELECT count(*) FROM agent_memory_wiki_pages page
+               LEFT JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
+               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                 AND (indexed.page_id IS NULL OR indexed.indexed_revision <> page.revision)),
+              (SELECT count(*) FROM agent_memory_wiki_pages page
+               LEFT JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
+               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                 AND (indexed.page_id IS NULL
+                   OR indexed.last_reviewed_revision < page.revision
+                   OR indexed.last_reviewed_at IS NULL
+                   OR indexed.last_reviewed_at <= clock_timestamp() - @assurance_interval)),
+              (SELECT count(*) FROM agent_memory_wiki_pages page
+               JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
+               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                 AND indexed.indexed_revision=page.revision
+                 AND indexed.embedding_revision=page.revision),
+              (SELECT count(*) FROM memory_consolidation_page_state indexed
+               WHERE indexed.owner_user_id=@owner_user_id AND indexed.agent_id=@agent_id
+                 AND indexed.chunk_offset > 0),
+              (SELECT min(COALESCE(indexed.last_reviewed_at, page.created_at))
+               FROM agent_memory_wiki_pages page
+               LEFT JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
+               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                 AND (indexed.page_id IS NULL
+                   OR indexed.last_reviewed_revision < page.revision
+                   OR indexed.last_reviewed_at IS NULL
+                   OR indexed.last_reviewed_at <= clock_timestamp() - @assurance_interval)),
+              (SELECT count(*) FROM agent_memory_wiki_pages page
+               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+                 AND page.updated_at >= clock_timestamp() - interval '7 days'),
+              (SELECT count(*) FROM memory_consolidation_page_state indexed
+               WHERE indexed.owner_user_id=@owner_user_id AND indexed.agent_id=@agent_id
+                 AND indexed.last_reviewed_at >= clock_timestamp() - interval '7 days')
+            FROM (SELECT 1) singleton
+            LEFT JOIN agent_memory_wiki_state state
+              ON state.owner_user_id=@owner_user_id AND state.agent_id=@agent_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("projection_version", AttachmentIndexProjection.Version);
+        command.Parameters.AddWithValue("assurance_interval", ConsolidationAssuranceInterval);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return new MaintenanceStatus(
+            false, 0, 0, null, null, 0, 0, 0, 0, 0, 0, [], []);
+        await reader.NextResultAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        var pageCount = reader.GetInt64(0);
+        var backlog = reader.GetInt64(1);
+        DateTime? lastDreamSuccess = reader.IsDBNull(2) ? null : reader.GetDateTime(2);
+        DateTime? lastConsolidationSuccess = reader.IsDBNull(3) ? null : reader.GetDateTime(3);
+        var pendingPages = reader.GetInt64(4);
+        var delayedPages = reader.GetInt64(5);
+        var stageOnePages = reader.GetInt64(6);
+        var stageTwoPages = reader.GetInt64(7);
+        var stageThreePages = reader.GetInt64(8);
+        var activeTranscripts = reader.GetInt64(9);
+        await reader.NextResultAsync(cancellationToken);
+        var runs = new List<MaintenanceRunStatus>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var kind = reader.GetString(0);
+            runs.Add(new MaintenanceRunStatus(kind,
+                reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                reader.GetString(2), reader.GetDateTime(3),
+                reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6), reader.GetInt32(7),
+                reader.GetDateTime(8), reader.IsDBNull(9) ? null : reader.GetString(9),
+                reader.GetDateTime(10), reader.GetDateTime(11),
+                reader.IsDBNull(12) ? null : reader.GetDateTime(12),
+                reader.IsDBNull(13) ? null : reader.GetInt64(13), reader.GetInt32(14),
+                reader.GetInt32(15), reader.GetInt32(16), reader.GetInt32(17),
+                reader.GetInt32(18), reader.GetInt32(19), reader.GetBoolean(20),
+                reader.GetBoolean(21)));
+        }
+        await reader.NextResultAsync(cancellationToken);
+        var transcripts = new List<DreamTranscriptStatus>();
+        while (await reader.ReadAsync(cancellationToken))
+            transcripts.Add(new DreamTranscriptStatus(
+                reader.GetGuid(0), reader.GetString(1), reader.GetInt64(2),
+                reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5),
+                reader.GetInt64(6), reader.IsDBNull(7) ? null : reader.GetDateTime(7),
+                reader.IsDBNull(8) ? null : reader.GetDateTime(8),
+                reader.IsDBNull(9) ? null : reader.GetString(9)));
+        await reader.NextResultAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        var consolidation = new ConsolidationStatus(
+            reader.GetInt64(0), reader.GetInt64(1),
+            reader.IsDBNull(2) ? null : reader.GetDateTime(2),
+            reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5),
+            reader.GetInt64(6), reader.IsDBNull(7) ? null : reader.GetDateTime(7),
+            reader.GetInt64(8), reader.GetInt64(9));
+        return new MaintenanceStatus(
+            true, pageCount, backlog, lastDreamSuccess, lastConsolidationSuccess,
+            pendingPages, delayedPages, stageOnePages, stageTwoPages,
+            stageThreePages, activeTranscripts, runs, transcripts, consolidation);
+    }
+
+    private static async Task<int> InsertReceiptsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        MaintenanceRun run,
+        DreamPage page,
+        CancellationToken cancellationToken)
+    {
+        var inserted = 0;
+        foreach (var message in page.Messages)
+        {
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO memory_dream_receipts (
+                    source_message_id, owner_user_id, agent_id, maintenance_run_id,
+                    outcome, content_hash, projection_version, stage, page_id)
+                SELECT message.id, @owner_user_id, @agent_id, @run_id,
+                       'processed', @content_hash, @projection_version, @stage, @page_id
+                FROM messages message
+                JOIN conversations conversation
+                  ON conversation.id = message.conversation_id
+                 AND conversation.owner_user_id = message.owner_user_id
+                 AND conversation.agent_id = @agent_id
+                WHERE message.id = @message_id
+                  AND message.owner_user_id = @owner_user_id
+                ON CONFLICT (source_message_id, stage) DO NOTHING;
+                """, connection, transaction);
+            command.Parameters.AddWithValue("message_id", message.Id);
+            command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            command.Parameters.AddWithValue("agent_id", run.AgentId);
+            command.Parameters.AddWithValue("run_id", run.Id);
+            command.Parameters.AddWithValue("stage", page.Stage);
+            command.Parameters.AddWithValue("page_id", page.Id);
+            command.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea,
+                SHA256.HashData(Encoding.UTF8.GetBytes(message.Content)));
+            command.Parameters.AddWithValue(
+                "projection_version", AttachmentIndexProjection.Version);
+            inserted += await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        return inserted;
+    }
+
+    private static async Task<bool> ValidateDreamPageMessagesAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        MaintenanceRun run,
+        IReadOnlyList<DreamMessage> supplied,
+        int initialStage,
+        CancellationToken cancellationToken)
+    {
+        var current = new List<DreamMessage>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT message.id, message.conversation_id, message.role,
+                   message.content, message.created_at, message.run_id,
+                   CASE WHEN @initial_stage=2 THEN stage_one.created_at ELSE NULL END
+            FROM messages message
+            JOIN conversations conversation
+              ON conversation.id=message.conversation_id
+             AND conversation.owner_user_id=message.owner_user_id
+             AND conversation.agent_id=@agent_id
+            LEFT JOIN runs source_run
+              ON source_run.id=message.run_id
+             AND source_run.owner_user_id=message.owner_user_id
+             AND source_run.conversation_id=message.conversation_id
+            LEFT JOIN memory_dream_receipts stage_one
+              ON stage_one.source_message_id=message.id AND stage_one.stage=1
+            WHERE message.id=ANY(@message_ids)
+              AND message.owner_user_id=@owner_user_id
+              AND message.conversation_id=@conversation_id
+              AND message.created_at <= @cutoff_at
+              AND message.role IN ('user','assistant')
+              AND (message.run_id IS NULL
+                OR (source_run.completed_at <= @cutoff_at AND (
+                    (message.role='user' AND source_run.status IN (
+                        'succeeded','failed','cancelled'))
+                    OR (message.role='assistant' AND source_run.status='succeeded'))))
+              AND NOT EXISTS (SELECT 1 FROM memory_dream_page_messages item
+                              WHERE item.source_message_id=message.id)
+              AND ((@initial_stage=1 AND stage_one.source_message_id IS NULL)
+                OR (@initial_stage=2 AND stage_one.created_at <= @stage_cutoff
+                    AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts stage_two
+                                    WHERE stage_two.source_message_id=message.id
+                                      AND stage_two.stage=2)))
+            ORDER BY message.created_at, message.id
+            FOR UPDATE OF message;
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("message_ids", supplied.Select(message => message.Id).ToArray());
+            command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            command.Parameters.AddWithValue("agent_id", run.AgentId);
+            command.Parameters.AddWithValue("conversation_id", run.ConversationId!.Value);
+            command.Parameters.AddWithValue("cutoff_at", run.CutoffAt);
+            command.Parameters.AddWithValue("stage_cutoff", run.CutoffAt - DreamStageDelay);
+            command.Parameters.AddWithValue("initial_stage", initialStage);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                current.Add(new DreamMessage(
+                    reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
+                    reader.GetString(3), reader.GetDateTime(4),
+                    reader.IsDBNull(5) ? null : reader.GetGuid(5),
+                    reader.IsDBNull(6) ? null : reader.GetDateTime(6)));
+        }
+        if (current.Count != supplied.Count) return false;
+
+        var attachments = current.ToDictionary(message => message.Id,
+            _ => new List<AttachmentIndexSource>());
+        await using (var command = new NpgsqlCommand("""
+            SELECT message_id, original_file_name, kind, media_type, byte_length,
+                   encode(sha256, 'hex'),
+                   CASE WHEN btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'text/%'
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) IN (
+                                  'application/json', 'application/ld+json',
+                                  'application/xml', 'application/yaml', 'application/x-yaml',
+                                  'application/javascript', 'application/x-javascript')
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+json'
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+xml'
+                        THEN substring(content from 1 for @text_prefix_bytes)
+                        ELSE NULL END,
+                   octet_length(content) > @text_prefix_bytes
+            FROM message_attachments
+            WHERE message_id=ANY(@message_ids)
+            ORDER BY message_id, ordinal, id
+            FOR SHARE;
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("message_ids", current.Select(message => message.Id).ToArray());
+            command.Parameters.AddWithValue("text_prefix_bytes",
+                AttachmentIndexProjection.MaxTextBytesPerAttachment);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                if (!attachments.TryGetValue(reader.GetGuid(0), out var sources)) return false;
+                sources.Add(new AttachmentIndexSource(
+                    reader.GetString(1), reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3),
+                    reader.GetInt64(4), reader.GetString(5),
+                    reader.IsDBNull(6) ? null : reader.GetFieldValue<byte[]>(6),
+                    reader.GetBoolean(7)));
+            }
+        }
+
+        for (var index = 0; index < current.Count; index++)
+        {
+            var projected = current[index] with
+            {
+                Content = AttachmentIndexProjection.Build(
+                    current[index].Content, attachments[current[index].Id])
+            };
+            if (projected != supplied[index]) return false;
+        }
+        return true;
+    }
+
+    private static async Task<IReadOnlyList<DreamMessage>> LoadPageMessagesAsync(
+        NpgsqlConnection connection,
+        Guid pageId,
+        CancellationToken cancellationToken)
+    {
+        var messages = new List<DreamMessage>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT message.id, message.conversation_id, message.role,
+                   message.content, message.created_at, message.run_id
+            FROM memory_dream_page_messages item
+            JOIN messages message ON message.id=item.source_message_id
+            WHERE item.page_id=@page
+            ORDER BY item.ordinal;
+            """, connection))
+        {
+            command.Parameters.AddWithValue("page", pageId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                messages.Add(new DreamMessage(reader.GetGuid(0), reader.GetGuid(1),
+                    reader.GetString(2), reader.GetString(3), reader.GetDateTime(4),
+                    reader.IsDBNull(5) ? null : reader.GetGuid(5)));
+        }
+        if (messages.Count == 0) return messages;
+        var attachments = messages.ToDictionary(message => message.Id,
+            _ => new List<AttachmentIndexSource>());
+        await using var attachmentCommand = new NpgsqlCommand("""
+            SELECT message_id, original_file_name, kind, media_type, byte_length,
+                   encode(sha256, 'hex'),
+                   CASE WHEN btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'text/%'
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) IN (
+                                  'application/json', 'application/ld+json',
+                                  'application/xml', 'application/yaml', 'application/x-yaml',
+                                  'application/javascript', 'application/x-javascript')
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+json'
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+xml'
                         THEN substring(content from 1 for @text_prefix_bytes)
                         ELSE NULL END,
                    octet_length(content) > @text_prefix_bytes
@@ -186,395 +1922,6 @@ internal sealed class MemoryMaintenanceStore
         }).ToArray();
     }
 
-    internal async Task<MaintenanceRun?> RegisterProviderCallAsync(
-        MaintenanceRun run,
-        CancellationToken cancellationToken = default)
-    {
-        const string sql = """
-            UPDATE memory_maintenance_runs
-            SET provider_calls = provider_calls + 1, updated_at = clock_timestamp()
-            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
-              AND status = 'processing' AND lease_id = @lease_id
-              AND provider_calls < @maximum_provider_calls
-            RETURNING provider_calls;
-            """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        AddScopeParameters(command, run);
-        command.Parameters.AddWithValue("maximum_provider_calls", MaxProviderCallsPerCycle);
-        var result = await command.ExecuteScalarAsync(cancellationToken);
-        return result is int providerCalls ? run with { ProviderCalls = providerCalls } : null;
-    }
-
-    internal async Task<bool> RecordDreamChunkAsync(
-        MaintenanceRun run,
-        IReadOnlyList<DreamMessage> messages,
-        IReadOnlyList<DreamEdit> edits,
-        CancellationToken cancellationToken = default)
-    {
-        if (messages.Count == 0) return false;
-        var evidence = messages.ToDictionary(message => message.Id);
-        if (edits.Any(edit => edit.EvidenceMessageIds.Count == 0
-                || edit.EvidenceMessageIds.Any(id => !evidence.ContainsKey(id))))
-            return false;
-
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
-
-        foreach (var edit in edits)
-        {
-            var effectiveAt = edit.EvidenceMessageIds.Max(id => evidence[id].CreatedAt);
-            await using var insert = new NpgsqlCommand("""
-                INSERT INTO memory_write_candidates (
-                    id, owner_user_id, agent_id, action, content, content_hash,
-                    origin, effective_at, evidence_message_ids, dream_maintenance_run_id)
-                VALUES (gen_random_uuid(), @owner_user_id, @agent_id, @action, @content,
-                    @content_hash, 'dream', @effective_at, @evidence_message_ids, @run_id)
-                ON CONFLICT (owner_user_id, agent_id, origin, action, content_hash)
-                    WHERE status IN ('pending', 'processing')
-                DO NOTHING;
-                """, connection, transaction);
-            insert.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
-            insert.Parameters.AddWithValue("agent_id", run.AgentId);
-            insert.Parameters.AddWithValue("run_id", run.Id);
-            insert.Parameters.AddWithValue("action", edit.Action.ToContractValue());
-            insert.Parameters.AddWithValue("content", edit.Content);
-            insert.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea,
-                SHA256.HashData(Encoding.UTF8.GetBytes(edit.Content)));
-            insert.Parameters.AddWithValue("effective_at", effectiveAt);
-            insert.Parameters.AddWithValue("evidence_message_ids", edit.EvidenceMessageIds.ToArray());
-            await insert.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        if (await InsertReceiptsAsync(connection, transaction, run,
-                messages, "processed", cancellationToken)
-            != messages.Count)
-        {
-            await transaction.RollbackAsync(cancellationToken);
-            return false;
-        }
-        var terminal = run.ProviderCalls >= MaxProviderCallsPerCycle;
-        var changed = await AdvanceRunAsync(connection, transaction, run,
-            processed: messages.Count, skipped: 0,
-            cursorPath: run.CursorPath, terminal, cancellationToken);
-        if (!changed) return false;
-        await transaction.CommitAsync(cancellationToken);
-        return true;
-    }
-
-    internal async Task<bool> RecordOversizedDreamMessageAsync(
-        MaintenanceRun run,
-        DreamMessage message,
-        CancellationToken cancellationToken = default)
-    {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
-        if (await InsertReceiptsAsync(connection, transaction, run, [message],
-                "skipped_oversized", cancellationToken) != 1)
-        {
-            await transaction.RollbackAsync(cancellationToken);
-            return false;
-        }
-        var changed = await AdvanceRunAsync(connection, transaction, run,
-            processed: 0, skipped: 1,
-            cursorPath: run.CursorPath, terminal: false, cancellationToken);
-        if (!changed) return false;
-        await transaction.CommitAsync(cancellationToken);
-        return true;
-    }
-
-    internal async Task<IReadOnlyList<MemoryWikiStore.WikiPage>> LoadConsolidationPagesAsync(
-        MaintenanceRun run,
-        int limit,
-        CancellationToken cancellationToken = default)
-    {
-        const string sql = """
-            SELECT id, path, title, markdown, created_at, updated_at
-            FROM agent_memory_wiki_pages
-            WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
-              AND updated_at <= @cutoff_at
-              AND (@cursor_path::text IS NULL OR path > @cursor_path)
-            ORDER BY path, id
-            LIMIT @limit;
-            """;
-        var pages = new List<MemoryWikiStore.WikiPage>();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
-        command.Parameters.AddWithValue("agent_id", run.AgentId);
-        command.Parameters.AddWithValue("cutoff_at", run.CutoffAt);
-        command.Parameters.AddWithValue("cursor_path", NpgsqlDbType.Text,
-            (object?)run.CursorPath ?? DBNull.Value);
-        command.Parameters.AddWithValue("limit", limit);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-            pages.Add(new MemoryWikiStore.WikiPage(
-                reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
-                reader.GetDateTime(4), reader.GetDateTime(5)));
-        return pages;
-    }
-
-    internal async Task<bool> ApplyConsolidationAsync(
-        MaintenanceRun run,
-        IReadOnlyList<MemoryWikiStore.WikiPage> suppliedPages,
-        IReadOnlyList<Guid> deletePageIds,
-        string? cursorPath,
-        bool providerCallRegistered,
-        int? processedCount = null,
-        CancellationToken cancellationToken = default)
-    {
-        var supplied = suppliedPages.ToDictionary(page => page.Id);
-        if (deletePageIds.Count != deletePageIds.Distinct().Count()
-            || deletePageIds.Any(id => !supplied.ContainsKey(id))) return false;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
-        await using (var observed = new NpgsqlCommand("""
-            SELECT id, updated_at
-            FROM agent_memory_wiki_pages
-            WHERE id = ANY(@ids) AND owner_user_id = @owner_user_id AND agent_id = @agent_id
-            FOR UPDATE;
-            """, connection, transaction))
-        {
-            observed.Parameters.AddWithValue("ids", supplied.Keys.ToArray());
-            observed.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
-            observed.Parameters.AddWithValue("agent_id", run.AgentId);
-            var matched = 0;
-            await using var reader = await observed.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                if (!supplied.TryGetValue(reader.GetGuid(0), out var page)
-                    || page.UpdatedAt != reader.GetDateTime(1))
-                {
-                    await reader.DisposeAsync();
-                    await transaction.RollbackAsync(cancellationToken);
-                    return false;
-                }
-                matched++;
-            }
-            if (matched != supplied.Count)
-            {
-                await reader.DisposeAsync();
-                await transaction.RollbackAsync(cancellationToken);
-                return false;
-            }
-        }
-        foreach (var id in deletePageIds.Order())
-        {
-            var page = supplied[id];
-            await using var delete = new NpgsqlCommand("""
-                DELETE FROM agent_memory_wiki_pages
-                WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
-                  AND updated_at = @updated_at;
-                """, connection, transaction);
-            delete.Parameters.AddWithValue("id", id);
-            delete.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
-            delete.Parameters.AddWithValue("agent_id", run.AgentId);
-            delete.Parameters.AddWithValue("updated_at", page.UpdatedAt);
-            if (await delete.ExecuteNonQueryAsync(cancellationToken) != 1)
-            {
-                await transaction.RollbackAsync(cancellationToken);
-                return false;
-            }
-        }
-        var terminal = providerCallRegistered
-            && run.ProviderCalls >= MaxProviderCallsPerCycle;
-        var changed = await AdvanceRunAsync(connection, transaction, run,
-            processedCount ?? suppliedPages.Count, 0, cursorPath, terminal, cancellationToken);
-        if (!changed) return false;
-        await transaction.CommitAsync(cancellationToken);
-        return true;
-    }
-
-    internal async Task<bool> SkipOversizedConsolidationPageAsync(
-        MaintenanceRun run,
-        MemoryWikiStore.WikiPage page,
-        CancellationToken cancellationToken = default)
-    {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
-        var changed = await AdvanceRunAsync(connection, transaction, run,
-            processed: 0, skipped: 1,
-            cursorPath: page.Path, terminal: false, cancellationToken);
-        if (!changed) return false;
-        await transaction.CommitAsync(cancellationToken);
-        return true;
-    }
-
-    internal Task<bool> CompleteAsync(MaintenanceRun run, CancellationToken cancellationToken = default) =>
-        TransitionAsync(run, null, """
-            UPDATE memory_maintenance_runs
-            SET status = 'succeeded', completed_at = clock_timestamp(), locked_at = NULL,
-                lease_id = NULL, cursor_path = NULL, last_error = NULL,
-                updated_at = clock_timestamp()
-            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
-              AND status = 'processing' AND lease_id = @lease_id;
-            """, cancellationToken);
-
-    internal Task<bool> ReleaseAsync(MaintenanceRun run, CancellationToken cancellationToken = default) =>
-        TransitionAsync(run, null, """
-            UPDATE memory_maintenance_runs
-            SET status = 'pending', available_at = clock_timestamp(), locked_at = NULL,
-                lease_id = NULL, updated_at = clock_timestamp()
-            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
-              AND status = 'processing' AND lease_id = @lease_id;
-            """, cancellationToken);
-
-    internal async Task<bool> FailOrRetryAsync(
-        MaintenanceRun run,
-        string error,
-        CancellationToken cancellationToken = default)
-    {
-        const string sql = """
-            UPDATE memory_maintenance_runs
-            SET status = CASE
-                    WHEN attempts + 1 >= @maximum_attempts
-                         OR provider_calls >= @maximum_provider_calls THEN 'failed'
-                    ELSE 'pending'
-                END,
-                attempts = attempts + 1,
-                completed_at = CASE
-                    WHEN attempts + 1 >= @maximum_attempts
-                         OR provider_calls >= @maximum_provider_calls
-                        THEN clock_timestamp()
-                    ELSE NULL
-                END,
-                available_at = CASE
-                    WHEN attempts + 1 >= @maximum_attempts
-                         OR provider_calls >= @maximum_provider_calls THEN available_at
-                    ELSE clock_timestamp()
-                        + make_interval(secs => LEAST(900, (attempts + 1) * 30))
-                END,
-                locked_at = NULL, lease_id = NULL, last_error = @error,
-                updated_at = clock_timestamp()
-            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
-              AND status = 'processing' AND lease_id = @lease_id;
-            """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        AddScopeParameters(command, run);
-        command.Parameters.AddWithValue("error",
-            error.Length <= 1_000 ? error : error[..1_000]);
-        command.Parameters.AddWithValue("maximum_attempts", MaxAttempts);
-        command.Parameters.AddWithValue("maximum_provider_calls", MaxProviderCallsPerCycle);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
-    }
-
-    internal async Task<MaintenanceStatus> GetStatusAsync(
-        Guid ownerUserId,
-        Guid agentId,
-        CancellationToken cancellationToken = default)
-    {
-        const string sql = """
-            SELECT EXISTS (SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id);
-            SELECT
-              (SELECT count(*) FROM agent_memory_wiki_pages page
-               WHERE page.owner_user_id = @owner_user_id AND page.agent_id = @agent_id),
-              (SELECT count(*) FROM messages message
-               JOIN conversations conversation
-                 ON conversation.id = message.conversation_id
-                AND conversation.owner_user_id = message.owner_user_id
-               LEFT JOIN runs run ON run.id = message.run_id
-               WHERE message.owner_user_id = @owner_user_id
-                 AND conversation.agent_id = @agent_id
-                 AND (message.role = 'user' OR (message.role = 'assistant'
-                     AND (message.run_id IS NULL OR run.status = 'succeeded')))
-                 AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
-                     WHERE receipt.source_message_id = message.id)),
-              (SELECT max(completed_at) FROM memory_maintenance_runs
-               WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
-                 AND kind = 'dream' AND status = 'succeeded'),
-              (SELECT max(completed_at) FROM memory_maintenance_runs
-               WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
-                 AND kind = 'consolidate' AND status = 'succeeded');
-            SELECT DISTINCT ON (kind)
-                   kind, status, cutoff_at, provider_calls, processed_count, skipped_count,
-                   attempts, available_at, last_error, created_at, updated_at, completed_at
-            FROM memory_maintenance_runs
-            WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
-            ORDER BY kind, created_at DESC, id DESC;
-            """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        command.Parameters.AddWithValue("agent_id", agentId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return new MaintenanceStatus(false, 0, 0, null, null, []);
-        await reader.NextResultAsync(cancellationToken);
-        await reader.ReadAsync(cancellationToken);
-        var pageCount = reader.GetInt64(0);
-        var backlog = reader.GetInt64(1);
-        DateTime? lastDreamSuccess = reader.IsDBNull(2) ? null : reader.GetDateTime(2);
-        DateTime? lastConsolidationSuccess = reader.IsDBNull(3) ? null : reader.GetDateTime(3);
-        await reader.NextResultAsync(cancellationToken);
-        var runs = new List<MaintenanceRunStatus>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            var kind = reader.GetString(0);
-            if (!seen.Add(kind)) continue;
-            runs.Add(new MaintenanceRunStatus(kind, reader.GetString(1), reader.GetDateTime(2),
-                reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6),
-                reader.GetDateTime(7), reader.IsDBNull(8) ? null : reader.GetString(8),
-                reader.GetDateTime(9), reader.GetDateTime(10),
-                reader.IsDBNull(11) ? null : reader.GetDateTime(11)));
-        }
-        return new MaintenanceStatus(
-            true, pageCount, backlog, lastDreamSuccess, lastConsolidationSuccess, runs);
-    }
-
-    private static async Task<int> InsertReceiptsAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        MaintenanceRun run,
-        IReadOnlyList<DreamMessage> messages,
-        string outcome,
-        CancellationToken cancellationToken)
-    {
-        var inserted = 0;
-        foreach (var message in messages)
-        {
-            await using var command = new NpgsqlCommand("""
-                INSERT INTO memory_dream_receipts (
-                    source_message_id, owner_user_id, agent_id, maintenance_run_id,
-                    outcome, content_hash, projection_version)
-                SELECT message.id, @owner_user_id, @agent_id, @run_id,
-                       @outcome, @content_hash, @projection_version
-                FROM messages message
-                JOIN conversations conversation
-                  ON conversation.id = message.conversation_id
-                 AND conversation.owner_user_id = message.owner_user_id
-                 AND conversation.agent_id = @agent_id
-                WHERE message.id = @message_id
-                  AND message.owner_user_id = @owner_user_id
-                ON CONFLICT (source_message_id) DO NOTHING;
-                """, connection, transaction);
-            command.Parameters.AddWithValue("message_id", message.Id);
-            command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
-            command.Parameters.AddWithValue("agent_id", run.AgentId);
-            command.Parameters.AddWithValue("run_id", run.Id);
-            command.Parameters.AddWithValue("outcome", outcome);
-            command.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea,
-                SHA256.HashData(Encoding.UTF8.GetBytes(message.Content)));
-            command.Parameters.AddWithValue(
-                "projection_version", AttachmentIndexProjection.Version);
-            inserted += await command.ExecuteNonQueryAsync(cancellationToken);
-        }
-        return inserted;
-    }
-
     private static async Task<bool> LockLeaseAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -591,52 +1938,107 @@ internal sealed class MemoryMaintenanceStore
         return await command.ExecuteScalarAsync(cancellationToken) is Guid;
     }
 
-    private static async Task<bool> AdvanceRunAsync(
+    private static ConsolidationPage ReadConsolidationPage(NpgsqlDataReader reader) => new(
+        new MemoryWikiStore.WikiPage(
+            reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+            reader.GetString(3), reader.GetDateTime(4), reader.GetDateTime(5),
+            reader.GetInt64(6)),
+        reader.GetFieldValue<byte[]>(7), reader.GetFieldValue<byte[]>(8),
+        reader.GetString(9), reader.GetInt32(10),
+        reader.IsDBNull(11) ? null : reader.GetGuid(11),
+        reader.IsDBNull(12) ? null : reader.GetInt64(12),
+        reader.IsDBNull(13) ? null : reader.GetInt64(13));
+
+    private static async Task ValidateConsolidationPagesAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        MaintenanceRun run,
+        IReadOnlyDictionary<Guid, MemoryWikiStore.WikiPage> supplied,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT id, revision, updated_at
+            FROM agent_memory_wiki_pages
+            WHERE id=ANY(@ids) AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+            FOR UPDATE;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("ids", supplied.Keys.ToArray());
+        command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+        command.Parameters.AddWithValue("agent_id", run.AgentId);
+        var matched = 0;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            if (!supplied.TryGetValue(reader.GetGuid(0), out var page)
+                || page.Revision != reader.GetInt64(1)
+                || page.UpdatedAt != reader.GetDateTime(2))
+            {
+                await reader.DisposeAsync();
+                throw new ConsolidationProjectionChangedException();
+            }
+            matched++;
+        }
+        if (matched != supplied.Count)
+        {
+            await reader.DisposeAsync();
+            throw new ConsolidationProjectionChangedException();
+        }
+    }
+
+    private static async Task<bool> AdvanceConsolidationUnitAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         MaintenanceRun run,
         int processed,
-        int skipped,
-        string? cursorPath,
-        bool terminal,
+        int databasePages,
+        int candidateCount,
+        int ambiguousCount,
+        int chunkCount,
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
             UPDATE memory_maintenance_runs
-            SET status = CASE WHEN @terminal THEN 'succeeded' ELSE 'pending' END,
+            SET status = CASE
+                    WHEN provider_calls >= provider_call_limit
+                      OR database_pages + @database_pages >= @database_page_limit
+                    THEN 'succeeded' ELSE 'pending' END,
                 processed_count = processed_count + @processed,
-                skipped_count = skipped_count + @skipped,
-                cursor_path = @cursor_path,
-                completed_at = CASE WHEN @terminal THEN clock_timestamp() ELSE NULL END,
+                database_pages = database_pages + @database_pages,
+                candidate_count = candidate_count + @candidate_count,
+                ambiguous_count = ambiguous_count + @ambiguous_count,
+                chunk_count = chunk_count + @chunk_count,
+                completed_at = CASE
+                    WHEN provider_calls >= provider_call_limit
+                      OR database_pages + @database_pages >= @database_page_limit
+                    THEN clock_timestamp() ELSE NULL END,
                 available_at = clock_timestamp(), locked_at = NULL, lease_id = NULL,
-                last_error = NULL, updated_at = clock_timestamp()
+                attempts = 0, last_error = NULL, updated_at = clock_timestamp()
             WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
-              AND status = 'processing' AND lease_id = @lease_id;
+              AND kind='consolidate' AND status = 'processing' AND lease_id = @lease_id;
             """, connection, transaction);
-        command.Parameters.AddWithValue("terminal", terminal);
         command.Parameters.AddWithValue("processed", processed);
-        command.Parameters.AddWithValue("skipped", skipped);
-        command.Parameters.AddWithValue("cursor_path", NpgsqlDbType.Text,
-            (object?)cursorPath ?? DBNull.Value);
-        command.Parameters.AddWithValue("id", run.Id);
-        command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
-        command.Parameters.AddWithValue("agent_id", run.AgentId);
-        command.Parameters.AddWithValue("lease_id", run.LeaseId);
+        command.Parameters.AddWithValue("database_pages", databasePages);
+        command.Parameters.AddWithValue("database_page_limit",
+            MaxConsolidationDatabasePagesPerDay);
+        command.Parameters.AddWithValue("candidate_count", candidateCount);
+        command.Parameters.AddWithValue("ambiguous_count", ambiguousCount);
+        command.Parameters.AddWithValue("chunk_count", chunkCount);
+        AddScopeParameters(command, run);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     private async Task<bool> TransitionAsync(
         MaintenanceRun run,
-        string? error,
         string sql,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? databasePageLimit = null)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         AddScopeParameters(command, run);
-        if (error is not null)
-            command.Parameters.AddWithValue("error", error.Length <= 1_000 ? error : error[..1_000]);
+        if (databasePageLimit is not null)
+            command.Parameters.AddWithValue("database_page_limit", databasePageLimit.Value);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
@@ -650,19 +2052,77 @@ internal sealed class MemoryMaintenanceStore
 
     internal enum MaintenanceKind { Dream, Consolidate }
     internal sealed record MaintenanceRun(
-        Guid Id, Guid OwnerUserId, Guid AgentId, MaintenanceKind Kind,
+        Guid Id, Guid OwnerUserId, Guid AgentId, Guid? ConversationId,
+        bool DreamIdleTailEligible, MaintenanceKind Kind,
         DateTime CutoffAt, string? CursorPath, int ProviderCalls,
-        int ProcessedCount, int SkippedCount, int Attempts, Guid LeaseId);
+        int ProcessedCount, int SkippedCount, int Attempts, Guid LeaseId,
+        long? TargetRevision = null, int TargetPageCount = 0,
+        int ProviderCallLimit = BaselineConsolidationProviderCalls,
+        int DatabasePages = 0, int CandidateCount = 0,
+        int AmbiguousCount = 0, int ChunkCount = 0,
+        bool ConsolidationComplete = false,
+        bool EmbeddingUnavailable = false)
+    {
+        internal MaintenanceRun(
+            Guid id, Guid ownerUserId, Guid agentId, MaintenanceKind kind,
+            DateTime cutoffAt, string? cursorPath, int providerCalls,
+            int processedCount, int skippedCount, int attempts, Guid leaseId)
+            : this(id, ownerUserId, agentId, null, false, kind, cutoffAt, cursorPath,
+                providerCalls, processedCount, skippedCount, attempts, leaseId)
+        {
+        }
+    }
     internal sealed record DreamMessage(
-        Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt);
+        Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt,
+        Guid? RunId = null, DateTime? StageOneCompletedAt = null);
     internal sealed record DreamEdit(
         MemoryEditAction Action, string Content, IReadOnlyList<Guid> EvidenceMessageIds);
+    internal sealed record DreamMessageBatch(
+        IReadOnlyList<DreamMessage> Messages, bool HasMore);
+    internal sealed record DreamPage(
+        Guid Id, Guid ConversationId, int Stage, int StageItemCursor,
+        int StageCharacterOffset, DateTime? StageOneCompletedAt,
+        DateTime? StageTwoCompletedAt, DateTime? StageThreeCompletedAt,
+        DateTime AvailableAt, IReadOnlyList<DreamMessage> Messages);
+    internal sealed record ConsolidationEmbeddingPage(
+        Guid PageId, long Revision, string RoutingText);
+    internal sealed record ConsolidationPage(
+        MemoryWikiStore.WikiPage Page, byte[] ContentHash, byte[] NormalizedHash,
+        string RoutingText, int ChunkOffset, Guid? ChunkKeepPageId,
+        long? ChunkKeepRevision, long? ChunkSnapshotRevision);
+    internal sealed record ConsolidationNeighborhood(
+        ConsolidationPage Target, IReadOnlyList<ConsolidationPage> Candidates);
     internal sealed record MaintenanceStatus(
         bool Exists, long PageCount, long DreamBacklog,
         DateTime? LastDreamSuccessAt, DateTime? LastConsolidationSuccessAt,
-        IReadOnlyList<MaintenanceRunStatus> Runs);
+        long PendingDreamPages, long DelayedDreamPages,
+        long StageOnePages, long StageTwoPages, long StageThreePages,
+        long ActiveDreamTranscripts,
+        IReadOnlyList<MaintenanceRunStatus> Runs,
+        IReadOnlyList<DreamTranscriptStatus> Transcripts,
+        ConsolidationStatus? Consolidation = null);
     internal sealed record MaintenanceRunStatus(
-        string Kind, string Status, DateTime CutoffAt, int ProviderCalls,
+        string Kind, Guid? ConversationId, string Status, DateTime CutoffAt, int ProviderCalls,
         int ProcessedCount, int SkippedCount, int Attempts, DateTime AvailableAt,
-        string? LastError, DateTime CreatedAt, DateTime UpdatedAt, DateTime? CompletedAt);
+        string? LastError, DateTime CreatedAt, DateTime UpdatedAt, DateTime? CompletedAt,
+        long? TargetRevision, int TargetPageCount, int ProviderCallLimit,
+        int DatabasePages, int CandidateCount, int AmbiguousCount, int ChunkCount,
+        bool ConsolidationComplete, bool EmbeddingUnavailable);
+    internal sealed record DreamTranscriptStatus(
+        Guid ConversationId, string Title, long BacklogMessages, long OpenPages,
+        long StageOnePages, long StageTwoPages, long StageThreePages,
+        DateTime? NextEligibleAt, DateTime? LastDreamedAt, string? ActiveStatus);
+    internal sealed record ConsolidationStatus(
+        long CurrentRevision, long LastConsolidatedRevision,
+        DateTime? LastFullSweepAt, long DirtyIndexPages, long PendingReviewPages,
+        long EmbeddedPages, long ActiveChunkPages, DateTime? OldestUnreviewedAt,
+        long WikiChangesLastSevenDays, long PagesReviewedLastSevenDays);
+}
+
+internal sealed class DreamProjectionChangedException : Exception
+{
+}
+
+internal sealed class ConsolidationProjectionChangedException : Exception
+{
 }

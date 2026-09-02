@@ -128,6 +128,15 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             provider, input, expectedDimensions, cancellationToken),
         $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
 
+    public async Task<IReadOnlyList<float[]>> EmbedBatchAsync(
+        ProviderConfig provider,
+        IReadOnlyList<string> inputs,
+        int expectedDimensions,
+        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => embeddingTransport.EmbedBatchAsync(
+            provider, inputs, expectedDimensions, cancellationToken),
+        $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
+
     public int GetDimensions(ProviderConfig provider) =>
         provider.EmbeddingDimensions
         ?? throw new InvalidOperationException(

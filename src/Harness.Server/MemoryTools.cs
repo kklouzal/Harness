@@ -573,13 +573,13 @@ internal sealed class MemoryStore
 
             SELECT attachment.original_file_name, attachment.kind, attachment.media_type,
                    attachment.byte_length, encode(attachment.sha256, 'hex'),
-                   CASE WHEN lower(split_part(COALESCE(attachment.media_type, ''), ';', 1)) LIKE 'text/%'
-                              OR lower(split_part(COALESCE(attachment.media_type, ''), ';', 1)) IN (
+                   CASE WHEN btrim(lower(split_part(COALESCE(attachment.media_type, ''), ';', 1))) LIKE 'text/%'
+                              OR btrim(lower(split_part(COALESCE(attachment.media_type, ''), ';', 1))) IN (
                                   'application/json', 'application/ld+json',
                                   'application/xml', 'application/yaml', 'application/x-yaml',
                                   'application/javascript', 'application/x-javascript')
-                              OR lower(split_part(COALESCE(attachment.media_type, ''), ';', 1)) LIKE 'application/%+json'
-                              OR lower(split_part(COALESCE(attachment.media_type, ''), ';', 1)) LIKE 'application/%+xml'
+                              OR btrim(lower(split_part(COALESCE(attachment.media_type, ''), ';', 1))) LIKE 'application/%+json'
+                              OR btrim(lower(split_part(COALESCE(attachment.media_type, ''), ';', 1))) LIKE 'application/%+xml'
                         THEN substring(attachment.content from 1 for @text_prefix_bytes)
                         ELSE NULL END,
                    octet_length(attachment.content) > @text_prefix_bytes
@@ -831,13 +831,13 @@ internal sealed class MemoryStore
 
             SELECT original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'),
-                   CASE WHEN lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'text/%'
-                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) IN (
+                   CASE WHEN btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'text/%'
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) IN (
                                   'application/json', 'application/ld+json',
                                   'application/xml', 'application/yaml', 'application/x-yaml',
                                   'application/javascript', 'application/x-javascript')
-                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'application/%+json'
-                              OR lower(split_part(COALESCE(media_type, ''), ';', 1)) LIKE 'application/%+xml'
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+json'
+                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+xml'
                         THEN substring(content from 1 for @text_prefix_bytes)
                         ELSE NULL END,
                    octet_length(content) > @text_prefix_bytes

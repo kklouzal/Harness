@@ -519,6 +519,12 @@ internal interface IProviderEmbeddingCapability
         string input,
         int expectedDimensions,
         CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<float[]>> EmbedBatchAsync(
+        ProviderConfig provider,
+        IReadOnlyList<string> inputs,
+        int expectedDimensions,
+        CancellationToken cancellationToken);
 }
 
 internal sealed class ProviderPluginDescriptorCatalog

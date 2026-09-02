@@ -135,4 +135,17 @@ internal static class MemoryCompletionSchemas
             required = new[] { "groups" }
         }));
 
+    internal static readonly HarnessJsonSchema ConsolidationChunk = new(
+        "memory_consolidation_chunk_decision",
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            additionalProperties = false,
+            properties = new
+            {
+                covered = new { type = "boolean" }
+            },
+            required = new[] { "covered" }
+        }));
+
 }

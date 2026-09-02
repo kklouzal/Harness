@@ -52,7 +52,7 @@ internal sealed class MemoryWikiStore
                 WHERE page.owner_user_id = @owner_user_id
                   AND page.agent_id = @agent_id
             )
-            SELECT id, path, title, markdown, created_at, updated_at
+            SELECT id, path, title, markdown, created_at, updated_at, revision
             FROM scored
             WHERE lexical_score > 0
             ORDER BY lexical_score DESC, updated_at DESC, path, id
@@ -81,7 +81,7 @@ internal sealed class MemoryWikiStore
         CancellationToken cancellationToken = default)
     {
         const string sql = """
-            SELECT id, path, title, markdown, created_at, updated_at
+            SELECT id, path, title, markdown, created_at, updated_at, revision
             FROM agent_memory_wiki_pages
             WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id AND path = @path;
             """;
@@ -96,7 +96,7 @@ internal sealed class MemoryWikiStore
         CancellationToken cancellationToken = default)
     {
         const string sql = """
-            SELECT id, path, title, markdown, created_at, updated_at
+            SELECT id, path, title, markdown, created_at, updated_at, revision
             FROM agent_memory_wiki_pages
             WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id AND id = @id;
             """;
@@ -111,7 +111,7 @@ internal sealed class MemoryWikiStore
         CancellationToken cancellationToken = default)
     {
         const string sql = """
-            SELECT id, path, title, markdown, created_at, updated_at
+            SELECT id, path, title, markdown, created_at, updated_at, revision
             FROM agent_memory_wiki_pages
             WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
             ORDER BY updated_at DESC, path, id
@@ -148,7 +148,7 @@ internal sealed class MemoryWikiStore
                 markdown = EXCLUDED.markdown,
                 updated_at = GREATEST(
                     clock_timestamp(), agent_memory_wiki_pages.updated_at + interval '1 microsecond')
-            RETURNING id, path, title, markdown, created_at, updated_at;
+            RETURNING id, path, title, markdown, created_at, updated_at, revision;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -166,7 +166,7 @@ internal sealed class MemoryWikiStore
 
     private static WikiPage ReadPage(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
-        reader.GetDateTime(4), reader.GetDateTime(5));
+        reader.GetDateTime(4), reader.GetDateTime(5), reader.GetInt64(6));
 
     private async Task<WikiPage?> GetSingleAsync(
         string sql,
@@ -187,7 +187,8 @@ internal sealed class MemoryWikiStore
     }
 
     internal sealed record WikiPage(
-        Guid Id, string Path, string Title, string Markdown, DateTime CreatedAt, DateTime UpdatedAt);
+        Guid Id, string Path, string Title, string Markdown, DateTime CreatedAt,
+        DateTime UpdatedAt, long Revision = 0);
 }
 
 internal sealed class MemoryEditQueue
@@ -223,7 +224,7 @@ internal sealed class MemoryEditQueue
                 origin,
                 action,
                 content_hash)
-                WHERE status IN ('pending', 'processing')
+                WHERE status IN ('pending', 'processing') AND origin='explicit'
             DO UPDATE SET id = memory_write_candidates.id
             RETURNING id, action, content;
             """;
@@ -580,6 +581,35 @@ internal sealed class MemoryEditQueue
               AND status = 'processing' AND lease_id = @lease_id;
             """, cancellationToken);
 
+    internal Task<bool> RetryOrFailBatchAsync(
+        IReadOnlyList<MemoryEditRequest> requests,
+        string error,
+        int maximumAttempts,
+        CancellationToken cancellationToken = default)
+    {
+        if (maximumAttempts < 1) return Task.FromResult(false);
+        return TransitionBatchAsync(requests, error, """
+            WITH threshold AS (
+                SELECT COALESCE(max(attempts), 0) + 1 >= @maximum_attempts AS terminal
+                FROM memory_write_candidates
+                WHERE id=ANY(@ids) AND owner_user_id=@owner_user_id
+                  AND agent_id=@agent_id AND status='processing' AND lease_id=@lease_id
+            )
+            UPDATE memory_write_candidates candidate
+            SET status=CASE WHEN threshold.terminal THEN 'failed' ELSE 'pending' END,
+                attempts=candidate.attempts + 1,
+                available_at=CASE WHEN threshold.terminal THEN candidate.available_at
+                    ELSE clock_timestamp() + make_interval(
+                        secs => LEAST(900, (candidate.attempts + 1) * 30)) END,
+                locked_at=NULL, lease_id=NULL, last_error=@error,
+                updated_at=clock_timestamp()
+            FROM threshold
+            WHERE candidate.id=ANY(@ids) AND candidate.owner_user_id=@owner_user_id
+              AND candidate.agent_id=@agent_id AND candidate.status='processing'
+              AND candidate.lease_id=@lease_id;
+            """, cancellationToken, maximumAttempts);
+    }
+
     internal Task<bool> ReleaseBatchAsync(
         IReadOnlyList<MemoryEditRequest> requests,
         CancellationToken cancellationToken = default) =>
@@ -608,7 +638,8 @@ internal sealed class MemoryEditQueue
         IReadOnlyList<MemoryEditRequest> requests,
         string? error,
         string sql,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? maximumAttempts = null)
     {
         if (requests.Count == 0) return true;
         if (!TryGetBatchScope(requests, out var first, out var ids)) return false;
@@ -620,12 +651,26 @@ internal sealed class MemoryEditQueue
         command.Parameters.AddWithValue("owner_user_id", first.OwnerUserId);
         command.Parameters.AddWithValue("agent_id", first.AgentId);
         command.Parameters.AddWithValue("lease_id", first.LeaseId);
+        if (maximumAttempts is not null)
+            command.Parameters.AddWithValue("maximum_attempts", maximumAttempts.Value);
         if (error is not null)
             command.Parameters.AddWithValue("error", error.Length <= 1_000 ? error : error[..1_000]);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != requests.Count)
+        var transitioned = await command.ExecuteNonQueryAsync(cancellationToken);
+        if (transitioned != requests.Count)
         {
-            await transaction.RollbackAsync(cancellationToken);
-            return false;
+            // Page invalidation may legitimately delete one dreamed member of an
+            // in-flight curator batch. Transition every surviving member together,
+            // but still reject a genuinely stale or partially stolen lease.
+            await using var remaining = new NpgsqlCommand("""
+                SELECT count(*) FROM memory_write_candidates WHERE id=ANY(@ids);
+                """, connection, transaction);
+            remaining.Parameters.AddWithValue("ids", ids);
+            var existing = (long)(await remaining.ExecuteScalarAsync(cancellationToken))!;
+            if (transitioned == 0 || existing != transitioned)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
         }
         await transaction.CommitAsync(cancellationToken);
         return true;

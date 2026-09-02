@@ -73,32 +73,48 @@ internal sealed class StorageGovernanceStore
                  JOIN messages message ON message.id=memory.source_message_id
                  JOIN conversations conversation ON conversation.id=message.conversation_id
                  JOIN memory_dream_receipts receipt ON receipt.source_message_id=message.id
-                 JOIN memory_maintenance_runs dream ON dream.id=receipt.maintenance_run_id
+                    AND receipt.stage=3
+                 JOIN memory_dream_pages dream_page ON dream_page.id=receipt.page_id
                 WHERE memory.owner_user_id=@owner AND message.created_at < @cutoff
                   AND receipt.outcome='processed' AND receipt.content_hash=memory.content_hash
                   AND receipt.projection_version=@projection_version
-                  AND dream.status='succeeded'
+                  AND dream_page.stage_three_completed_at IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM memory_write_candidates active_candidate
                     WHERE active_candidate.owner_user_id=@owner
                       AND active_candidate.agent_id=conversation.agent_id
                       AND active_candidate.origin='dream'
+                      AND (active_candidate.dream_page_id=receipt.page_id
+                        OR (active_candidate.dream_page_id IS NULL
+                          AND active_candidate.evidence_message_ids @> ARRAY[message.id]))
                       AND active_candidate.status IN ('pending', 'processing'))
                   AND NOT EXISTS (SELECT 1 FROM memory_write_candidates candidate
                     WHERE candidate.owner_user_id=@owner AND candidate.agent_id=conversation.agent_id
-                      AND candidate.origin='dream' AND candidate.evidence_message_ids @> ARRAY[message.id]
-                      AND candidate.dream_maintenance_run_id=receipt.maintenance_run_id
+                      AND candidate.origin='dream'
+                      AND (candidate.dream_page_id=receipt.page_id
+                        OR (candidate.dream_page_id IS NULL
+                          AND candidate.evidence_message_ids @> ARRAY[message.id]))
                       AND candidate.status='failed')
                   AND EXISTS (SELECT 1 FROM memory_maintenance_runs consolidation
                     WHERE consolidation.owner_user_id=@owner
                       AND consolidation.agent_id=conversation.agent_id
                       AND consolidation.kind='consolidate' AND consolidation.status='succeeded'
+                      AND consolidation.consolidation_complete
+                      AND consolidation.target_revision IS NOT NULL
+                      AND consolidation.skipped_count=0
                       AND consolidation.cursor_path IS NULL
+                      AND NOT EXISTS (
+                        SELECT 1 FROM agent_memory_wiki_pages newer_page
+                        WHERE newer_page.owner_user_id=consolidation.owner_user_id
+                          AND newer_page.agent_id=consolidation.agent_id
+                          AND newer_page.revision > consolidation.target_revision)
                       AND consolidation.cutoff_at >= GREATEST(receipt.created_at, COALESCE((
                         SELECT max(candidate.updated_at) FROM memory_write_candidates candidate
                         WHERE candidate.owner_user_id=@owner AND candidate.agent_id=conversation.agent_id
                           AND candidate.origin='dream'
-                          AND candidate.dream_maintenance_run_id=receipt.maintenance_run_id
-                          AND candidate.evidence_message_ids @> ARRAY[message.id]), receipt.created_at),
+                          AND (candidate.dream_page_id=receipt.page_id
+                            OR (candidate.dream_page_id IS NULL
+                              AND candidate.evidence_message_ids @> ARRAY[message.id]))),
+                        receipt.created_at),
                         COALESCE((SELECT max(page.updated_at) FROM agent_memory_wiki_pages page
                           WHERE page.owner_user_id=@owner
                             AND page.agent_id=conversation.agent_id), receipt.created_at)))),
@@ -109,10 +125,15 @@ internal sealed class StorageGovernanceStore
                  JOIN conversations conversation ON conversation.id=message.conversation_id
                  LEFT JOIN runs run ON run.id=message.run_id
                 WHERE message.owner_user_id=@owner
-                  AND (message.role='user' OR (message.role='assistant'
-                    AND (message.run_id IS NULL OR run.status='succeeded')))
+                  AND message.role IN ('user','assistant')
+                  AND (message.run_id IS NULL
+                    OR (run.completed_at IS NOT NULL AND (
+                        (message.role='user' AND run.status IN (
+                            'succeeded','failed','cancelled'))
+                        OR (message.role='assistant' AND run.status='succeeded'))))
                   AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
-                    WHERE receipt.source_message_id=message.id)),
+                    WHERE receipt.source_message_id=message.id AND receipt.stage=3
+                      AND receipt.projection_version=@projection_version)),
               (SELECT count(*) FROM channel_inbound_events
                 WHERE owner_user_id=@owner AND content IS NOT NULL),
               (SELECT COALESCE(sum(octet_length(content)), 0) FROM channel_inbound_events
@@ -157,16 +178,20 @@ internal sealed class StorageGovernanceStore
             JOIN messages message ON message.id=memory.source_message_id
             JOIN conversations conversation ON conversation.id=message.conversation_id
             JOIN memory_dream_receipts receipt ON receipt.source_message_id=message.id
-            JOIN memory_maintenance_runs dream ON dream.id=receipt.maintenance_run_id
+                AND receipt.stage=3
+            JOIN memory_dream_pages dream_page ON dream_page.id=receipt.page_id
             WHERE message.created_at < @cutoff
               AND receipt.outcome='processed'
               AND receipt.content_hash=memory.content_hash
               AND receipt.projection_version=@projection_version
-              AND dream.status='succeeded'
+              AND dream_page.stage_three_completed_at IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM memory_write_candidates active_candidate
                 WHERE active_candidate.owner_user_id=message.owner_user_id
                   AND active_candidate.agent_id=conversation.agent_id
                   AND active_candidate.origin='dream'
+                  AND (active_candidate.dream_page_id=receipt.page_id
+                    OR (active_candidate.dream_page_id IS NULL
+                      AND active_candidate.evidence_message_ids @> ARRAY[message.id]))
                   AND active_candidate.status IN ('pending', 'processing'))
               AND NOT EXISTS (SELECT 1 FROM memory_index_retirements retirement
                               WHERE retirement.source_message_id=message.id)
@@ -174,26 +199,37 @@ internal sealed class StorageGovernanceStore
                 WHERE candidate.owner_user_id=message.owner_user_id
                   AND candidate.agent_id=conversation.agent_id
                   AND candidate.origin='dream'
-                  AND candidate.dream_maintenance_run_id=receipt.maintenance_run_id
-                  AND candidate.evidence_message_ids @> ARRAY[message.id]
+                  AND (candidate.dream_page_id=receipt.page_id
+                    OR (candidate.dream_page_id IS NULL
+                      AND candidate.evidence_message_ids @> ARRAY[message.id]))
                   AND candidate.status='failed')
               AND EXISTS (SELECT 1 FROM memory_maintenance_runs consolidation
                 WHERE consolidation.owner_user_id=message.owner_user_id
                   AND consolidation.agent_id=conversation.agent_id
                   AND consolidation.kind='consolidate' AND consolidation.status='succeeded'
+                  AND consolidation.consolidation_complete
+                  AND consolidation.target_revision IS NOT NULL
+                  AND consolidation.skipped_count=0
                   AND consolidation.cursor_path IS NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM agent_memory_wiki_pages newer_page
+                    WHERE newer_page.owner_user_id=consolidation.owner_user_id
+                      AND newer_page.agent_id=consolidation.agent_id
+                      AND newer_page.revision > consolidation.target_revision)
                   AND consolidation.cutoff_at >= GREATEST(receipt.created_at, COALESCE((
                     SELECT max(candidate.updated_at) FROM memory_write_candidates candidate
                     WHERE candidate.owner_user_id=message.owner_user_id
                       AND candidate.agent_id=conversation.agent_id
                       AND candidate.origin='dream'
-                      AND candidate.dream_maintenance_run_id=receipt.maintenance_run_id
-                      AND candidate.evidence_message_ids @> ARRAY[message.id]), receipt.created_at),
+                      AND (candidate.dream_page_id=receipt.page_id
+                        OR (candidate.dream_page_id IS NULL
+                          AND candidate.evidence_message_ids @> ARRAY[message.id]))),
+                    receipt.created_at),
                     COALESCE((SELECT max(page.updated_at) FROM agent_memory_wiki_pages page
                       WHERE page.owner_user_id=message.owner_user_id
                         AND page.agent_id=conversation.agent_id), receipt.created_at)))
             ORDER BY message.created_at, message.id
-            FOR UPDATE OF message SKIP LOCKED
+            FOR UPDATE OF dream_page SKIP LOCKED
             LIMIT @limit;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);

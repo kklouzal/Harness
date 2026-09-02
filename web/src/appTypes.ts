@@ -70,10 +70,20 @@ export type MemoryWikiPage = MemoryWikiPageSummary & { markdown: string }
 type MemoryMaintenanceRoutine = {
   status: 'pending' | 'processing' | 'succeeded' | 'failed'
   cutoffAt: string
+  conversationId: string | null
   providerCalls: number
-  callLimit: number
+  callLimit: number | null
   processedCount: number
   skippedCount: number
+  targetRevision: number | null
+  targetPageCount: number
+  databasePages: number
+  databasePageLimit: number | null
+  candidateCount: number
+  ambiguousCount: number
+  chunkCount: number
+  consolidationComplete: boolean
+  embeddingUnavailable: boolean
   attempts: number
   lastError: string | null
   completedAt: string | null
@@ -84,6 +94,43 @@ type MemoryMaintenanceRoutine = {
 export type MemoryMaintenanceStatus = {
   pageCount: number
   dreamBacklog: number
+  pendingDreamPages: number
+  delayedDreamPages: number
+  stageOnePages: number
+  stageTwoPages: number
+  stageThreePages: number
+  activeDreamTranscripts: number
+  idleTailHours: number
+  stageDelayHours: number
+  consolidationAssuranceDays: number
+  consolidationTargetCatchUpDays: number
+  consolidationHardCallLimit: number
+  consolidationProgress: {
+    currentRevision: number
+    lastConsolidatedRevision: number
+    lastFullSweepAt: string | null
+    dirtyIndexPages: number
+    pendingReviewPages: number
+    embeddedPages: number
+    activeChunkPages: number
+    oldestUnreviewedAt: string | null
+    wikiChangesLastSevenDays: number
+    pagesReviewedLastSevenDays: number
+    estimatedCatchUpDays: number
+    throughputWarning: boolean
+  } | null
+  transcripts: Array<{
+    conversationId: string
+    title: string
+    backlogMessages: number
+    openPages: number
+    stageOnePages: number
+    stageTwoPages: number
+    stageThreePages: number
+    nextEligibleAt: string | null
+    lastDreamedAt: string | null
+    activeStatus: 'pending' | 'processing' | null
+  }>
   dream: MemoryMaintenanceRoutine | null
   consolidation: MemoryMaintenanceRoutine | null
 }
