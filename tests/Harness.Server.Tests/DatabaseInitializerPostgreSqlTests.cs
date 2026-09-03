@@ -38,7 +38,10 @@ public sealed class DatabaseInitializerPostgreSqlTests
                   EXISTS (SELECT 1 FROM users WHERE id=@owner),
                   EXISTS (SELECT 1 FROM pg_constraint
                     WHERE conrelid='memory_maintenance_runs'::regclass
-                      AND conname='memory_maintenance_runs_conversation_scope_fkey');
+                      AND conname='memory_maintenance_runs_conversation_scope_fkey'),
+                  to_regclass('runs_channel_failure_projection_idx') IS NOT NULL,
+                  to_regclass('channel_outbox_presentation_work_idx') IS NOT NULL,
+                  to_regclass('channel_outbox_sending_lease_idx') IS NOT NULL;
                 """, verifyConnection);
             verify.Parameters.AddWithValue("owner", owner.Id);
             await using var reader = await verify.ExecuteReaderAsync();
@@ -48,6 +51,9 @@ public sealed class DatabaseInitializerPostgreSqlTests
             Assert.True(reader.GetBoolean(2));
             Assert.True(reader.GetBoolean(3));
             Assert.True(reader.GetBoolean(4));
+            Assert.True(reader.GetBoolean(5));
+            Assert.True(reader.GetBoolean(6));
+            Assert.True(reader.GetBoolean(7));
         }
         finally
         {

@@ -1,13 +1,14 @@
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, readFile, writeFile } from 'node:fs/promises'
+import { lstat, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
 import {
-  ChannelType, Client, CloakActionError, CloakEmbedError, Op, VoiceMediaSession,
+  ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError,
+  Op, VoiceMediaSession,
   assertCardMessage, encodeBotEmbed,
-  channelTypeName, ffmpegResource,
-  parseFileRefs, probeVoiceRuntime, userMention,
+  channelTypeName, ffmpegResource, pcmFrameBytes,
+  parseFileRefs, parseMentions, probeVoiceRuntime, userMention,
 } from '@cloak-software/bot-sdk'
 
 const MAX_LINE_BYTES = 8_388_608
@@ -18,9 +19,13 @@ const MAX_VOICE_PARTICIPANTS = 10_000
 const MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 const MAX_SEND_CHUNK_BYTES = 524_288
-// The current SDK deliberately hides remote tracks. Flip this only when its
-// supported receive callback is wired to the voice_utterance spool contract.
-const VOICE_INPUT_AVAILABLE = false
+const VOICE_RECEIVE_SAMPLE_RATE = 16_000
+const VOICE_RECEIVE_CHANNELS = 1
+const VOICE_VAD_THRESHOLD = 500
+const VOICE_PRE_ROLL_MS = 250
+const VOICE_MIN_SPEECH_MS = 200
+const VOICE_TRAILING_SILENCE_MS = 750
+const VOICE_MAX_UTTERANCE_MS = 60_000
 const RECENT_SEND_MS = 30_000
 const MAX_RECENT_SENDS = 10_000
 const MAX_RECENT_MESSAGES = 1_000
@@ -28,7 +33,11 @@ const THREAD_RECOVERY_MAX_AGE_MS = 60_000
 const THREAD_RECOVERY_CLOCK_SKEW_MS = 2_000
 const FORUM_POLL_INTERVAL_MS = 2_000
 const FORUM_INITIAL_LOOKBACK_MS = 60 * 60_000
+const FORUM_POLL_OVERLAP_MS = 60_000
 const MAX_FORUM_TARGETS = 100
+const MAX_THREAD_DISCOVERY_PAGES = 100
+const MAX_FORUM_ACTIVITY_RECOVERY_PAGES = 100
+const MAX_FORUM_HISTORY_RECOVERY_PAGES = 100
 const ACTIVITY_PHASE_REACTIONS = Object.freeze({
   seen: '👀', thinking: '🧠', using_tools: '🛠️', compacting: '🗜️', responding: '✍️',
 })
@@ -47,7 +56,7 @@ const LEGACY_ACTIVITY_REACTION_IDS = Object.freeze(Object.fromEntries(
 
 export const REQUIRED_PERMISSIONS = Object.freeze([
   'view_text', 'message_send', 'embed_link', 'upload_file', 'send_in_thread', 'reaction_add',
-  'message_read_history', 'commands', 'voice_connect', 'voice_speak',
+  'message_read_history', 'commands', 'voice_connect', 'voice_listen', 'voice_speak',
 ])
 
 let client = null
@@ -55,16 +64,33 @@ let stopping = false
 let terminalFailure = false
 let inputStarted = false
 let sendChain = Promise.resolve()
+let voiceChain = Promise.resolve()
 let credentialToRedact = null
 let mediaRoot = null
 let voiceMedia = null
 let forumPollTimer = null
 let configureForumTargets = null
 let activityReactionIds = null
+const forumParentKeys = new Set()
 const recentSends = []
 const recentMessages = new Map()
 let topologySequence = 0
 let topologyObservedAt = 0
+
+export class VoicePlaybackInterlock {
+  #generation = 0
+
+  begin() { return this.#generation }
+
+  interrupt(session) {
+    this.#generation++
+    session?.player.stop()
+  }
+
+  interrupted(generation) { return generation !== this.#generation }
+}
+
+const voicePlaybackInterlock = new VoicePlaybackInterlock()
 
 function emit(value) { process.stdout.write(`${JSON.stringify(value)}\n`) }
 
@@ -135,6 +161,7 @@ export function permissionsEnvelope(permissions) {
     messageReadHistory: granted(permissions.message_read_history),
     commands: granted(permissions.commands),
     voiceConnect: granted(permissions.voice_connect),
+    voiceListen: granted(permissions.voice_listen),
     voiceSpeak: granted(permissions.voice_speak),
   }
 }
@@ -149,7 +176,7 @@ function trimStableString(value, maximum) {
 
 function validatePresentation(presentation) {
   if (presentation == null) return null
-  const kinds = ['turn_result', 'command_result', 'question', 'notice']
+  const kinds = ['turn_update', 'turn_result', 'command_result', 'question', 'notice']
   const tones = ['neutral', 'informational', 'success', 'warning', 'error']
   const sectionKinds = ['reasoning', 'answer', 'detail']
   if (!presentation || typeof presentation !== 'object'
@@ -212,19 +239,41 @@ export function parseStartup(value) {
       || !validString(value.mediaRoot, 4_096)) {
     throw new Error('Invalid Cloak bridge startup message.')
   }
-  if (value.gatewayUrl != null
-      && (!validString(value.gatewayUrl, 2_048)
-          || !(value.gatewayUrl.startsWith('wss://')
-               || value.allowInsecure === true && value.gatewayUrl.startsWith('ws://')))) {
-    throw new Error('Cloak gateway URL must use wss:// (or ws:// with allowInsecure).')
+  const endpoint = (
+    raw, label, secureProtocol, insecureProtocol, insecureAllowed, rejectQuery = false,
+  ) => {
+    if (raw == null) return undefined
+    if (!validString(raw, 2_048) || raw.trim() !== raw)
+      throw new Error(`Invalid Cloak ${label} URL.`)
+    let parsed
+    try { parsed = new URL(raw) } catch { throw new Error(`Invalid Cloak ${label} URL.`) }
+    if (!parsed.hostname || parsed.username || parsed.password || parsed.hash
+        || rejectQuery && parsed.search
+        || parsed.protocol !== secureProtocol
+          && !(parsed.protocol === insecureProtocol && insecureAllowed(parsed))) {
+      throw new Error(`Invalid or insecure Cloak ${label} URL.`)
+    }
+    return raw
+  }
+  const allowInsecure = value.allowInsecure === true
+  const gatewayUrl = endpoint(value.gatewayUrl, 'gateway', 'wss:', 'ws:',
+    () => allowInsecure)
+  const restUrl = endpoint(value.restUrl, 'REST', 'https:', 'http:',
+    (url) => ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname), true)
+  const livekitUrl = endpoint(value.livekitUrl, 'LiveKit', 'wss:', 'ws:',
+    () => allowInsecure)
+  if (gatewayUrl && !restUrl) {
+    throw new Error('A self-hosted Cloak gateway requires its explicit REST URL.')
   }
   return {
     mode: value.mode,
     token: value.token,
     keystorePath: value.keystorePath,
     mediaRoot: resolve(value.mediaRoot),
-    gatewayUrl: value.gatewayUrl ?? undefined,
-    allowInsecure: value.allowInsecure === true,
+    gatewayUrl,
+    restUrl,
+    livekitUrl,
+    allowInsecure,
   }
 }
 
@@ -270,14 +319,15 @@ export function validateSendCommand(command) {
 export function messageMutationEnvelope(event, kind, observationId = randomUUID()) {
   if (!event || !['edit', 'delete'].includes(kind)
       || !validString(event.messageId)
-      || !validString(event.serverId)
+      || event.serverId != null && !validString(event.serverId)
       || !validString(event.channelId)
       || !validString(observationId, 100)
       || kind === 'edit' && typeof event.content !== 'string')
     throw inboundError('Cloak did not provide a valid message mutation.')
   let content = null
+  let attachments = []
   if (kind === 'edit') {
-    const attachments = inboundAttachments({ content: event.content })
+    attachments = inboundAttachments({ content: event.content })
     content = attachmentMessageContent(event.content, attachments)
     if (!validString(content, MAX_INBOUND_CONTENT_CHARS))
       throw inboundError('Cloak message edit is empty, undecryptable, or too large.')
@@ -297,7 +347,7 @@ export function messageMutationEnvelope(event, kind, observationId = randomUUID(
     scopeId: event.serverId,
     conversationId: event.channelId,
     content,
-    attachments: kind === 'edit' ? inboundAttachments({ content: event.content }) : [],
+    attachments,
   }
 }
 
@@ -330,7 +380,8 @@ export function validateChannelResolveCommand(command) {
   if (!command || typeof command !== 'object'
       || !validString(command.operationId, 100)
       || !validString(command.scopeId)
-      || !validString(command.conversationId)) {
+      || !validString(command.conversationId)
+      || command.threadId != null && !validString(command.threadId)) {
     throw new Error('Invalid Cloak channel-resolution command.')
   }
   return command
@@ -383,8 +434,9 @@ export function topologyEnvelope(kind, value, now = Date.now()) {
       || now > 8_640_000_000_000_000)
     throw new Error('Invalid Cloak topology event kind.')
   const scopeId = value?.serverId ?? value?.id ?? null
-  const conversationId = value?.channelId ?? value?.parentChannelId ?? null
-  const subconversationId = value?.threadId ?? null
+  const conversationId = value?.forumChannelId ?? value?.channelId
+    ?? value?.parentChannelId ?? null
+  const subconversationId = value?.postId ?? value?.threadId ?? null
   const groupId = value?.groupId ?? null
   if (!validString(scopeId)
       || kind.startsWith('conversation_') && !validString(conversationId)
@@ -408,8 +460,8 @@ export function topologyEnvelope(kind, value, now = Date.now()) {
 export function validateActivityCommand(command) {
   if (!command || typeof command !== 'object'
       || !validString(command.activityId, 100)
-      || !validString(command.scopeId)
       || !validString(command.conversationId)
+      || !['direct', 'group'].includes(command.conversationKind)
       || command.threadId != null && !validString(command.threadId)
       || command.groupId != null && !validString(command.groupId)
       || !validString(command.messageId)
@@ -421,6 +473,12 @@ export function validateActivityCommand(command) {
       || !Number.isSafeInteger(command.activeSubagentCount)
       || command.activeSubagentCount < 0) {
     throw new Error('Invalid Cloak activity command.')
+  }
+  if (command.conversationKind === 'direct') {
+    if (command.scopeId != null || command.threadId != null || command.groupId != null)
+      throw new Error('Invalid direct Cloak activity target.')
+  } else if (!validString(command.scopeId)) {
+    throw new Error('Invalid group Cloak activity target.')
   }
   return command
 }
@@ -464,7 +522,7 @@ export function voiceSessionEnvelope(activeClient) {
       throw new Error('Cloak returned an invalid voice participant.')
     participantIds.add(participant.userId)
   }
-  const canListen = voiceMedia?.scope === 'room' && VOICE_INPUT_AVAILABLE
+  const canListen = voiceMedia?.scope === 'room'
   return {
     status: 'connected',
     scopeId: connection.serverId,
@@ -492,12 +550,16 @@ async function detachVoiceMedia() {
   if (session) await session.detach()
 }
 
+function interruptVoicePlayback() {
+  voicePlaybackInterlock.interrupt(voiceMedia)
+}
+
 async function attachVoiceMedia(connection) {
   await detachVoiceMedia()
   const runtime = await probeVoiceRuntime()
   if (!runtime?.available) throw new Error(runtime?.error ?? 'Cloak voice runtime is unavailable.')
   const voiceKey = await client.voiceKeys.acquireVoiceKey(connection.serverId)
-  voiceMedia = await VoiceMediaSession.attach({
+  const session = await VoiceMediaSession.attach({
     url: connection.url,
     token: connection.token,
     botId: client.user.id,
@@ -505,9 +567,48 @@ async function attachVoiceMedia(connection) {
     voiceKey,
     keys: client.voiceKeys,
     deafened: connection.selfDeafened,
+    connectionReporter: client.voiceConnectionReporter(),
     sampleRate: 48_000,
     channels: 1,
+    receiveSampleRate: VOICE_RECEIVE_SAMPLE_RATE,
+    receiveChannels: VOICE_RECEIVE_CHANNELS,
   })
+  voiceMedia = session
+  if (session.scope === 'room') {
+    session.on('audio', (stream) => {
+      void consumeParticipantAudio(session, connection, stream)
+        .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
+    })
+  }
+}
+
+export async function restoreVoiceMediaAfterReconnect(
+  activeClient, hadMediaSession, detach, attach,
+) {
+  if (!hadMediaSession) return false
+  if (!activeClient || typeof activeClient.voiceConnection !== 'function'
+      || typeof detach !== 'function' || typeof attach !== 'function') {
+    throw new Error('Invalid Cloak voice reconnect handoff.')
+  }
+  const connection = activeClient.voiceConnection()
+  await detach()
+  if (!connection) return false
+  await attach(connection)
+  return true
+}
+
+export async function releaseVoiceMediaAfterDisconnect(activeClient, detach) {
+  if (!activeClient || typeof activeClient.voiceConnection !== 'function'
+      || typeof detach !== 'function') {
+    throw new Error('Invalid Cloak voice disconnect handoff.')
+  }
+  // The SDK clears voiceConnection() before emitting voiceDisconnect. If a
+  // rejoin was already queued ahead of this callback, it may have established
+  // a replacement session by the time this ordered cleanup runs; never tear
+  // that fresh media session back down.
+  if (activeClient.voiceConnection()) return false
+  await detach()
+  return true
 }
 
 export async function validateVoiceAudioPath(path, root = mediaRoot) {
@@ -524,9 +625,6 @@ export async function validateVoiceAudioPath(path, root = mediaRoot) {
   return absolute
 }
 
-// Stable handoff for the SDK's forthcoming receive/utterance hook. The media
-// callback owns VAD and WAV spooling; Core owns authorization, STT, admission,
-// transcript durability, response generation, and deletion of this file.
 export function voiceUtteranceEnvelope(input) {
   if (!input || typeof input !== 'object'
       || !validString(input.eventKey) || !validString(input.messageId)
@@ -539,6 +637,155 @@ export function voiceUtteranceEnvelope(input) {
           || !Number.isFinite(Date.parse(input.occurredAt))))
     throw new Error('Invalid Cloak voice utterance.')
   return { ...input, type: 'voice_utterance' }
+}
+
+function millisecondsToSamples(milliseconds, sampleRate) {
+  return Math.ceil(milliseconds * sampleRate / 1_000)
+}
+
+function frameIsSpeech(frame, threshold) {
+  if (!(frame?.data instanceof Int16Array) || frame.data.length === 0) return false
+  let squareSum = 0
+  for (const sample of frame.data) squareSum += sample * sample
+  return Math.sqrt(squareSum / frame.data.length) >= threshold
+}
+
+export class PcmUtteranceSegmenter {
+  constructor({
+    sampleRate = VOICE_RECEIVE_SAMPLE_RATE,
+    channels = VOICE_RECEIVE_CHANNELS,
+    threshold = VOICE_VAD_THRESHOLD,
+    preRollMs = VOICE_PRE_ROLL_MS,
+    minimumSpeechMs = VOICE_MIN_SPEECH_MS,
+    trailingSilenceMs = VOICE_TRAILING_SILENCE_MS,
+    maximumUtteranceMs = VOICE_MAX_UTTERANCE_MS,
+  } = {}) {
+    if (!Number.isSafeInteger(sampleRate) || sampleRate < 8_000 || sampleRate > 192_000
+        || !Number.isSafeInteger(channels) || channels < 1 || channels > 8
+        || !Number.isFinite(threshold) || threshold < 0
+        || [preRollMs, minimumSpeechMs, trailingSilenceMs, maximumUtteranceMs]
+          .some((value) => !Number.isFinite(value) || value < 0)
+        || maximumUtteranceMs <= 0) {
+      throw new Error('Invalid Cloak voice segmentation settings.')
+    }
+    this.sampleRate = sampleRate
+    this.channels = channels
+    this.threshold = threshold
+    this.preRollSamples = millisecondsToSamples(preRollMs, sampleRate)
+    this.minimumSpeechSamples = millisecondsToSamples(minimumSpeechMs, sampleRate)
+    this.trailingSilenceSamples = millisecondsToSamples(trailingSilenceMs, sampleRate)
+    this.maximumUtteranceSamples = millisecondsToSamples(maximumUtteranceMs, sampleRate)
+    this.preRoll = []
+    this.preRollLength = 0
+    this.active = null
+  }
+
+  push(frame) {
+    if (!(frame?.data instanceof Int16Array)
+        || frame.sampleRate !== this.sampleRate || frame.channels !== this.channels
+        || !Number.isSafeInteger(frame.samplesPerChannel)
+        || frame.samplesPerChannel <= 0
+        || frame.data.length !== frame.samplesPerChannel * frame.channels) {
+      throw new Error('Cloak voice delivered an invalid PCM frame.')
+    }
+    const entry = {
+      bytes: Buffer.from(pcmFrameBytes(frame)),
+      samples: frame.samplesPerChannel,
+      speech: frameIsSpeech(frame, this.threshold),
+    }
+    if (this.active === null) {
+      this.preRoll.push(entry)
+      this.preRollLength += entry.samples
+      while (this.preRoll.length > 1
+          && this.preRollLength - this.preRoll[0].samples > this.preRollSamples) {
+        this.preRollLength -= this.preRoll.shift().samples
+      }
+      if (!entry.speech) return null
+      const frames = this.preRoll
+      this.active = {
+        frames,
+        totalSamples: frames.reduce((total, item) => total + item.samples, 0),
+        speechSamples: frames.reduce(
+          (total, item) => total + (item.speech ? item.samples : 0), 0),
+        silenceSamples: 0,
+      }
+      this.preRoll = []
+      this.preRollLength = 0
+    } else {
+      this.active.frames.push(entry)
+      this.active.totalSamples += entry.samples
+      if (entry.speech) {
+        this.active.speechSamples += entry.samples
+        this.active.silenceSamples = 0
+      } else this.active.silenceSamples += entry.samples
+    }
+    if (this.active.totalSamples >= this.maximumUtteranceSamples
+        || this.active.silenceSamples >= this.trailingSilenceSamples) {
+      return this.finish()
+    }
+    return null
+  }
+
+  finish() {
+    const completed = this.active
+    this.active = null
+    this.preRoll = []
+    this.preRollLength = 0
+    if (!completed || completed.speechSamples < this.minimumSpeechSamples) return null
+    return Buffer.concat(completed.frames.map((frame) => frame.bytes))
+  }
+}
+
+export function pcm16Wave(pcm, sampleRate = VOICE_RECEIVE_SAMPLE_RATE,
+  channels = VOICE_RECEIVE_CHANNELS) {
+  if (!Buffer.isBuffer(pcm) || pcm.length === 0 || pcm.length % (channels * 2) !== 0
+      || !Number.isSafeInteger(sampleRate) || sampleRate < 8_000 || sampleRate > 192_000
+      || !Number.isSafeInteger(channels) || channels < 1 || channels > 8
+      || pcm.length + 44 > MAX_VOICE_AUDIO_BYTES) {
+    throw new Error('Invalid Cloak PCM utterance.')
+  }
+  const wave = Buffer.allocUnsafe(44 + pcm.length)
+  wave.write('RIFF', 0, 'ascii')
+  wave.writeUInt32LE(36 + pcm.length, 4)
+  wave.write('WAVEfmt ', 8, 'ascii')
+  wave.writeUInt32LE(16, 16)
+  wave.writeUInt16LE(1, 20)
+  wave.writeUInt16LE(channels, 22)
+  wave.writeUInt32LE(sampleRate, 24)
+  wave.writeUInt32LE(sampleRate * channels * 2, 28)
+  wave.writeUInt16LE(channels * 2, 32)
+  wave.writeUInt16LE(16, 34)
+  wave.write('data', 36, 'ascii')
+  wave.writeUInt32LE(pcm.length, 40)
+  pcm.copy(wave, 44)
+  return wave
+}
+
+async function consumeParticipantAudio(session, connection, stream) {
+  const segmenter = new PcmUtteranceSegmenter()
+  const spool = async (pcm) => {
+    if (!pcm || session !== voiceMedia) return
+    const id = randomUUID()
+    const path = resolve(mediaRoot, `${id}.audio`)
+    const occurredAt = new Date()
+    await writeFile(path, pcm16Wave(pcm), { flag: 'wx', mode: 0o600 })
+    if (session !== voiceMedia) {
+      await unlink(path).catch(() => {})
+      return
+    }
+    emit(voiceUtteranceEnvelope({
+      eventKey: `voice:${id}`,
+      messageId: `voice:${id}`,
+      scopeId: connection.serverId,
+      conversationId: connection.channelId,
+      userId: stream.identity,
+      audioPath: path,
+      mediaType: 'audio/wav',
+      occurredAt: occurredAt.toISOString(),
+    }))
+  }
+  for await (const frame of stream.frames) await spool(segmenter.push(frame))
+  await spool(segmenter.finish())
 }
 
 function normalizedEmojiCharacter(value) {
@@ -626,9 +873,11 @@ export function inboundEnvelope(msg, groupId) {
           && (!(msg.createdAt instanceof Date)
               || !Number.isFinite(msg.createdAt.getTime())))
     throw inboundError('Cloak did not provide a valid native message identity.')
-  const threadId = msg.isDM ? null : msg.threadId ?? null
-  const conversationId = threadId === null ? msg.channelId : msg.threadParentId
-  if (!validString(conversationId) || threadId !== null && !validString(threadId))
+  const threadId = msg.isDM ? null : msg.postId ?? msg.threadId ?? null
+  const conversationId = msg.postId != null ? msg.forumChannelId
+    : msg.threadId != null ? msg.threadParentId : msg.channelId
+  if (!validString(conversationId) || threadId !== null && !validString(threadId)
+      || msg.postId != null && msg.threadId != null)
     throw inboundError(
       'Cloak did not provide a complete native message address.',
       'invalid_native_address')
@@ -673,10 +922,15 @@ export function inboundReply(reply) {
 export function inboundMentions(mentions) {
   if (!mentions || typeof mentions !== 'object') return []
   const result = []
+  const seen = new Set()
   if (Array.isArray(mentions.userIds)) {
-    for (const nativeId of mentions.userIds)
-      if (validString(nativeId) && !result.some((item) => item.nativeId === nativeId))
+    for (const nativeId of mentions.userIds) {
+      if (validString(nativeId) && !seen.has(nativeId)) {
+        seen.add(nativeId)
         result.push({ kind: 'user', nativeId })
+        if (result.length === 100) return result
+      }
+    }
   }
   if (mentions.everyone === true) result.push({ kind: 'everyone', nativeId: null })
   if (mentions.here === true) result.push({ kind: 'here', nativeId: null })
@@ -693,12 +947,12 @@ export function inboundAttachments(msg) {
       throw inboundError('Cloak returned invalid attachment metadata.')
     if (seen.has(value.fileId))
       throw inboundError('Cloak returned duplicate attachment metadata.')
+    if (result.length === 8)
+      throw inboundError('Cloak message has too many attachments.', 'too_many_attachments')
     seen.add(value.fileId)
     result.push({ nativeId: value.fileId, fileName: value.name,
       kind: cloakAttachmentKind(value.name), mediaType: null })
   }
-  if (result.length > 8)
-    throw inboundError('Cloak message has too many attachments.', 'too_many_attachments')
   return result
 }
 
@@ -714,15 +968,16 @@ export function attachmentMessageContent(content, attachments) {
 }
 
 export function resolveThreadParent(msg, activeClient) {
-  if (msg.isDM || msg.threadId == null || validString(msg.threadParentId)) return msg
+  if (msg.isDM || msg.postId != null || msg.threadId == null
+      || validString(msg.threadParentId)) return msg
   const parentId = activeClient.threadParent(msg.threadId)
   return validString(parentId) ? { ...msg, threadParentId: parentId } : msg
 }
 
-// Cloak 0.3.x documents thread messages on messageCreate, but the independent
-// thread metadata firehose is also the authoritative activity signal. Recover
-// the message at that activity timestamp so a missing/reordered messageCreate
-// cannot make a forum post disappear. The freshness and timestamp bounds keep
+// Thread messages arrive on messageCreate, but the independent thread metadata
+// firehose is also an authoritative activity signal. Recover the message at
+// that activity timestamp so a missing/reordered messageCreate cannot make a
+// child turn disappear. The freshness and timestamp bounds keep
 // lifecycle-only updates from replaying an old thread history into Harness.
 export function selectThreadRecoveryMessages(messages, thread, now = Date.now()) {
   if (!Array.isArray(messages) || !(thread?.lastActiveAt instanceof Date)) return []
@@ -751,9 +1006,210 @@ export function forumRecoveryBatch(messages, previous) {
   return { messages: selected, newest }
 }
 
-export function forumPollingUnsupported(reason) {
-  return reason instanceof CloakActionError
-    && reason.opcode === Op.REQUEST_THREADS && reason.code === -3
+export function forumPostActivityAt(post) {
+  const active = post?.lastActiveAt instanceof Date ? post.lastActiveAt.getTime() : NaN
+  if (Number.isFinite(active)) return active
+  const created = post?.createdAt instanceof Date ? post.createdAt.getTime() : NaN
+  return Number.isFinite(created) ? created : null
+}
+
+function threadActivityAt(thread) {
+  const active = thread?.lastActiveAt instanceof Date ? thread.lastActiveAt.getTime() : NaN
+  if (Number.isFinite(active)) return active
+  const created = thread?.createdAt instanceof Date ? thread.createdAt.getTime() : NaN
+  return Number.isFinite(created) ? created : null
+}
+
+export async function findThread(
+  activeClient, serverId, parentChannelId, threadId,
+  maximumPages = MAX_THREAD_DISCOVERY_PAGES,
+) {
+  if (!activeClient || typeof activeClient.fetchThreads !== 'function'
+      || !validString(serverId) || !validString(parentChannelId) || !validString(threadId)
+      || !Number.isSafeInteger(maximumPages) || maximumPages < 1) {
+    throw new Error('Invalid Cloak thread-discovery target.')
+  }
+  let before
+  let previousCursor = Number.POSITIVE_INFINITY
+  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
+    const page = await activeClient.fetchThreads(serverId, parentChannelId, {
+      sort: 'activity', includeArchived: true, limit: 50,
+      ...(before === undefined ? {} : { before }),
+    })
+    if (!page || !Array.isArray(page.threads) || typeof page.hasMore !== 'boolean')
+      throw new Error('Cloak returned an invalid thread page.')
+    const found = page.threads.find((thread) => thread?.threadId === threadId)
+    if (found) {
+      if (found.serverId !== serverId || found.parentChannelId !== parentChannelId)
+        throw new Error('Cloak returned a thread under the wrong parent channel.')
+      return found
+    }
+    if (!page.hasMore) return null
+    const cursorThread = [...page.threads].reverse()
+      .find((thread) => thread?.pinned !== true) ?? page.threads.at(-1)
+    const cursor = threadActivityAt(cursorThread)
+    if (cursor === null || cursor >= previousCursor)
+      throw new Error('Cloak thread discovery did not advance its cursor.')
+    previousCursor = cursor
+    before = new Date(cursor)
+  }
+  const error = new Error('Cloak thread discovery exceeded its bounded page limit.')
+  error.retryable = false
+  throw error
+}
+
+export function forumStarterMessage(post, activeClient = null) {
+  if (post?.starterMessageId == null || post?.starterContent == null) return null
+  if (!validString(post.postId) || !validString(post.serverId)
+      || !validString(post.forumChannelId) || !validString(post.starterMessageId)
+      || !validString(post.authorId) || typeof post.starterContent !== 'string'
+      || post.createdAt != null
+        && (!(post.createdAt instanceof Date)
+          || !Number.isFinite(post.createdAt.getTime()))) {
+    throw inboundError('Cloak returned an invalid forum starter message.')
+  }
+  const reactToStarter = (reactionId, add) => {
+    if (!activeClient || typeof activeClient.reactToStarter !== 'function')
+      throw new Error('Cloak forum starter actions are unavailable.')
+    return activeClient.reactToStarter(
+      post.serverId, post.forumChannelId, post.postId, reactionId, add)
+  }
+  const mentions = parseMentions(post.starterContent)
+  return {
+    content: post.starterContent,
+    authorId: post.authorId,
+    authorName: post.authorName,
+    messageId: post.starterMessageId,
+    serverId: post.serverId,
+    channelId: post.postId,
+    isDM: false,
+    dmId: null,
+    createdAt: post.createdAt,
+    repliedTo: null,
+    mentions,
+    attachments: parseFileRefs(post.starterContent),
+    poll: null,
+    threadId: null,
+    threadParentId: null,
+    postId: post.postId,
+    forumChannelId: post.forumChannelId,
+    starter: true,
+    card: null,
+    mentionsMe: validString(activeClient?.user?.id)
+      && mentions.userIds.includes(activeClient.user.id.replaceAll('-', '').toLowerCase()),
+    react: (reactionId) => reactToStarter(reactionId, true),
+    unreact: (reactionId) => reactToStarter(reactionId, false),
+  }
+}
+
+export async function fetchForumRecoveryPosts(
+  activeClient, serverId, forumChannelId, minimumActiveAt = null,
+  maximumPages = MAX_FORUM_ACTIVITY_RECOVERY_PAGES,
+) {
+  if (!activeClient || typeof activeClient.fetchForumPosts !== 'function'
+      || !validString(serverId) || !validString(forumChannelId)
+      || minimumActiveAt != null && !Number.isFinite(minimumActiveAt)
+      || !Number.isSafeInteger(maximumPages) || maximumPages < 1) {
+    throw new Error('Invalid Cloak forum recovery scan.')
+  }
+  const posts = []
+  const seen = new Set()
+  let before
+  let previousCursor = Number.POSITIVE_INFINITY
+  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
+    const page = await activeClient.fetchForumPosts(serverId, forumChannelId, {
+      sort: 'activity', includeArchived: true, limit: 50,
+      ...(before === undefined ? {} : { before }),
+    })
+    if (!page || !Array.isArray(page.posts) || typeof page.hasMore !== 'boolean')
+      throw new Error('Cloak returned an invalid forum-post page.')
+    for (const post of page.posts) {
+      if (validString(post?.postId) && !seen.has(post.postId)) {
+        seen.add(post.postId)
+        posts.push(post)
+      }
+    }
+    const unpinnedTimes = page.posts
+      .filter((post) => post?.pinned !== true)
+      .map(forumPostActivityAt)
+      .filter((timestamp) => timestamp !== null)
+    if (!page.hasMore || minimumActiveAt == null
+        || unpinnedTimes.some((timestamp) => timestamp <= minimumActiveAt)) return posts
+    const cursorPost = [...page.posts].reverse()
+      .find((post) => post?.pinned !== true) ?? page.posts.at(-1)
+    const cursor = forumPostActivityAt(cursorPost)
+    if (cursor === null || cursor >= previousCursor)
+      throw new Error('Cloak forum recovery scan did not advance its cursor.')
+    previousCursor = cursor
+    before = new Date(cursor)
+  }
+  const error = new Error('Cloak forum recovery scan exceeded its bounded page limit.')
+  error.retryable = false
+  throw error
+}
+
+export async function findForumPost(
+  activeClient, serverId, forumChannelId, postId,
+  maximumPages = MAX_FORUM_ACTIVITY_RECOVERY_PAGES,
+) {
+  if (!activeClient || typeof activeClient.fetchForumPosts !== 'function'
+      || !validString(serverId) || !validString(forumChannelId) || !validString(postId)
+      || !Number.isSafeInteger(maximumPages) || maximumPages < 1) {
+    throw new Error('Invalid Cloak forum-post recovery target.')
+  }
+  let before
+  let previousCursor = Number.POSITIVE_INFINITY
+  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
+    const page = await activeClient.fetchForumPosts(serverId, forumChannelId, {
+      sort: 'activity', includeArchived: true, limit: 50,
+      ...(before === undefined ? {} : { before }),
+    })
+    if (!page || !Array.isArray(page.posts) || typeof page.hasMore !== 'boolean')
+      throw new Error('Cloak returned an invalid forum-post page.')
+    const found = page.posts.find((post) => post?.postId === postId)
+    if (found) return found
+    if (!page.hasMore) return null
+    const cursorPost = [...page.posts].reverse()
+      .find((post) => post?.pinned !== true) ?? page.posts.at(-1)
+    const cursor = forumPostActivityAt(cursorPost)
+    if (cursor === null || cursor >= previousCursor)
+      throw new Error('Cloak forum-post recovery did not advance its cursor.')
+    previousCursor = cursor
+    before = new Date(cursor)
+  }
+  const error = new Error('Cloak forum-post recovery exceeded its bounded page limit.')
+  error.retryable = false
+  throw error
+}
+
+export function compactForumRecoveryState(target, posts, nextScanFloor) {
+  if (!(target?.postCursors instanceof Map) || !(target?.starterIds instanceof Set)
+      || !Number.isFinite(target.scanFloor) || !Array.isArray(posts)
+      || !Number.isFinite(nextScanFloor)) {
+    throw new Error('Invalid Cloak forum recovery state.')
+  }
+  const floor = Math.max(target.scanFloor, nextScanFloor)
+  const activePostIds = new Set()
+  for (const post of posts) {
+    const activeAt = forumPostActivityAt(post)
+    if (validString(post?.postId) && activeAt !== null && activeAt > floor)
+      activePostIds.add(post.postId)
+  }
+  for (const [postId, cursor] of target.postCursors) {
+    // Keep every post still inside the overlap window, even if its message row
+    // is lagging behind newer post metadata. Once that window closes, the
+    // target-wide floor is the authoritative fallback and per-post state is
+    // redundant.
+    if (cursor <= floor && !activePostIds.has(postId)) {
+      target.postCursors.delete(postId)
+      target.starterIds.delete(postId)
+    }
+  }
+  for (const postId of target.starterIds) {
+    if (!target.postCursors.has(postId) && !activePostIds.has(postId))
+      target.starterIds.delete(postId)
+  }
+  target.scanFloor = floor
 }
 
 export function cloakAttachmentKind(fileName) {
@@ -876,6 +1332,32 @@ function questionDescription(question) {
   return lines.join('\n')
 }
 
+function questionComponents(question) {
+  const selectionId = `harness:q:${question.allowMultiple ? 'many' : 'one'}:${question.id}`
+  const rows = [{
+    type: 'row',
+    components: [{
+      type: 'select',
+      customId: selectionId,
+      placeholder: question.allowMultiple ? 'Choose one or more' : 'Choose one',
+      minValues: 1,
+      maxValues: question.allowMultiple ? question.choices.length : 1,
+      options: question.choices.map((choice) => ({
+        label: withEllipsis(choice.label, 100),
+        value: choice.id,
+        ...(choice.description == null ? {}
+          : { description: withEllipsis(choice.description, 100) }),
+      })),
+    }],
+  }]
+  if (question.allowCustomResponse) rows.push({
+    type: 'row',
+    components: [{ type: 'button', style: 'secondary', label: 'Custom response',
+      customId: `harness:q:custom:${question.id}` }],
+  })
+  return rows
+}
+
 function presentationDescription(presentation) {
   if (presentation.question) {
     const description = questionDescription(presentation.question)
@@ -905,11 +1387,10 @@ function presentationMetric(metric) {
   return `${metric.label}: ${current} / ${metric.maximum.toLocaleString('en-US')} ${metric.unit} (${formatted}%)`
 }
 
-export function cloakCardProjection(command, native = null) {
+export function cloakCardProjection(command, native = null, subconversationKind = 'thread') {
   validateSendCommand(command)
   const presentation = validatePresentation(command.presentation)
-  if (presentation == null || command.conversationKind !== 'group'
-      || command.threadId != null || (command.attachments ?? []).length > 0) return null
+  if (presentation == null || (command.attachments ?? []).length > 0) return null
   native ??= nativeSendProjection(command)
   const description = presentationDescription(presentation)
   if (!description) return null
@@ -930,21 +1411,31 @@ export function cloakCardProjection(command, native = null) {
       color,
       ...(boundedFooter ? { footer: { text: boundedFooter } } : {}),
     },
+    ...(presentation.question ? { components: questionComponents(presentation.question) } : {}),
     ...(validString(command.groupId) ? { groupId: command.groupId } : {}),
     ...(native.mentions.length > 0 ? { mentions: native.mentions } : {}),
     ...(native.replyTo ? { replyTo: native.replyTo } : {}),
+    ...(command.threadId == null ? {}
+      : subconversationKind === 'post'
+        ? { postId: command.threadId } : { threadId: command.threadId }),
   }
   try {
     assertCardMessage(card)
     encodeBotEmbed(card.embed)
   } catch (reason) {
-    if (reason instanceof CloakEmbedError) return null
+    if (reason instanceof CloakEmbedError || reason instanceof CloakComponentError) return null
     throw reason
   }
   return card
 }
 
-export function groupSendOptions(command, native = null) {
+export function canSendServerCard(activeClient, serverId) {
+  if (!activeClient || !validString(serverId)) return false
+  const permissions = activeClient.permissions?.(serverId)
+  return permissions == null || activeClient.can?.('embed_link', serverId) === true
+}
+
+export function groupSendOptions(command, native = null, subconversationKind = 'thread') {
   const groupId = validString(command.groupId) ? command.groupId : null
   const threadId = validString(command.threadId) ? command.threadId : null
   const mentions = native?.mentions?.length > 0 ? native.mentions : null
@@ -952,10 +1443,142 @@ export function groupSendOptions(command, native = null) {
   return groupId === null && threadId === null && mentions === null && replyTo === null
     ? undefined : {
     ...(groupId === null ? {} : { groupId }),
-    ...(threadId === null ? {} : { threadId }),
+    ...(threadId === null ? {} : subconversationKind === 'post'
+      ? { postId: threadId } : { threadId }),
     ...(mentions === null ? {} : { mentions }),
     ...(replyTo === null ? {} : { replyTo }),
   }
+}
+
+function forumParentKey(scopeId, conversationId) {
+  return JSON.stringify([scopeId, conversationId])
+}
+
+export async function resolveSubconversationKind(command, activeClient = client) {
+  if (!validString(command?.threadId)) return null
+  if (!validString(command.scopeId) || !validString(command.conversationId)
+      || !activeClient) throw new Error('Invalid Cloak subconversation target.')
+  if (activeClient.postParent?.(command.threadId) === command.conversationId
+      || forumParentKeys.has(forumParentKey(command.scopeId, command.conversationId)))
+    return 'post'
+  if (activeClient.threadParent?.(command.threadId) === command.conversationId) return 'thread'
+  let channel = activeClient.getChannel?.(command.scopeId, command.conversationId)
+  if (!channel && typeof activeClient.fetchChannels === 'function') {
+    const channels = await activeClient.fetchChannels(command.scopeId)
+    channel = channels.find((candidate) => candidate.id === command.conversationId)
+  }
+  if (channel?.type === ChannelType.FORUM) return 'post'
+  if (channel?.type === ChannelType.TEXT) return 'thread'
+  throw new Error('Cloak could not resolve the subconversation parent type.')
+}
+
+export function interactionInboundEnvelope(interaction, content, activeClient) {
+  if (!interaction || !validString(interaction.id) || !validString(interaction.messageId)
+      || !validString(interaction.userId) || !validString(interaction.channelId)
+      || interaction.serverId != null && !validString(interaction.serverId)
+      || interaction.threadId != null && !validString(interaction.threadId)
+      || interaction.postId != null && !validString(interaction.postId)
+      || interaction.threadId != null && interaction.postId != null
+      || !validString(content, MAX_INBOUND_CONTENT_CHARS)
+      || interaction.createdAt != null
+        && (!(interaction.createdAt instanceof Date)
+          || !Number.isFinite(interaction.createdAt.getTime()))) {
+    throw inboundError('Cloak did not provide a valid interaction.')
+  }
+  const direct = interaction.serverId == null
+  const childId = direct ? null : interaction.postId ?? interaction.threadId ?? null
+  const conversationId = interaction.postId != null
+    ? activeClient.postParent(interaction.postId)
+    : interaction.threadId != null
+      ? activeClient.threadParent(interaction.threadId) : interaction.channelId
+  if (!validString(conversationId))
+    throw inboundError('Cloak did not provide a complete interaction address.',
+      'invalid_native_address')
+  return {
+    type: 'inbound', eventKey: `interaction:${interaction.id}`, kind: 'message',
+    messageId: `interaction:${interaction.id}`,
+    scopeId: interaction.serverId,
+    conversationId,
+    threadId: childId,
+    conversationKind: direct ? 'direct' : 'group',
+    userId: interaction.userId,
+    userDisplayName: null,
+    content,
+    occurredAt: interaction.createdAt instanceof Date
+      ? interaction.createdAt.toISOString() : null,
+    groupId: activeClient.messageLocation?.(interaction.messageId)?.groupId ?? null,
+    repliedTo: null,
+    mentions: [],
+    attachments: [],
+  }
+}
+
+export function questionSelectionContent(values, customId, message = null) {
+  if (!Array.isArray(values) || values.length === 0) return null
+  const select = message?.card?.components?.flatMap((row) => row.components ?? [])
+    .find((component) => component.type === 'select' && component.customId === customId)
+  if (!select) return values.join(', ')
+  const labels = values.map((value) =>
+    select.options?.find((option) => option.value === value)?.label)
+  if (labels.some((label) => !validString(label, 100))) return values.join(', ')
+  return values.length === 1 ? labels[0] : `Selected options: ${labels.join('; ')}`
+}
+
+export function questionInteractionAllowed(interaction, ownCard = null) {
+  if (!interaction || !validString(interaction.userId)) return false
+  // Harness questions are responses to an inbound turn. The own-message echo
+  // therefore identifies the intended answerer through its native reply target.
+  // DMs have exactly one peer and legacy messages can lack reply timestamps; a
+  // server card with an echo but no target fails closed rather than letting any
+  // visible member consume the controls. After a restart, Core's durable route
+  // allowlist remains the authority because the bounded echo cache is absent.
+  if (!ownCard) return true
+  const recipient = ownCard.repliedTo?.authorId
+  if (!validString(recipient)) return ownCard.isDM === true
+  return recipient === interaction.userId
+}
+
+function isHarnessQuestionCard(message, botId = null) {
+  return message != null
+    && validString(message.messageId)
+    && (botId == null || message.authorId === botId)
+    && message.card?.components?.some((row) => row.components?.some(
+      (component) => typeof component.customId === 'string'
+        && component.customId.startsWith('harness:q:'))) === true
+}
+
+export async function fetchQuestionCard(interaction, activeClient, limit = 100) {
+  if (!interaction || !activeClient || !validString(interaction.messageId)
+      || !validString(interaction.userId) || !validString(interaction.channelId)
+      || interaction.serverId != null && !validString(interaction.serverId)
+      || interaction.threadId != null && !validString(interaction.threadId)
+      || interaction.postId != null && !validString(interaction.postId)
+      || interaction.threadId != null && interaction.postId != null
+      || !Number.isInteger(limit) || limit < 1 || limit > 500) return null
+  const botId = activeClient.user?.id
+  if (!validString(botId)) return null
+  let messages
+  if (interaction.serverId == null) {
+    messages = await activeClient.fetchDmMessages(interaction.userId, { limit })
+  } else {
+    let parentId = interaction.channelId
+    const options = { limit }
+    if (interaction.postId != null) {
+      parentId = activeClient.postParent?.(interaction.postId)
+      if (!validString(parentId)) return null
+      options.postId = interaction.postId
+    } else if (interaction.threadId != null) {
+      parentId = activeClient.threadParent?.(interaction.threadId)
+      if (!validString(parentId)) return null
+      options.threadId = interaction.threadId
+    }
+    messages = await activeClient.fetchMessages(
+      interaction.serverId, parentId, options)
+  }
+  return Array.isArray(messages)
+    ? messages.find((message) => message.messageId === interaction.messageId
+        && isHarnessQuestionCard(message, botId)) ?? null
+    : null
 }
 
 function classifySendError(reason) {
@@ -996,13 +1619,15 @@ async function handleSend(command) {
   }
   try {
     const native = nativeSendProjection(command)
-    const card = command.conversationKind === 'group'
-      && client.can('embed_link', command.scopeId)
-      ? cloakCardProjection(command, native)
-      : null
-    if (card) {
+    const subconversationKind = command.conversationKind === 'group'
+      ? await resolveSubconversationKind(command) : null
+    const card = cloakCardProjection(command, native, subconversationKind ?? 'thread')
+    if (card && (command.conversationKind === 'direct'
+      || canSendServerCard(client, command.scopeId))) {
       rememberDispatch()
-      await client.sendCard(command.scopeId, command.conversationId, card)
+      if (command.conversationKind === 'direct')
+        await client.sendCardDM(command.targetUserId, card)
+      else await client.sendCard(command.scopeId, command.conversationId, card)
       dispatched = true
       emit({ type: 'send_result', deliveryId: command.deliveryId, outcome: 'indeterminate' })
       return
@@ -1019,7 +1644,7 @@ async function handleSend(command) {
         })
       } else {
         await client.sendFile(command.scopeId, command.conversationId, file, {
-          ...(groupSendOptions(command, native) ?? {}), text: chunks[0],
+          ...(groupSendOptions(command, native, subconversationKind) ?? {}), text: chunks[0],
         })
       }
       dispatched = true
@@ -1034,7 +1659,7 @@ async function handleSend(command) {
           first?.replyTo ? { replyTo: first.replyTo } : undefined)
       } else {
         await client.send(command.scopeId, command.conversationId, chunk,
-          groupSendOptions(command, first))
+          groupSendOptions(command, first, subconversationKind))
       }
       dispatched = true
     }
@@ -1046,7 +1671,7 @@ async function handleSend(command) {
         await client.sendFileDM(command.targetUserId, file)
       else
         await client.sendFile(command.scopeId, command.conversationId, file,
-          groupSendOptions(command))
+          groupSendOptions(command, null, subconversationKind))
       dispatched = true
     }
     emit({ type: 'send_result', deliveryId: command.deliveryId, outcome: 'indeterminate' })
@@ -1122,6 +1747,21 @@ async function handleChannelResolve(command) {
       error.retryable = false
       throw error
     }
+    if (command.threadId != null) {
+      if (channel.type !== ChannelType.TEXT) {
+        const error = new Error('A fixed Cloak thread requires a parent text channel.')
+        error.retryable = false
+        throw error
+      }
+      const thread = await findThread(
+        client, command.scopeId, command.conversationId, command.threadId)
+      if (!thread) {
+        const error = new Error(
+          'Cloak thread was not found or is not visible to this bot.')
+        error.retryable = false
+        throw error
+      }
+    }
     emit({ type: 'channel_result', operationId: command.operationId,
       succeeded: true, retryable: false, channel: channelEnvelope(channel) })
   } catch (reason) {
@@ -1160,10 +1800,12 @@ export function activityMessageCacheEntry(message, previous = null, recovered = 
 }
 
 export function sameActivityMessageIdentity(left, right) {
-  const leftThreadId = left?.threadId ?? null
-  const rightThreadId = right?.threadId ?? null
-  const leftConversationId = leftThreadId === null ? left?.channelId : left?.threadParentId
-  const rightConversationId = rightThreadId === null ? right?.channelId : right?.threadParentId
+  const leftThreadId = left?.postId ?? left?.threadId ?? null
+  const rightThreadId = right?.postId ?? right?.threadId ?? null
+  const leftConversationId = left?.postId != null ? left?.forumChannelId
+    : left?.threadId != null ? left?.threadParentId : left?.channelId
+  const rightConversationId = right?.postId != null ? right?.forumChannelId
+    : right?.threadId != null ? right?.threadParentId : right?.channelId
   return left != null && right != null
     && left.isDM === right.isDM
     && left.messageId === right.messageId
@@ -1199,10 +1841,21 @@ export function selectActivityHistoryMessage(command, messages) {
 async function resolveActivityMessage(command) {
   const cached = recentMessages.get(command.messageId)
   if (cached && reusableActivityMessage(command, cached.message)) return cached
-  const messages = await client.fetchMessages(
-    command.scopeId, command.conversationId,
-    activityHistoryOptions(command))
-  const message = selectActivityHistoryMessage(command, messages)
+  const subconversationKind = command.conversationKind === 'group'
+    ? await resolveSubconversationKind(command) : null
+  const options = activityHistoryOptions(command, subconversationKind)
+  const messages = command.conversationKind === 'direct'
+    ? await client.fetchDmMessages(command.userId, options)
+    : await client.fetchMessages(command.scopeId, command.conversationId, options)
+  let message = Array.isArray(messages)
+    ? messages.find((candidate) => matchesActivityMessage(command, candidate)) : null
+  if (!message && subconversationKind === 'post') {
+    const post = await findForumPost(
+      client, command.scopeId, command.conversationId, command.threadId)
+    if (post?.starterMessageId === command.messageId)
+      message = forumStarterMessage(post, client)
+  }
+  message = selectActivityHistoryMessage(command, message ? [message] : [])
   const recovered = activityMessageCacheEntry(
     message, cached, true)
   if (cached) recentMessages.delete(command.messageId)
@@ -1212,20 +1865,23 @@ async function resolveActivityMessage(command) {
   return recovered
 }
 
-export function activityHistoryOptions(command) {
+export function activityHistoryOptions(command, subconversationKind = 'thread') {
   return {
     ...(command.occurredAt == null
       ? {} : { around: new Date(command.occurredAt) }),
     limit: 100,
-    ...(command.threadId == null ? {} : { threadId: command.threadId }),
+    ...(command.threadId == null ? {} : subconversationKind === 'post'
+      ? { postId: command.threadId } : { threadId: command.threadId }),
     ...(validString(command.groupId) ? { groupId: command.groupId } : {}),
   }
 }
 
 export function matchesActivityMessage(command, message) {
-  const threadId = message?.threadId ?? null
-  const conversationId = threadId === null ? message?.channelId : message?.threadParentId
-  return message != null && message.isDM === false
+  const threadId = message?.postId ?? message?.threadId ?? null
+  const conversationId = message?.postId != null ? message?.forumChannelId
+    : message?.threadId != null ? message?.threadParentId : message?.channelId
+  return message != null
+    && message.isDM === (command.conversationKind === 'direct')
     && message.messageId === command.messageId
     && message.serverId === command.scopeId
     && conversationId === command.conversationId
@@ -1347,28 +2003,43 @@ async function handleVoice(command) {
     if (!client?.user) throw new Error('Cloak client is not ready.')
     validateVoiceCommand(command)
     if (command.type === 'voice_join') {
-      const current = client.voiceConnection()
+      let current = client.voiceConnection()
       if (current && (current.serverId !== command.scopeId
           || current.channelId !== command.conversationId)) {
         await detachVoiceMedia(); await client.leaveVoice()
+        current = null
       }
-      if (!client.voiceConnection()) {
-        await client.joinVoice(command.scopeId, command.conversationId,
-          { muted: false, deafened: !VOICE_INPUT_AVAILABLE })
+      let joined = false
+      if (!current) {
+        current = await client.joinVoice(command.scopeId, command.conversationId,
+          { muted: false, deafened: false })
+        joined = true
       } else await client.setVoiceSelfState({
-        muted: false, deafened: !VOICE_INPUT_AVAILABLE,
+        muted: false, deafened: false,
       })
-      try { await attachVoiceMedia(client.voiceConnection()) }
-      catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
+      // A control-plane rejoin always carries a fresh short-lived LiveKit
+      // credential. An old media object can still be present while a queued
+      // moderator-disconnect cleanup is waiting, so replace it on every join.
+      if (joined || !voiceMedia) {
+        try { await attachVoiceMedia(current) }
+        catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
+      }
       await client.refreshVoiceRoster(command.scopeId)
+    } else if (command.type === 'voice_status') {
+      const current = client.voiceConnection()
+      if (current) await client.refreshVoiceRoster(current.serverId)
     } else if (command.type === 'voice_leave') {
-      await detachVoiceMedia(); await client.leaveVoice()
+      await detachVoiceMedia()
+      if (client.voiceConnection()) await client.leaveVoice()
     } else if (command.type === 'voice_play') {
       if (!voiceMedia) throw new Error('Cloak voice media is not attached.')
       const audioPath = await validateVoiceAudioPath(command.audioPath)
+      const generation = voicePlaybackInterlock.begin()
       await voiceMedia.player.play(ffmpegResource(audioPath, {
         sampleRate: 48_000, channels: 1,
       }))
+      if (voicePlaybackInterlock.interrupted(generation))
+        throw new Error('Cloak voice playback was interrupted by a session change.')
     }
     emit({ type: 'voice_result', operationId: command.operationId,
       succeeded: true, session: voiceSessionEnvelope(client) })
@@ -1384,7 +2055,9 @@ async function shutdown(exitCode = 0) {
   if (forumPollTimer) clearTimeout(forumPollTimer)
   forumPollTimer = null
   configureForumTargets = null
+  forumParentKeys.clear()
   const activeClient = client
+  interruptVoicePlayback()
   client = null
   activityReactionIds = null
   try { await detachVoiceMedia() } catch (reason) {
@@ -1408,7 +2081,9 @@ async function quiesce() {
   if (forumPollTimer) clearTimeout(forumPollTimer)
   forumPollTimer = null
   configureForumTargets = null
+  forumParentKeys.clear()
   const activeClient = client
+  interruptVoicePlayback()
   client = null
   activityReactionIds = null
   try { await detachVoiceMedia() } catch (reason) {
@@ -1427,6 +2102,8 @@ async function start(raw) {
   const activeClient = new Client({
     token: config.token, keystorePath: config.keystorePath,
     ...(config.gatewayUrl ? { url: config.gatewayUrl } : {}),
+    ...(config.restUrl ? { restUrl: config.restUrl } : {}),
+    ...(config.livekitUrl ? { livekitUrl: config.livekitUrl } : {}),
     ...(config.allowInsecure ? { allowInsecure: true } : {}),
     requiredPermissions: REQUIRED_PERMISSIONS,
   })
@@ -1442,7 +2119,7 @@ async function start(raw) {
     try {
       const envelope = controlEnvelope(
         msg, activeClient.messageLocation(msg.messageId)?.groupId, kind, argument)
-      if (!msg.isDM) rememberMessage(msg)
+      rememberMessage(msg)
       emit(envelope)
     } catch (reason) {
       emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',
@@ -1465,7 +2142,7 @@ async function start(raw) {
   register('status', 'Show the current Harness conversation status')
   register('help', 'Show available Harness commands')
   activeClient.on('commandError', ({ name, error, message, reason }) => {
-    if (reason === 'parse' && message && !message.isDM) {
+    if (reason === 'parse' && message) {
       emitControl(message, 'help')
       return
     }
@@ -1475,10 +2152,21 @@ async function start(raw) {
   activeClient.on('error', (reason) => emit({ type: 'error', error: safeError(reason) }))
   activeClient.on('reconnecting', ({ attempt, delayMs }) =>
     emit({ type: 'lifecycle', status: 'reconnecting', attempt, delayMs }))
+  activeClient.on('draining', ({ delayMs }) =>
+    emit({ type: 'lifecycle', status: 'reconnecting', attempt: 0, delayMs }))
   activeClient.on('reconnected', () => {
     // The account-level base presence is persisted; reconnect liveness alone
     // restores the displayed online state, so do not write the status again.
     emit({ type: 'lifecycle', status: 'ready' })
+    const hadMediaSession = voiceMedia !== null
+    interruptVoicePlayback()
+    voiceChain = voiceChain.then(async () => {
+      await restoreVoiceMediaAfterReconnect(
+        activeClient, hadMediaSession, detachVoiceMedia, attachVoiceMedia)
+      const connection = activeClient.voiceConnection()
+      if (connection) await activeClient.refreshVoiceRoster(connection.serverId)
+    })
+      .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
   })
   activeClient.on('disconnect', (reason) => {
     if (stopping || terminalFailure) return
@@ -1509,18 +2197,28 @@ async function start(raw) {
   activeClient.on('groupDelete', (event) => emitTopology('group_changed', event))
   activeClient.on('threadDelete', (event) =>
     emitTopology('subconversation_unavailable', event))
+  activeClient.on('forumPostUpdate', (event) =>
+    emitTopology('subconversation_changed', event))
+  activeClient.on('forumPostDelete', (event) =>
+    emitTopology('subconversation_unavailable', event))
   const releaseDisconnectedVoiceMedia = () => {
-    sendChain = sendChain.then(detachVoiceMedia)
+    interruptVoicePlayback()
+    voiceChain = voiceChain.then(() =>
+      releaseVoiceMediaAfterDisconnect(activeClient, detachVoiceMedia))
       .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
   }
-  activeClient.on('voiceLeave', (event) => {
-    if (event.userId === activeClient.user?.id) releaseDisconnectedVoiceMedia()
-  })
+  // Every intentional own leave already detaches before the SDK call. Its
+  // echoed voiceLeave can arrive after a room switch has attached the
+  // replacement session, so it must not enqueue a second, stale detach.
+  // Moderator moves/removals have the dedicated voiceDisconnect event.
   activeClient.on('voiceDisconnect', releaseDisconnectedVoiceMedia)
   activeClient.on('voiceKeyUpdate', ({ serverId }) => {
-    const connection = activeClient.voiceConnection()
-    if (!voiceMedia || !connection || connection.serverId !== serverId) return
-    sendChain = sendChain.then(async () => {
+    const observed = activeClient.voiceConnection()
+    if (!voiceMedia || !observed || observed.serverId !== serverId) return
+    interruptVoicePlayback()
+    voiceChain = voiceChain.then(async () => {
+      const connection = activeClient.voiceConnection()
+      if (!voiceMedia || !connection || connection.serverId !== serverId) return
       try { await voiceMedia.setVoiceKey(activeClient.voiceKeys.getVoiceKey(serverId)) }
       catch (reason) {
         emit({ type: 'error', error: safeError(reason) })
@@ -1528,20 +2226,185 @@ async function start(raw) {
         await detachVoiceMedia()
         await activeClient.leaveVoice()
         const replacement = await activeClient.joinVoice(serverId, channelId, {
-          muted: false, deafened: !VOICE_INPUT_AVAILABLE,
+          muted: false, deafened: false,
         })
         await attachVoiceMedia(replacement)
       }
     }).catch((reason) => emit({ type: 'error', error: safeError(reason) }))
   })
+  const ownMessageEchoes = new Map()
+  const ownQuestionCards = new Map()
+  const acceptedQuestionMessages = new Set()
+  const questionRecoveryAttempts = new Set()
+  const questionRecoveries = new Map()
+  const rememberOwnMessage = (msg) => {
+    if (ownMessageEchoes.has(msg.messageId)) ownMessageEchoes.delete(msg.messageId)
+    else if (ownMessageEchoes.size >= MAX_RECENT_MESSAGES)
+      ownMessageEchoes.delete(ownMessageEchoes.keys().next().value)
+    ownMessageEchoes.set(msg.messageId, msg)
+    if (!isHarnessQuestionCard(msg)) {
+      ownQuestionCards.delete(msg.messageId)
+      return
+    }
+    if (ownQuestionCards.has(msg.messageId)) ownQuestionCards.delete(msg.messageId)
+    else if (ownQuestionCards.size >= MAX_RECENT_MESSAGES)
+      ownQuestionCards.delete(ownQuestionCards.keys().next().value)
+    ownQuestionCards.set(msg.messageId, msg)
+  }
+  const recoverQuestionCard = async (interaction) => {
+    const remembered = ownQuestionCards.get(interaction.messageId)
+    if (remembered) return remembered
+    if (questionRecoveries.has(interaction.messageId))
+      return questionRecoveries.get(interaction.messageId)
+    if (questionRecoveryAttempts.has(interaction.messageId)) return null
+    if (questionRecoveryAttempts.size >= MAX_RECENT_MESSAGES)
+      questionRecoveryAttempts.delete(questionRecoveryAttempts.values().next().value)
+    questionRecoveryAttempts.add(interaction.messageId)
+    const recovery = fetchQuestionCard(interaction, activeClient)
+      .then((message) => {
+        if (message) rememberOwnMessage(message)
+        return ownQuestionCards.get(interaction.messageId) ?? null
+      })
+      .catch((reason) => {
+        emit({ type: 'error',
+          error: `Cloak question history recovery failed: ${safeError(reason)}` })
+        return null
+      })
+      .finally(() => questionRecoveries.delete(interaction.messageId))
+    questionRecoveries.set(interaction.messageId, recovery)
+    return recovery
+  }
   activeClient.on('sendRejected', (rejection) => emit({
     type: 'send_rejected', deliveryId: attributeRejection(rejection),
     attribution: 'best_effort', code: rejection.code,
     error: safeError(rejection.message), serverId: rejection.serverId,
     channelId: rejection.channelId,
   }))
+  activeClient.on('interaction', async (interaction) => {
+    try {
+      const customId = typeof interaction?.customId === 'string'
+        ? interaction.customId : ''
+      const customButton = interaction?.kind === 'button'
+        && customId.startsWith('harness:q:custom:')
+      const selection = interaction?.kind === 'select'
+        && (customId.startsWith('harness:q:one:')
+          || customId.startsWith('harness:q:many:'))
+      const modal = interaction?.kind === 'modal'
+        && customId.startsWith('harness:q:modal:')
+      if (!customButton && !selection && !modal) {
+        await interaction.ephemeral({ content: 'This Harness control is no longer supported.' })
+        return
+      }
+      if (acceptedQuestionMessages.has(interaction.messageId)) {
+        await interaction.ephemeral({ content: 'This Harness question has already been answered.' })
+        return
+      }
+      let ownCard = ownQuestionCards.get(interaction.messageId)
+      let acknowledged = false
+      if (!ownCard && customButton) {
+        const questionId = customId.slice('harness:q:custom:'.length)
+        if (!validString(questionId, 50)) throw inboundError('Invalid question interaction.')
+        await interaction.showModal({
+          title: 'Custom response',
+          customId: `harness:q:modal:${questionId}`,
+          inputs: [{ customId: 'answer', label: 'Your response', style: 'paragraph',
+            required: true, minLength: 1, maxLength: 4_000 }],
+        })
+        void recoverQuestionCard(interaction)
+        return
+      }
+      if (!ownCard) {
+        await interaction.ack()
+        acknowledged = true
+        ownCard = await recoverQuestionCard(interaction)
+      }
+      if (!questionInteractionAllowed(interaction, ownCard)) {
+        if (acknowledged)
+          emit({ type: 'dropped', reason: 'question_not_addressed_to_user',
+            eventKey: validString(interaction.id) ? `interaction:${interaction.id}` : null })
+        else
+          await interaction.ephemeral({ content: 'This Harness question is addressed to someone else.' })
+        return
+      }
+      if (customButton) {
+        const questionId = customId.slice('harness:q:custom:'.length)
+        if (!validString(questionId, 50)) throw inboundError('Invalid question interaction.')
+        await interaction.showModal({
+          title: 'Custom response',
+          customId: `harness:q:modal:${questionId}`,
+          inputs: [{ customId: 'answer', label: 'Your response', style: 'paragraph',
+            required: true, minLength: 1, maxLength: 4_000 }],
+        })
+        return
+      }
+      let content = null
+      if (selection) {
+        const multiple = customId.startsWith('harness:q:many:')
+        const questionId = customId.slice(
+          multiple ? 'harness:q:many:'.length : 'harness:q:one:'.length)
+        if (!validString(questionId, 50) || !Array.isArray(interaction.values)
+            || interaction.values.length < 1 || interaction.values.length > 12
+            || !multiple && interaction.values.length !== 1
+            || interaction.values.some((value) => !validString(value, 50))
+            || new Set(interaction.values).size !== interaction.values.length) {
+          throw inboundError('Invalid question selection.')
+        }
+        content = questionSelectionContent(
+          interaction.values, customId, ownCard)
+      } else if (modal) {
+        const questionId = customId.slice('harness:q:modal:'.length)
+        const answer = interaction.fields?.answer?.trim()
+        if (!validString(questionId, 50) || !validString(answer, 4_000))
+          throw inboundError('Invalid custom question response.')
+        content = answer
+      }
+      if (acceptedQuestionMessages.has(interaction.messageId)) {
+        if (acknowledged)
+          emit({ type: 'dropped', reason: 'question_already_answered',
+            eventKey: validString(interaction.id) ? `interaction:${interaction.id}` : null })
+        else
+          await interaction.ephemeral({ content: 'This Harness question has already been answered.' })
+        return
+      }
+      const envelope = interactionInboundEnvelope(interaction, content, activeClient)
+      if (ownCard) {
+        acceptedQuestionMessages.add(interaction.messageId)
+        if (acceptedQuestionMessages.size > MAX_RECENT_MESSAGES)
+          acceptedQuestionMessages.delete(acceptedQuestionMessages.values().next().value)
+      }
+      try { if (!acknowledged) await interaction.ack() }
+      catch (reason) {
+        if (ownCard) acceptedQuestionMessages.delete(interaction.messageId)
+        throw reason
+      }
+      emit(envelope)
+      if (ownCard) {
+        ownQuestionCards.delete(interaction.messageId)
+        ownMessageEchoes.delete(interaction.messageId)
+        try {
+          const embed = ownCard.card?.embeds?.[0]
+          await ownCard.editCard({
+            content: ownCard.content,
+            ...(embed ? { embed } : {}),
+            components: [],
+          })
+        } catch (reason) {
+          emit({ type: 'error', error: `Cloak question controls could not be retired: ${safeError(reason)}` })
+        }
+      }
+    } catch (reason) {
+      try { await interaction.ephemeral({ content: 'Harness could not accept that response.' }) }
+      catch { /* The interaction may already have received its single response. */ }
+      emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_interaction',
+        eventKey: validString(interaction?.id) ? `interaction:${interaction.id}` : null })
+    }
+  })
   const ingestMessage = (msg, recovered = false) => {
-    if (msg.authorId === activeClient.user?.id || msg.command) return false
+    if (msg.authorId === activeClient.user?.id) {
+      rememberOwnMessage(msg)
+      return false
+    }
+    if (msg.command) return false
     if (!msg.content) {
       emit({ type: 'dropped', reason: 'empty_or_undecryptable',
         eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
@@ -1570,7 +2433,7 @@ async function start(raw) {
     }
     try {
       const envelope = inboundEnvelope(msg, groupId)
-      if (!msg.isDM) rememberMessage(msg, recovered)
+      rememberMessage(msg, recovered)
       emit(envelope)
       return true
     } catch (reason) {
@@ -1593,7 +2456,15 @@ async function start(raw) {
   }
   activeClient.on('messageCreate', ingestMessage)
   activeClient.on('messageUpdate', (event) => {
-    try { emit(messageMutationEnvelope(event, 'edit')) }
+    try {
+      const ownMessage = ownMessageEchoes.get(event.messageId)
+      if (ownMessage) rememberOwnMessage({
+        ...ownMessage,
+        content: event.content,
+        ...(event.card === undefined ? {} : { card: event.card }),
+      })
+      emit(messageMutationEnvelope(event, 'edit'))
+    }
     catch (reason) {
       emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_message_edit',
         eventKey: validString(event?.messageId) ? `message_edit:${event.messageId}` : null })
@@ -1603,6 +2474,10 @@ async function start(raw) {
     try {
       emit(messageMutationEnvelope(event, 'delete'))
       recentMessages.delete(event.messageId)
+      ownMessageEchoes.delete(event.messageId)
+      ownQuestionCards.delete(event.messageId)
+      acceptedQuestionMessages.delete(event.messageId)
+      questionRecoveryAttempts.delete(event.messageId)
     } catch (reason) {
       emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_message_delete',
         eventKey: validString(event?.messageId) ? `message_delete:${event.messageId}` : null })
@@ -1638,54 +2513,84 @@ async function start(raw) {
     forumPollRunning = true
     try {
       for (const target of forumTargets.values()) {
-        if (target.unsupported) continue
         let recovered = 0
         try {
-          const page = await activeClient.fetchThreads(
-            target.scopeId, target.conversationId,
-            { includeArchived: true, limit: 50 })
-          for (const thread of page.threads) {
-            if (!(thread.lastActiveAt instanceof Date)) continue
-            const activeAt = thread.lastActiveAt.getTime()
-            if (!Number.isFinite(activeAt)) continue
-            const previous = target.threadCursors.get(thread.threadId)
-              ?? target.initialFloor
-            if (activeAt <= previous) {
-              target.threadCursors.set(thread.threadId, Math.max(previous, activeAt))
-              continue
+          const pollStartedAt = Date.now()
+          const posts = await fetchForumRecoveryPosts(
+            activeClient, target.scopeId, target.conversationId, target.scanFloor)
+          for (const post of posts) {
+            const activeAt = forumPostActivityAt(post)
+            if (activeAt === null) continue
+            const previous = target.postCursors.get(post.postId)
+              ?? target.scanFloor
+            if (activeAt <= previous) continue
+            let starterObservedAt = previous
+            if (!target.starterIds.has(post.postId)) {
+              const starter = forumStarterMessage(post, activeClient)
+              const starterAt = starter?.createdAt instanceof Date
+                ? starter.createdAt.getTime() : NaN
+              if (starter === null || !Number.isFinite(starterAt)
+                  || starterAt <= previous) {
+                if (post.starterContent != null) target.starterIds.add(post.postId)
+              } else {
+                const alreadyObserved = recentMessages.has(starter.messageId)
+                const accepted = alreadyObserved || ingestMessage(starter, true)
+                target.starterIds.add(post.postId)
+                starterObservedAt = Math.max(starterObservedAt, starterAt)
+                if (!alreadyObserved && accepted) recovered++
+              }
             }
-            const messages = await activeClient.fetchMessages(
-              target.scopeId, target.conversationId, {
-                after: new Date(previous), limit: 100, threadId: thread.threadId,
-              })
-            // Advance only through rows we actually observed. Thread metadata
-            // can commit before its history row, and `after` returns the oldest
-            // bounded page first; jumping directly to lastActiveAt would lose
-            // either race-delayed rows or the rest of a backlog over 100 rows.
-            const batch = forumRecoveryBatch(messages, previous)
-            for (const message of batch.messages) {
-              if (recentMessages.has(message.messageId)) continue
-              if (ingestMessage({ ...message, threadId: thread.threadId,
-                threadParentId: target.conversationId }, true)) recovered++
+            let historyCursor = previous
+            let historyComplete = false
+            for (let historyPage = 0;
+              historyPage < MAX_FORUM_HISTORY_RECOVERY_PAGES; historyPage++) {
+              const messages = await activeClient.fetchMessages(
+                target.scopeId, target.conversationId, {
+                  after: new Date(historyCursor), limit: 100, postId: post.postId,
+                })
+              // Advance only through rows actually observed. Post metadata can
+              // commit before its history row, and `after` returns the oldest
+              // bounded page first; never jump directly to lastActiveAt.
+              const batch = forumRecoveryBatch(messages, historyCursor)
+              for (const message of batch.messages) {
+                if (recentMessages.has(message.messageId)) continue
+                if (ingestMessage({ ...message, postId: post.postId,
+                  forumChannelId: target.conversationId }, true)) recovered++
+              }
+              if (messages.length < 100) {
+                historyCursor = batch.newest
+                historyComplete = true
+                break
+              }
+              if (batch.newest <= historyCursor)
+                throw new Error('Cloak forum history recovery did not advance its cursor.')
+              historyCursor = batch.newest
             }
-            target.threadCursors.set(thread.threadId, batch.newest)
+            if (!historyComplete) {
+              const error = new Error(
+                'Cloak forum history recovery exceeded its bounded page limit.')
+              error.retryable = false
+              throw error
+            }
+            target.postCursors.set(post.postId,
+              Math.max(historyCursor, starterObservedAt))
           }
-          if (!target.reported || recovered > 0) emit({
+          compactForumRecoveryState(
+            target, posts, pollStartedAt - FORUM_POLL_OVERLAP_MS)
+          if (!target.reported || target.lastError !== null || recovered > 0) emit({
             type: 'forum_poll', scopeId: target.scopeId,
             conversationId: target.conversationId,
-            threadCount: page.threads.length, recoveredCount: recovered,
+            postCount: posts.length, recoveredCount: recovered,
           })
           target.reported = true
           target.lastError = null
         } catch (reason) {
           const error = safeError(reason)
-          const unsupported = forumPollingUnsupported(reason)
           if (target.lastError !== error) emit({
             type: 'forum_poll', scopeId: target.scopeId,
-            conversationId: target.conversationId, error, unsupported,
+            conversationId: target.conversationId, error,
           })
           target.lastError = error
-          target.unsupported = unsupported
         }
       }
     } finally {
@@ -1696,18 +2601,20 @@ async function start(raw) {
   configureForumTargets = (command) => {
     validateForumTargetsCommand(command)
     const desired = new Set(command.targets.map(
-      (target) => JSON.stringify([target.scopeId, target.conversationId])))
+      (target) => forumParentKey(target.scopeId, target.conversationId)))
     for (const key of forumTargets.keys())
       if (!desired.has(key)) forumTargets.delete(key)
     for (const target of command.targets) {
-      const key = JSON.stringify([target.scopeId, target.conversationId])
-      if (!forumTargets.has(key)) forumTargets.set(key, {
-        ...target,
-        initialFloor: Date.now() - FORUM_INITIAL_LOOKBACK_MS,
-        threadCursors: new Map(), reported: false, lastError: null,
-        unsupported: false,
-      })
+      const key = forumParentKey(target.scopeId, target.conversationId)
+      if (!forumTargets.has(key)) {
+        forumTargets.set(key, {
+          ...target, scanFloor: Date.now() - FORUM_INITIAL_LOOKBACK_MS,
+          postCursors: new Map(), starterIds: new Set(), reported: false, lastError: null,
+        })
+      }
     }
+    forumParentKeys.clear()
+    for (const key of desired) forumParentKeys.add(key)
     if (forumPollTimer) clearTimeout(forumPollTimer)
     forumPollTimer = null
     scheduleForumPoll(0)
@@ -1775,8 +2682,21 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         type: 'activity_result', activityId: value?.activityId ?? null,
         succeeded: false, retryable: true, error: safeError(reason),
       }))
-    } else if (['voice_status', 'voice_join', 'voice_leave', 'voice_play'].includes(value?.type)) {
-      sendChain = sendChain.then(() => handleVoice(value)).catch((reason) => emit({
+    } else if (value?.type === 'voice_status') {
+      // Roster refresh uses the SDK's own serialized cursor but does not touch
+      // the audio pump, so status must remain inspectable during a long track.
+      void handleVoice(value)
+    } else if (['voice_join', 'voice_leave', 'voice_play'].includes(value?.type)) {
+      // Playback resolves only after the audio ends. Keep media operations ordered
+      // with one another without holding text delivery, typing, or reactions behind
+      // a potentially minutes-long track; Client still serializes its own cursor.
+      const connection = client?.voiceConnection?.()
+      if (value.type === 'voice_leave'
+          || value.type === 'voice_join' && connection
+            && (connection.serverId !== value.scopeId
+              || connection.channelId !== value.conversationId))
+        interruptVoicePlayback()
+      voiceChain = voiceChain.then(() => handleVoice(value)).catch((reason) => emit({
         type: 'voice_result', operationId: value?.operationId ?? null,
         succeeded: false, error: safeError(reason),
       }))

@@ -144,6 +144,31 @@ public sealed class RuntimeContextStatusTests
     }
 
     [Fact]
+    public async Task DetectionCacheEvictsOldProviderConfigurationsAtItsBound()
+    {
+        var service = new RuntimeContextStatusService(new CompactionPolicySettings());
+        var capability = new RecordingCapability(_ => Task.FromResult(true));
+        var provider = Provider();
+
+        for (var index = 0;
+             index <= RuntimeContextStatusService.MaxSupportProbeCacheEntries;
+             index++)
+        {
+            Assert.True(await service.IsSupportedAsync(
+                provider with { ConfigurationJson = $"{{\"revision\":{index}}}" },
+                capability,
+                CancellationToken.None));
+        }
+
+        Assert.True(await service.IsSupportedAsync(
+            provider with { ConfigurationJson = "{\"revision\":0}" },
+            capability,
+            CancellationToken.None));
+        Assert.Equal(RuntimeContextStatusService.MaxSupportProbeCacheEntries + 2,
+            capability.CallCount);
+    }
+
+    [Fact]
     public async Task ConcurrentDetectionIsSingleFlight()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

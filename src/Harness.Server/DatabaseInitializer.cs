@@ -4362,6 +4362,11 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS runs_channel_origin_event_idx
             ON runs (channel_origin_event_id, created_at, id)
             WHERE channel_origin_event_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS runs_channel_failure_projection_idx
+            ON runs (
+                (COALESCE(completed_at, created_at)),
+                channel_origin_event_id, owner_user_id, id)
+            WHERE status='failed' AND channel_origin_event_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS conversation_wakes_channel_origin_due_idx
             ON conversation_wakes (
                 conversation_id, channel_origin_event_id, wake_at, created_at, id)
@@ -4437,6 +4442,8 @@ internal sealed class DatabaseInitializer(
                 REFERENCES channel_inbound_events (id) ON DELETE CASCADE,
             source_run_id uuid REFERENCES runs (id) ON DELETE CASCADE,
             source_message_id uuid REFERENCES messages (id) ON DELETE SET NULL,
+            source_run_sequence integer CHECK (
+                source_run_sequence IS NULL OR source_run_sequence >= 0),
             conversation_kind text NOT NULL CHECK (
                 conversation_kind IN ('direct', 'group')),
             native_scope_id text,
@@ -4479,6 +4486,8 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS source_run_id uuid REFERENCES runs (id)
                 ON DELETE CASCADE;
         ALTER TABLE channel_outbox
+            ADD COLUMN IF NOT EXISTS source_run_sequence integer;
+        ALTER TABLE channel_outbox
             ADD COLUMN IF NOT EXISTS presentation jsonb;
         ALTER TABLE channel_outbox
             ADD COLUMN IF NOT EXISTS presentation_pending boolean NOT NULL DEFAULT false;
@@ -4515,18 +4524,116 @@ internal sealed class DatabaseInitializer(
           AND e.run_id IS NOT NULL
           AND o.source_run_id IS NULL;
 
+        UPDATE channel_outbox o
+        SET source_run_sequence=m.run_sequence
+        FROM messages m
+        WHERE m.id=o.source_message_id
+          AND m.run_id=o.source_run_id
+          AND o.source_run_sequence IS NULL;
+
+        ALTER TABLE channel_outbox
+            DROP CONSTRAINT IF EXISTS channel_outbox_source_run_sequence_check;
+        ALTER TABLE channel_outbox
+            ADD CONSTRAINT channel_outbox_source_run_sequence_check CHECK (
+                (source_run_sequence IS NULL OR source_run_sequence >= 0)
+                AND (source_run_sequence IS NULL OR source_run_id IS NOT NULL)
+                AND (source_message_id IS NULL
+                     OR source_run_sequence IS NOT NULL));
+
         ALTER TABLE channel_outbox
             DROP CONSTRAINT IF EXISTS channel_outbox_source_event_id_key;
         CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_event_notice_idx
             ON channel_outbox (source_event_id)
             WHERE source_run_id IS NULL;
-        CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_run_idx
+        DROP INDEX IF EXISTS channel_outbox_source_run_idx;
+        CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_run_sequence_idx
+            ON channel_outbox (source_run_id, source_run_sequence)
+            WHERE source_run_id IS NOT NULL AND source_run_sequence IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_run_failure_idx
             ON channel_outbox (source_run_id)
-            WHERE source_run_id IS NOT NULL;
+            WHERE source_run_id IS NOT NULL AND source_run_sequence IS NULL;
 
         CREATE INDEX IF NOT EXISTS channel_outbox_work_idx
             ON channel_outbox (available_at, created_at, id)
             WHERE status IN ('queued', 'sending');
+        CREATE INDEX IF NOT EXISTS channel_outbox_presentation_work_idx
+            ON channel_outbox (
+                available_at, created_at, source_run_sequence, id)
+            WHERE status='queued' AND presentation_pending;
+        CREATE INDEX IF NOT EXISTS channel_outbox_sending_lease_idx
+            ON channel_outbox (lease_until, id)
+            WHERE status='sending';
+        DROP INDEX IF EXISTS channel_outbox_route_work_idx;
+        CREATE INDEX channel_outbox_route_work_idx
+            ON channel_outbox (
+                owner_user_id, account_id, conversation_kind, native_scope_id,
+                native_conversation_id, native_thread_id, native_target_user_id,
+                native_group_id, created_at, source_run_sequence, id)
+            WHERE status IN ('queued', 'sending');
+
+        -- Message-granular projection is intentionally cut over from the instant
+        -- this migration first runs. Without a durable watermark an upgraded
+        -- installation would replay every historical intermediate assistant
+        -- message into its native channels.
+        CREATE TABLE IF NOT EXISTS channel_projection_checkpoints (
+            projection text PRIMARY KEY CHECK (
+                projection=btrim(projection)
+                AND char_length(projection) BETWEEN 1 AND 100),
+            started_at timestamp with time zone NOT NULL
+                DEFAULT clock_timestamp()
+        );
+        INSERT INTO channel_projection_checkpoints (projection)
+        VALUES ('assistant_messages_v1')
+        ON CONFLICT DO NOTHING;
+
+        CREATE OR REPLACE FUNCTION harness_project_channel_assistant_message()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $projection$
+        DECLARE
+            message_run_sequence integer;
+        BEGIN
+            -- Read this migration-added field structurally so the trigger remains
+            -- inert if an older schema is being reconstructed before rebootstrap.
+            message_run_sequence := (to_jsonb(NEW)->>'run_sequence')::integer;
+            IF NEW.role <> 'assistant' OR NEW.run_id IS NULL
+               OR message_run_sequence IS NULL THEN
+                RETURN NEW;
+            END IF;
+
+            INSERT INTO channel_outbox (
+                id, owner_user_id, account_id, source_event_id, source_run_id,
+                source_message_id, source_run_sequence, conversation_kind,
+                native_scope_id, native_conversation_id, native_thread_id,
+                native_target_user_id, native_group_id, content,
+                presentation_pending, available_at, created_at)
+            SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, r.id,
+                   NEW.id, message_run_sequence, e.conversation_kind,
+                   e.native_scope_id, e.native_conversation_id, e.native_thread_id,
+                   CASE WHEN e.conversation_kind='direct'
+                        THEN e.native_user_id ELSE NULL END,
+                   e.native_group_id, NEW.content, TRUE,
+                   NEW.created_at, NEW.created_at
+            FROM runs r
+            INNER JOIN channel_inbound_events e
+              ON e.id=r.channel_origin_event_id
+             AND e.owner_user_id=r.owner_user_id
+            INNER JOIN channel_projection_checkpoints c
+              ON c.projection='assistant_messages_v1'
+             AND NEW.created_at >= c.started_at
+            WHERE r.id=NEW.run_id AND r.owner_user_id=NEW.owner_user_id
+              AND e.status='admitted' AND e.kind='message'
+              AND e.channel_mode='text'
+            ON CONFLICT DO NOTHING;
+            RETURN NEW;
+        END
+        $projection$;
+
+        DROP TRIGGER IF EXISTS channel_assistant_message_projected ON messages;
+        CREATE TRIGGER channel_assistant_message_projected
+        AFTER INSERT ON messages
+        FOR EACH ROW
+        EXECUTE FUNCTION harness_project_channel_assistant_message();
 
         -- Voice responses use a separate delivery ledger: text sends and audible
         -- playback have different topology and indeterminate-delivery semantics.

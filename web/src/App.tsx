@@ -1,4 +1,12 @@
-import { FormEvent, KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import {
+  FormEvent,
+  KeyboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import {
   applyAssistantDelta,
   isAssistantDelta,
@@ -418,12 +426,20 @@ export function App() {
   const chatScrollStateRef = useRef(createChatScrollState())
   const chatScrollKeyRef = useRef('')
   const userScrollPendingRef = useRef(false)
-  const composerSession = normalizeComposerSession({
+  const composerSession = useMemo(() => normalizeComposerSession({
     drafts: composerDrafts,
     queues: queuedTurnsByConversation,
     conversations: composerConversations,
-  }, conversations)
-  const composerSessionFingerprint = encodeComposerSession(composerSession)
+  }, conversations), [
+    composerConversations,
+    composerDrafts,
+    conversations,
+    queuedTurnsByConversation,
+  ])
+  const composerSessionFingerprint = useMemo(
+    () => encodeComposerSession(composerSession),
+    [composerSession],
+  )
   const composerSessionRef = useRef<ComposerSessionState>(composerSession)
 
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
@@ -463,12 +479,19 @@ export function App() {
     ? latestCompaction
     : null
   const visiblePartialAssistant = reconcilePartialAssistant(partialAssistant, messages, runs)
-  const visiblePartialReasoning = reconcilePartialAssistant(
-    partialReasoning,
-    reasoningMessages.map((message) => ({ role: 'assistant' as const, runId: message.runId })),
-    runs,
+  const reasoningRunMessages = useMemo(
+    () => reasoningMessages.map((message) => ({
+      role: 'assistant' as const,
+      runId: message.runId,
+    })),
+    [reasoningMessages],
   )
-  const visibleToolCallStarts = reconcileToolCallStarts(toolCallStarts, toolExecutions, runs)
+  const visiblePartialReasoning = reconcilePartialAssistant(
+    partialReasoning, reasoningRunMessages, runs)
+  const visibleToolCallStarts = useMemo(
+    () => reconcileToolCallStarts(toolCallStarts, toolExecutions, runs),
+    [runs, toolCallStarts, toolExecutions],
+  )
   const visibleProviderProgress = providerProgress?.runId === activeRun?.id
     ? providerProgress
     : null
@@ -498,32 +521,46 @@ export function App() {
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
     : EMPTY_QUEUED_TURNS
-  const presentedQuestionIds = projectedQuestionExecutionIds(toolExecutions, runs)
-  const latestQuestionExecutionId = activeQuestionExecutionId(toolExecutions, runs, messages)
-  const queuedQuestionIds = new Set(queuedTurns.flatMap((turn) =>
-    turn.answerToQuestionId ? [turn.answerToQuestionId] : []))
+  const presentedQuestionIds = useMemo(
+    () => projectedQuestionExecutionIds(toolExecutions, runs),
+    [runs, toolExecutions],
+  )
+  const latestQuestionExecutionId = useMemo(
+    () => activeQuestionExecutionId(toolExecutions, runs, messages),
+    [messages, runs, toolExecutions],
+  )
+  const queuedQuestionIds = useMemo(() => new Set(queuedTurns.flatMap((turn) =>
+    turn.answerToQuestionId ? [turn.answerToQuestionId] : [])), [queuedTurns])
   const activeQuestionId = queuedTurns.length === 0 ? latestQuestionExecutionId : null
-  const terminalMessageIds = questionTerminalMessageIds(
-    toolExecutions, presentedQuestionIds, messages)
-  const questionByTerminalMessageId = new Map<string, ToolExecution & {
-    question: NonNullable<ToolExecution['question']>
-  }>()
-  const deferredQuestionIds = new Set<string>()
-  for (const tool of toolExecutions) {
-    const terminalMessageId = terminalMessageIds.get(tool.id)
-    if (!terminalMessageId || tool.question === null) continue
-    questionByTerminalMessageId.set(terminalMessageId, {
-      ...tool,
-      question: tool.question,
-    })
-    deferredQuestionIds.add(tool.id)
-  }
+  const terminalMessageIds = useMemo(
+    () => questionTerminalMessageIds(toolExecutions, presentedQuestionIds, messages),
+    [messages, presentedQuestionIds, toolExecutions],
+  )
+  const { questionByTerminalMessageId, deferredQuestionIds } = useMemo(() => {
+    const questions = new Map<string, ToolExecution & {
+      question: NonNullable<ToolExecution['question']>
+    }>()
+    const deferred = new Set<string>()
+    for (const tool of toolExecutions) {
+      const terminalMessageId = terminalMessageIds.get(tool.id)
+      if (!terminalMessageId || tool.question === null) continue
+      questions.set(terminalMessageId, { ...tool, question: tool.question })
+      deferred.add(tool.id)
+    }
+    return {
+      questionByTerminalMessageId: questions,
+      deferredQuestionIds: deferred,
+    }
+  }, [terminalMessageIds, toolExecutions])
   const editedQueuedTurn = editingQueuedTurn?.conversationId === selectedConversationId
     ? queuedTurns.find((turn) => turn.id === editingQueuedTurn.original.id) ?? null
     : null
   const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
-  const durableContextRevision = `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}`
+  const durableContextRevision = useMemo(
+    () => `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}`,
+    [compactions, messages, runs],
+  )
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
   const contextEstimateIsCurrent = contextEstimateSubjectMatches(
     contextEstimateIdentity,

@@ -7,6 +7,52 @@ namespace Harness.Server.Tests;
 public sealed class CloakChannelAdapterTests
 {
     [Fact]
+    public void AccountConfigurationKeepsSelfHostedServiceLanesExplicitAndSecure()
+    {
+        var hosted = CloakAccountConfiguration.Parse(
+            JsonSerializer.SerializeToElement(new { }));
+        Assert.Null(hosted.GatewayUrl);
+        Assert.Null(hosted.RestUrl);
+        Assert.Null(hosted.LivekitUrl);
+
+        var selfHosted = CloakAccountConfiguration.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                gatewayUrl = "ws://cloak.local:2001",
+                restUrl = "http://127.0.0.1:3000/",
+                livekitUrl = "ws://cloak.local:7880/",
+                allowInsecure = true
+            }));
+        Assert.Equal("ws://cloak.local:2001/", selfHosted.GatewayUrl);
+        Assert.Equal("http://127.0.0.1:3000", selfHosted.RestUrl);
+        Assert.Equal("ws://cloak.local:7880/", selfHosted.LivekitUrl);
+
+        var ipv6Loopback = CloakAccountConfiguration.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                restUrl = "http://[::1]:3000/"
+            }));
+        Assert.Equal("http://[::1]:3000", ipv6Loopback.RestUrl);
+
+        Assert.Throws<ChannelProtocolException>(() => CloakAccountConfiguration.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                gatewayUrl = "wss://cloak.local:2001"
+            })));
+        Assert.Throws<ChannelProtocolException>(() => CloakAccountConfiguration.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                restUrl = "http://cloak.local:3000",
+                allowInsecure = true
+            })));
+        Assert.Throws<ChannelProtocolException>(() => CloakAccountConfiguration.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                livekitUrl = "ws://cloak.local:7880"
+            })));
+    }
+
+    [Fact]
     public async Task OutboundAttachmentSpoolingRequiresTheExactDeclaredLength()
     {
         await using var exact = new MemoryStream();
@@ -161,6 +207,19 @@ public sealed class CloakChannelAdapterTests
         Assert.Equal("replacement", edit.Content);
         Assert.Equal("server", edit.NativeScopeId);
 
+        var directDelete = CloakMessageMutationMapper.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                eventKey = "message_delete:dm1",
+                kind = "delete",
+                messageId = "dm1",
+                scopeId = (string?)null,
+                conversationId = "dm"
+            }));
+        Assert.Equal("delete", directDelete.Kind);
+        Assert.Null(directDelete.NativeScopeId);
+        Assert.Equal("dm", directDelete.NativeConversationId);
+
         Assert.Throws<ChannelProtocolException>(() =>
             CloakMessageMutationMapper.Parse(JsonSerializer.SerializeToElement(new
             {
@@ -295,6 +354,40 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void VoiceSpoolCleanupDeletesInvalidOwnedFilesOnly()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"harness-cloak-voice-{Guid.NewGuid():N}");
+        var accountId = Guid.NewGuid();
+        var accountRoot = Path.Combine(root, accountId.ToString("N"));
+        var outside = Path.Combine(root, "outside.audio");
+        var owned = Path.Combine(accountRoot, "invalid.audio");
+        Directory.CreateDirectory(accountRoot);
+        File.WriteAllBytes(owned, []);
+        File.WriteAllBytes(outside, []);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["Channels:Cloak:MediaRootPath"] = root
+            }).Build();
+        var queue = new ChannelVoiceIngressQueue(new CloakAdapterSettings(configuration));
+        try
+        {
+            queue.DeleteIfOwned(accountId, owned);
+            queue.DeleteIfOwned(accountId, outside);
+            queue.DeleteIfOwned(accountId, "\0");
+
+            Assert.False(File.Exists(owned));
+            Assert.True(File.Exists(outside));
+        }
+        finally
+        {
+            if (File.Exists(outside)) File.Delete(outside);
+            if (Directory.Exists(accountRoot)) Directory.Delete(accountRoot);
+            if (Directory.Exists(root)) Directory.Delete(root);
+        }
+    }
+
+    [Fact]
     public async Task CredentialStoreIsWriteOnlyPreservesKeysOnClearAndPurgesOnDelete()
     {
         var root = Path.Combine(Path.GetTempPath(), $"harness-cloak-{Guid.NewGuid():N}");
@@ -383,6 +476,7 @@ public sealed class CloakChannelAdapterTests
             messageReadHistory = true,
             commands = true,
             voiceConnect = true,
+            voiceListen = true,
             voiceSpeak = false
         });
         Assert.True(CloakRuntimeHost.TryReadPermissions(
@@ -390,7 +484,7 @@ public sealed class CloakChannelAdapterTests
             out var embedLink,
             out var uploadFile,
             out var sendInThread, out var reactionAdd, out var messageReadHistory,
-            out var commands, out var voiceConnect, out var voiceSpeak));
+            out var commands, out var voiceConnect, out var voiceListen, out var voiceSpeak));
         Assert.Equal("server-1", serverId);
         Assert.True(viewText);
         Assert.False(messageSend);
@@ -401,13 +495,14 @@ public sealed class CloakChannelAdapterTests
         Assert.True(messageReadHistory);
         Assert.True(commands);
         Assert.True(voiceConnect);
+        Assert.True(voiceListen);
         Assert.False(voiceSpeak);
         Assert.False(CloakRuntimeHost.TryReadPermissions(
             JsonSerializer.SerializeToElement(new
             {
                 serverId = "server-1",
                 viewText = true
-            }), out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _));
+            }), out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _));
     }
 
     [Fact]
@@ -634,6 +729,8 @@ public sealed class CloakChannelAdapterTests
     {
         Assert.Equal(new ChannelNativeAddress("server", "channel", null),
             CloakChannelAdapter.ValidateAddress("group", new("server", "channel", null)));
+        Assert.Equal(new ChannelNativeAddress("server", "channel", "thread"),
+            CloakChannelAdapter.ValidateAddress("group", new("server", "channel", "thread")));
         Assert.Equal(new ChannelNativeAddress(null, "dm", null),
             CloakChannelAdapter.ValidateAddress("direct", new(null, "dm", null)));
         Assert.Throws<ChannelManagementValidationException>(() =>
@@ -641,7 +738,7 @@ public sealed class CloakChannelAdapterTests
         Assert.Throws<ChannelManagementValidationException>(() =>
             CloakChannelAdapter.ValidateAddress("direct", new("server", "dm", null)));
         Assert.Throws<ChannelManagementValidationException>(() =>
-            CloakChannelAdapter.ValidateAddress("group", new("server", "channel", "thread")));
+            CloakChannelAdapter.ValidateAddress("direct", new(null, "dm", "thread")));
     }
 
     private sealed class OutboundPlugin :

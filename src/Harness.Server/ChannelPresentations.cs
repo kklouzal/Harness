@@ -2,6 +2,7 @@ using System.Globalization;
 
 internal enum ChannelPresentationKind
 {
+    TurnUpdate,
     TurnResult,
     CommandResult,
     Question,

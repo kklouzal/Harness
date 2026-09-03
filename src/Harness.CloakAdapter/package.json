@@ -11,7 +11,7 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@cloak-software/bot-sdk": "0.3.1",
+    "@cloak-software/bot-sdk": "0.4.0",
     "@livekit/rtc-node": "0.13.31",
     "patch-package": "8.0.1"
   }

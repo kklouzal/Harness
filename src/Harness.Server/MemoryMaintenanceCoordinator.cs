@@ -296,8 +296,8 @@ internal sealed class MemoryMaintenanceCoordinator(
         if (target.ChunkOffset > 0
             && (target.ChunkSnapshotRevision != run.TargetRevision
                 || target.ChunkKeepPageId is null
-                || neighborhood.Candidates.FirstOrDefault()?.Page.Id
-                    != target.ChunkKeepPageId
+                || neighborhood.Candidates.Count == 0
+                || neighborhood.Candidates[0].Page.Id != target.ChunkKeepPageId
                 || neighborhood.Candidates[0].Page.Revision
                     != target.ChunkKeepRevision))
         {

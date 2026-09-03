@@ -83,13 +83,7 @@ internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings)
 
     internal string ValidateOwnedPath(Guid accountId, string path)
     {
-        var root = Path.GetFullPath(Path.Combine(settings.MediaRootPath,
-            accountId.ToString("N")));
-        var fullPath = Path.GetFullPath(path);
-        if (!string.Equals(Path.GetDirectoryName(fullPath), root,
-                StringComparison.Ordinal))
-            throw new ChannelProtocolException(
-                "Cloak voice audio is outside its account spool.");
+        var fullPath = ResolveOwnedPath(accountId, path);
         var info = new FileInfo(fullPath);
         if (!info.Exists || info.LinkTarget is not null || info.Length is <= 0
             or > ProviderSpeechContract.MaxAudioBytes)
@@ -99,10 +93,35 @@ internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings)
 
     internal void DeleteIfOwned(Guid accountId, string path)
     {
-        try { File.Delete(ValidateOwnedPath(accountId, path)); }
+        // Cleanup intentionally checks ownership, not payload validity. A zero-length,
+        // oversized, or symlink spool is invalid for admission but is still safe to
+        // unlink when the directory itself proves that this account owns the entry.
+        try { File.Delete(ResolveOwnedPath(accountId, path)); }
         catch (Exception exception) when (exception is IOException
                 or UnauthorizedAccessException or ChannelProtocolException)
         { }
+    }
+
+    private string ResolveOwnedPath(Guid accountId, string path)
+    {
+        try
+        {
+            var root = Path.GetFullPath(Path.Combine(settings.MediaRootPath,
+                accountId.ToString("N")));
+            var fullPath = Path.GetFullPath(path);
+            var comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!string.Equals(Path.GetDirectoryName(fullPath), root, comparison))
+                throw new ChannelProtocolException(
+                    "Cloak voice audio is outside its account spool.");
+            return fullPath;
+        }
+        catch (Exception exception) when (exception is ArgumentException
+                or NotSupportedException or IOException)
+        {
+            throw new ChannelProtocolException(
+                "Cloak voice audio path is invalid.", exception);
+        }
     }
 }
 
@@ -168,7 +187,7 @@ internal sealed class ChannelVoiceIngressWorker(
         }
         finally
         {
-            if (path is not null) queue.DeleteIfOwned(item.Account.Id, path);
+            queue.DeleteIfOwned(item.Account.Id, item.Utterance.AudioPath);
         }
     }
 

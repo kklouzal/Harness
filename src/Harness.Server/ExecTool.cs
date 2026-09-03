@@ -720,10 +720,14 @@ internal static class ExecTool
                                 8_192,
                                 useAsync: true);
                             _bytes.Position = 0;
-                            await _bytes.CopyToAsync(_spill);
+                            await _bytes.CopyToAsync(_spill, CancellationToken.None);
                             if (read > remaining)
                             {
-                                await _spill.WriteAsync(buffer.AsMemory(Math.Max(remaining, 0), read - Math.Max(remaining, 0)));
+                                await _spill.WriteAsync(
+                                    buffer.AsMemory(
+                                        Math.Max(remaining, 0),
+                                        read - Math.Max(remaining, 0)),
+                                    CancellationToken.None);
                             }
                         }
                         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -740,7 +744,8 @@ internal static class ExecTool
                     {
                         try
                         {
-                            await _spill.WriteAsync(buffer.AsMemory(0, read));
+                            await _spill.WriteAsync(
+                                buffer.AsMemory(0, read), CancellationToken.None);
                         }
                         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                         {
@@ -757,7 +762,7 @@ internal static class ExecTool
                 {
                     try
                     {
-                        await _spill.FlushAsync();
+                        await _spill.FlushAsync(CancellationToken.None);
                         await _spill.DisposeAsync();
                     }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)

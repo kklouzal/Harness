@@ -188,8 +188,23 @@ internal sealed class ChannelTopologyStore(
             "conversation_available" or "conversation_changed"
                 or "conversation_unavailable" => """
                 UPDATE channel_bindings
-                SET native_available=@available,
-                    native_availability_reason=@reason,
+                SET native_available=CASE
+                        WHEN @available
+                             AND native_availability_reason='conversation_unavailable'
+                          THEN TRUE
+                        WHEN NOT @available THEN FALSE
+                        ELSE native_available
+                    END,
+                    native_availability_reason=CASE
+                        WHEN @available
+                             AND native_availability_reason='conversation_unavailable'
+                          THEN NULL
+                        WHEN NOT @available
+                             AND native_availability_reason IS DISTINCT FROM
+                                 'subconversation_unavailable'
+                          THEN @reason
+                        ELSE native_availability_reason
+                    END,
                     native_observed_at=@observed, updated_at=clock_timestamp()
                 WHERE owner_user_id=@owner AND account_id=@account
                   AND native_scope_id=@scope
@@ -198,20 +213,45 @@ internal sealed class ChannelTopologyStore(
                 """,
             "subconversation_available" or "subconversation_changed"
                 or "subconversation_unavailable" => """
-                UPDATE channel_binding_subconversations child
-                SET native_available=@available,
-                    native_availability_reason=@reason,
+                WITH updated_children AS (
+                    UPDATE channel_binding_subconversations child
+                    SET native_available=@available,
+                        native_availability_reason=@reason,
+                        native_observed_at=@observed, updated_at=clock_timestamp()
+                    FROM channel_bindings binding
+                    WHERE child.binding_id=binding.id
+                      AND child.owner_user_id=binding.owner_user_id
+                      AND child.owner_user_id=@owner
+                      AND binding.account_id=@account
+                      AND binding.native_scope_id=@scope
+                      AND binding.native_conversation_id=@conversation
+                      AND child.native_subconversation_id=@subconversation
+                      AND (child.native_observed_at IS NULL
+                           OR child.native_observed_at < @observed)
+                    RETURNING child.id
+                )
+                UPDATE channel_bindings
+                SET native_available=CASE
+                        WHEN @available
+                             AND native_availability_reason='subconversation_unavailable'
+                          THEN TRUE
+                        WHEN NOT @available THEN FALSE
+                        ELSE native_available
+                    END,
+                    native_availability_reason=CASE
+                        WHEN @available
+                             AND native_availability_reason='subconversation_unavailable'
+                          THEN NULL
+                        WHEN NOT @available THEN @reason
+                        ELSE native_availability_reason
+                    END,
                     native_observed_at=@observed, updated_at=clock_timestamp()
-                FROM channel_bindings binding
-                WHERE child.binding_id=binding.id
-                  AND child.owner_user_id=binding.owner_user_id
-                  AND child.owner_user_id=@owner
-                  AND binding.account_id=@account
-                  AND binding.native_scope_id=@scope
-                  AND binding.native_conversation_id=@conversation
-                  AND child.native_subconversation_id=@subconversation
-                  AND (child.native_observed_at IS NULL
-                       OR child.native_observed_at < @observed);
+                WHERE owner_user_id=@owner AND account_id=@account
+                  AND native_scope_id=@scope
+                  AND native_conversation_id=@conversation
+                  AND native_thread_id=@subconversation
+                  AND routing_mode='single'
+                  AND (native_observed_at IS NULL OR native_observed_at < @observed);
                 """,
             "group_changed" => "SELECT 1;",
             _ => throw new ChannelProtocolException(

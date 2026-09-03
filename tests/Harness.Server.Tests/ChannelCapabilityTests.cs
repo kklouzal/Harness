@@ -406,6 +406,12 @@ public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFa
         Assert.Contains("outboundReactions", cloak.CapabilityNames);
         Assert.Contains("outboundPresence", cloak.CapabilityNames);
         Assert.Contains("outboundRichMessages", cloak.CapabilityNames);
+        Assert.Contains(cloak.ConfigurationFields,
+            field => field is { Key: "restUrl", Kind: "httpUrl" });
+        Assert.Contains(cloak.ConfigurationFields,
+            field => field is { Key: "livekitUrl", Kind: "string" });
+        Assert.NotNull(cloak.BindingPresentation.Group?.ThreadId);
+        Assert.False(cloak.BindingPresentation.Group!.ThreadId!.Required);
         Assert.DoesNotContain(descriptors!, descriptor => descriptor.Type == "web");
     }
 

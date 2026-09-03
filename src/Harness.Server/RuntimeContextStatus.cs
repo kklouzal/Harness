@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 
@@ -6,7 +5,10 @@ internal sealed class RuntimeContextStatusService(
     CompactionPolicySettings compactionSettings,
     TimeProvider? timeProvider = null)
 {
-    private readonly ConcurrentDictionary<ProviderIdentity, Lazy<Task<bool>>> support = new();
+    internal const int MaxSupportProbeCacheEntries = 256;
+    private readonly object supportGate = new();
+    private readonly Dictionary<ProviderIdentity, Lazy<Task<bool>>> support = [];
+    private readonly LinkedList<ProviderIdentity> supportOrder = [];
     private readonly TimeProvider timeProvider = timeProvider ?? TimeProvider.System;
 
     internal async Task<bool> IsSupportedAsync(
@@ -17,9 +19,25 @@ internal sealed class RuntimeContextStatusService(
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentNullException.ThrowIfNull(capability);
         var identity = ProviderIdentity.From(provider);
-        var probe = support.GetOrAdd(identity, _ => new Lazy<Task<bool>>(
-            () => capability.ProbeRuntimeSystemMessageAsync(provider, CancellationToken.None),
-            LazyThreadSafetyMode.ExecutionAndPublication));
+        Lazy<Task<bool>> probe;
+        lock (supportGate)
+        {
+            if (!support.TryGetValue(identity, out probe!))
+            {
+                probe = new(
+                    () => capability.ProbeRuntimeSystemMessageAsync(
+                        provider, CancellationToken.None),
+                    LazyThreadSafetyMode.ExecutionAndPublication);
+                support.Add(identity, probe);
+                supportOrder.AddLast(identity);
+                if (support.Count > MaxSupportProbeCacheEntries)
+                {
+                    var oldest = supportOrder.First!.Value;
+                    supportOrder.RemoveFirst();
+                    support.Remove(oldest);
+                }
+            }
+        }
         try
         {
             return await probe.Value.WaitAsync(cancellationToken);
@@ -41,11 +59,16 @@ internal sealed class RuntimeContextStatusService(
             Remove(identity, probe);
             throw;
         }
+    }
 
-        void Remove(ProviderIdentity key, Lazy<Task<bool>> value)
+    private void Remove(ProviderIdentity key, Lazy<Task<bool>> value)
+    {
+        lock (supportGate)
         {
-            if (support.TryGetValue(key, out var current) && ReferenceEquals(current, value))
-                support.TryRemove(key, out _);
+            if (!support.TryGetValue(key, out var current)
+                || !ReferenceEquals(current, value)) return;
+            support.Remove(key);
+            supportOrder.Remove(key);
         }
     }
 

@@ -11,17 +11,26 @@ import {
   activityReactions,
   activityHistoryOptions,
   channelEnvelope,
+  canSendServerCard,
   controlEnvelope,
   createActivityReactionState,
   cloakAttachmentKind,
   cloakCardProjection,
+  compactForumRecoveryState,
   attachmentMessageContent,
   fatalEnvelope,
+  fetchForumRecoveryPosts,
+  fetchQuestionCard,
+  findForumPost,
+  findThread,
   forumRecoveryBatch,
-  forumPollingUnsupported,
+  forumPostActivityAt,
+  forumStarterMessage,
   groupSendOptions,
   inboundAttachments,
   inboundEnvelope,
+  inboundMentions,
+  interactionInboundEnvelope,
   nativeSendProjection,
   isRegisteredControlText,
   matchesActivityMessage,
@@ -30,12 +39,19 @@ import {
   parseDirectControl,
   parseRecoveredServerControl,
   permissionsEnvelope,
+  PcmUtteranceSegmenter,
+  pcm16Wave,
   publishRuntimePresence,
+  questionInteractionAllowed,
+  questionSelectionContent,
   readyEnvelope,
   reconcileActivityReactions,
   REQUIRED_PERMISSIONS,
   resolveActivityReactionIds,
+  resolveSubconversationKind,
   resolveThreadParent,
+  releaseVoiceMediaAfterDisconnect,
+  restoreVoiceMediaAfterReconnect,
   reusableActivityMessage,
   sameActivityMessageIdentity,
   selectActivityHistoryMessage,
@@ -52,6 +68,7 @@ import {
   validateTypingCommand,
   validateVoiceCommand,
   voiceSessionEnvelope,
+  VoicePlaybackInterlock,
   voiceUtteranceEnvelope,
 } from './bridge.mjs'
 
@@ -78,24 +95,39 @@ test('Cloak attachment kinds use a conservative safe fallback', () => {
   assert.equal(cloakAttachmentKind('notes'), 'file')
 })
 
-test('startup rejects insecure gateways unless explicitly enabled', () => {
+test('startup validates every Cloak service endpoint and keeps self-hosted REST explicit', () => {
+  const base = { mode: 'runtime', token: 'a.b.secret',
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media' }
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'not-a-token',
     keystorePath: '/state/keys.json', mediaRoot: '/tmp/media' }), /Invalid Cloak bridge startup/)
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'a..secret',
     keystorePath: '/state/keys.json', mediaRoot: '/tmp/media' }), /Invalid Cloak bridge startup/)
-  assert.equal(parseStartup({ mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', gatewayUrl: null }).gatewayUrl, undefined)
-  assert.throws(() => parseStartup({ mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', gatewayUrl: 'ws://cloak.local:2001' }), /must use wss/)
-  assert.equal(parseStartup({ mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', gatewayUrl: 'ws://cloak.local:2001',
-    allowInsecure: true }).gatewayUrl, 'ws://cloak.local:2001')
+  assert.equal(parseStartup({ ...base, gatewayUrl: null }).gatewayUrl, undefined)
+  assert.throws(() => parseStartup({ ...base,
+    gatewayUrl: 'wss://cloak.local:2001' }), /requires its explicit REST URL/)
+  assert.throws(() => parseStartup({ ...base,
+    gatewayUrl: 'ws://cloak.local:2001', restUrl: 'https://cloak.local' }),
+  /Invalid or insecure Cloak gateway/)
+  const selfHosted = parseStartup({ ...base,
+    gatewayUrl: 'ws://cloak.local:2001', restUrl: 'http://127.0.0.1:3000',
+    livekitUrl: 'ws://cloak.local:7880', allowInsecure: true })
+  assert.equal(selfHosted.gatewayUrl, 'ws://cloak.local:2001')
+  assert.equal(selfHosted.restUrl, 'http://127.0.0.1:3000')
+  assert.equal(selfHosted.livekitUrl, 'ws://cloak.local:7880')
+  assert.throws(() => parseStartup({ ...base,
+    restUrl: 'http://cloak.local:3000', allowInsecure: true }),
+  /Invalid or insecure Cloak REST/)
+  assert.throws(() => parseStartup({ ...base,
+    restUrl: 'https://cloak.local:3000?credential=bad' }),
+  /Invalid or insecure Cloak REST/)
+  assert.throws(() => parseStartup({ ...base,
+    livekitUrl: 'wss://user:secret@cloak.local:7880' }), /Invalid or insecure Cloak LiveKit/)
 })
 
 test('permission manifest covers every enabled Cloak capability', () => {
   assert.deepEqual([...REQUIRED_PERMISSIONS], [
     'view_text', 'message_send', 'embed_link', 'upload_file', 'send_in_thread', 'reaction_add',
-    'message_read_history', 'commands', 'voice_connect', 'voice_speak',
+    'message_read_history', 'commands', 'voice_connect', 'voice_listen', 'voice_speak',
   ])
 })
 
@@ -164,9 +196,10 @@ test('ready identity falls back to the bot id when Cloak omits its username', ()
 test('administrator grants satisfy every required effective permission', () => {
   const permissions = permissionsEnvelope({
     serverId: 'server', administrator: true, view_text: false,
-    message_send: false, send_in_thread: false, reaction_add: false,
+    message_send: false, embed_link: false, send_in_thread: false, reaction_add: false,
     message_read_history: false, commands: false,
     voice_connect: false,
+    voice_listen: false,
     voice_speak: false,
   })
   assert.equal(permissions.viewText, true)
@@ -178,6 +211,7 @@ test('administrator grants satisfy every required effective permission', () => {
   assert.equal(permissions.messageReadHistory, true)
   assert.equal(permissions.commands, true)
   assert.equal(permissions.voiceConnect, true)
+  assert.equal(permissions.voiceListen, true)
   assert.equal(permissions.voiceSpeak, true)
 })
 
@@ -238,6 +272,11 @@ test('message mutations are bounded, revision-safe, and never trust an author fi
   assert.equal(removed.eventKey, messageMutationEnvelope({
     messageId: 'message', serverId: 'server', channelId: 'channel',
   }, 'delete').eventKey)
+  const dmEdit = messageMutationEnvelope({
+    messageId: 'dm-message', serverId: null, channelId: 'dm', content: 'updated DM',
+  }, 'edit', 'dm-observation')
+  assert.equal(dmEdit.scopeId, null)
+  assert.equal(dmEdit.conversationId, 'dm')
   assert.throws(() => messageMutationEnvelope({
     messageId: 'message', serverId: 'server', channelId: 'channel', content: '',
   }, 'edit'), /empty, undecryptable/)
@@ -272,6 +311,45 @@ test('channel discovery validates exact IDs and preserves authoritative Cloak ty
     type: 99 }).typeName, 'UNKNOWN_99')
   assert.throws(() => channelEnvelope({ id: 'bad', name: '', type: 0 }),
     /invalid channel metadata/)
+  const resolve = { operationId: 'operation', scopeId: 'server',
+    conversationId: 'channel', threadId: 'thread' }
+  assert.equal(validateChannelResolveCommand(resolve), resolve)
+  assert.throws(() => validateChannelResolveCommand({ ...resolve, threadId: '' }),
+    /Invalid Cloak channel-resolution/)
+})
+
+test('fixed-thread discovery pages archived threads and verifies the exact parent', async () => {
+  const calls = []
+  const thread = {
+    threadId: 'wanted', serverId: 'server', parentChannelId: 'parent',
+    createdAt: new Date('2026-01-01T00:00:00Z'),
+    lastActiveAt: new Date('2026-01-02T00:00:00Z'), pinned: false,
+  }
+  const activeClient = {
+    fetchThreads: async (serverId, channelId, options) => {
+      calls.push([serverId, channelId, options])
+      return calls.length === 1
+        ? { threads: [{ ...thread, threadId: 'newer',
+          lastActiveAt: new Date('2026-01-03T00:00:00Z') }], hasMore: true }
+        : { threads: [thread], hasMore: false }
+    },
+  }
+  assert.equal((await findThread(activeClient, 'server', 'parent', 'wanted')).threadId,
+    'wanted')
+  assert.deepEqual(calls, [
+    ['server', 'parent', { sort: 'activity', includeArchived: true, limit: 50 }],
+    ['server', 'parent', { sort: 'activity', includeArchived: true, limit: 50,
+      before: new Date('2026-01-03T00:00:00Z') }],
+  ])
+  assert.equal(await findThread({ fetchThreads: async () => ({
+    threads: [], hasMore: false,
+  }) }, 'server', 'parent', 'missing'), null)
+  await assert.rejects(findThread({ fetchThreads: async () => ({
+    threads: [{ ...thread, parentChannelId: 'other' }], hasMore: false,
+  }) }, 'server', 'parent', 'wanted'), /wrong parent/)
+  await assert.rejects(findThread({ fetchThreads: async () => ({
+    threads: [], hasMore: true,
+  }) }, 'server', 'parent', 'missing'), /did not advance/)
 })
 
 test('forum polling accepts only bounded, unique configured parent channels', () => {
@@ -307,17 +385,124 @@ test('forum polling advances only through history rows actually observed', () =>
   assert.deepEqual(batch.messages, [first, second])
   assert.equal(batch.newest, previous + 2)
   assert.deepEqual(forumRecoveryBatch([], previous), { messages: [], newest: previous })
+  assert.equal(forumPostActivityAt({ lastActiveAt: null,
+    createdAt: new Date(previous + 3) }), previous + 3)
+  assert.equal(forumPostActivityAt({ lastActiveAt: null, createdAt: null }), null)
 })
 
-test('forum polling stops only on the SDK exact unsupported-channel verdict', () => {
-  assert.equal(forumPollingUnsupported(new CloakActionError(
-    Op.REQUEST_THREADS, -3, 'not a text channel')), true)
-  assert.equal(forumPollingUnsupported(new CloakActionError(
-    Op.REQUEST_THREADS, -2, 'not visible')), false)
-  assert.equal(forumPollingUnsupported(new Error('not a text channel')), false)
+test('forum polling reconstructs the starter row exposed only by post metadata', async () => {
+  const actions = []
+  const mentionedUser = '123e4567-e89b-42d3-a456-426614174000'
+  const fileId = '223e4567-e89b-42d3-a456-426614174000'
+  const starter = forumStarterMessage({
+    postId: 'post', serverId: 'server', forumChannelId: 'forum',
+    starterMessageId: 'starter',
+    starterContent: `First post <@${mentionedUser}> [file:${fileId}:brief.pdf]`,
+    authorId: 'author', authorName: 'Author',
+    createdAt: new Date('2026-09-02T12:00:00Z'),
+  }, {
+    user: { id: mentionedUser },
+    reactToStarter: (...args) => { actions.push(args) },
+  })
+  assert.equal(starter.channelId, 'post')
+  assert.equal(starter.postId, 'post')
+  assert.equal(starter.forumChannelId, 'forum')
+  assert.equal(starter.starter, true)
+  const inbound = inboundEnvelope(starter, 'group')
+  assert.equal(inbound.content, `First post <@${mentionedUser}>`)
+  assert.deepEqual(inbound.mentions, [{ kind: 'user',
+    nativeId: mentionedUser.replaceAll('-', '') }])
+  assert.equal(inbound.attachments[0].nativeId, fileId)
+  assert.equal(starter.mentionsMe, true)
+  await starter.react('emoji')
+  await starter.unreact('emoji')
+  assert.deepEqual(actions, [
+    ['server', 'forum', 'post', 'emoji', true],
+    ['server', 'forum', 'post', 'emoji', false],
+  ])
+  assert.equal(forumStarterMessage({ starterMessageId: null }), null)
+  assert.throws(() => forumStarterMessage({
+    postId: 'post', serverId: 'server', forumChannelId: 'forum',
+    starterMessageId: 'starter', starterContent: 'First post', authorId: '',
+  }), /invalid forum starter/)
 })
 
-test('activity history recovery scopes thread targets to their parent channel', () => {
+test('forum polling pages every recent activity row and stops at its recovery floor', async () => {
+  const calls = []
+  const floor = Date.parse('2026-09-02T10:00:00Z')
+  const recentTail = new Date('2026-09-02T11:00:00Z')
+  const oldPinned = { postId: 'pinned', pinned: true,
+    lastActiveAt: new Date('2020-01-01T00:00:00Z') }
+  const activeClient = {
+    fetchForumPosts: async (_serverId, _forumId, options) => {
+      calls.push(options)
+      return calls.length === 1
+        ? { posts: [oldPinned, { postId: 'recent', pinned: false,
+          lastActiveAt: recentTail }], hasMore: true }
+        : { posts: [{ postId: 'old', pinned: false,
+          lastActiveAt: new Date('2026-09-02T09:00:00Z') }], hasMore: true }
+    },
+  }
+  const posts = await fetchForumRecoveryPosts(
+    activeClient, 'server', 'forum', floor)
+  assert.deepEqual(posts.map((post) => post.postId), ['pinned', 'recent', 'old'])
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].before.getTime(), recentTail.getTime())
+  calls.length = 0
+  const firstPageOnly = await fetchForumRecoveryPosts(activeClient, 'server', 'forum')
+  assert.equal(firstPageOnly.length, 2)
+  await assert.rejects(() => fetchForumRecoveryPosts({
+    fetchForumPosts: async () => ({ posts: [{ postId: 'recent', pinned: false,
+      lastActiveAt: recentTail }], hasMore: true }),
+  }, 'server', 'forum', floor, 1), /bounded page limit/)
+})
+
+test('forum activity recovery pages post metadata without an unbounded scan', async () => {
+  const calls = []
+  const firstTail = new Date('2026-09-02T11:00:00Z')
+  const wanted = { postId: 'wanted', lastActiveAt: new Date('2026-09-02T10:00:00Z') }
+  const activeClient = {
+    fetchForumPosts: async (_serverId, _forumId, options) => {
+      calls.push(options)
+      return calls.length === 1
+        ? { posts: [{ postId: 'newer', lastActiveAt: firstTail }], hasMore: true }
+        : { posts: [wanted], hasMore: false }
+    },
+  }
+  assert.equal(await findForumPost(activeClient, 'server', 'forum', 'wanted'), wanted)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].before, undefined)
+  assert.equal(calls[1].before.getTime(), firstTail.getTime())
+  await assert.rejects(() => findForumPost({
+    fetchForumPosts: async () => ({
+      posts: [{ postId: 'other', lastActiveAt: firstTail }], hasMore: true,
+    }),
+  }, 'server', 'forum', 'wanted', 1), /bounded page limit/)
+})
+
+test('forum recovery compacts cursors outside the overlap without replaying old posts', () => {
+  const target = {
+    scanFloor: 100,
+    postCursors: new Map([
+      ['stale', 90], ['lagging-active', 90], ['future', 130],
+    ]),
+    starterIds: new Set(['stale', 'lagging-active', 'future', 'orphan']),
+  }
+  compactForumRecoveryState(target, [
+    { postId: 'lagging-active', lastActiveAt: new Date(120) },
+    { postId: 'old-page-boundary', lastActiveAt: new Date(80) },
+  ], 110)
+  assert.equal(target.scanFloor, 110)
+  assert.equal(target.postCursors.has('stale'), false)
+  assert.equal(target.starterIds.has('stale'), false)
+  assert.equal(target.starterIds.has('orphan'), false)
+  assert.equal(target.postCursors.get('lagging-active'), 90)
+  assert.equal(target.postCursors.get('future'), 130)
+  assert.equal(target.postCursors.get('reactivated') ?? target.scanFloor, 110)
+  assert.throws(() => compactForumRecoveryState({}, [], 110), /Invalid Cloak/)
+})
+
+test('activity history recovery scopes thread and forum-post targets to their parents', () => {
   const threaded = activityHistoryOptions({
     occurredAt: '2026-09-01T00:00:00Z', threadId: 'post', groupId: 'group',
   })
@@ -325,6 +510,10 @@ test('activity history recovery scopes thread targets to their parent channel', 
   assert.equal(threaded.groupId, 'group')
   assert.equal(threaded.limit, 100)
   assert.equal(threaded.around.toISOString(), '2026-09-01T00:00:00.000Z')
+  const post = activityHistoryOptions({
+    occurredAt: null, threadId: 'post', groupId: null,
+  }, 'post')
+  assert.deepEqual(post, { limit: 100, postId: 'post' })
   assert.equal('threadId' in activityHistoryOptions({
     occurredAt: null, threadId: null, groupId: null,
   }), false)
@@ -377,7 +566,7 @@ test('voice control validates exact targets and exposes no media credentials', (
   }), /invalid voice participant/)
 })
 
-test('future voice receive hook has one bounded provider-neutral handoff', () => {
+test('voice receive has one bounded provider-neutral handoff', () => {
   const utterance = voiceUtteranceEnvelope({
     eventKey: 'voice:one', messageId: 'one', scopeId: 'server',
     conversationId: 'voice', userId: 'speaker', userDisplayName: 'Speaker',
@@ -390,8 +579,81 @@ test('future voice receive hook has one bounded provider-neutral handoff', () =>
   }), /Invalid Cloak voice utterance/)
 })
 
+test('voice receive segments PCM speech and writes a valid bounded WAV payload', () => {
+  const segmenter = new PcmUtteranceSegmenter({
+    sampleRate: 8_000, channels: 1, threshold: 100,
+    preRollMs: 10, minimumSpeechMs: 20, trailingSilenceMs: 20,
+    maximumUtteranceMs: 1_000,
+  })
+  const frame = (sample) => ({
+    data: new Int16Array(80).fill(sample), sampleRate: 8_000,
+    channels: 1, samplesPerChannel: 80,
+  })
+  assert.equal(segmenter.push(frame(0)), null)
+  assert.equal(segmenter.push(frame(1_000)), null)
+  assert.equal(segmenter.push(frame(1_000)), null)
+  assert.equal(segmenter.push(frame(0)), null)
+  const pcm = segmenter.push(frame(0))
+  assert.ok(Buffer.isBuffer(pcm))
+  assert.equal(pcm.length, 800)
+  const wave = pcm16Wave(pcm, 8_000, 1)
+  assert.equal(wave.toString('ascii', 0, 4), 'RIFF')
+  assert.equal(wave.toString('ascii', 8, 12), 'WAVE')
+  assert.equal(wave.readUInt32LE(24), 8_000)
+  assert.equal(wave.readUInt16LE(34), 16)
+  assert.equal(wave.readUInt32LE(40), pcm.length)
+  assert.deepEqual(wave.subarray(44), pcm)
+  assert.throws(() => pcm16Wave(Buffer.alloc(3), 8_000, 1), /Invalid Cloak PCM/)
+})
+
+test('voice media follows the SDK control-plane rejoin after reconnect', async () => {
+  const replacement = { token: 'fresh-credential', channelId: 'voice' }
+  const calls = []
+  assert.equal(await restoreVoiceMediaAfterReconnect({
+    voiceConnection: () => replacement,
+  }, true, async () => calls.push('detach'),
+  async (connection) => calls.push(['attach', connection])), true)
+  assert.deepEqual(calls, ['detach', ['attach', replacement]])
+
+  calls.length = 0
+  assert.equal(await restoreVoiceMediaAfterReconnect({
+    voiceConnection: () => null,
+  }, true, async () => calls.push('detach'),
+  async () => calls.push('attach')), false)
+  assert.deepEqual(calls, ['detach'])
+  assert.equal(await restoreVoiceMediaAfterReconnect({}, false,
+    async () => calls.push('unexpected'), async () => calls.push('unexpected')), false)
+})
+
+test('queued moderator-disconnect cleanup preserves a replacement voice session', async () => {
+  const calls = []
+  const activeClient = { voiceConnection: () => null }
+  assert.equal(await releaseVoiceMediaAfterDisconnect(
+    activeClient, async () => calls.push('detach')), true)
+  assert.deepEqual(calls, ['detach'])
+
+  activeClient.voiceConnection = () => ({ channelId: 'rejoined' })
+  assert.equal(await releaseVoiceMediaAfterDisconnect(
+    activeClient, async () => calls.push('stale-detach')), false)
+  assert.deepEqual(calls, ['detach'])
+  await assert.rejects(() => releaseVoiceMediaAfterDisconnect({}, async () => {}),
+    /Invalid Cloak voice disconnect handoff/)
+})
+
+test('voice session changes stop and invalidate an active playback', () => {
+  const interlock = new VoicePlaybackInterlock()
+  const generation = interlock.begin()
+  let stops = 0
+  interlock.interrupt({ player: { stop: () => stops++ } })
+  assert.equal(stops, 1)
+  assert.equal(interlock.interrupted(generation), true)
+  assert.equal(interlock.interrupted(interlock.begin()), false)
+  assert.doesNotThrow(() => interlock.interrupt(null))
+})
+
 test('activity commands map phases, delay, digits, and overflow exactly', () => {
-  const command = { activityId: 'activity', scopeId: 'server', conversationId: 'channel',
+  const command = { activityId: 'activity', conversationKind: 'group',
+    scopeId: 'server', conversationId: 'channel',
     groupId: 'group', messageId: 'message', userId: 'user',
     occurredAt: '2026-01-02T03:04:05Z', phase: 'thinking',
     isProviderDelayed: false, activeSubagentCount: 0 }
@@ -418,11 +680,19 @@ test('activity commands map phases, delay, digits, and overflow exactly', () => 
   assert.equal(matchesActivityMessage(threadCommand, threadMessage), true)
   assert.equal(matchesActivityMessage(threadCommand,
     { ...threadMessage, threadParentId: 'other' }), false)
+  const directCommand = { ...command, conversationKind: 'direct', scopeId: null,
+    conversationId: 'dm', groupId: null }
+  const directMessage = { ...message, isDM: true, serverId: null, channelId: 'dm' }
+  assert.equal(validateActivityCommand(directCommand), directCommand)
+  assert.equal(matchesActivityMessage(directCommand, directMessage), true)
+  assert.throws(() => validateActivityCommand({ ...directCommand, scopeId: 'server' }),
+    /Invalid direct Cloak activity/)
 })
 
 test('activity reactions canonicalize numeric Cloak catalog IDs to wire strings', () => {
   const ids = resolveActivityReactionIds(activityEmojiCatalog())
   const command = { activityId: 'activity', scopeId: 'server', conversationId: 'channel',
+    conversationKind: 'group',
     groupId: 'group', messageId: 'message', userId: 'user', phase: 'using_tools',
     isProviderDelayed: true, activeSubagentCount: 3 }
   assert.deepEqual(activityReactions(command, ids), ['102', '105', '108'])
@@ -505,7 +775,8 @@ test('subagent counters replace one another and zero removes the counter only', 
 
   operations.length = 0
   const zeroSubagents = activityReactions({
-    activityId: 'activity', scopeId: 'server', conversationId: 'channel',
+    activityId: 'activity', conversationKind: 'group',
+    scopeId: 'server', conversationId: 'channel',
     messageId: 'message', userId: 'user', phase: 'responding',
     isProviderDelayed: false, activeSubagentCount: 0,
   }, ids)
@@ -852,7 +1123,8 @@ test('message redelivery preserves unknown and partial reaction progress', () =>
 
 test('activity message reuse requires exact identity and an actionable timestamp', () => {
   const command = {
-    activityId: 'activity', scopeId: 'server', conversationId: 'channel',
+    activityId: 'activity', conversationKind: 'group',
+    scopeId: 'server', conversationId: 'channel',
     messageId: 'message', userId: 'user', phase: 'thinking',
     isProviderDelayed: false, activeSubagentCount: 0,
   }
@@ -914,6 +1186,23 @@ test('native Cloak threads map to one bounded parent and child address', () => {
   } catch (reason) {
     assert.equal(reason.dropReason, 'invalid_native_address')
   }
+})
+
+test('native Cloak forum posts map to the provider-neutral child address', () => {
+  const event = inboundEnvelope({
+    content: 'forum reply', authorId: 'user', authorName: 'User', messageId: 'message',
+    serverId: 'server', channelId: 'post', isDM: false,
+    threadId: null, threadParentId: null, postId: 'post', forumChannelId: 'forum',
+    starter: false, createdAt: new Date('2026-09-02T12:00:00Z'),
+  }, 'group')
+  assert.equal(event.scopeId, 'server')
+  assert.equal(event.conversationId, 'forum')
+  assert.equal(event.threadId, 'post')
+  assert.throws(() => inboundEnvelope({
+    content: 'bad', authorId: 'user', messageId: 'message', serverId: 'server',
+    channelId: 'post', isDM: false, threadId: 'thread', threadParentId: 'parent',
+    postId: 'post', forumChannelId: 'forum',
+  }, null), /complete native message address/)
 })
 
 test('inbound content is bounded after native attachment references are removed', () => {
@@ -980,7 +1269,27 @@ test('outbound Cloak threads use the SDK thread target on the parent channel', (
   assert.deepEqual(groupSendOptions({ groupId: null, threadId: 'thread-id' }), {
     threadId: 'thread-id',
   })
+  assert.deepEqual(groupSendOptions(
+    { groupId: 'group-id', threadId: 'post-id' }, null, 'post'), {
+    groupId: 'group-id', postId: 'post-id',
+  })
   assert.equal(groupSendOptions({ groupId: null, threadId: null }), undefined)
+})
+
+test('subconversation routing resolves SDK post indexes and authoritative parent types', async () => {
+  const command = { scopeId: 'server', conversationId: 'forum', threadId: 'post' }
+  assert.equal(await resolveSubconversationKind(command, {
+    postParent: () => 'forum', threadParent: () => undefined,
+  }), 'post')
+  assert.equal(await resolveSubconversationKind({ ...command, conversationId: 'text' }, {
+    postParent: () => undefined, threadParent: () => undefined,
+    getChannel: () => undefined,
+    fetchChannels: async () => [{ id: 'text', type: 0 }],
+  }), 'thread')
+  await assert.rejects(resolveSubconversationKind(command, {
+    postParent: () => undefined, threadParent: () => undefined,
+    getChannel: () => ({ id: 'forum', type: 2 }),
+  }), /could not resolve/)
 })
 
 test('native replies and mentions are emitted only on the first outbound part', () => {
@@ -1034,6 +1343,27 @@ test('semantic turn presentations map to encrypted Cloak cards without truncatin
   assert.ok(card.embed.description.length <= 2_048)
   assert.equal(card.embed.footer.text, 'Context: 1,200 / 8,000 tokens (15%)')
   assert.equal(card.groupId, 'group')
+
+  const update = cloakCardProjection({
+    ...command,
+    content: 'Still working through the requested checks.',
+    presentation: {
+      ...command.presentation,
+      kind: 'turn_update',
+      title: 'Harness update',
+      summary: 'Still working through the requested checks.',
+      tone: 'informational',
+      sections: [{
+        kind: 'answer', heading: 'Update',
+        content: 'Still working through the requested checks.',
+        collapsible: false, initiallyExpanded: true, truncated: false,
+      }],
+      metrics: [],
+    },
+  })
+  assert.equal(update.content, 'Still working through the requested checks.')
+  assert.equal(update.embed.title, 'Harness update')
+  assert.equal(update.embed.color, '#3b82f6')
 })
 
 test('semantic questions render numbered multi-select and custom-response guidance', () => {
@@ -1061,9 +1391,117 @@ test('semantic questions render numbered multi-select and custom-response guidan
   assert.match(card.embed.description, /one or more numbers separated by commas/)
   assert.match(card.embed.description, /custom response/)
   assert.equal(card.embed.footer.text, 'Context utilization unavailable')
+  assert.equal(card.components[0].components[0].type, 'select')
+  assert.equal(card.components[0].components[0].customId,
+    'harness:q:many:question-1')
+  assert.equal(card.components[0].components[0].maxValues, 2)
+  assert.deepEqual(card.components[0].components[0].options.map((choice) => choice.value),
+    ['1', '2'])
+  assert.equal(card.components[1].components[0].customId,
+    'harness:q:custom:question-1')
 })
 
-test('Cloak rich messages fall back to canonical text on unsupported targets or oversized answers', () => {
+test('Cloak interactions become ordinary durable replies without losing post routing', () => {
+  const direct = interactionInboundEnvelope({
+    id: 'click-1', messageId: 'card-1', userId: 'user', serverId: null,
+    channelId: 'dm', threadId: null, postId: null,
+    createdAt: new Date('2026-09-02T12:00:00Z'),
+  }, '2', { messageLocation: () => undefined })
+  assert.equal(direct.conversationKind, 'direct')
+  assert.equal(direct.conversationId, 'dm')
+  assert.equal(direct.content, '2')
+  const post = interactionInboundEnvelope({
+    id: 'click-2', messageId: 'card-2', userId: 'user', serverId: 'server',
+    channelId: 'post', threadId: null, postId: 'post',
+    createdAt: null,
+  }, '1, 2', {
+    postParent: () => 'forum',
+    messageLocation: () => ({ groupId: 'group' }),
+  })
+  assert.equal(post.conversationId, 'forum')
+  assert.equal(post.threadId, 'post')
+  assert.equal(post.groupId, 'group')
+  assert.throws(() => interactionInboundEnvelope({
+    id: 'click-3', messageId: 'card-3', userId: 'user', serverId: 'server',
+    channelId: 'post', threadId: null, postId: 'post', createdAt: null,
+  }, '1', { postParent: () => undefined }), /complete interaction address/)
+})
+
+test('Cloak question selections use readable labels with numeric fallback after restart', () => {
+  const message = { card: { components: [{ type: 'row', components: [{
+    type: 'select', customId: 'harness:q:many:q1', options: [
+      { label: 'Staging', value: '1' }, { label: 'Production', value: '2' },
+    ],
+  }] }] } }
+  assert.equal(questionSelectionContent(['2'], 'harness:q:many:q1', message),
+    'Production')
+  assert.equal(questionSelectionContent(['1', '2'], 'harness:q:many:q1', message),
+    'Selected options: Staging; Production')
+  assert.equal(questionSelectionContent(['2'], 'harness:q:many:q1'), '2')
+})
+
+test('question controls admit only the replied-to user when the own echo is known', () => {
+  const directInteraction = { userId: 'peer' }
+  assert.equal(questionInteractionAllowed(directInteraction, {
+    isDM: true, repliedTo: null,
+  }), true)
+  assert.equal(questionInteractionAllowed({ userId: 'asked-user' }, {
+    isDM: false, repliedTo: { authorId: 'asked-user' },
+  }), true)
+  assert.equal(questionInteractionAllowed({ userId: 'other-user' }, {
+    isDM: false, repliedTo: { authorId: 'asked-user' },
+  }), false)
+  assert.equal(questionInteractionAllowed({ userId: 'other-user' }, {
+    isDM: false, repliedTo: null,
+  }), false)
+  assert.equal(questionInteractionAllowed({ userId: 'allowed-by-core' }), true)
+})
+
+test('question cards recover by exact id from DM, channel, thread, and forum history', async () => {
+  const question = {
+    messageId: 'question-card', authorId: 'bot', isDM: false,
+    card: { components: [{ type: 'row', components: [{
+      type: 'select', customId: 'harness:q:one:q1', options: [],
+    }] }] },
+  }
+  const calls = []
+  const activeClient = {
+    user: { id: 'bot' },
+    fetchDmMessages: async (userId, options) => {
+      calls.push(['dm', userId, options]); return [{ ...question, isDM: true }]
+    },
+    fetchMessages: async (serverId, channelId, options) => {
+      calls.push(['server', serverId, channelId, options])
+      return [{ ...question }, { ...question, messageId: 'other' }]
+    },
+    threadParent: () => 'text-parent',
+    postParent: () => 'forum-parent',
+  }
+  const base = { messageId: 'question-card', userId: 'user',
+    channelId: 'channel', threadId: null, postId: null }
+  assert.equal((await fetchQuestionCard({ ...base, serverId: null }, activeClient))?.messageId,
+    'question-card')
+  assert.equal((await fetchQuestionCard({ ...base, serverId: 'server' }, activeClient))?.messageId,
+    'question-card')
+  assert.equal((await fetchQuestionCard({ ...base, serverId: 'server',
+    channelId: 'thread', threadId: 'thread' }, activeClient))?.messageId, 'question-card')
+  assert.equal((await fetchQuestionCard({ ...base, serverId: 'server',
+    channelId: 'post', postId: 'post' }, activeClient))?.messageId, 'question-card')
+  assert.deepEqual(calls, [
+    ['dm', 'user', { limit: 100 }],
+    ['server', 'server', 'channel', { limit: 100 }],
+    ['server', 'server', 'text-parent', { limit: 100, threadId: 'thread' }],
+    ['server', 'server', 'forum-parent', { limit: 100, postId: 'post' }],
+  ])
+  assert.equal(await fetchQuestionCard({ ...base, serverId: 'server',
+    channelId: 'thread', threadId: 'thread' }, { ...activeClient,
+    threadParent: () => undefined }), null)
+  assert.equal(await fetchQuestionCard({ ...base, serverId: 'server' }, {
+    ...activeClient, user: { id: 'different-bot' },
+  }), null)
+})
+
+test('Cloak rich messages support DMs and child conversations and fall back for files or oversized answers', () => {
   const presentation = {
     kind: 'turn_result', title: 'Harness response', summary: 'Answer', tone: 'success',
     footer: null, metrics: [], question: null,
@@ -1076,9 +1514,14 @@ test('Cloak rich messages fall back to canonical text on unsupported targets or 
     targetUserId: null, groupId: null, replyTo: null, mentions: [], attachments: [],
     presentation,
   }
-  assert.equal(cloakCardProjection({ ...base, threadId: 'thread' }), null)
-  assert.equal(cloakCardProjection({ ...base, conversationKind: 'direct', scopeId: null,
-    targetUserId: 'user' }), null)
+  assert.equal(cloakCardProjection({ ...base, threadId: 'thread' }).threadId, 'thread')
+  const post = cloakCardProjection({ ...base, threadId: 'post' }, null, 'post')
+  assert.equal(post.postId, 'post')
+  assert.equal('threadId' in post, false)
+  const direct = cloakCardProjection({ ...base, conversationKind: 'direct', scopeId: null,
+    targetUserId: 'user' })
+  assert.equal(direct.content, 'Answer')
+  assert.equal('groupId' in direct, false)
   assert.equal(cloakCardProjection({ ...base,
     attachments: [{ path: '/tmp/file', fileName: 'file', kind: 'file',
       mediaType: null, byteLength: 1 }] }), null)
@@ -1086,6 +1529,11 @@ test('Cloak rich messages fall back to canonical text on unsupported targets or 
     sections: [{ ...presentation.sections[0], content: 'a'.repeat(2_049) }] } }), null)
   assert.equal(cloakCardProjection({ ...base, presentation: { ...presentation,
     sections: [{ ...presentation.sections[0], content: '\u0001'.repeat(2_039) }] } }), null)
+  assert.equal(canSendServerCard({ permissions: () => undefined }, 'server'), true)
+  assert.equal(canSendServerCard({ permissions: () => ({ embed_link: false }),
+    can: () => false }, 'server'), false)
+  assert.equal(canSendServerCard({ permissions: () => ({ embed_link: true }),
+    can: () => true }, 'server'), true)
 })
 
 test('inbound native reply, mention, and attachment metadata stay structured', () => {
@@ -1111,6 +1559,9 @@ test('inbound native reply, mention, and attachment metadata stay structured', (
   assert.equal(attachmentMessageContent(`[file:${fileId}:image.png]`,
     inboundAttachments({ content: '', attachments: [{ fileId, name: 'image.png' }] })),
   '[User sent attachment(s) without accompanying text.]')
+  const repeatedMentions = Array.from({ length: 10_000 }, (_, index) => `user-${index % 150}`)
+  assert.deepEqual(inboundMentions({ userIds: repeatedMentions, everyone: true, here: true }),
+    Array.from({ length: 100 }, (_, index) => ({ kind: 'user', nativeId: `user-${index}` })))
 })
 
 test('attachment commands and topology events fail closed on malformed identity', () => {
@@ -1128,6 +1579,15 @@ test('attachment commands and topology events fail closed on malformed identity'
     { fileId: 'same-file', name: 'first.txt' },
     { fileId: 'same-file', name: 'second.txt' },
   ] }), /duplicate attachment metadata/)
+  const excessiveAttachments = Array.from({ length: 10_000 }, (_, index) => ({
+    fileId: `file-${index}`, name: `file-${index}.txt`,
+  }))
+  try {
+    inboundAttachments({ content: '', attachments: excessiveAttachments })
+    assert.fail('expected excessive attachments to be rejected')
+  } catch (reason) {
+    assert.equal(reason.dropReason, 'too_many_attachments')
+  }
   const event = topologyEnvelope('conversation_unavailable', {
     serverId: 'server', channelId: 'channel',
   }, Date.parse('2026-09-01T12:00:00Z'))

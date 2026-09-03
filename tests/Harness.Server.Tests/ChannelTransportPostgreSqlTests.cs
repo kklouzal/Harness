@@ -230,7 +230,7 @@ public sealed class ChannelTransportPostgreSqlTests
             await InsertMessageAttachmentAsync(
                 connectionString, owner.Id, conversation.AgentId,
                 conversation.Id, assistantMessageId, bytes);
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
             var delivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             Assert.Null(delivery.Delivery.ReplyTo);
             Assert.Equal("allowed",
@@ -242,6 +242,8 @@ public sealed class ChannelTransportPostgreSqlTests
             using var memory = new MemoryStream();
             await attachmentStream.CopyToAsync(memory);
             Assert.Equal(bytes, memory.ToArray());
+            await outbox.CompleteAsync(delivery,
+                new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
 
             await inbox.ReceiveAsync(account,
                 Envelope("failed-file-response", "allowed", "fail with a partial file"),
@@ -265,7 +267,14 @@ public sealed class ChannelTransportPostgreSqlTests
                 SET status='failed', error='test failure'
                 WHERE id=@id;
                 """, failedFileRunId, owner.Id);
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
+            var partialDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("partial response", partialDelivery.Delivery.Content);
+            Assert.Equal(ChannelPresentationKind.TurnUpdate,
+                partialDelivery.Delivery.Presentation!.Kind);
+            Assert.Single(partialDelivery.Delivery.Attachments!);
+            await outbox.CompleteAsync(partialDelivery,
+                new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
             var failedDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             Assert.Equal("Harness could not complete that request.",
                 failedDelivery.Delivery.Content);
@@ -325,7 +334,7 @@ public sealed class ChannelTransportPostgreSqlTests
 
             await CompleteRunAsync(connectionString, runId, owner.Id, conversation.Id,
                 "voice response");
-            await textOutbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await textOutbox.ProjectResponsesAsync(CancellationToken.None);
             Assert.Null(await textOutbox.ClaimAsync(CancellationToken.None));
             await voiceOutbox.ProjectTerminalRunsAsync(CancellationToken.None);
             var delivery = Require(await voiceOutbox.ClaimAsync(CancellationToken.None));
@@ -335,6 +344,182 @@ public sealed class ChannelTransportPostgreSqlTests
                 CancellationToken.None);
             Assert.Equal("played", await ScalarAsync<string>(connectionString,
                 "SELECT status FROM channel_voice_outbox WHERE id=@id", delivery.Id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task EveryAssistantBlockProjectsExactlyOnceInOrderWhileRunContinues()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-multi-reply-{Guid.NewGuid():N}", "Channel Multi Reply"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+            var account = new ChannelAccountContext(accountId, owner.Id,
+                CloakChannelAdapter.Type,
+                System.Text.Json.JsonSerializer.SerializeToElement(new { }));
+
+            await inbox.ReceiveAsync(account,
+                Envelope("multi-reply", "allowed", "work for a while"),
+                CancellationToken.None);
+            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await CreateInboxWorker(factory, inbox).ProcessAsync(
+                receipt, CancellationToken.None);
+            var runId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+            await ExecuteAsync(connectionString, """
+                UPDATE runs
+                SET status='running', started_at=clock_timestamp()
+                WHERE id=@id;
+                """, runId, owner.Id);
+            await InsertAssistantMessageAsync(connectionString, owner.Id,
+                conversation.Id, runId, 1, "First durable progress reply.");
+            await InsertAssistantMessageAsync(connectionString, owner.Id,
+                conversation.Id, runId, 2, "Second durable progress reply.");
+
+            // Projection commits atomically with each assistant message; the
+            // reconciler cannot create duplicates on later passes.
+            Assert.Equal(2, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM channel_outbox WHERE source_run_id=@id",
+                runId));
+            Assert.Equal(2, await ScalarAsync<int>(connectionString,
+                "SELECT count(DISTINCT source_run_sequence)::integer FROM channel_outbox WHERE source_run_id=@id",
+                runId));
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
+            await ExecuteAsync(connectionString, """
+                UPDATE channel_outbox
+                SET created_at=created_at-interval '1 minute',
+                    available_at=available_at-interval '1 minute'
+                WHERE source_run_id=@id AND source_run_sequence=2;
+                """, runId, owner.Id);
+
+            var first = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("First durable progress reply.", first.Delivery.Content);
+            Assert.Equal(ChannelPresentationKind.TurnUpdate,
+                first.Delivery.Presentation!.Kind);
+            await outbox.CompleteAsync(first,
+                new(ChannelSendOutcome.Retryable, "temporary test failure"),
+                CancellationToken.None);
+
+            // A retry delay on an earlier reply must not let a later reply overtake it.
+            Assert.Null(await outbox.ClaimAsync(CancellationToken.None));
+            await ExecuteAsync(connectionString,
+                "UPDATE channel_outbox SET available_at=clock_timestamp() WHERE id=@id",
+                first.Id);
+            var retriedFirst = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal(first.Id, retriedFirst.Id);
+            Assert.Equal(2, retriedFirst.AttemptNumber);
+            await outbox.CompleteAsync(retriedFirst,
+                new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
+
+            var second = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("Second durable progress reply.", second.Delivery.Content);
+            Assert.Equal(ChannelPresentationKind.TurnUpdate,
+                second.Delivery.Presentation!.Kind);
+            await outbox.CompleteAsync(second,
+                new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
+
+            await CompleteRunWithAssistantMessageAsync(connectionString, owner.Id,
+                conversation.Id, runId, 3, "Final durable reply.");
+            Assert.Equal(3, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM channel_outbox WHERE source_run_id=@id",
+                runId));
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
+
+            var final = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("Final durable reply.", final.Delivery.Content);
+            Assert.Equal(ChannelPresentationKind.TurnResult,
+                final.Delivery.Presentation!.Kind);
+            await outbox.CompleteAsync(final,
+                new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
+            Assert.Null(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal(3, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM channel_outbox WHERE source_run_id=@id",
+                runId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task AssistantProjectionCheckpointPreventsHistoricalReplayOnUpgrade()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-cutover-{Guid.NewGuid():N}", "Channel Cutover"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+            var account = new ChannelAccountContext(accountId, owner.Id,
+                CloakChannelAdapter.Type,
+                System.Text.Json.JsonSerializer.SerializeToElement(new { }));
+
+            await inbox.ReceiveAsync(account,
+                Envelope("cutover", "allowed", "do not replay old updates"),
+                CancellationToken.None);
+            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await CreateInboxWorker(factory, inbox).ProcessAsync(
+                receipt, CancellationToken.None);
+            var runId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    UPDATE runs
+                    SET status='running', started_at=clock_timestamp()
+                    WHERE id=@run;
+                    INSERT INTO messages (
+                        id, owner_user_id, conversation_id, run_id,
+                        run_sequence, role, content, created_at)
+                    SELECT gen_random_uuid(), @owner, @conversation, @run,
+                           1, 'assistant', 'Historical update',
+                           started_at - interval '1 second'
+                    FROM channel_projection_checkpoints
+                    WHERE projection='assistant_messages_v1';
+                    """, connection);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                command.Parameters.AddWithValue("run", runId);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM channel_outbox WHERE source_run_id=@id",
+                runId));
+
+            await InsertAssistantMessageAsync(connectionString, owner.Id,
+                conversation.Id, runId, 2, "New update after cutover");
+            Assert.Equal(1, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM channel_outbox WHERE source_run_id=@id",
+                runId));
+            var delivery = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("New update after cutover", delivery.Delivery.Content);
+            Assert.Equal(ChannelPresentationKind.TurnUpdate,
+                delivery.Delivery.Presentation!.Kind);
         }
         finally
         {
@@ -375,14 +560,14 @@ public sealed class ChannelTransportPostgreSqlTests
 
             await CompleteRunAsync(connectionString, directRunId, owner.Id,
                 conversation.Id, "initial channel response");
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
 
             var followUpRunId = await InsertChannelFollowUpRunAsync(
                 connectionString, owner.Id, conversation.Id, receipt.Id);
             await CompleteRunAsync(connectionString, followUpRunId, owner.Id,
                 conversation.Id, "background work finished");
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
 
             var webRunId = Guid.NewGuid();
             await using (var connection = new NpgsqlConnection(connectionString))
@@ -405,7 +590,7 @@ public sealed class ChannelTransportPostgreSqlTests
             }
             await CompleteRunAsync(connectionString, webRunId, owner.Id,
                 conversation.Id, "must remain in Web");
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
 
             Assert.Equal(2, await ScalarAsync<int>(connectionString,
                 "SELECT count(*)::integer FROM channel_outbox WHERE source_event_id=@id",
@@ -418,8 +603,10 @@ public sealed class ChannelTransportPostgreSqlTests
                 webRunId));
 
             var first = Require(await outbox.ClaimAsync(CancellationToken.None));
-            var second = Require(await outbox.ClaimAsync(CancellationToken.None));
             Assert.Equal("initial channel response", first.Delivery.Content);
+            await outbox.CompleteAsync(first,
+                new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
+            var second = Require(await outbox.ClaimAsync(CancellationToken.None));
             Assert.Equal("background work finished", second.Delivery.Content);
             Assert.Equal("origin-follow-up", second.Delivery.ReplyTo!.NativeMessageId);
             Assert.Equal("allowed", Assert.Single(second.Delivery.Mentions!).NativeId);
@@ -530,7 +717,7 @@ public sealed class ChannelTransportPostgreSqlTests
 
             await CompleteRunAsync(connectionString, runId, owner.Id, conversation.Id, "done");
             tracker.Complete(runId);
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
             await activityWorker.ReconcileOnceAsync(CancellationToken.None);
             Assert.Equal(new(ChannelTurnPhase.Responding), recorder.Updates[3].Activity);
             var delivery = Require(await outbox.ClaimAsync(CancellationToken.None));
@@ -569,7 +756,7 @@ public sealed class ChannelTransportPostgreSqlTests
             await CompleteRunAsync(connectionString, followUpRunId, owner.Id,
                 conversation.Id, "follow-up done");
             tracker.Complete(followUpRunId);
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
             await activityWorker.ReconcileOnceAsync(CancellationToken.None);
             Assert.Equal(new(ChannelTurnPhase.Responding), recorder.Updates[^1].Activity);
             var followUpDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
@@ -734,7 +921,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 connectionString, owner.Id, conversation.Id, firstRun, "private first thought");
             await CompleteRunAsync(
                 connectionString, firstRun, owner.Id, conversation.Id, "first response");
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
             var firstDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             Assert.DoesNotContain(firstDelivery.Delivery.Presentation!.Sections,
                 section => section.Kind == ChannelPresentationSectionKind.Reasoning);
@@ -760,7 +947,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 connectionString, owner.Id, conversation.Id, secondRun, "visible second thought");
             await CompleteRunAsync(
                 connectionString, secondRun, owner.Id, conversation.Id, "second response");
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
             var secondDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             Assert.Equal("visible second thought", Assert.Single(
                 secondDelivery.Delivery.Presentation!.Sections,
@@ -841,7 +1028,7 @@ public sealed class ChannelTransportPostgreSqlTests
 
             await CompleteRunAsync(connectionString, firstRun, owner.Id, conversation.Id,
                 "first response");
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
             var delivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             Assert.Equal(CloakChannelAdapter.Type, delivery.ChannelType);
             Assert.Equal("first response", delivery.Delivery.Content);
@@ -890,7 +1077,7 @@ public sealed class ChannelTransportPostgreSqlTests
             await InsertAskUserExecutionAsync(
                 connectionString, secondRun, owner.Id, conversation.AgentId,
                 conversation.Id);
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
             var interruptedDelivery = Require(
                 await outbox.ClaimAsync(CancellationToken.None));
             Assert.Equal(
@@ -905,6 +1092,16 @@ public sealed class ChannelTransportPostgreSqlTests
             Assert.True(interruptedDelivery.Delivery.Presentation.Question!.AllowMultiple);
             Assert.True(
                 interruptedDelivery.Delivery.Presentation.Question.AllowCustomResponse);
+
+            await ExecuteAsync(connectionString,
+                "UPDATE channel_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE id=@id",
+                interruptedDelivery.Id);
+            Assert.Null(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("indeterminate", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_outbox WHERE id=@id", interruptedDelivery.Id));
+            Assert.Equal("indeterminate", await ScalarAsync<string>(connectionString,
+                "SELECT outcome FROM channel_delivery_attempts WHERE outbox_id=@id",
+                interruptedDelivery.Id));
 
             var denied = Envelope("m3", "stranger", "not allowed");
             await inbox.ReceiveAsync(account, denied, CancellationToken.None);
@@ -929,16 +1126,6 @@ public sealed class ChannelTransportPostgreSqlTests
             Assert.Equal("rejected", await ScalarAsync<string>(connectionString,
                 "SELECT outcome FROM channel_delivery_attempts WHERE outbox_id=@id",
                 racedDelivery.Id));
-
-            await ExecuteAsync(connectionString,
-                "UPDATE channel_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE id=@id",
-                interruptedDelivery.Id);
-            Assert.Null(await outbox.ClaimAsync(CancellationToken.None));
-            Assert.Equal("indeterminate", await ScalarAsync<string>(connectionString,
-                "SELECT status FROM channel_outbox WHERE id=@id", interruptedDelivery.Id));
-            Assert.Equal("indeterminate", await ScalarAsync<string>(connectionString,
-                "SELECT outcome FROM channel_delivery_attempts WHERE outbox_id=@id",
-                interruptedDelivery.Id));
 
             var noAuthAccountId = Guid.NewGuid();
             await ExecuteAsync(connectionString, """
@@ -1117,7 +1304,7 @@ public sealed class ChannelTransportPostgreSqlTests
             Assert.Equal("command_thinking_selected", await ScalarAsync<string>(connectionString,
                 "SELECT disposition FROM channel_inbound_events WHERE id=@id", think.Id));
 
-            await outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
             Assert.Equal(0, await ScalarAsync<int>(connectionString,
                 "SELECT count(*)::integer FROM channel_outbox WHERE source_event_id=@id",
                 message.Id));
@@ -1546,6 +1733,42 @@ public sealed class ChannelTransportPostgreSqlTests
             Assert.True(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
 
+            await ExecuteAsync(connectionString, """
+                UPDATE channel_bindings
+                SET native_thread_id='thread', native_observed_at=NULL
+                WHERE id=@id;
+                """, bindingId);
+            await store.ReceiveAsync(account, new(
+                "topology:thread-delete", "subconversation_unavailable", "server", "channel",
+                "thread", null, observed.AddSeconds(5)), CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.False(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.Equal("subconversation_unavailable", await ScalarAsync<string>(
+                connectionString,
+                "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
+                bindingId));
+
+            await store.ReceiveAsync(account, new(
+                "topology:parent-observed", "conversation_changed", "server", "channel",
+                null, null, observed.AddSeconds(6)), CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.False(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+
+            await store.ReceiveAsync(account, new(
+                "topology:thread-return", "subconversation_changed", "server", "channel",
+                "thread", null, observed.AddSeconds(7)), CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+
             await store.ReceiveAsync(account, new(
                 "topology:without-timestamp", "scope_changed", "server", null,
                 null, null, null), CancellationToken.None);
@@ -1637,6 +1860,31 @@ public sealed class ChannelTransportPostgreSqlTests
         await command.ExecuteNonQueryAsync();
     }
 
+    private static async Task InsertAssistantMessageAsync(
+        string connectionString,
+        Guid ownerId,
+        Guid conversationId,
+        Guid runId,
+        int runSequence,
+        string content)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO messages (
+                id, owner_user_id, conversation_id, run_id,
+                run_sequence, role, content)
+            VALUES (gen_random_uuid(), @owner, @conversation, @run,
+                    @run_sequence, 'assistant', @content);
+            """, connection);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("run_sequence", runSequence);
+        command.Parameters.AddWithValue("content", content);
+        await command.ExecuteNonQueryAsync();
+    }
+
     private static async Task CompleteRunAsync(
         string connectionString,
         Guid runId,
@@ -1659,6 +1907,36 @@ public sealed class ChannelTransportPostgreSqlTests
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("content", content);
         await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task CompleteRunWithAssistantMessageAsync(
+        string connectionString,
+        Guid ownerId,
+        Guid conversationId,
+        Guid runId,
+        int runSequence,
+        string content)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO messages (
+                id, owner_user_id, conversation_id, run_id,
+                run_sequence, role, content)
+            VALUES (gen_random_uuid(), @owner, @conversation, @run,
+                    @run_sequence, 'assistant', @content);
+            UPDATE runs
+            SET status='succeeded', completed_at=clock_timestamp()
+            WHERE id=@run AND owner_user_id=@owner;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("run_sequence", runSequence);
+        command.Parameters.AddWithValue("content", content);
+        await command.ExecuteNonQueryAsync();
+        await transaction.CommitAsync();
     }
 
     private static async Task<Guid> InsertChannelFollowUpRunAsync(

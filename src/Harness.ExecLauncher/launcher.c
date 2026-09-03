@@ -375,6 +375,10 @@ static int write_all(int descriptor, const unsigned char *buffer, size_t length)
                 continue;
             return -1;
         }
+        if (count == 0) {
+            errno = EIO;
+            return -1;
+        }
         offset += (size_t)count;
     }
     return 0;
@@ -479,6 +483,8 @@ static int relay_interactive(pid_t child, int master)
                     pending_offset = 0;
                     pending_length = 0;
                 }
+            } else if (count == 0) {
+                fail("pseudoterminal input write made no progress");
             } else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 fail("could not write pseudoterminal input");
             }

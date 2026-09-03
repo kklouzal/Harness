@@ -4,30 +4,54 @@ using System.Text.Json;
 
 internal sealed record CloakAccountConfiguration(
     string? GatewayUrl,
+    string? RestUrl,
+    string? LivekitUrl,
     bool AllowInsecure)
 {
     internal static CloakAccountConfiguration Parse(JsonElement configuration)
     {
-        string? gatewayUrl = null;
-        if (configuration.TryGetProperty("gatewayUrl", out var gateway))
-        {
-            gatewayUrl = gateway.GetString();
-            if (!Uri.TryCreate(gatewayUrl, UriKind.Absolute, out var uri)
-                || uri.Scheme != "wss" && uri.Scheme != "ws"
-                || string.IsNullOrWhiteSpace(uri.Host)
-                || !string.IsNullOrEmpty(uri.UserInfo)
-                || !string.IsNullOrEmpty(uri.Fragment))
-                throw new ChannelProtocolException(
-                    "Cloak gateway URL must be an absolute wss:// or ws:// URL.");
-            gatewayUrl = uri.AbsoluteUri;
-        }
         var allowInsecure = configuration.TryGetProperty("allowInsecure", out var insecure)
                             && insecure.GetBoolean();
-        if (gatewayUrl is not null && gatewayUrl.StartsWith("ws://", StringComparison.Ordinal)
-            && !allowInsecure)
+        var gatewayUrl = ReadEndpoint(configuration, "gatewayUrl", "gateway", "wss", "ws",
+            insecureAllowed: _ => allowInsecure);
+        var restUrl = ReadEndpoint(configuration, "restUrl", "REST", "https", "http",
+            insecureAllowed: uri => uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                                    || uri.Host == "127.0.0.1"
+                                    || uri.Host is "::1" or "[::1]",
+            rejectQuery: true,
+            trimTrailingSlash: true);
+        var livekitUrl = ReadEndpoint(configuration, "livekitUrl", "LiveKit", "wss", "ws",
+            insecureAllowed: _ => allowInsecure);
+        if (gatewayUrl is not null && restUrl is null)
             throw new ChannelProtocolException(
-                "A ws:// Cloak gateway requires the explicit allow-insecure setting.");
-        return new(gatewayUrl, allowInsecure);
+                "A self-hosted Cloak gateway requires its explicit REST URL.");
+        return new(gatewayUrl, restUrl, livekitUrl, allowInsecure);
+    }
+
+    private static string? ReadEndpoint(
+        JsonElement configuration,
+        string propertyName,
+        string label,
+        string secureScheme,
+        string insecureScheme,
+        Func<Uri, bool> insecureAllowed,
+        bool rejectQuery = false,
+        bool trimTrailingSlash = false)
+    {
+        if (!configuration.TryGetProperty(propertyName, out var property)
+            || property.ValueKind == JsonValueKind.Null) return null;
+        if (property.ValueKind != JsonValueKind.String
+            || !Uri.TryCreate(property.GetString(), UriKind.Absolute, out var uri)
+            || uri.Scheme != secureScheme
+                && (uri.Scheme != insecureScheme || !insecureAllowed(uri))
+            || string.IsNullOrWhiteSpace(uri.Host)
+            || !string.IsNullOrEmpty(uri.UserInfo)
+            || !string.IsNullOrEmpty(uri.Fragment)
+            || rejectQuery && !string.IsNullOrEmpty(uri.Query)
+            || uri.AbsoluteUri.Length > 2_048)
+            throw new ChannelProtocolException(
+                $"Cloak {label} URL is invalid or insecure.");
+        return trimTrailingSlash ? uri.AbsoluteUri.TrimEnd('/') : uri.AbsoluteUri;
     }
 }
 
@@ -342,17 +366,23 @@ internal sealed class CloakChannelAdapter(
         ChannelCapabilities.Authentication,
         [
             new("gatewayUrl", "Gateway URL", ChannelConfigurationFieldType.String,
-                HelpText: "Optional self-hosted Cloak WebSocket URL. Hosted Cloak is used when omitted.",
+                HelpText: "Optional self-hosted Cloak WebSocket URL. Also set its REST URL. Hosted Cloak is used when omitted.",
                 MaximumLength: 2_048),
-            new("allowInsecure", "Allow insecure ws://", ChannelConfigurationFieldType.Boolean,
-                HelpText: "Local development only. Bot tokens are exposed on an insecure connection."),
+            new("restUrl", "REST URL", ChannelConfigurationFieldType.HttpUrl,
+                HelpText: "Required with a self-hosted gateway so attachments and REST credentials stay on that deployment. HTTPS is required except for loopback development.",
+                MaximumLength: 2_048),
+            new("livekitUrl", "LiveKit URL", ChannelConfigurationFieldType.String,
+                HelpText: "Optional LiveKit signaling override. By default Cloak derives the gateway host on port 7880.",
+                MaximumLength: 2_048),
+            new("allowInsecure", "Allow insecure WebSockets", ChannelConfigurationFieldType.Boolean,
+                HelpText: "Local development only. Allows ws:// gateway and LiveKit URLs; bot and media credentials can cross those connections in cleartext."),
             new("token", "Bot token", ChannelConfigurationFieldType.Secret,
                 Required: true,
                 HelpText: "Shown once by Cloak. Stored write-only in the dedicated channel state volume.",
                 MaximumLength: MaxTokenLength)
         ],
         new(
-            "Cloak routes by opaque IDs, not names. For a server channel, use the serverId and channelId; Harness discovers whether it is text, forum, or voice. Cloak Bot SDK 0.3.1 identifies forum channels but does not expose their posts to bots, so configured forums remain unavailable until the SDK adds forum delivery/history support. For a direct message, use its dmId (the same value as channelId). Authorize senders with their authorId values.",
+            "Cloak routes by opaque IDs, not names. For a server channel, use the serverId and channelId; Harness discovers whether it is text, forum, or voice. Forum posts become provider-neutral child conversations automatically. For a direct message, use its dmId (the same value as channelId). Authorize senders with their authorId values.",
             new("Harness display name",
                 "A Harness-only label for this route, such as “Team / #support”. It appears in Channels and Web Chat, is never sent to Cloak, and does not affect matching.",
                 "Team / #support"),
@@ -367,13 +397,16 @@ internal sealed class CloakChannelAdapter(
             new("Server channel",
                 "Routes one text, forum, or voice channel in a Cloak server. Harness verifies the channel and detects its format when the binding is saved.",
                 new("Cloak channel ID",
-                    "For text, enter the channelId carried by a message. For forum/thread routing, enter the parent channel ID, not an individual thread ID, channel name, or groupId.",
+                    "Enter the parent channelId, not a channel name or groupId. For a fixed text thread, this is still the parent text channel.",
                     "channelId"),
                 new("Cloak server ID",
                     "Enter the non-null serverId carried by a message in this channel. Do not enter the server name.",
                     "serverId"),
+                ThreadId: new("Cloak thread ID",
+                    "Optional. Enter one exact threadId to bind that text thread only. Leave this empty for a top-level text channel, forum parent, or voice channel.",
+                    "threadId", Required: false),
                 Subconversations: new("Forum — one conversation per post",
-                    "Harness's per-post routing is ready, but Cloak Bot SDK 0.3.1 currently emits no forum posts and rejects forum history reads. The binding is retained for a future SDK with forum delivery; until then the adapter runtime shows an explicit warning.")),
+                    "Every visible Cloak forum post is routed to its own Harness conversation; replies, cards, attachments, and activity stay inside that post.")),
             DiscoverTopology: true));
 
     public async Task<ChannelBindingTopology> ResolveBindingTopologyAsync(
@@ -387,8 +420,12 @@ internal sealed class CloakChannelAdapter(
         return channel.Topology switch
         {
             "text" => new("single", "text"),
-            "forum" => new("subconversation", "text"),
-            "voice" => new("single", "voice"),
+            "forum" when address.ThreadId is null => new("subconversation", "text"),
+            "forum" => throw new ChannelManagementValidationException(
+                "A Cloak forum binding uses its parent channel ID and no fixed thread ID."),
+            "voice" when address.ThreadId is null => new("single", "voice"),
+            "voice" => throw new ChannelManagementValidationException(
+                "A Cloak voice binding cannot include a thread ID."),
             _ => throw new ChannelManagementValidationException(
                 $"Cloak channel type '{channel.TypeName}' is not supported by Harness.")
         };
@@ -485,7 +522,7 @@ internal sealed class CloakChannelAdapter(
         ChannelTypingIndicator indicator,
         bool isTyping,
         CancellationToken cancellationToken) =>
-        // Cloak SDK 0.3.1 exposes parent-channel typing only. It has no direct-
+        // Cloak exposes parent-channel typing only. It has no direct-
         // message or thread-scoped typing operation, so never leak a child turn's
         // activity into its parent channel.
         indicator.ConversationKind == "group" && indicator.Address.ThreadId is null
@@ -502,10 +539,7 @@ internal sealed class CloakChannelAdapter(
         if (activity.ActiveSubagentCount < 0)
             throw new ChannelProtocolException(
                 "Channel activity returned a negative subagent count.");
-        // Cloak's SDK rejects all direct-message reaction operations.
-        return target.ConversationKind == "group"
-            ? runtime.SetActivityAsync(account.Id, target, activity, cancellationToken)
-            : Task.CompletedTask;
+        return runtime.SetActivityAsync(account.Id, target, activity, cancellationToken);
     }
 
     public Task DownloadAsync(
@@ -521,12 +555,10 @@ internal sealed class CloakChannelAdapter(
         ChannelNativeAddress address)
     {
         address = ChannelManagementValidation.ValidateNativeAddress(address);
-        if (address.ThreadId is not null)
+        if (conversationKind == "direct"
+            && (address.ScopeId is not null || address.ThreadId is not null))
             throw new ChannelManagementValidationException(
-                "Cloak bindings accept parent channel IDs only. Choose the Forum / threads channel format to discover native thread IDs automatically.");
-        if (conversationKind == "direct" && address.ScopeId is not null)
-            throw new ChannelManagementValidationException(
-                "A Cloak direct-message binding must not include a server ID.");
+                "A Cloak direct-message binding must not include a server or thread ID.");
         if (conversationKind == "group" && address.ScopeId is null)
             throw new ChannelManagementValidationException(
                 "A Cloak server-channel binding requires a server ID.");
@@ -711,6 +743,8 @@ internal sealed class CloakBridgeLauncher(
                 keystorePath,
                 mediaRoot,
                 gatewayUrl = configuration.GatewayUrl,
+                restUrl = configuration.RestUrl,
+                livekitUrl = configuration.LivekitUrl,
                 allowInsecure = configuration.AllowInsecure
             }, cancellationToken);
             return bridgeProcess;
@@ -937,6 +971,7 @@ internal sealed class CloakBridgeProcess(
 
     private static string Wire(ChannelPresentationKind value) => value switch
     {
+        ChannelPresentationKind.TurnUpdate => "turn_update",
         ChannelPresentationKind.TurnResult => "turn_result",
         ChannelPresentationKind.CommandResult => "command_result",
         ChannelPresentationKind.Question => "question",
@@ -1045,10 +1080,12 @@ internal sealed class CloakBridgeProcess(
         ChannelTurnActivity activity,
         CancellationToken cancellationToken)
     {
-        if (target.ConversationKind != "group"
-            || target.Address.ScopeId is null)
-            throw new ChannelProtocolException(
-                "Cloak reactions require a server channel message.");
+        if (target.ConversationKind is not ("direct" or "group")
+            || target.ConversationKind == "group" && target.Address.ScopeId is null
+            || target.ConversationKind == "direct"
+                && (target.Address.ScopeId is not null || target.Address.ThreadId is not null
+                    || target.NativeGroupId is not null))
+            throw new ChannelProtocolException("Cloak reaction target is invalid.");
         var completion = new TaskCompletionSource<
             (bool Succeeded, bool Retryable, string? Error)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1060,6 +1097,7 @@ internal sealed class CloakBridgeProcess(
             {
                 type = "activity",
                 activityId = operationId,
+                conversationKind = target.ConversationKind,
                 scopeId = target.Address.ScopeId,
                 conversationId = target.Address.ConversationId,
                 threadId = target.Address.ThreadId,
@@ -1106,9 +1144,9 @@ internal sealed class CloakBridgeProcess(
         ChannelNativeAddress address,
         CancellationToken cancellationToken)
     {
-        if (address.ScopeId is null || address.ThreadId is not null)
+        if (address.ScopeId is null)
             throw new ChannelProtocolException(
-                "Cloak channel discovery requires a server and top-level channel ID.");
+                "Cloak channel discovery requires a server and channel ID.");
         var operationId = Guid.NewGuid();
         var completion = new TaskCompletionSource<CloakChannelResolutionResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1120,7 +1158,8 @@ internal sealed class CloakBridgeProcess(
                 type = "channel_resolve",
                 operationId,
                 scopeId = address.ScopeId,
-                conversationId = address.ConversationId
+                conversationId = address.ConversationId,
+                threadId = address.ThreadId
             }, cancellationToken);
             var result = await completion.Task.WaitAsync(
                 TimeSpan.FromSeconds(30), cancellationToken);

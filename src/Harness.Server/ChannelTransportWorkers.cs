@@ -840,43 +840,68 @@ internal sealed class ChannelOutboxStore(
         }
     }
 
-    internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken)
+    // Assistant-message rows are inserted atomically by the database trigger.
+    // This reconciliation adds the response that has no source message (a
+    // terminal failure notice) and wakes presentation workers for atomically
+    // projected assistant rows.
+    internal async Task ProjectResponsesAsync(CancellationToken cancellationToken)
     {
         const string sql = """
-            INSERT INTO channel_outbox (
-                id, owner_user_id, account_id, source_event_id, source_run_id,
-                source_message_id,
-                conversation_kind,
-                native_scope_id, native_conversation_id, native_thread_id,
-                native_target_user_id, native_group_id, content,
-                presentation_pending, available_at, created_at)
-            SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, r.id,
-                   CASE WHEN r.status='succeeded' THEN terminal.id ELSE NULL END,
-                   e.conversation_kind, e.native_scope_id, e.native_conversation_id,
-                   e.native_thread_id,
-                   CASE WHEN e.conversation_kind='direct' THEN e.native_user_id ELSE NULL END,
-                   e.native_group_id,
-                   CASE WHEN r.status='succeeded' THEN terminal.content
-                        ELSE 'Harness could not complete that request.' END,
-                   true, r.created_at, r.created_at
-            FROM runs r
-            INNER JOIN channel_inbound_events e
-              ON e.id=r.channel_origin_event_id
-             AND e.owner_user_id=r.owner_user_id
-            LEFT JOIN LATERAL (
-                SELECT id, content FROM messages
-                WHERE run_id=r.id AND owner_user_id=r.owner_user_id AND role='assistant'
-                ORDER BY run_sequence DESC, created_at DESC, id DESC LIMIT 1
-            ) terminal ON TRUE
-            WHERE e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
-              AND r.status IN ('succeeded','failed')
-              AND (r.status <> 'succeeded' OR terminal.content IS NOT NULL)
-            ON CONFLICT DO NOTHING;
+            WITH checkpoint AS (
+                SELECT started_at
+                FROM channel_projection_checkpoints
+                WHERE projection='assistant_messages_v1'
+            ), inserted AS (
+                INSERT INTO channel_outbox (
+                    id, owner_user_id, account_id, source_event_id, source_run_id,
+                    source_message_id, source_run_sequence,
+                    conversation_kind,
+                    native_scope_id, native_conversation_id, native_thread_id,
+                    native_target_user_id, native_group_id, content,
+                    presentation_pending, available_at, created_at)
+                SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, r.id,
+                       NULL, NULL,
+                       e.conversation_kind, e.native_scope_id, e.native_conversation_id,
+                       e.native_thread_id,
+                       CASE WHEN e.conversation_kind='direct'
+                            THEN e.native_user_id ELSE NULL END,
+                       e.native_group_id, 'Harness could not complete that request.',
+                       true, COALESCE(r.completed_at, r.created_at),
+                       COALESCE(r.completed_at, r.created_at)
+                FROM runs r
+                INNER JOIN channel_inbound_events e
+                  ON e.id=r.channel_origin_event_id
+                 AND e.owner_user_id=r.owner_user_id
+                CROSS JOIN checkpoint c
+                WHERE e.status='admitted' AND e.kind='message'
+                  AND e.channel_mode='text' AND r.status='failed'
+                  AND COALESCE(r.completed_at, r.created_at) >= c.started_at
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM channel_outbox existing
+                      WHERE existing.source_run_id=r.id
+                        AND existing.source_run_sequence IS NULL
+                  )
+                ON CONFLICT DO NOTHING
+                RETURNING 1
+            )
+            SELECT EXISTS (SELECT 1 FROM inserted), EXISTS (
+                SELECT 1
+                FROM channel_outbox o
+                INNER JOIN channel_accounts a
+                  ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
+                WHERE o.status='queued' AND o.presentation_pending
+                  AND o.available_at <= clock_timestamp()
+                  AND a.enabled
+                  AND a.authentication_state IN ('not_required','authenticated')
+            );
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) > 0)
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (await reader.ReadAsync(cancellationToken)
+            && (reader.GetBoolean(0) || reader.GetBoolean(1)))
         {
             wakeSignal.Signal();
             typingWakeSignal.Signal();
@@ -893,7 +918,17 @@ internal sealed class ChannelOutboxStore(
     {
         const string selectSql = """
             SELECT o.id, o.content, e.kind, e.disposition, o.source_run_id,
-                   e.owner_user_id, r.status,
+                   e.owner_user_id, r.status, o.source_run_sequence,
+                   o.source_run_sequence IS NOT NULL
+                   AND r.status='succeeded'
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM messages later
+                       WHERE later.run_id=o.source_run_id
+                         AND later.owner_user_id=o.owner_user_id
+                         AND later.role='assistant'
+                         AND later.run_sequence > o.source_run_sequence
+                   ),
                    COALESCE(b.show_thinking, TRUE),
                    COALESCE(b.show_token_usage, TRUE)
             FROM channel_outbox o
@@ -908,8 +943,32 @@ internal sealed class ChannelOutboxStore(
               AND o.available_at <= clock_timestamp()
               AND a.enabled
               AND a.authentication_state IN ('not_required', 'authenticated')
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM channel_outbox earlier
+                  WHERE earlier.owner_user_id=o.owner_user_id
+                    AND earlier.account_id=o.account_id
+                    AND earlier.conversation_kind=o.conversation_kind
+                    AND earlier.native_scope_id IS NOT DISTINCT FROM o.native_scope_id
+                    AND earlier.native_conversation_id=o.native_conversation_id
+                    AND earlier.native_thread_id IS NOT DISTINCT FROM o.native_thread_id
+                    AND earlier.native_target_user_id IS NOT DISTINCT FROM o.native_target_user_id
+                    AND earlier.native_group_id IS NOT DISTINCT FROM o.native_group_id
+                    AND earlier.status IN ('queued','sending')
+                    AND CASE
+                        WHEN earlier.source_run_id IS NOT NULL
+                         AND earlier.source_run_id=o.source_run_id
+                         AND (earlier.source_run_sequence IS NOT NULL
+                              OR o.source_run_sequence IS NOT NULL)
+                        THEN earlier.source_run_sequence IS NOT NULL
+                         AND (o.source_run_sequence IS NULL
+                              OR earlier.source_run_sequence < o.source_run_sequence)
+                        ELSE (earlier.created_at, earlier.id)
+                           < (o.created_at, o.id)
+                        END
+              )
             ORDER BY o.available_at, o.created_at,
-                     o.source_run_id NULLS FIRST, o.id
+                     o.source_run_sequence NULLS LAST, o.id
             LIMIT 1;
             """;
         ChannelPresentationSource? source = null;
@@ -924,7 +983,8 @@ internal sealed class ChannelOutboxStore(
                     reader.IsDBNull(3) ? null : reader.GetString(3),
                     reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetGuid(5),
                     reader.IsDBNull(6) ? null : reader.GetString(6),
-                    reader.GetBoolean(7), reader.GetBoolean(8));
+                    reader.IsDBNull(7) ? null : reader.GetInt32(7),
+                    reader.GetBoolean(8), reader.GetBoolean(9), reader.GetBoolean(10));
         }
         if (source is null) return false;
 
@@ -955,6 +1015,8 @@ internal sealed class ChannelOutboxStore(
     {
         if (source.EventKind != "message")
             return ProjectCommand(source);
+        if (source.SourceRunSequence is not null && !source.IsTerminalAssistant)
+            return ProjectAssistantUpdate(source.Content);
         if (source.RunStatus != "succeeded" || source.RunId is not Guid runId)
             return ProjectNotice(source.Content, "Harness request failed",
                 ChannelPresentationTone.Error);
@@ -1007,6 +1069,19 @@ internal sealed class ChannelOutboxStore(
             metric.Metrics,
             ChannelPresentationTone.Success,
             Footer: metric.Footer));
+    }
+
+    private static ChannelPresentationProjection ProjectAssistantUpdate(string content)
+    {
+        var displayContent = content.Trim();
+        return displayContent.Length > ChannelPresentationContract.MaxSectionContentCharacters
+            ? new(content, null)
+            : new(content, new(
+                ChannelPresentationKind.TurnUpdate,
+                "Harness update",
+                Summary(displayContent),
+                [new(ChannelPresentationSectionKind.Answer, "Update", displayContent)],
+                Tone: ChannelPresentationTone.Informational));
     }
 
     private static ChannelPresentationProjection ProjectCommand(
@@ -1249,8 +1324,32 @@ internal sealed class ChannelOutboxStore(
                   AND a.authentication_state IN ('not_required', 'authenticated')
                   AND o.available_at <= clock_timestamp()
                   AND o.status='queued' AND NOT o.presentation_pending
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM channel_outbox earlier
+                      WHERE earlier.owner_user_id=o.owner_user_id
+                        AND earlier.account_id=o.account_id
+                        AND earlier.conversation_kind=o.conversation_kind
+                        AND earlier.native_scope_id IS NOT DISTINCT FROM o.native_scope_id
+                        AND earlier.native_conversation_id=o.native_conversation_id
+                        AND earlier.native_thread_id IS NOT DISTINCT FROM o.native_thread_id
+                        AND earlier.native_target_user_id IS NOT DISTINCT FROM o.native_target_user_id
+                        AND earlier.native_group_id IS NOT DISTINCT FROM o.native_group_id
+                        AND earlier.status IN ('queued','sending')
+                        AND CASE
+                            WHEN earlier.source_run_id IS NOT NULL
+                             AND earlier.source_run_id=o.source_run_id
+                             AND (earlier.source_run_sequence IS NOT NULL
+                                  OR o.source_run_sequence IS NOT NULL)
+                            THEN earlier.source_run_sequence IS NOT NULL
+                             AND (o.source_run_sequence IS NULL
+                                  OR earlier.source_run_sequence < o.source_run_sequence)
+                            ELSE (earlier.created_at, earlier.id)
+                               < (o.created_at, o.id)
+                            END
+                  )
                 ORDER BY o.available_at, o.created_at,
-                         o.source_run_id NULLS FIRST, o.id
+                         o.source_run_sequence NULLS LAST, o.id
                 FOR UPDATE OF o SKIP LOCKED LIMIT 1
             ), claimed AS (
                 UPDATE channel_outbox o
@@ -1443,6 +1542,8 @@ internal sealed class ChannelOutboxStore(
         Guid? RunId,
         Guid OwnerUserId,
         string? RunStatus,
+        int? SourceRunSequence,
+        bool IsTerminalAssistant,
         bool ShowThinking,
         bool ShowTokenUsage);
 
@@ -1514,7 +1615,7 @@ internal sealed class ChannelOutboxWorker(
                 ChannelOutboxItem? item;
                 try
                 {
-                    await store.ProjectTerminalRunsAsync(stoppingToken);
+                    await store.ProjectResponsesAsync(stoppingToken);
                     item = await store.ClaimAsync(stoppingToken);
                 }
                 catch (Exception exception) when (

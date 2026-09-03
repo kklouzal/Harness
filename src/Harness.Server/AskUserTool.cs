@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 
 internal static class AskUserTool
@@ -131,7 +132,8 @@ internal static class AskUserTool
     internal static UserQuestion ToQuestion(Guid executionId, Arguments arguments) =>
         new(executionId.ToString("N"), arguments.Prompt,
             arguments.Choices.Select((choice, index) => new UserQuestionChoice(
-                (index + 1).ToString(), choice.Label, choice.Description)).ToArray(),
+                (index + 1).ToString(CultureInfo.InvariantCulture),
+                choice.Label, choice.Description)).ToArray(),
             arguments.AllowMultiple, arguments.AllowCustomResponse);
 
     internal static UserQuestion? ProjectQuestion(

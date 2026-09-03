@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Npgsql;
@@ -852,7 +853,8 @@ internal sealed class MemoryMaintenanceStore
         AddScopeParameters(command, run);
         command.Parameters.AddWithValue("target_revision", run.TargetRevision.Value);
         command.Parameters.AddWithValue("limit", remaining);
-        var indexed = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
+        var indexed = Convert.ToInt32(
+            await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
         if (indexed == 0)
         {
             await transaction.RollbackAsync(cancellationToken);

@@ -311,6 +311,7 @@ internal sealed class CloakRuntimeHost(
     private readonly Dictionary<Guid, RetryState> _retries = [];
     private readonly Dictionary<Guid, Dictionary<string, string>> _permissionWarnings = [];
     private readonly Dictionary<Guid, Dictionary<string, string>> _forumWarnings = [];
+    private readonly Dictionary<Guid, HashSet<string>> _forumTargetKeys = [];
     private readonly Dictionary<Guid, string> _attachmentWarnings = [];
 
     public string ChannelType => CloakChannelAdapter.Type;
@@ -327,6 +328,7 @@ internal sealed class CloakRuntimeHost(
             _retries.Remove(accountId);
             _permissionWarnings.Remove(accountId);
             _forumWarnings.Remove(accountId);
+            _forumTargetKeys.Remove(accountId);
             _attachmentWarnings.Remove(accountId);
         }
         finally { _gate.Release(); }
@@ -491,6 +493,7 @@ internal sealed class CloakRuntimeHost(
                     || running.Process.HasExited)
                 {
                     _running.Remove(id);
+                    _forumTargetKeys.Remove(id);
                     var exited = running.Process.HasExited
                                  && desired.TryGetValue(id, out account)
                                  && account.Revision == running.Revision;
@@ -535,9 +538,32 @@ internal sealed class CloakRuntimeHost(
         try { runningAccounts = _running.Values.ToArray(); }
         finally { _gate.Release(); }
         foreach (var running in runningAccounts)
-            await running.Process.SetForumTargetsAsync(
-                forumTargets.GetValueOrDefault(running.AccountId) ?? [],
-                cancellationToken);
+        {
+            var targets = forumTargets.GetValueOrDefault(running.AccountId) ?? [];
+            var targetKeys = targets.Select(target =>
+                    $"{target.ScopeId}\n{target.ConversationId}")
+                .ToHashSet(StringComparer.Ordinal);
+            (ChannelAccountContext Context, string Status, string? Warning)? update = null;
+            await _gate.WaitAsync(cancellationToken);
+            try
+            {
+                if (_running.TryGetValue(running.AccountId, out var current)
+                    && ReferenceEquals(current.Process, running.Process))
+                {
+                    _forumTargetKeys[running.AccountId] = targetKeys;
+                    if (PruneForumWarningsLocked(running.AccountId, targetKeys)
+                        && desired.TryGetValue(running.AccountId, out var account))
+                        update = (account.Context,
+                            current.Ready ? "ready" : "starting",
+                            RuntimeWarningLocked(running.AccountId));
+                }
+            }
+            finally { _gate.Release(); }
+            if (update is { } status)
+                await WriteStatusAsync(status.Context, status.Status, null, null,
+                    status.Warning, cancellationToken);
+            await running.Process.SetForumTargetsAsync(targets, cancellationToken);
+        }
     }
 
     private async Task StartAccountAsync(
@@ -551,6 +577,7 @@ internal sealed class CloakRuntimeHost(
         {
             _permissionWarnings.Remove(account.Context.Id);
             _forumWarnings.Remove(account.Context.Id);
+            _forumTargetKeys.Remove(account.Context.Id);
             _attachmentWarnings.Remove(account.Context.Id);
         }
         finally { _gate.Release(); }
@@ -630,6 +657,7 @@ internal sealed class CloakRuntimeHost(
                         out var messageReadHistory,
                         out var commands,
                         out var voiceConnect,
+                        out var voiceListen,
                         out var voiceSpeak)) break;
                     string? warning;
                     bool ready;
@@ -638,12 +666,13 @@ internal sealed class CloakRuntimeHost(
                     {
                         if (!_permissionWarnings.TryGetValue(account.Id, out var warnings))
                             _permissionWarnings[account.Id] = warnings = [];
-                        if (viewText && messageSend && embedLink && uploadFile && sendInThread && reactionAdd
-                            && messageReadHistory && commands && voiceConnect && voiceSpeak)
+                        if (viewText && messageSend && embedLink && uploadFile
+                            && sendInThread && reactionAdd
+                            && messageReadHistory && commands && voiceConnect && voiceListen && voiceSpeak)
                             warnings.Remove(serverId!);
                         else
                         {
-                            var missing = new List<string>(10);
+                            var missing = new List<string>(11);
                             if (!viewText) missing.Add("view_text");
                             if (!messageSend) missing.Add("message_send");
                             if (!embedLink) missing.Add("embed_link");
@@ -653,6 +682,7 @@ internal sealed class CloakRuntimeHost(
                             if (!messageReadHistory) missing.Add("message_read_history");
                             if (!commands) missing.Add("commands");
                             if (!voiceConnect) missing.Add("voice_connect");
+                            if (!voiceListen) missing.Add("voice_listen");
                             if (!voiceSpeak) missing.Add("voice_speak");
                             warnings[serverId!] =
                                 $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
@@ -676,9 +706,65 @@ internal sealed class CloakRuntimeHost(
                     CancellationToken.None);
                 break;
             case "topology":
-                await topology.ReceiveAsync(
-                    account, CloakTopologyMapper.Parse(value), CancellationToken.None);
-                break;
+                {
+                    var topologyEvent = CloakTopologyMapper.Parse(value);
+                    await topology.ReceiveAsync(
+                        account, topologyEvent, CancellationToken.None);
+                    if (topologyEvent.Kind is not (
+                            "scope_unavailable" or "conversation_unavailable"))
+                        break;
+                    string? warning;
+                    bool ready;
+                    bool changed;
+                    await _gate.WaitAsync();
+                    try
+                    {
+                        changed = false;
+                        var prefix = $"{topologyEvent.NativeScopeId}\n";
+                        var exact = topologyEvent.NativeConversationId is null
+                            ? null
+                            : $"{prefix}{topologyEvent.NativeConversationId}";
+                        if (topologyEvent.Kind == "scope_unavailable"
+                            && _permissionWarnings.TryGetValue(
+                                account.Id, out var permissionWarnings))
+                        {
+                            changed = permissionWarnings.Remove(
+                                topologyEvent.NativeScopeId!);
+                            if (permissionWarnings.Count == 0)
+                                _permissionWarnings.Remove(account.Id);
+                        }
+                        if (_forumWarnings.TryGetValue(account.Id, out var forumWarnings))
+                        {
+                            foreach (var key in forumWarnings.Keys.ToArray())
+                            {
+                                if (exact is null
+                                        ? key.StartsWith(prefix, StringComparison.Ordinal)
+                                        : key == exact)
+                                    changed |= forumWarnings.Remove(key);
+                            }
+                            if (forumWarnings.Count == 0)
+                                _forumWarnings.Remove(account.Id);
+                        }
+                        if (_forumTargetKeys.TryGetValue(account.Id, out var targetKeys))
+                        {
+                            foreach (var key in targetKeys.ToArray())
+                                if (exact is null
+                                        ? key.StartsWith(prefix, StringComparison.Ordinal)
+                                        : key == exact)
+                                    targetKeys.Remove(key);
+                            if (targetKeys.Count == 0)
+                                _forumTargetKeys.Remove(account.Id);
+                        }
+                        warning = RuntimeWarningLocked(account.Id);
+                        ready = _running.TryGetValue(account.Id, out var running)
+                                && running.Ready;
+                    }
+                    finally { _gate.Release(); }
+                    if (changed)
+                        await WriteStatusAsync(account, ready ? "ready" : "starting",
+                            null, null, warning, CancellationToken.None);
+                    break;
+                }
             case "attachment_capability":
                 {
                     if (!value.TryGetProperty("available", out var availableValue)
@@ -715,6 +801,9 @@ internal sealed class CloakRuntimeHost(
                 }
                 catch (ChannelProtocolException exception)
                 {
+                    if (value.TryGetProperty("audioPath", out var audioPath)
+                        && audioPath.ValueKind == JsonValueKind.String)
+                        voiceIngress.DeleteIfOwned(account.Id, audioPath.GetString()!);
                     logger.LogWarning(exception,
                         "Cloak returned an invalid voice utterance for account {AccountId}",
                         account.Id);
@@ -748,22 +837,17 @@ internal sealed class CloakRuntimeHost(
                         : "(unknown)";
                     var targetKey = $"{scopeId}\n{conversationId}";
                     var pollError = ReadOptionalError(value);
-                    var unsupported = value.TryGetProperty("unsupported", out var unsupportedValue)
-                                      && unsupportedValue.ValueKind == JsonValueKind.True;
                     string? warning;
                     bool ready;
                     await _gate.WaitAsync();
                     try
                     {
+                        if (!_forumTargetKeys.TryGetValue(account.Id, out var targetKeys)
+                            || !targetKeys.Contains(targetKey)) return;
                         if (!_forumWarnings.TryGetValue(account.Id, out var warnings))
                             _forumWarnings[account.Id] = warnings = [];
                         if (pollError is null) warnings.Remove(targetKey);
-                        else warnings[targetKey] = unsupported
-                            ? "Cloak Bot SDK 0.3.1 does not support forum-channel " +
-                              "messages: its thread-list API rejects a forum parent as " +
-                              "'not a text channel'. Forum posts cannot reach Harness " +
-                              "until Cloak adds bot forum delivery/history support."
-                            : $"Cloak forum recovery failed: {pollError}";
+                        else warnings[targetKey] = $"Cloak forum recovery failed: {pollError}";
                         warning = RuntimeWarningLocked(account.Id);
                         ready = _running.TryGetValue(account.Id, out var running)
                                 && running.Ready;
@@ -778,19 +862,19 @@ internal sealed class CloakRuntimeHost(
                             scopeId, conversationId, account.Id, pollError);
                     else
                     {
-                        var threadCount = value.TryGetProperty(
-                                              "threadCount", out var threadCountValue)
-                                          && threadCountValue.TryGetInt32(out var threads)
-                            ? threads : 0;
+                        var postCount = value.TryGetProperty(
+                                            "postCount", out var postCountValue)
+                                        && postCountValue.TryGetInt32(out var posts)
+                            ? posts : 0;
                         var recoveredCount = value.TryGetProperty(
                                                  "recoveredCount", out var recoveredValue)
                                              && recoveredValue.TryGetInt32(out var recovered)
                             ? recovered : 0;
                         logger.LogInformation(
-                            "Cloak forum polling inspected {ThreadCount} threads and " +
+                            "Cloak forum polling inspected {PostCount} posts and " +
                             "recovered {RecoveredCount} messages for " +
                             "{ScopeId}/{ConversationId} on account {AccountId}",
-                            threadCount, recoveredCount, scopeId, conversationId, account.Id);
+                            postCount, recoveredCount, scopeId, conversationId, account.Id);
                     }
                     break;
                 }
@@ -1016,6 +1100,7 @@ internal sealed class CloakRuntimeHost(
         out bool messageReadHistory,
         out bool commands,
         out bool voiceConnect,
+        out bool voiceListen,
         out bool voiceSpeak)
     {
         serverId = null;
@@ -1028,6 +1113,7 @@ internal sealed class CloakRuntimeHost(
         messageReadHistory = false;
         commands = false;
         voiceConnect = false;
+        voiceListen = false;
         voiceSpeak = false;
         if (!value.TryGetProperty("serverId", out var server)
             || server.ValueKind != JsonValueKind.String
@@ -1051,6 +1137,8 @@ internal sealed class CloakRuntimeHost(
             || commandUse.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("voiceConnect", out var voice)
             || voice.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("voiceListen", out var listen)
+            || listen.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("voiceSpeak", out var speak)
             || speak.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return false;
@@ -1064,6 +1152,7 @@ internal sealed class CloakRuntimeHost(
         messageReadHistory = history.GetBoolean();
         commands = commandUse.GetBoolean();
         voiceConnect = voice.GetBoolean();
+        voiceListen = listen.GetBoolean();
         voiceSpeak = speak.GetBoolean();
         return true;
     }
@@ -1081,6 +1170,18 @@ internal sealed class CloakRuntimeHost(
             ? forumWarnings.OrderBy(
                 item => item.Key, StringComparer.Ordinal).First().Value
             : null;
+    }
+
+    private bool PruneForumWarningsLocked(
+        Guid accountId,
+        IReadOnlySet<string> targetKeys)
+    {
+        if (!_forumWarnings.TryGetValue(accountId, out var warnings)) return false;
+        var changed = false;
+        foreach (var key in warnings.Keys.ToArray())
+            if (!targetKeys.Contains(key)) changed |= warnings.Remove(key);
+        if (warnings.Count == 0) _forumWarnings.Remove(accountId);
+        return changed;
     }
 
     private async Task MarkStoppedAsync(Guid accountId, CancellationToken cancellationToken)
