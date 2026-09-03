@@ -32,6 +32,12 @@ internal interface IExecRuntime
         int? activeSessionLimit,
         CancellationToken cancellationToken);
 
+    Task<PlaywrightPageResult> ExecutePlaywrightAsync(
+        Guid agentId,
+        Guid conversationId,
+        PlaywrightPageTool.Arguments arguments,
+        CancellationToken cancellationToken);
+
     Task<InteractiveResult> ReadInteractiveAsync(
         Guid agentId,
         Guid runId,
@@ -146,6 +152,14 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             arguments.Rows,
             arguments.Columns,
             activeSessionLimit), cancellationToken);
+
+    public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
+        Guid agentId,
+        Guid conversationId,
+        PlaywrightPageTool.Arguments arguments,
+        CancellationToken cancellationToken) =>
+        PostJsonAsync<PlaywrightPageResult>("v1/playwright", new PlaywrightRuntimeRequest(
+            agentId, conversationId, arguments), cancellationToken);
 
     public Task<InteractiveResult> ReadInteractiveAsync(
         Guid agentId,
@@ -310,6 +324,8 @@ internal static class ExecRuntimeHost
             options.ListenUnixSocket(socketPath, listen => listen.Protocols = HttpProtocols.Http1));
         var app = builder.Build();
         await using var interactiveSessions = new InteractiveSessionManager();
+        await using var playwrightSessions = new PlaywrightSessionManager(
+            workspaces, logger: app.Logger);
         app.Use(async (context, next) =>
         {
             if (!context.Request.Headers.TryGetValue("Authorization", out var authorization))
@@ -404,6 +420,24 @@ internal static class ExecRuntimeHost
                 return Results.BadRequest(new { error = exception.Message });
             }
         });
+        app.MapPost("/v1/playwright", async (
+            PlaywrightRuntimeRequest request,
+            HttpContext context) =>
+        {
+            try
+            {
+                ValidatePlaywright(request);
+                return Results.Ok(await playwrightSessions.ExecuteAsync(
+                    request.AgentId,
+                    request.ConversationId,
+                    request.Arguments,
+                    context.RequestAborted));
+            }
+            catch (ArgumentException exception)
+            {
+                return Results.BadRequest(new { error = exception.Message });
+            }
+        });
 
         await app.StartAsync();
 #pragma warning disable CA1416
@@ -418,7 +452,7 @@ internal static class ExecRuntimeHost
     {
         if (request.AgentId == Guid.Empty)
             throw new ArgumentException("Agent ID is required.");
-        if (string.IsNullOrWhiteSpace(request.Command) || request.Command.Length > ExecTool.MaxCommandLength)
+        if (!ExecTool.IsValidRuntimeCommand(request.Command))
             throw new ArgumentException("Command is missing or exceeds the supported length.");
         if (request.TimeoutSeconds is <= 0 or > RuntimeSettingsDefaults.MaximumBackgroundExecTimeoutSeconds)
             throw new ArgumentException("Execution timeout is outside the supported range.");
@@ -492,6 +526,19 @@ internal static class ExecRuntimeHost
             throw new ArgumentException(error);
         return arguments;
     }
+
+    internal static void ValidatePlaywright(PlaywrightRuntimeRequest request)
+    {
+        if (request.AgentId == Guid.Empty || request.ConversationId == Guid.Empty
+            || request.Arguments is null)
+            throw new ArgumentException("Playwright agent, conversation, and arguments are required.");
+
+        var serialized = JsonSerializer.Serialize(
+            PlaywrightPageTool.ToValidationPayload(request.Arguments));
+        if (!PlaywrightPageTool.TryParseArguments(serialized, out var normalized, out var error)
+            || !PlaywrightPageTool.Equivalent(normalized!, request.Arguments))
+            throw new ArgumentException(error ?? "Playwright runtime arguments are not normalized.");
+    }
 }
 
 internal sealed record ExecRuntimeRequest(
@@ -520,40 +567,41 @@ internal static class ExecFileExecution
         CancellationToken cancellationToken,
         bool useTrustedLauncher)
     {
-        var stdoutPath = ResolveOutputPath(workspace, stdoutRelativePath);
-        var stderrPath = ResolveOutputPath(workspace, stderrRelativePath);
-        Directory.CreateDirectory(Path.GetDirectoryName(stdoutPath)!);
-        Directory.CreateDirectory(Path.GetDirectoryName(stderrPath)!);
-
         // Disable FileStream's user-space buffer so status readers can observe each pipe write
         // while the process is still running. The OS page cache still batches physical I/O.
-        await using var stdout = new FileStream(
-            stdoutPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1, useAsync: true);
-        await using var stderr = new FileStream(
-            stderrPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1, useAsync: true);
+        using var stdoutParent = WorkspaceFileSystem.OpenParent(
+            workspace, stdoutRelativePath, createParents: true);
+        using var stderrParent = WorkspaceFileSystem.OpenParent(
+            workspace, stderrRelativePath, createParents: true);
+        await using var stdout = stdoutParent.CreateNewFile(
+            stdoutParent.FileName, bufferSize: 1);
+        await using var stderr = stderrParent.CreateNewFile(
+            stderrParent.FileName, bufferSize: 1);
         using var process = new Process
         {
             StartInfo = ExecSandbox.BuildStartInfo(workspace, command, useTrustedLauncher),
             EnableRaisingEvents = true
         };
         ExecTool.ApplyEnvironment(process.StartInfo, workspace);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!process.Start())
-            return new ExecFileResult("execution_failed", null, "Process could not be started.", 0, 0);
-        var processGroupId = process.Id;
-        process.StandardInput.Close();
         using var readerShutdown = new CancellationTokenSource();
-        var stdoutTask = process.StandardOutput.BaseStream.CopyToAsync(
-            stdout, readerShutdown.Token);
-        var stderrTask = process.StandardError.BaseStream.CopyToAsync(
-            stderr, readerShutdown.Token);
         using var timeoutSource = timeout is null ? null : new CancellationTokenSource(timeout.Value);
         using var linked = timeoutSource is null
             ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
             : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!process.Start())
+            return new ExecFileResult("execution_failed", null, "Process could not be started.", 0, 0);
+        var processGroupId = process.Id;
+        var stdoutTask = Task.CompletedTask;
+        var stderrTask = Task.CompletedTask;
 
         try
         {
+            process.StandardInput.Close();
+            stdoutTask = process.StandardOutput.BaseStream.CopyToAsync(
+                stdout, readerShutdown.Token);
+            stderrTask = process.StandardError.BaseStream.CopyToAsync(
+                stderr, readerShutdown.Token);
             await process.WaitForExitAsync(linked.Token);
             if (await ExecTool.TerminateRemainingProcessGroupAsync(processGroupId))
             {
@@ -616,14 +664,4 @@ internal static class ExecFileExecution
         FileStream stderr) =>
         new(status, exitCode, error, stdout.Length, stderr.Length);
 
-    private static string ResolveOutputPath(string workspace, string relativePath)
-    {
-        if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathFullyQualified(relativePath))
-            throw new ArgumentException("Execution output path must be workspace-relative.");
-        var fullPath = Path.GetFullPath(Path.Combine(workspace, relativePath));
-        var prefix = Path.TrimEndingDirectorySeparator(workspace) + Path.DirectorySeparatorChar;
-        if (!fullPath.StartsWith(prefix, StringComparison.Ordinal))
-            throw new ArgumentException("Execution output path escaped the workspace.");
-        return fullPath;
-    }
 }

@@ -5,6 +5,8 @@
 # Frontend
 web/node_modules/
 src/Harness.CloakAdapter/node_modules/
+src/Harness.BrowserRuntime/node_modules/
+.playwright-cli/
 web/dist/
 web/*.tsbuildinfo
 

@@ -183,6 +183,43 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
+    public async Task ConversationBrowserSessionIsStableAndAvailableToCommands()
+    {
+        var conversationId = Guid.Parse("11111111-2222-4333-8444-555555555555");
+        var command = ExecTool.WithConversationBrowserSession(
+            "printf '%s' \"$PLAYWRIGHT_CLI_SESSION\"", conversationId);
+
+        Assert.StartsWith(
+            "export PLAYWRIGHT_CLI_SESSION=conversation-11111111222243338444555555555555\n",
+            command,
+            StringComparison.Ordinal);
+        Assert.Equal(
+            "conversation-11111111222243338444555555555555",
+            (await ExecTool.ExecuteAsync(command, _workspace)).Stdout);
+        Assert.Throws<ArgumentException>(() =>
+            ExecTool.WithConversationBrowserSession("true", Guid.Empty));
+        Assert.Throws<ArgumentException>(() => ExecTool.WithConversationBrowserSession(
+            new string('x', ExecTool.MaxCommandLength + 1), conversationId));
+    }
+
+    [Fact]
+    public void RuntimeCommandValidationAllowsOnlyBoundedCommandsAndInternalSessionPrefix()
+    {
+        var conversationId = Guid.Parse("11111111-2222-4333-8444-555555555555");
+        var maximumCommand = new string('x', ExecTool.MaxCommandLength);
+        var wrapped = ExecTool.WithConversationBrowserSession(maximumCommand, conversationId);
+
+        Assert.True(ExecTool.IsValidRuntimeCommand(maximumCommand));
+        Assert.True(ExecTool.IsValidRuntimeCommand(wrapped));
+        Assert.False(ExecTool.IsValidRuntimeCommand(null));
+        Assert.False(ExecTool.IsValidRuntimeCommand("  "));
+        Assert.False(ExecTool.IsValidRuntimeCommand(new string('x', ExecTool.MaxCommandLength + 1)));
+        Assert.False(ExecTool.IsValidRuntimeCommand(
+            "export PLAYWRIGHT_CLI_SESSION=conversation-not-a-guid\n" + maximumCommand));
+        Assert.False(ExecTool.IsValidRuntimeCommand(wrapped + "x"));
+    }
+
+    [Fact]
     public void ArgumentsAcceptStrictOptionalParallelFlag()
     {
         Assert.True(ExecTool.TryParseArguments(
@@ -646,6 +683,38 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
+    public async Task SpillDoesNotFollowSymlinkedOutputDirectoryOutsideWorkspace()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        var executionId = Guid.NewGuid();
+        var outside = Path.Combine(
+            Path.GetTempPath(), "harness-exec-spill-outside", Guid.NewGuid().ToString("N"));
+        var outputRoot = Path.Combine(_workspace, ".harness", "exec-output");
+        Directory.CreateDirectory(outputRoot);
+        Directory.CreateDirectory(outside);
+        Directory.CreateSymbolicLink(Path.Combine(outputRoot, executionId.ToString("N")), outside);
+
+        try
+        {
+            var result = await ExecTool.ExecuteAsync(
+                $"head -c {ExecTool.MaxOutputBytes + 1} /dev/zero | tr '\\0' x",
+                _workspace,
+                executionId: executionId);
+
+            Assert.Equal("succeeded", result.Status);
+            Assert.True(result.StdoutTruncated);
+            Assert.False(result.StdoutSpilled);
+            Assert.NotNull(result.StdoutSpillError);
+            Assert.False(File.Exists(Path.Combine(outside, "stdout.log")));
+        }
+        finally
+        {
+            Directory.Delete(outside, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task TimeoutPreservesOutputSpilledBeforeTermination()
     {
         var result = await ExecTool.ExecuteAsync(
@@ -756,6 +825,38 @@ public sealed class ExecToolTests : IDisposable
         Assert.Contains("background process", result.Error, StringComparison.Ordinal);
         await Task.Delay(TimeSpan.FromMilliseconds(1_300), TestContext.Current.CancellationToken);
         Assert.False(File.Exists(marker));
+    }
+
+    [Fact]
+    public async Task FileExecutionRejectsSymlinkedOutputParentBeforeStartingCommand()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        var outside = Path.Combine(
+            Path.GetTempPath(), "harness-exec-outside", Guid.NewGuid().ToString("N"));
+        var linkedOutput = Path.Combine(_workspace, "linked-output");
+        Directory.CreateDirectory(outside);
+        Directory.CreateSymbolicLink(linkedOutput, outside);
+
+        try
+        {
+            await Assert.ThrowsAnyAsync<IOException>(() => ExecFileExecution.ExecuteAsync(
+                "printf ran > should-not-run",
+                _workspace,
+                "linked-output/stdout.log",
+                "linked-output/stderr.log",
+                TimeSpan.FromSeconds(5),
+                TestContext.Current.CancellationToken,
+                useTrustedLauncher: false));
+
+            Assert.False(File.Exists(Path.Combine(outside, "stdout.log")));
+            Assert.False(File.Exists(Path.Combine(outside, "stderr.log")));
+            Assert.False(File.Exists(Path.Combine(_workspace, "should-not-run")));
+        }
+        finally
+        {
+            Directory.Delete(outside, recursive: true);
+        }
     }
 
     public void Dispose()

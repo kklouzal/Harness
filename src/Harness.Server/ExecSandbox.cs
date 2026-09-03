@@ -97,6 +97,25 @@ internal static class ExecSandbox
         return startInfo;
     }
 
+    internal static ProcessStartInfo BuildPlaywrightStartInfo(
+        string workingDirectory,
+        IReadOnlyList<string> arguments)
+    {
+        var launcher = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
+        if (!string.Equals(launcher, TrustedLauncherPath, StringComparison.Ordinal)
+            || !File.Exists(TrustedLauncherPath))
+            throw new InvalidOperationException(
+                "Playwright execution requires the trusted static launcher.");
+        if (arguments.Count == 0)
+            throw new ArgumentException("Playwright arguments are required.", nameof(arguments));
+
+        var startInfo = BaseStartInfo(workingDirectory, TrustedLauncherPath);
+        startInfo.ArgumentList.Add("--playwright");
+        startInfo.ArgumentList.Add(workingDirectory);
+        foreach (var argument in arguments) startInfo.ArgumentList.Add(argument);
+        return startInfo;
+    }
+
     internal static int Run(string[] arguments)
     {
         if (arguments.Length < 3 || arguments[0] != InvocationArgument)

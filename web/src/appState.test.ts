@@ -463,6 +463,14 @@ test('tool bubble presentation retains provider-neutral names across durable lif
     summary: 'exec · executing · pwd',
   })
   assert.deepEqual(toolBubblePresentation({
+    status: 'succeeded', exitCode: 0, providerToolName: 'playwright_page', command: 'playwright find',
+  }), {
+    ariaLabel: 'browser tool succeeded',
+    open: false,
+    phaseNote: null,
+    summary: 'browser · succeeded · exit 0 · playwright find',
+  })
+  assert.deepEqual(toolBubblePresentation({
     status: 'failed', exitCode: 7, providerToolName: null, command: 'exit 7',
   }), {
     ariaLabel: 'exec tool failed',

@@ -27,7 +27,9 @@ export const toolBubblePresentation = (tool: {
   command: string | null
 }) => {
   const name = tool.providerToolName ?? 'exec'
-  const displayName = name === 'exec_interactive' ? 'interactive terminal' : name
+  const displayName = name === 'exec_interactive'
+    ? 'interactive terminal'
+    : name === 'playwright_page' ? 'browser' : name
   const phase = tool.status === 'pending'
     ? 'queued'
     : tool.status === 'running'

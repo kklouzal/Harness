@@ -1,0 +1,873 @@
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class PlaywrightPageToolTests : IDisposable
+{
+    private readonly string _workspaceRoot = Path.Combine(
+        Path.GetTempPath(), "harness-playwright-tests", Guid.NewGuid().ToString("N"));
+
+    [Fact]
+    public void DefinitionAdvertisesOneCompactBoundedActionTool()
+    {
+        var schema = PlaywrightPageTool.ToolDefinition.InputSchema;
+
+        Assert.Equal(PlaywrightPageTool.Name, "playwright_page");
+        Assert.Equal(44, PlaywrightPageTool.Actions.Length);
+        Assert.Equal("object", schema.GetProperty("type").GetString());
+        Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal(["action"], schema.GetProperty("required")
+            .EnumerateArray().Select(value => value.GetString()).ToArray());
+        Assert.Equal(
+            PlaywrightPageTool.Actions,
+            schema.GetProperty("properties").GetProperty("action").GetProperty("enum")
+                .EnumerateArray().Select(value => value.GetString()).ToArray());
+        Assert.Equal(PlaywrightPageTool.MaximumSnapshotDepth,
+            schema.GetProperty("properties").GetProperty("depth")
+                .GetProperty("maximum").GetInt32());
+        Assert.Equal(PlaywrightPageTool.MaxResultBytes, 32_768);
+        Assert.InRange(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            PlaywrightPageTool.ToolDefinition.Name,
+            PlaywrightPageTool.ToolDefinition.Description,
+            schema = PlaywrightPageTool.ToolDefinition.InputSchema
+        }).Length, 1, 5_000);
+        Assert.Contains("untrusted", PlaywrightPageTool.ToolDefinition.Description,
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("{\"action\":\"open\"}", "open")]
+    [InlineData("{\"action\":\"open\",\"url\":\"about:blank\"}", "open")]
+    [InlineData("{\"action\":\"open\",\"mobile\":true}", "open")]
+    [InlineData("{\"action\":\"open\",\"device\":\"iPhone 15\"}", "open")]
+    [InlineData("{\"action\":\"goto\",\"url\":\"https://example.com/a?q=1\"}", "goto")]
+    [InlineData("{\"action\":\"back\"}", "back")]
+    [InlineData("{\"action\":\"forward\"}", "forward")]
+    [InlineData("{\"action\":\"reload\"}", "reload")]
+    [InlineData("{\"action\":\"find\",\"text\":\"Sign in\"}", "find")]
+    [InlineData("{\"action\":\"find\",\"pattern\":\"Sign .+\"}", "find")]
+    [InlineData("{\"action\":\"snapshot\",\"target\":\"e4\",\"depth\":2}", "snapshot")]
+    [InlineData("{\"action\":\"snapshot\",\"path\":\"artifacts/page.yml\"}", "snapshot")]
+    [InlineData("{\"action\":\"click\",\"target\":\"e7\"}", "click")]
+    [InlineData("{\"action\":\"double_click\",\"target\":\"e7\",\"button\":\"left\",\"modifiers\":[\"Shift\"]}", "double_click")]
+    [InlineData("{\"action\":\"hover\",\"target\":\"e7\"}", "hover")]
+    [InlineData("{\"action\":\"fill\",\"target\":\"e8\",\"text\":\"\",\"submit\":true}", "fill")]
+    [InlineData("{\"action\":\"type\",\"text\":\"hello\"}", "type")]
+    [InlineData("{\"action\":\"press\",\"key\":\"ArrowDown\"}", "press")]
+    [InlineData("{\"action\":\"select\",\"target\":\"e2\",\"value\":\"CA\"}", "select")]
+    [InlineData("{\"action\":\"check\",\"target\":\"e3\"}", "check")]
+    [InlineData("{\"action\":\"uncheck\",\"target\":\"e3\"}", "uncheck")]
+    [InlineData("{\"action\":\"drag\",\"target\":\"e3\",\"target2\":\"e4\"}", "drag")]
+    [InlineData("{\"action\":\"drop\",\"target\":\"e3\",\"paths\":[\"fixtures/a.txt\"],\"text\":\"hello\",\"content_type\":\"text/plain\"}", "drop")]
+    [InlineData("{\"action\":\"upload\",\"paths\":[\"fixtures/a.txt\"]}", "upload")]
+    [InlineData("{\"action\":\"dialog_accept\",\"text\":\"answer\"}", "dialog_accept")]
+    [InlineData("{\"action\":\"dialog_dismiss\"}", "dialog_dismiss")]
+    [InlineData("{\"action\":\"resize\",\"width\":1280,\"height\":720}", "resize")]
+    [InlineData("{\"action\":\"tab_new\",\"url\":\"about:blank\"}", "tab_new")]
+    [InlineData("{\"action\":\"tab_select\",\"index\":0}", "tab_select")]
+    [InlineData("{\"action\":\"tab_close\"}", "tab_close")]
+    [InlineData("{\"action\":\"screenshot\",\"path\":\"artifacts/page.png\",\"full_page\":true}", "screenshot")]
+    [InlineData("{\"action\":\"screenshot\",\"path\":\"artifacts/page.jpg\"}", "screenshot")]
+    [InlineData("{\"action\":\"pdf\",\"path\":\"artifacts/page.pdf\"}", "pdf")]
+    [InlineData("{\"action\":\"state_save\",\"path\":\"artifacts/auth.json\"}", "state_save")]
+    [InlineData("{\"action\":\"state_load\",\"path\":\"artifacts/auth.json\"}", "state_load")]
+    [InlineData("{\"action\":\"console\",\"level\":\"warning\",\"clear\":true}", "console")]
+    [InlineData("{\"action\":\"requests\",\"filter\":\"/api/\",\"include_static\":true}", "requests")]
+    [InlineData("{\"action\":\"request\",\"index\":1,\"path\":\"artifacts/request.txt\"}", "request")]
+    [InlineData("{\"action\":\"route\",\"pattern\":\"**/api/users\",\"status_code\":201,\"text\":\"[]\",\"content_type\":\"application/json\"}", "route")]
+    [InlineData("{\"action\":\"routes\"}", "routes")]
+    [InlineData("{\"action\":\"unroute\",\"pattern\":\"**/api/users\"}", "unroute")]
+    [InlineData("{\"action\":\"network\",\"state\":\"offline\"}", "network")]
+    [InlineData("{\"action\":\"evaluate\",\"code\":\"() => document.title\"}", "evaluate")]
+    [InlineData("{\"action\":\"run_code\",\"code\":\"async page => await page.title()\"}", "run_code")]
+    [InlineData("{\"action\":\"trace_start\"}", "trace_start")]
+    [InlineData("{\"action\":\"trace_stop\"}", "trace_stop")]
+    [InlineData("{\"action\":\"video_start\",\"path\":\"artifacts/demo.webm\",\"width\":800,\"height\":600}", "video_start")]
+    [InlineData("{\"action\":\"video_stop\"}", "video_stop")]
+    [InlineData("{\"action\":\"status\",\"session\":\"research_2\"}", "status")]
+    [InlineData("{\"action\":\"close\"}", "close")]
+    public void ValidActionsParseToNormalizedArguments(string json, string action)
+    {
+        Assert.True(PlaywrightPageTool.TryParseArguments(
+            json, out var arguments, out var error), error);
+
+        Assert.Equal(action, arguments!.Action);
+        Assert.Equal(
+            arguments.Action == "snapshot" && json.Contains("\"depth\":2", StringComparison.Ordinal)
+                ? 2
+                : PlaywrightPageTool.DefaultSnapshotDepth,
+            arguments.Depth);
+        Assert.Null(error);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("[]")]
+    [InlineData("not-json")]
+    [InlineData("{\"action\":\"unknown\"}")]
+    [InlineData("{\"action\":\"goto\"}")]
+    [InlineData("{\"action\":\"find\",\"text\":\"  \"}")]
+    [InlineData("{\"action\":\"find\",\"text\":\"unsafe\\u0000text\"}")]
+    [InlineData("{\"action\":\"find\",\"text\":\"a\",\"pattern\":\"a\"}")]
+    [InlineData("{\"action\":\"click\"}")]
+    [InlineData("{\"action\":\"click\",\"target\":\"e1\",\"modifiers\":[\"Shift\",\"Shift\"]}")]
+    [InlineData("{\"action\":\"click\",\"target\":\"e1\",\"button\":\"primary\"}")]
+    [InlineData("{\"action\":\"fill\",\"target\":\"e1\"}")]
+    [InlineData("{\"action\":\"press\"}")]
+    [InlineData("{\"action\":\"drag\",\"target\":\"e1\"}")]
+    [InlineData("{\"action\":\"drop\",\"target\":\"e1\"}")]
+    [InlineData("{\"action\":\"drop\",\"target\":\"e1\",\"content_type\":\"text/plain\"}")]
+    [InlineData("{\"action\":\"upload\",\"paths\":[\"../secret\"]}")]
+    [InlineData("{\"action\":\"upload\",\"paths\":[]}")]
+    [InlineData("{\"action\":\"upload\",\"paths\":[\"/tmp/secret\"]}")]
+    [InlineData("{\"action\":\"resize\",\"width\":800}")]
+    [InlineData("{\"action\":\"resize\",\"width\":8193,\"height\":600}")]
+    [InlineData("{\"action\":\"tab_select\",\"index\":-1}")]
+    [InlineData("{\"action\":\"request\",\"index\":0}")]
+    [InlineData("{\"action\":\"route\"}")]
+    [InlineData("{\"action\":\"route\",\"pattern\":\"**/*\",\"status_code\":99}")]
+    [InlineData("{\"action\":\"network\",\"state\":\"slow\"}")]
+    [InlineData("{\"action\":\"run_code\",\"code\":\"\"}")]
+    [InlineData("{\"action\":\"video_start\",\"width\":800}")]
+    [InlineData("{\"action\":\"video_start\",\"path\":\"demo.mp4\"}")]
+    [InlineData("{\"action\":\"state_save\"}")]
+    [InlineData("{\"action\":\"state_load\",\"path\":\"auth.txt\"}")]
+    [InlineData("{\"action\":\"pdf\",\"path\":\"page.png\"}")]
+    [InlineData("{\"action\":\"snapshot\",\"path\":\"page.json\"}")]
+    [InlineData("{\"action\":\"status\",\"url\":\"https://example.com\"}")]
+    [InlineData("{\"action\":\"status\",\"mobile\":true}")]
+    [InlineData("{\"action\":\"goto\",\"url\":\"https://example.com\",\"device\":\"iPhone 15\"}")]
+    [InlineData("{\"action\":\"open\",\"url\":\"file:///etc/passwd\"}")]
+    [InlineData("{\"action\":\"open\",\"url\":\"https:/missing-host\"}")]
+    [InlineData("{\"action\":\"open\",\"url\":\"https://user:pass@example.com\"}")]
+    [InlineData("{\"action\":\"open\",\"device\":\"iPhone 15\",\"mobile\":true}")]
+    [InlineData("{\"action\":\"screenshot\",\"path\":\"../page.png\"}")]
+    [InlineData("{\"action\":\"screenshot\",\"path\":\"page.svg\"}")]
+    [InlineData("{\"action\":\"open\",\"session\":\"../shared\"}")]
+    [InlineData("{\"action\":\"open\",\"extra\":true}")]
+    [InlineData("{\"action\":\"open\",\"action\":\"close\"}")]
+    public void MalformedUnsafeAndContradictoryArgumentsFailClosed(string json)
+    {
+        Assert.False(PlaywrightPageTool.TryParseArguments(
+            json, out var arguments, out var error));
+
+        Assert.Null(arguments);
+        Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    [Fact]
+    public void CliArgumentsAreConversationScopedAndKeepUntrustedValuesPositional()
+    {
+        var conversationId = Guid.Parse("11111111-2222-4333-8444-555555555555");
+        var arguments = Parse("""
+            {"action":"fill","target":"--target","text":"--submit","submit":true,"session":"form"}
+            """);
+
+        var cli = PlaywrightPageTool.CliArguments(
+            arguments, conversationId, "/workspace").ToArray();
+
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555-form",
+             "fill", "--submit", "--", "--target", "--submit"],
+            cli);
+        Assert.Throws<ArgumentException>(() =>
+            PlaywrightPageTool.CliArguments(arguments, Guid.Empty, "/workspace"));
+    }
+
+    [Fact]
+    public void ScreenshotAndSnapshotMapOnlyToSupportedCliFlags()
+    {
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "snapshot",
+             "--depth=3", "--", "e2"],
+            PlaywrightPageTool.CliArguments(
+                Parse("{\"action\":\"snapshot\",\"target\":\"e2\",\"depth\":3}"),
+                Guid.Parse("11111111-2222-4333-8444-555555555555"), "/workspace"));
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "screenshot",
+             "--filename=shots/full.webp", "--full-page"],
+            PlaywrightPageTool.CliArguments(
+                Parse("{\"action\":\"screenshot\",\"path\":\"shots/full.webp\",\"full_page\":true}"),
+                Guid.Parse("11111111-2222-4333-8444-555555555555"), "/workspace"));
+    }
+
+    [Theory]
+    [InlineData("{\"action\":\"back\"}", "go-back")]
+    [InlineData("{\"action\":\"forward\"}", "go-forward")]
+    [InlineData("{\"action\":\"double_click\",\"target\":\"e1\"}", "dblclick")]
+    [InlineData("{\"action\":\"dialog_accept\"}", "dialog-accept")]
+    [InlineData("{\"action\":\"tab_new\"}", "tab-new")]
+    [InlineData("{\"action\":\"tab_select\",\"index\":0}", "tab-select")]
+    [InlineData("{\"action\":\"tab_close\"}", "tab-close")]
+    [InlineData("{\"action\":\"state_save\",\"path\":\"auth.json\"}", "state-save")]
+    [InlineData("{\"action\":\"routes\"}", "route-list")]
+    [InlineData("{\"action\":\"network\",\"state\":\"online\"}", "network-state-set")]
+    [InlineData("{\"action\":\"evaluate\",\"code\":\"() => 1\"}", "eval")]
+    [InlineData("{\"action\":\"run_code\",\"code\":\"async page => page.url()\"}", "run-code")]
+    [InlineData("{\"action\":\"trace_start\"}", "tracing-start")]
+    [InlineData("{\"action\":\"trace_stop\"}", "tracing-stop")]
+    [InlineData("{\"action\":\"video_start\"}", "video-start")]
+    [InlineData("{\"action\":\"video_stop\"}", "video-stop")]
+    public void NativeActionNamesMapToExactPinnedCliCommands(string json, string command)
+    {
+        var cli = PlaywrightPageTool.CliArguments(
+            Parse(json), Guid.Parse("11111111-2222-4333-8444-555555555555"),
+            "/workspace");
+
+        Assert.Equal(command, cli[2]);
+    }
+
+    [Fact]
+    public void AdvancedFlagsAndValuesMapWithoutShellInterpolation()
+    {
+        var conversation = Guid.Parse("11111111-2222-4333-8444-555555555555");
+
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "dblclick",
+             "--modifiers=ControlOrMeta", "--modifiers=Shift", "--", "--target", "right"],
+            PlaywrightPageTool.CliArguments(Parse("""
+                {"action":"double_click","target":"--target","button":"right","modifiers":["ControlOrMeta","Shift"]}
+                """), conversation, "/workspace"));
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "find",
+             "--regex=--flag-looking-pattern"],
+            PlaywrightPageTool.CliArguments(Parse("""
+                {"action":"find","pattern":"--flag-looking-pattern"}
+                """), conversation, "/workspace"));
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "route",
+             "--status=418", "--body=--not-an-option", "--content-type=application/json",
+             "--", "**/api"],
+            PlaywrightPageTool.CliArguments(Parse("""
+                {"action":"route","pattern":"**/api","status_code":418,"text":"--not-an-option","content_type":"application/json"}
+                """), conversation, "/workspace"));
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "upload", "--",
+             "/workspace/fixtures/a.txt", "/workspace/fixtures/b.txt"],
+            PlaywrightPageTool.CliArguments(Parse("""
+                {"action":"upload","paths":["fixtures/a.txt","fixtures/b.txt"]}
+                """), conversation, "/workspace"));
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "drop",
+             "--path=/workspace/fixtures/a.txt", "--data=text/plain=--data", "--", "e3"],
+            PlaywrightPageTool.CliArguments(Parse("""
+                {"action":"drop","target":"e3","paths":["fixtures/a.txt"],"text":"--data"}
+                """), conversation, "/workspace"));
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "open",
+             "--device=iPhone 15", "--", "about:blank"],
+            PlaywrightPageTool.CliArguments(Parse("""
+                {"action":"open","url":"about:blank","device":"iPhone 15"}
+                """), conversation, "/workspace"));
+    }
+
+    [Fact]
+    public void ArtifactAndInspectionOptionsMapToExactPinnedCliFlags()
+    {
+        var conversation = Guid.Parse("11111111-2222-4333-8444-555555555555");
+
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "requests",
+             "--static", "--filter=/api/.*", "--clear"],
+            PlaywrightPageTool.CliArguments(Parse("""
+                {"action":"requests","filter":"/api/.*","include_static":true,"clear":true}
+                """), conversation, "/workspace"));
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "eval",
+             "--filename=artifacts/title.json", "--", "() => document.title", "e2"],
+            PlaywrightPageTool.CliArguments(Parse("""
+                {"action":"evaluate","code":"() => document.title","target":"e2","path":"artifacts/title.json"}
+                """), conversation, "/workspace"));
+        Assert.Equal(
+            ["--json", "-s=conversation-11111111222243338444555555555555", "video-start",
+             "--size=800x600", "--", "artifacts/demo.webm"],
+            PlaywrightPageTool.CliArguments(Parse("""
+                {"action":"video_start","path":"artifacts/demo.webm","width":800,"height":600}
+                """), conversation, "/workspace"));
+    }
+
+    [Fact]
+    public void RuntimeValidationRejectsIdentityAndDenormalizedArguments()
+    {
+        var valid = Parse("{\"action\":\"find\",\"text\":\"needle\"}");
+        ExecRuntimeHost.ValidatePlaywright(new PlaywrightRuntimeRequest(
+            Guid.NewGuid(), Guid.NewGuid(), valid));
+
+        Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidatePlaywright(
+            new PlaywrightRuntimeRequest(Guid.Empty, Guid.NewGuid(), valid)));
+        Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidatePlaywright(
+            new PlaywrightRuntimeRequest(
+                Guid.NewGuid(), Guid.NewGuid(), valid with { Url = "https://example.com" })));
+
+        var upload = Parse("{\"action\":\"upload\",\"paths\":[\"a.txt\",\"b.txt\"]}");
+        ExecRuntimeHost.ValidatePlaywright(new PlaywrightRuntimeRequest(
+            Guid.NewGuid(), Guid.NewGuid(), upload));
+        Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidatePlaywright(
+            new PlaywrightRuntimeRequest(
+                Guid.NewGuid(), Guid.NewGuid(), upload with { Paths = ["../escape"] })));
+    }
+
+    [Fact]
+    public async Task DaemonFallbackMatchesOnlyTheExactInternalSessionCommand()
+    {
+        const string session = "conversation-11111111222243338444555555555555";
+        var exact = Encoding.UTF8.GetBytes(
+            "/usr/local/bin/node\0" +
+            "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js\0" +
+            session + "\0");
+
+        Assert.True(PlaywrightPageRunner.IsSessionDaemonCommandLine(exact, session));
+        Assert.False(PlaywrightPageRunner.IsSessionDaemonCommandLine(
+            [.. exact, (byte)'x'], session));
+        Assert.False(PlaywrightPageRunner.IsSessionDaemonCommandLine(
+            exact, session + "-other"));
+        Assert.True(await PlaywrightPageRunner.TerminateSessionBestEffortAsync(
+            _workspaceRoot, "conversation-00000000000040008000000000000000"));
+    }
+
+    [Theory]
+    [InlineData("run_code", "{\"result\":\"{\\\"ready\\\":true}\"}", JsonValueKind.Object)]
+    [InlineData("run_code", "{\"result\":\"42\"}", JsonValueKind.Number)]
+    [InlineData("evaluate", "{\"result\":\"\\\"page title\\\"\"}", JsonValueKind.String)]
+    [InlineData("evaluate", "{\"result\":\"non-json text\"}", JsonValueKind.String)]
+    [InlineData("status", "{\"result\":\"42\"}", JsonValueKind.String)]
+    public void ScriptResultsDecodeOneJsonLayerOnly(
+        string action,
+        string json,
+        JsonValueKind expectedKind)
+    {
+        using var document = JsonDocument.Parse(json);
+
+        var result = PlaywrightPageRunner.CompactResult(document.RootElement, action);
+
+        Assert.NotNull(result);
+        Assert.Equal(expectedKind, result.Value.ValueKind);
+    }
+
+    [Fact]
+    public async Task MissingWorkspaceInputsFailBeforePlaywrightStarts()
+    {
+        Directory.CreateDirectory(_workspaceRoot);
+        var result = await PlaywrightPageRunner.ExecuteAsync(
+            _workspaceRoot,
+            Guid.NewGuid(),
+            Parse("{\"action\":\"upload\",\"paths\":[\"missing.txt\"]}"),
+            default);
+
+        Assert.Equal("execution_failed", result.Status);
+        Assert.Contains("safely open workspace path", result.Error,
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task SessionManagerEnforcesCapsAndReleasesClosedCapacity()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        static Task<PlaywrightPageResult> Succeed(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___) =>
+            Task.FromResult(new PlaywrightPageResult(
+                "succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments),
+                null, null));
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Succeed);
+        var globalAgent = Guid.NewGuid();
+        var conversations = Enumerable.Range(0, PlaywrightSessionManager.MaximumSessions / 2)
+            .Select(_ => Guid.NewGuid()).ToArray();
+        foreach (var conversation in conversations)
+        {
+            Assert.Equal("succeeded", (await manager.ExecuteAsync(
+                globalAgent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+            Assert.Equal("succeeded", (await manager.ExecuteAsync(
+                globalAgent, conversation,
+                Parse("{\"action\":\"open\",\"session\":\"second\"}"), default)).Status);
+        }
+
+        var limited = await manager.ExecuteAsync(
+            globalAgent, Guid.NewGuid(), Parse("{\"action\":\"open\"}"), default);
+        Assert.Equal("resource_limit", limited.Status);
+
+        var firstAgent = Guid.NewGuid();
+        var firstConversation = Guid.NewGuid();
+        await using var perConversation = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Succeed);
+        Assert.Equal("succeeded", (await perConversation.ExecuteAsync(
+            firstAgent, firstConversation, Parse("{\"action\":\"open\"}"), default)).Status);
+        Assert.Equal("succeeded", (await perConversation.ExecuteAsync(
+            firstAgent, firstConversation,
+            Parse("{\"action\":\"open\",\"session\":\"two\"}"), default)).Status);
+        Assert.Equal("resource_limit", (await perConversation.ExecuteAsync(
+            firstAgent, firstConversation,
+            Parse("{\"action\":\"open\",\"session\":\"three\"}"), default)).Status);
+        Assert.Equal("succeeded", (await perConversation.ExecuteAsync(
+            firstAgent, firstConversation,
+            Parse("{\"action\":\"close\",\"session\":\"two\"}"), default)).Status);
+        Assert.Equal("succeeded", (await perConversation.ExecuteAsync(
+            firstAgent, firstConversation,
+            Parse("{\"action\":\"open\",\"session\":\"three\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task SessionManagerSerializesOperationsAndClosesIdleSessions()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var active = 0;
+        var maximumActive = 0;
+        var actions = new List<string>();
+        async Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken)
+        {
+            lock (actions) actions.Add(arguments.Action);
+            var current = Interlocked.Increment(ref active);
+            maximumActive = Math.Max(maximumActive, current);
+            await Task.Delay(30, cancellationToken);
+            Interlocked.Decrement(ref active);
+            return new PlaywrightPageResult(
+                "succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments),
+                null, null);
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+        var first = manager.ExecuteAsync(
+            agent, conversation,
+            Parse("{\"action\":\"goto\",\"url\":\"https://example.com/a\"}"), default);
+        var second = manager.ExecuteAsync(
+            agent, conversation,
+            Parse("{\"action\":\"goto\",\"url\":\"https://example.com/b\"}"), default);
+        await Task.WhenAll(first, second);
+
+        Assert.Equal(1, maximumActive);
+        await manager.SweepIdleAsync(
+            DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromMinutes(1),
+            default);
+        Assert.Equal("close", actions[^1]);
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task QueuedOpenCanRecoverFromFailedInitialOpenAndRemainsTracked()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var firstEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var openCalls = 0;
+        async Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken cancellationToken)
+        {
+            if (arguments.Action == "open" && Interlocked.Increment(ref openCalls) == 1)
+            {
+                firstEntered.SetResult();
+                await releaseFirst.Task.WaitAsync(cancellationToken);
+                return new PlaywrightPageResult(
+                    "failed", "open", PlaywrightPageTool.SessionLabel(arguments),
+                    null, "first open failed");
+            }
+            return new PlaywrightPageResult(
+                "succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments),
+                null, null);
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var first = manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default);
+        await firstEntered.Task;
+        var retry = manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default);
+        releaseFirst.SetResult();
+
+        Assert.Equal("failed", (await first).Status);
+        Assert.Equal("succeeded", (await retry).Status);
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task FailedReopenClosesUnknownDaemonStateAndReleasesSession()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var openCalls = 0;
+        var closeCalls = 0;
+        Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___)
+        {
+            if (arguments.Action == "close") closeCalls++;
+            var failed = arguments.Action == "open" && ++openCalls == 2;
+            return Task.FromResult(new PlaywrightPageResult(
+                failed ? "failed" : "succeeded",
+                arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments),
+                null,
+                failed ? "reopen failed" : null));
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+        Assert.Equal(1, closeCalls);
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task CancelledStartedOpenClosesUnknownDaemonStateAndReleasesCapacity()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var entered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var closeCalls = 0;
+        async Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken cancellationToken)
+        {
+            if (arguments.Action == "close")
+            {
+                closeCalls++;
+                return new PlaywrightPageResult(
+                    "succeeded", "close", PlaywrightPageTool.SessionLabel(arguments),
+                    null, null);
+            }
+            entered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("Unreachable.");
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        using var cancellation = new CancellationTokenSource();
+        var opening = manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), cancellation.Token);
+        await entered.Task;
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => opening);
+        Assert.Equal(1, closeCalls);
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task CancelledStartedActionClosesItsOpenSession()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var entered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var closeCalls = 0;
+        async Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken cancellationToken)
+        {
+            if (arguments.Action == "goto")
+            {
+                entered.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+            if (arguments.Action == "close") closeCalls++;
+            return new PlaywrightPageResult(
+                "succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments),
+                null, null);
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+        using var cancellation = new CancellationTokenSource();
+        var navigation = manager.ExecuteAsync(
+            agent, conversation,
+            Parse("{\"action\":\"goto\",\"url\":\"https://example.com\"}"),
+            cancellation.Token);
+        await entered.Task;
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => navigation);
+        Assert.Equal(1, closeCalls);
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task FailedOpenCleanupRemainsAccountedUntilIdleRetrySucceeds()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var closeCalls = 0;
+        Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___)
+        {
+            var failed = arguments.Action == "open"
+                         || arguments.Action == "close" && ++closeCalls == 1;
+            return Task.FromResult(new PlaywrightPageResult(
+                failed ? "failed" : "succeeded",
+                arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments),
+                null,
+                failed ? "operation failed" : null));
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run,
+            terminateSession: (_, _) => Task.FromResult(false));
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+        await manager.SweepIdleAsync(
+            DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromMinutes(1),
+            default);
+        Assert.Equal(2, closeCalls);
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task OversizedOpenResultKeepsSessionAvailableForBoundedFollowup()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var closeCalls = 0;
+        Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___)
+        {
+            if (arguments.Action == "close") closeCalls++;
+            return Task.FromResult(new PlaywrightPageResult(
+                arguments.Action == "open" ? "output_limit_exceeded" : "succeeded",
+                arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments),
+                null,
+                arguments.Action == "open" ? "snapshot was too large" : null));
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+
+        Assert.Equal("output_limit_exceeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+        Assert.Equal(0, closeCalls);
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"find\",\"text\":\"needle\"}"),
+            default)).Status);
+    }
+
+    [Fact]
+    public async Task TimedOutActionClosesItsSessionBeforeReleasingCapacity()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var closeCalls = 0;
+        Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___)
+        {
+            if (arguments.Action == "close") closeCalls++;
+            return Task.FromResult(new PlaywrightPageResult(
+                arguments.Action == "goto" ? "timed_out" : "succeeded",
+                arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments),
+                null,
+                arguments.Action == "goto" ? "navigation timed out" : null));
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+
+        Assert.Equal("timed_out", (await manager.ExecuteAsync(
+            agent, conversation,
+            Parse("{\"action\":\"goto\",\"url\":\"https://example.com\"}"),
+            default)).Status);
+        Assert.Equal(1, closeCalls);
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task FailedCloseUsesOnlyTheMatchingDaemonFallback()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var closeCalls = 0;
+        string? terminated = null;
+        var agent = Guid.NewGuid();
+        Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___)
+        {
+            if (arguments.Action == "close") closeCalls++;
+            return Task.FromResult(new PlaywrightPageResult(
+                arguments.Action == "close" ? "failed" : "succeeded",
+                arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments),
+                null,
+                arguments.Action == "close" ? "daemon did not respond" : null));
+        }
+        Task<bool> Terminate(string workspace, string session)
+        {
+            Assert.Equal(workspaces.EnsureAgentWorkspace(agent), workspace);
+            terminated = session;
+            return Task.FromResult(true);
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run,
+            terminateSession: Terminate);
+        var conversation = Guid.Parse("11111111-2222-4333-8444-555555555555");
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\",\"session\":\"work\"}"),
+            default)).Status);
+
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"close\",\"session\":\"work\"}"),
+            default)).Status);
+        Assert.Equal(2, closeCalls);
+        Assert.Equal(
+            "conversation-11111111222243338444555555555555-work", terminated);
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\",\"session\":\"work\"}"),
+            default)).Status);
+    }
+
+    [Fact]
+    public async Task CancelledInitialOpensDoNotConsumeSessionCapacity()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        static Task<PlaywrightPageResult> Succeed(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___) =>
+            Task.FromResult(new PlaywrightPageResult(
+                "succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments),
+                null, null));
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Succeed);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        var agent = Guid.NewGuid();
+        for (var index = 0; index < PlaywrightSessionManager.MaximumSessions; index++)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => manager.ExecuteAsync(
+                agent, Guid.NewGuid(), Parse("{\"action\":\"open\"}"), cancelled.Token));
+        }
+
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, Guid.NewGuid(), Parse("{\"action\":\"open\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task FailedIdleCloseStaysTrackedAndIsRetried()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var closeCalls = 0;
+        Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___)
+        {
+            var failedClose = arguments.Action == "close"
+                              && Interlocked.Increment(ref closeCalls) == 1;
+            return Task.FromResult(new PlaywrightPageResult(
+                failedClose ? "failed" : "succeeded",
+                arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments),
+                null,
+                failedClose ? "close failed" : null));
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run,
+            terminateSession: (_, _) => Task.FromResult(false));
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+        await manager.SweepIdleAsync(
+            DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromMinutes(1),
+            default);
+
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+        await manager.SweepIdleAsync(
+            DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromMinutes(2),
+            default);
+        Assert.Equal(2, closeCalls);
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task IdleCloseOperationalExceptionStaysTrackedAndIsRetried()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var closeCalls = 0;
+        Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___)
+        {
+            if (arguments.Action == "close"
+                && Interlocked.Increment(ref closeCalls) == 1)
+                throw new IOException("transient close failure");
+            return Task.FromResult(new PlaywrightPageResult(
+                "succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments),
+                null, null));
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            workspaces, startSweeper: false, runner: Run,
+            terminateSession: (_, _) => Task.FromResult(false));
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+        await manager.SweepIdleAsync(
+            DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromMinutes(1),
+            default);
+
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+        await manager.SweepIdleAsync(
+            DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromMinutes(2),
+            default);
+        Assert.Equal(2, closeCalls);
+        Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    private static PlaywrightPageTool.Arguments Parse(string json)
+    {
+        Assert.True(PlaywrightPageTool.TryParseArguments(
+            json, out var arguments, out var error), error);
+        return arguments!;
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_workspaceRoot)) Directory.Delete(_workspaceRoot, recursive: true);
+    }
+}

@@ -341,7 +341,7 @@ app.MapStorageGovernance();
 app.MapProviderAuthentication();
 app.MapChannelManagement();
 
-app.Run();
+await app.RunAsync();
 
 internal sealed record UpdateRuntimeSettingsRequest(
     int ReservedCompletionTokens,

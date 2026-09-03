@@ -100,7 +100,7 @@ public sealed class CodexProviderAdapterTests
         var tools = HarnessToolCatalog.All;
 
         Assert.Equal(
-            [ExecTool.Name, ExecInteractiveTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
+            [ExecTool.Name, PlaywrightPageTool.Name, ExecInteractiveTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
              FileTools.ListName, FileTools.SearchName, FileTools.ReadName, FileTools.EditName, FileTools.CreateName,
              MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.EditName,
              CronTools.ListName, CronTools.EditName, YieldUntilTool.Name, AskUserTool.Name],

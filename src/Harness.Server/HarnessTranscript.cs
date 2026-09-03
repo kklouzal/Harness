@@ -64,6 +64,7 @@ internal static class HarnessToolCatalog
     new HarnessToolDefinition[]
     {
         ExecTool.ToolDefinition,
+        PlaywrightPageTool.ToolDefinition,
         ExecInteractiveTool.ToolDefinition,
         ExecStatusTool.ToolDefinition,
         ExecHistoryTool.ToolDefinition,

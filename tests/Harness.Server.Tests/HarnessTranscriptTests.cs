@@ -6,7 +6,7 @@ namespace Harness.Server.Tests;
 
 public sealed class HarnessTranscriptTests
 {
-    private const int MaxStaticToolDefinitionBytes = 12_288;
+    private const int MaxStaticToolDefinitionBytes = 16_384;
     private const int MaxCompactionAwarenessBytes = 384;
 
     [Fact]
@@ -17,7 +17,7 @@ public sealed class HarnessTranscriptTests
         Assert.Equal(names.Length, names.Distinct(StringComparer.Ordinal).Count());
         Assert.Equal(
             [
-                "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "memory_search", "memory_get", "memory_edit",
                 "cron_list", "cron_edit", "yield_until", "ask_user"

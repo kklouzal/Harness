@@ -205,15 +205,17 @@ export function ChannelsView({
   const [providerCatalogLoading, setProviderCatalogLoading] = useState(false)
   const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null)
 
-  async function load() {
+  async function load(signal?: AbortSignal) {
     setLoading(true)
     setError(null)
     try {
+      const init = signal ? { signal } : undefined
       const [pluginValue, accountValue, bindingValue] = await Promise.all([
-        request<unknown>('/api/channel-plugins'),
-        request<unknown>('/api/channel-accounts'),
-        request<unknown>('/api/channel-bindings'),
+        request<unknown>('/api/channel-plugins', init),
+        request<unknown>('/api/channel-accounts', init),
+        request<unknown>('/api/channel-bindings', init),
       ])
+      if (signal?.aborted) return
       const nextPlugins = decodeChannelPlugins(pluginValue)
       const nextAccounts = decodeChannelAccounts(accountValue)
       const nextBindings = decodeChannelBindings(bindingValue)
@@ -231,17 +233,23 @@ export function ChannelsView({
         })
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Channels could not be loaded.')
+      if (!signal?.aborted)
+        setError(reason instanceof Error ? reason.message : 'Channels could not be loaded.')
     } finally {
-      setLoading(false)
+      if (!signal?.aborted) setLoading(false)
     }
   }
 
-  useEffect(() => { void load() }, [])
+  useEffect(() => {
+    const controller = new AbortController()
+    void load(controller.signal)
+    return () => controller.abort()
+  }, [])
 
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? null
   const selectedPlugin = plugins.find((plugin) => plugin.type === selectedAccount?.type)
   const selectedBindings = bindings.filter((binding) => binding.accountId === selectedAccountId)
+  const voiceBindingId = selectedBindings.find((binding) => binding.channelMode === 'voice')?.id ?? null
   const draftPlugin = plugins.find((plugin) => plugin.type === accountDraft.type)
   const credentialFields = selectedPlugin?.configurationFields.filter((field) => field.kind === 'secret') ?? []
   const supportedKinds = useMemo(() => selectedPlugin
@@ -334,61 +342,65 @@ export function ChannelsView({
 
   useEffect(() => {
     if (!selectedAccountId) return
-    let active = true
+    const controller = new AbortController()
     let timer: number | null = null
     const refresh = async () => {
       try {
         const value = decodeChannelRuntime(await request<unknown>(
           `/api/channel-accounts/${encodeURIComponent(selectedAccountId)}/runtime`,
+          { signal: controller.signal },
         ))
-        if (active && value.accountId === selectedAccountId) setRuntime(value)
+        if (!controller.signal.aborted && value.accountId === selectedAccountId) setRuntime(value)
       } catch (reason) {
-        if (active) setError(reason instanceof Error
+        if (!controller.signal.aborted) setError(reason instanceof Error
           ? reason.message
           : 'Channel runtime status could not be refreshed.')
       } finally {
-        if (active) timer = window.setTimeout(() => void refresh(), 5_000)
+        if (!controller.signal.aborted) timer = window.setTimeout(() => void refresh(), 5_000)
       }
     }
     void refresh()
     return () => {
-      active = false
+      controller.abort()
       if (timer !== null) window.clearTimeout(timer)
     }
   }, [request, selectedAccountId, selectedAccount?.revision])
 
   useEffect(() => {
-    const voiceBinding = selectedBindings.find((binding) => binding.channelMode === 'voice')
-    if (!voiceBinding) { setVoiceSession(null); return }
-    let active = true
+    if (!voiceBindingId) { setVoiceSession(null); return }
+    const controller = new AbortController()
     let timer: number | null = null
     const refresh = async () => {
       try {
         const value = decodeChannelVoiceSession(await request<unknown>(
-          `/api/channel-bindings/${encodeURIComponent(voiceBinding.id)}/voice`,
+          `/api/channel-bindings/${encodeURIComponent(voiceBindingId)}/voice`,
+          { signal: controller.signal },
         ))
-        if (active) setVoiceSession(value)
+        if (!controller.signal.aborted) setVoiceSession(value)
       } catch (reason) {
-        if (active) setError(reason instanceof Error
+        if (!controller.signal.aborted) setError(reason instanceof Error
           ? reason.message : 'Voice session status could not be refreshed.')
       } finally {
-        if (active) timer = window.setTimeout(() => void refresh(), 5_000)
+        if (!controller.signal.aborted) timer = window.setTimeout(() => void refresh(), 5_000)
       }
     }
     void refresh()
     return () => {
-      active = false
+      controller.abort()
       if (timer !== null) window.clearTimeout(timer)
     }
-  }, [request, selectedAccountId, bindings])
+  }, [request, voiceBindingId])
 
   useEffect(() => {
     if (!selectedAccountId || !selectedPlugin?.capabilityNames.includes('authentication')) return
-    let active = true
-    void request<unknown>(`/api/channel-accounts/${encodeURIComponent(selectedAccountId)}/authentication`)
+    const controller = new AbortController()
+    void request<unknown>(
+      `/api/channel-accounts/${encodeURIComponent(selectedAccountId)}/authentication`,
+      { signal: controller.signal },
+    )
       .then(decodeChannelAuthentication)
       .then((authentication) => {
-        if (!active || authentication.accountId !== selectedAccountId) return
+        if (controller.signal.aborted || authentication.accountId !== selectedAccountId) return
         setAccounts((current) => current.map((account) => account.id === selectedAccountId
           ? {
               ...account,
@@ -400,11 +412,11 @@ export function ChannelsView({
           : account))
       })
       .catch((reason) => {
-        if (active) setError(reason instanceof Error
+        if (!controller.signal.aborted) setError(reason instanceof Error
           ? reason.message
           : 'Channel authentication status could not be refreshed.')
       })
-    return () => { active = false }
+    return () => controller.abort()
   }, [request, selectedAccountId, selectedPlugin?.capabilityNames, selectedPlugin?.type])
 
   async function mutate(action: () => Promise<void>, success: string) {

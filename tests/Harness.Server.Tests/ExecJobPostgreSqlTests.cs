@@ -480,7 +480,7 @@ public sealed class ExecJobPostgreSqlTests
                 owningAgent, conversationId, linkedJobId,
                 ExecJobStore.JobOutputPath(conversationId, linkedJobId, Path.GetFileName(outsidePath)),
                 Path.GetFileName(outsidePath)).Text);
-            Assert.Throws<IOException>(() => ExecJobStore.EnsureJobDirectory(
+            Assert.ThrowsAny<IOException>(() => ExecJobStore.EnsureJobDirectory(
                 owningAgent, conversationId, linkedJobId));
         }
         finally
@@ -636,6 +636,10 @@ public sealed class ExecJobPostgreSqlTests
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
             int? activeSessionLimit,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
+            Guid agentId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ReadInteractiveAsync(

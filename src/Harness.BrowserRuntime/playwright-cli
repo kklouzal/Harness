@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+case "${HOME:-}" in
+    /*/.home) harness_workspace=${HOME%/.home} ;;
+    *)
+        echo "playwright-cli requires Harness' workspace-scoped HOME." >&2
+        exit 78
+        ;;
+esac
+
+# This marker anchors Playwright sessions to the agent workspace even when a
+# command changes into a child directory before invoking the CLI.
+mkdir -p "$harness_workspace/.playwright"
+
+export NO_UPDATE_NOTIFIER=1
+export PLAYWRIGHT_BROWSERS_PATH=/opt/harness-browser/browsers
+export PLAYWRIGHT_MCP_BROWSER="${PLAYWRIGHT_MCP_BROWSER:-chromium}"
+# Chromium's namespace sandbox is incompatible with Harness' no-new-privileges
+# container profile. The outer non-root container and Landlock sandbox remain
+# the execution boundary.
+export PLAYWRIGHT_MCP_SANDBOX="${PLAYWRIGHT_MCP_SANDBOX:-false}"
+exec /usr/local/bin/node /opt/harness-browser/node_modules/@playwright/cli/playwright-cli.js "$@"

@@ -270,13 +270,7 @@ internal sealed class ExecJobStore(
         {
             if (VisibleOutputPath(conversationId, jobId, relativePath, fileName) is null)
                 return new("", false, 0);
-            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(agentWorkspace));
-            var path = Path.GetFullPath(Path.Combine(root, relativePath));
-            var expectedPrefix = root + Path.DirectorySeparatorChar;
-            if (!path.StartsWith(expectedPrefix, StringComparison.Ordinal)
-                || !File.Exists(path)
-                || HasLinkInPath(root, path)) return new("", false, 0);
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var stream = WorkspaceFileSystem.OpenFileForRead(relativePath, agentWorkspace);
             var length = stream.Length;
             var truncated = length > TailBytes;
             stream.Seek(Math.Max(0, length - TailBytes), SeekOrigin.Begin);
@@ -305,35 +299,11 @@ internal sealed class ExecJobStore(
     internal static string EnsureJobDirectory(string agentWorkspace, Guid conversationId, Guid jobId)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(agentWorkspace));
-        EnsureDirectory(root);
-        var directory = root;
-        foreach (var segment in new[] { ".harness", "exec-jobs", conversationId.ToString("D"), jobId.ToString("D") })
-        {
-            directory = Path.Combine(directory, segment);
-            EnsureDirectory(directory);
-        }
-        return directory;
-    }
-
-    private static void EnsureDirectory(string path)
-    {
-        if (File.Exists(path)) throw new IOException($"Background exec output directory '{path}' points to a file.");
-        Directory.CreateDirectory(path);
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-            throw new IOException($"Background exec output directory '{path}' must not be a symbolic link.");
-    }
-
-    private static bool HasLinkInPath(string root, string path)
-    {
-        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return true;
-        var relative = Path.GetRelativePath(root, path);
-        var current = root;
-        foreach (var segment in relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
-        {
-            current = Path.Combine(current, segment);
-            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return true;
-        }
-        return false;
+        var relative = Path.GetDirectoryName(JobOutputPath(
+            conversationId, jobId, "stdout.log"))!;
+        using var directory = WorkspaceFileSystem.OpenDirectory(
+            root, relative, create: true);
+        return Path.Combine(root, relative);
     }
 
     private static string DecodeUtf8Tail(ReadOnlySpan<byte> bytes)

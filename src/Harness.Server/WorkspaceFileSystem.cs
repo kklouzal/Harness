@@ -151,9 +151,11 @@ internal static class WorkspaceFileSystem
         internal FileStream OpenFileForRead() =>
             OpenFile(FileName, flags: ONonBlock | OCloexec, FileAccess.Read);
 
-        internal FileStream CreateNewFile(string name) => OpenFile(
-            name, OWriteOnly | OCreate | OExclusive | OCloexec, FileAccess.Write,
-            mode: Convert.ToUInt32("666", 8));
+        internal FileStream CreateNewFile(
+            string name,
+            int bufferSize = 4096) => OpenFile(
+                name, OWriteOnly | OCreate | OExclusive | OCloexec, FileAccess.Write,
+                mode: Convert.ToUInt32("666", 8), bufferSize);
 
         internal bool TargetExists()
         {
@@ -215,12 +217,17 @@ internal static class WorkspaceFileSystem
             File.SetUnixFileMode(destinationPath, File.GetUnixFileMode(sourcePath));
         }
 
-        private FileStream OpenFile(string name, int flags, FileAccess access, uint mode = 0)
+        private FileStream OpenFile(
+            string name,
+            int flags,
+            FileAccess access,
+            uint mode = 0,
+            int bufferSize = 4096)
         {
             var fileHandle = OpenAt2Handle(_handle, name, flags, mode);
             try
             {
-                return new FileStream(fileHandle, access, bufferSize: 4096, isAsync: false);
+                return new FileStream(fileHandle, access, bufferSize, isAsync: false);
             }
             catch
             {

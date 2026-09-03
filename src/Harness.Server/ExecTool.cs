@@ -264,26 +264,29 @@ internal static class ExecTool
                 EnableRaisingEvents = true
             };
             environment = ApplyEnvironment(process.StartInfo, workingDirectory);
+            using var readerShutdown = new CancellationTokenSource();
+            using var timeoutSource = new CancellationTokenSource(timeout ?? Timeout);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                timeoutSource.Token);
 
+            cancellationToken.ThrowIfCancellationRequested();
             if (!process.Start())
             {
                 return Failure("Process could not be started.", environment);
             }
 
             var processGroupId = process.Id;
-            process.StandardInput.Close();
-            using var readerShutdown = new CancellationTokenSource();
-            var stdoutTask = stdout.CopyFromAsync(
-                process.StandardOutput.BaseStream, readerShutdown.Token);
-            var stderrTask = stderr.CopyFromAsync(
-                process.StandardError.BaseStream, readerShutdown.Token);
-            using var timeoutSource = new CancellationTokenSource(timeout ?? Timeout);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken,
-                timeoutSource.Token);
+            var stdoutTask = Task.CompletedTask;
+            var stderrTask = Task.CompletedTask;
 
             try
             {
+                process.StandardInput.Close();
+                stdoutTask = stdout.CopyFromAsync(
+                    process.StandardOutput.BaseStream, readerShutdown.Token);
+                stderrTask = stderr.CopyFromAsync(
+                    process.StandardError.BaseStream, readerShutdown.Token);
                 await process.WaitForExitAsync(linked.Token);
                 if (await TerminateRemainingProcessGroupAsync(processGroupId))
                 {
@@ -339,6 +342,36 @@ internal static class ExecTool
         {
             return Failure($"Command execution failed: {exception.Message}", environment);
         }
+    }
+
+    internal static string WithConversationBrowserSession(string command, Guid conversationId)
+    {
+        if (conversationId == Guid.Empty)
+            throw new ArgumentException("Conversation ID is required.", nameof(conversationId));
+        if (string.IsNullOrWhiteSpace(command) || command.Length > MaxCommandLength)
+            throw new ArgumentException(
+                $"Command must be nonblank and at most {MaxCommandLength} characters.",
+                nameof(command));
+
+        return $"export PLAYWRIGHT_CLI_SESSION=conversation-{conversationId:N}\n{command}";
+    }
+
+    internal static bool IsValidRuntimeCommand(string? command)
+    {
+        if (string.IsNullOrWhiteSpace(command)) return false;
+        if (command.Length <= MaxCommandLength) return true;
+
+        const string prefix = "export PLAYWRIGHT_CLI_SESSION=conversation-";
+        const int idLength = 32;
+        var separator = prefix.Length + idLength;
+        if (command.Length > separator + 1 + MaxCommandLength
+            || !command.StartsWith(prefix, StringComparison.Ordinal)
+            || command.Length <= separator
+            || command[separator] != '\n'
+            || !Guid.TryParseExact(command.AsSpan(prefix.Length, idLength), "N", out var conversationId)
+            || conversationId == Guid.Empty)
+            return false;
+        return !string.IsNullOrWhiteSpace(command[(separator + 1)..]);
     }
 
     internal static object ToProviderPayload(ExecResult result) => new
@@ -711,14 +744,9 @@ internal static class ExecTool
                     {
                         try
                         {
-                            Directory.CreateDirectory(Path.Combine(workspace, outputDirectory));
-                            _spill = new FileStream(
-                                Path.Combine(workspace, RelativePath),
-                                FileMode.CreateNew,
-                                FileAccess.Write,
-                                FileShare.Read,
-                                8_192,
-                                useAsync: true);
+                            using var parent = WorkspaceFileSystem.OpenParent(
+                                workspace, RelativePath, createParents: true);
+                            _spill = parent.CreateNewFile(parent.FileName, bufferSize: 8_192);
                             _bytes.Position = 0;
                             await _bytes.CopyToAsync(_spill, CancellationToken.None);
                             if (read > remaining)

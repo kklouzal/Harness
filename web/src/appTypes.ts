@@ -210,7 +210,7 @@ export type RegistryProviderStatus = {
 
 export type Turn = { message: Message; run: Run }
 
-export type UserQuestionChoice = {
+type UserQuestionChoice = {
   id: string
   label: string
   description: string | null

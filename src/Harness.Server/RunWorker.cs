@@ -1139,6 +1139,15 @@ internal sealed class RunWorker(
                     Interactive: arguments)
                 : Malformed(error);
         }
+        if (call.Name == PlaywrightPageTool.Name)
+        {
+            return PlaywrightPageTool.TryParseArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    Playwright: arguments)
+                : Malformed(error);
+        }
         if (call.Name == ExecStatusTool.Name)
         {
             return ExecStatusTool.TryParseArguments(
@@ -1350,6 +1359,8 @@ internal sealed class RunWorker(
 
             if (call.Command is not null)
             {
+                var command = ExecTool.WithConversationBrowserSession(
+                    call.Command, context.Claim.ConversationId);
                 var timeoutSeconds = call.TimeoutSeconds
                     ?? (context.RuntimeSettingsAccessor is null
                         ? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds
@@ -1358,14 +1369,14 @@ internal sealed class RunWorker(
                 var timeout = TimeSpan.FromSeconds(timeoutSeconds);
                 var result = context.ExecRuntime is null
                     ? await ExecTool.ExecuteAsync(
-                        call.Command,
+                        command,
                         context.Workspace,
                         timeout,
                         cancellationToken: cancellationToken,
                         executionId: call.ExecutionId)
                     : await context.ExecRuntime.ExecuteAsync(
                         context.AgentId,
-                        call.Command,
+                        command,
                         timeout,
                         call.ExecutionId,
                         cancellationToken);
@@ -1413,6 +1424,38 @@ internal sealed class RunWorker(
                     cancellationToken);
                 NotifyChanged();
                 return new(content, auditResult.Status == "succeeded");
+            }
+
+            if (call.Playwright is not null)
+            {
+                if (context.ExecRuntime is null)
+                    throw new InvalidOperationException("Playwright execution runtime is unavailable.");
+                var result = await context.ExecRuntime.ExecutePlaywrightAsync(
+                    context.AgentId,
+                    context.Claim.ConversationId,
+                    call.Playwright,
+                    cancellationToken);
+                content = JsonSerializer.Serialize(PlaywrightPageTool.ToProviderPayload(result));
+                EnsureProviderToolResultBound(content);
+                status = result.Status switch
+                {
+                    "succeeded" => "succeeded",
+                    "timed_out" => "timed_out",
+                    _ => "execution_failed"
+                };
+                error = result.Error ?? (status == "succeeded"
+                    ? null
+                    : $"Playwright action '{call.Playwright.Action}' failed.");
+                await PersistStructuredToolCompletedAsync(
+                    context.ConnectionString,
+                    context.Claim,
+                    call.ExecutionId,
+                    content,
+                    status,
+                    error,
+                    cancellationToken);
+                NotifyChanged();
+                return new(content, status == "succeeded");
             }
 
             if (call.ExecStatusJobId is Guid statusJobId)
@@ -2706,7 +2749,11 @@ internal sealed class RunWorker(
                 "assistant_message_id", (object?)assistantMessageId ?? DBNull.Value);
             insert.Parameters.AddWithValue(
                 "command", (object?)(parsedCall.ArgumentError is null
-                    ? parsedCall.Command ?? parsedCall.Interactive?.Command ?? parsedCall.Call.Name
+                    ? parsedCall.Command
+                      ?? parsedCall.Interactive?.Command
+                      ?? (parsedCall.Playwright is null
+                          ? parsedCall.Call.Name
+                          : $"playwright {parsedCall.Playwright.Action}")
                     : null) ?? DBNull.Value);
             insert.Parameters.AddWithValue(
                 "status", parsedCall.ArgumentError is null ? "pending" : "malformed_arguments");
@@ -3308,7 +3355,8 @@ internal sealed class RunWorker(
         FileTools.ListFileArguments? FileList = null,
         FileTools.SearchFileArguments? FileSearch = null,
         AskUserTool.Arguments? AskUser = null,
-        YieldUntilTool.Arguments? YieldUntil = null);
+        YieldUntilTool.Arguments? YieldUntil = null,
+        PlaywrightPageTool.Arguments? Playwright = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,

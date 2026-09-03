@@ -1,0 +1,631 @@
+using System.Buffers;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+
+internal sealed record PlaywrightPageResult(
+    string Status,
+    string Action,
+    string Session,
+    JsonElement? Result,
+    string? Error);
+
+internal sealed record PlaywrightRuntimeRequest(
+    Guid AgentId,
+    Guid ConversationId,
+    PlaywrightPageTool.Arguments Arguments);
+
+internal static class PlaywrightPageRunner
+{
+    private const string NodeExecutable = "/usr/local/bin/node";
+    private const string DaemonScript =
+        "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js";
+
+    internal static async Task<PlaywrightPageResult> ExecuteAsync(
+        string workspace,
+        Guid conversationId,
+        PlaywrightPageTool.Arguments arguments,
+        CancellationToken cancellationToken)
+    {
+        var action = arguments.Action;
+        var session = PlaywrightPageTool.SessionLabel(arguments);
+        var runtimeSession = PlaywrightPageTool.RuntimeSession(arguments, conversationId);
+        var cliArguments = PlaywrightPageTool.CliArguments(arguments, conversationId, workspace);
+        Process? process = null;
+        try
+        {
+            if (PlaywrightPageTool.IsOutputPathAction(arguments.Action)
+                && arguments.Path is not null)
+            {
+                using var parent = WorkspaceFileSystem.OpenParent(
+                    workspace, arguments.Path, createParents: true);
+            }
+            if (arguments.Action == "state_load")
+            {
+                using var input = WorkspaceFileSystem.OpenFileForRead(arguments.Path!, workspace);
+            }
+            if (arguments.Action is "upload" or "drop" && arguments.Paths is not null)
+            {
+                foreach (var path in arguments.Paths!)
+                {
+                    using var input = WorkspaceFileSystem.OpenFileForRead(path, workspace);
+                }
+            }
+            process = new Process
+            {
+                StartInfo = ExecSandbox.BuildPlaywrightStartInfo(workspace, cliArguments),
+                EnableRaisingEvents = true
+            };
+            _ = ExecTool.ApplyEnvironment(process.StartInfo, workspace);
+            using var timeout = new CancellationTokenSource(PlaywrightPageTool.Timeout);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken, timeout.Token);
+            using var readerShutdown = new CancellationTokenSource();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!process.Start())
+                return Failure("execution_failed", "Playwright could not be started.");
+            var processGroupId = process.Id;
+            var stdoutTask = Task.FromResult(new BoundedText("", false));
+            var stderrTask = Task.FromResult(new BoundedText("", false));
+            try
+            {
+                process.StandardInput.Close();
+                stdoutTask = ReadBoundedAsync(
+                    process.StandardOutput.BaseStream, PlaywrightPageTool.MaxResultBytes,
+                    readerShutdown.Token);
+                stderrTask = ReadBoundedAsync(
+                    process.StandardError.BaseStream, PlaywrightPageTool.MaxDiagnosticBytes,
+                    readerShutdown.Token);
+                await process.WaitForExitAsync(linked.Token);
+                var stdout = await stdoutTask;
+                var stderr = await stderrTask;
+                if (stdout.Truncated)
+                    return Failure(
+                        "output_limit_exceeded",
+                        $"Playwright result exceeded {PlaywrightPageTool.MaxResultBytes} bytes. Narrow the target, use find, or reduce snapshot depth.");
+                if (stderr.Truncated)
+                    return Failure(
+                        "output_limit_exceeded",
+                        $"Playwright diagnostics exceeded {PlaywrightPageTool.MaxDiagnosticBytes} bytes.");
+
+                JsonElement? parsed = null;
+                string? cliError = null;
+                if (!string.IsNullOrWhiteSpace(stdout.Text))
+                {
+                    try
+                    {
+                        using var document = JsonDocument.Parse(stdout.Text, new JsonDocumentOptions
+                        {
+                            MaxDepth = 64
+                        });
+                        var root = document.RootElement;
+                        if (root.ValueKind == JsonValueKind.Object
+                            && root.TryGetProperty("error", out var errorValue)
+                            && errorValue.ValueKind == JsonValueKind.String)
+                            cliError = errorValue.GetString();
+                        if (process.ExitCode == 0)
+                            parsed = CompactResult(root, action);
+                    }
+                    catch (JsonException)
+                    {
+                        return Failure("execution_failed", "Playwright returned malformed JSON.");
+                    }
+                }
+
+                if (process.ExitCode != 0)
+                {
+                    var diagnostic = !string.IsNullOrWhiteSpace(cliError)
+                        ? cliError
+                        : !string.IsNullOrWhiteSpace(stderr.Text)
+                            ? stderr.Text.Trim()
+                            : $"Playwright exited with code {process.ExitCode}.";
+                    return Failure("failed", diagnostic);
+                }
+                if (parsed is null && action != "close")
+                    return Failure("execution_failed", "Playwright returned no JSON result.");
+                return new PlaywrightPageResult(
+                    "succeeded", action, session, parsed, null);
+            }
+            catch (OperationCanceledException) when (
+                timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                await ExecTool.TerminateExecutionAsync(process, processGroupId);
+                await ExecTool.FinishReadersBestEffortAsync(
+                    process, readerShutdown, stdoutTask, stderrTask);
+                return Failure(
+                    "timed_out",
+                    $"Playwright exceeded the {PlaywrightPageTool.Timeout.TotalSeconds:0}-second timeout.");
+            }
+            catch (OperationCanceledException)
+            {
+                await ExecTool.TerminateExecutionAsync(process, processGroupId);
+                await ExecTool.FinishReadersBestEffortAsync(
+                    process, readerShutdown, stdoutTask, stderrTask);
+                throw;
+            }
+            catch
+            {
+                await ExecTool.TerminateExecutionAsync(process, processGroupId);
+                await ExecTool.FinishReadersBestEffortAsync(
+                    process, readerShutdown, stdoutTask, stderrTask);
+                throw;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is InvalidOperationException or IOException or UnauthorizedAccessException
+                or ArgumentException or NotSupportedException or Win32Exception)
+        {
+            return Failure("execution_failed", exception.Message);
+        }
+        finally
+        {
+            process?.Dispose();
+        }
+
+        PlaywrightPageResult Failure(string status, string error) => new(
+            status,
+            action,
+            session,
+            null,
+            Bound(error.Replace(runtimeSession, session, StringComparison.Ordinal)));
+    }
+
+    internal static JsonElement? CompactResult(JsonElement root, string action)
+    {
+        if (action == "close") return null;
+        if (root.ValueKind != JsonValueKind.Object) return root.Clone();
+        if (root.TryGetProperty("result", out var result))
+        {
+            if (action is "evaluate" or "run_code"
+                && result.ValueKind == JsonValueKind.String)
+            {
+                try
+                {
+                    using var nested = JsonDocument.Parse(
+                        result.GetString()!,
+                        new JsonDocumentOptions { MaxDepth = 64 });
+                    return nested.RootElement.Clone();
+                }
+                catch (JsonException)
+                {
+                    // Preserve non-JSON text if the CLI ever returns it.
+                }
+            }
+            return result.Clone();
+        }
+        if (root.EnumerateObject().Count() == 1
+            && root.TryGetProperty("snapshot", out var snapshot))
+            return snapshot.Clone();
+        return root.Clone();
+    }
+
+    private static async Task<BoundedText> ReadBoundedAsync(
+        Stream stream,
+        int maximumBytes,
+        CancellationToken cancellationToken)
+    {
+        var retained = new MemoryStream(Math.Min(maximumBytes, 8_192));
+        var buffer = ArrayPool<byte>.Shared.Rent(8_192);
+        long total = 0;
+        try
+        {
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(), cancellationToken);
+                if (read == 0) break;
+                if (total < maximumBytes)
+                {
+                    var keep = (int)Math.Min(read, maximumBytes - total);
+                    retained.Write(buffer, 0, keep);
+                }
+                total += read;
+            }
+            return new BoundedText(
+                Encoding.UTF8.GetString(retained.GetBuffer(), 0, checked((int)retained.Length)),
+                total > maximumBytes);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            retained.Dispose();
+        }
+    }
+
+    private static string Bound(string value) =>
+        value.Length <= ExecTool.MaxErrorLength ? value : value[..ExecTool.MaxErrorLength];
+
+    internal static async Task<bool> TerminateSessionBestEffortAsync(
+        string workspace,
+        string runtimeSession)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        try
+        {
+            var processId = FindSessionDaemonProcessId(workspace, runtimeSession);
+            if (processId is null) return true;
+            await ExecTool.TerminateProcessGroupAsync(processId.Value);
+            return FindSessionDaemonProcessId(workspace, runtimeSession) is null;
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException
+                or ArgumentException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool IsSessionDaemonCommandLine(
+        ReadOnlySpan<byte> commandLine,
+        string runtimeSession) => commandLine.SequenceEqual(
+        SessionDaemonCommandLine(runtimeSession));
+
+    private static int? FindSessionDaemonProcessId(
+        string workspace,
+        string runtimeSession)
+    {
+        var expected = SessionDaemonCommandLine(runtimeSession);
+        var expectedWorkingDirectory = Path.TrimEndingDirectorySeparator(
+            Path.GetFullPath(workspace));
+        foreach (var path in Directory.EnumerateDirectories("/proc"))
+        {
+            if (!int.TryParse(Path.GetFileName(path), out var processId)) continue;
+            try
+            {
+                var commandLine = File.ReadAllBytes(Path.Combine(path, "cmdline"));
+                var workingDirectory = new DirectoryInfo(
+                    Path.Combine(path, "cwd")).ResolveLinkTarget(returnFinalTarget: true);
+                if (commandLine.AsSpan().SequenceEqual(expected)
+                    && workingDirectory is not null
+                    && string.Equals(
+                        Path.TrimEndingDirectorySeparator(workingDirectory.FullName),
+                        expectedWorkingDirectory,
+                        StringComparison.Ordinal))
+                    return processId;
+            }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException)
+            {
+                // Processes routinely exit while /proc is being enumerated.
+            }
+        }
+        return null;
+    }
+
+    private static byte[] SessionDaemonCommandLine(string runtimeSession) =>
+        Encoding.UTF8.GetBytes($"{NodeExecutable}\0{DaemonScript}\0{runtimeSession}\0");
+
+    private sealed record BoundedText(string Text, bool Truncated);
+}
+
+internal sealed class PlaywrightSessionManager : IAsyncDisposable
+{
+    internal const int MaximumSessionsPerConversation = 2;
+    internal const int MaximumSessions = 8;
+    internal static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
+
+    private readonly WorkspaceSettings _workspaces;
+    private readonly TimeProvider _timeProvider;
+    private readonly Func<string, Guid, PlaywrightPageTool.Arguments, CancellationToken,
+        Task<PlaywrightPageResult>> _runner;
+    private readonly Func<string, string, Task<bool>> _terminateSession;
+    private readonly ILogger? _logger;
+    private readonly object _sync = new();
+    private readonly Dictionary<SessionKey, SessionEntry> _sessions = [];
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly Task _sweeper;
+
+    internal PlaywrightSessionManager(
+        WorkspaceSettings workspaces,
+        TimeProvider? timeProvider = null,
+        bool startSweeper = true,
+        Func<string, Guid, PlaywrightPageTool.Arguments, CancellationToken,
+            Task<PlaywrightPageResult>>? runner = null,
+        Func<string, string, Task<bool>>? terminateSession = null,
+        ILogger? logger = null)
+    {
+        _workspaces = workspaces;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _runner = runner ?? PlaywrightPageRunner.ExecuteAsync;
+        _terminateSession = terminateSession
+                            ?? PlaywrightPageRunner.TerminateSessionBestEffortAsync;
+        _logger = logger;
+        _sweeper = startSweeper ? SweepLoopAsync() : Task.CompletedTask;
+    }
+
+    internal async Task<PlaywrightPageResult> ExecuteAsync(
+        Guid agentId,
+        Guid conversationId,
+        PlaywrightPageTool.Arguments arguments,
+        CancellationToken cancellationToken)
+    {
+        var key = new SessionKey(agentId, conversationId, arguments.Session ?? "");
+        SessionEntry? entry;
+        var ephemeralClose = false;
+        lock (_sync)
+        {
+            if (!_sessions.TryGetValue(key, out entry))
+            {
+                if (arguments.Action == "close")
+                {
+                    entry = new SessionEntry(_timeProvider.GetUtcNow());
+                    ephemeralClose = true;
+                }
+                else if (arguments.Action != "open")
+                    return ResourceResult(arguments, "failed", "Browser session is not open. Call playwright_page with action 'open' first.");
+                else if (_sessions.Count >= MaximumSessions)
+                    return ResourceResult(arguments, "resource_limit", $"The execution runtime already has {MaximumSessions} native browser sessions open. Close an idle session before retrying.");
+                else if (_sessions.Keys.Count(candidate =>
+                        candidate.AgentId == agentId
+                        && candidate.ConversationId == conversationId)
+                    >= MaximumSessionsPerConversation)
+                    return ResourceResult(arguments, "resource_limit", $"This conversation already has {MaximumSessionsPerConversation} native browser sessions open. Close one before retrying.");
+                else
+                {
+                    entry = new SessionEntry(_timeProvider.GetUtcNow());
+                    _sessions.Add(key, entry);
+                }
+            }
+            if (entry.IdleClosing)
+                return ResourceResult(arguments, "failed", "Browser session is closing after being idle. Open it again.");
+            entry.Users++;
+            entry.LastUsed = _timeProvider.GetUtcNow();
+        }
+
+        var gateHeld = false;
+        var runnerStarted = false;
+        string? workspace = null;
+        try
+        {
+            await entry.Gate.WaitAsync(cancellationToken);
+            gateHeld = true;
+            lock (_sync)
+            {
+                if (arguments.Action is not ("open" or "close") && !entry.Open)
+                    return ResourceResult(arguments, "failed", "Browser session is not open. Call playwright_page with action 'open' first.");
+            }
+            workspace = _workspaces.EnsureAgentWorkspace(agentId);
+            runnerStarted = true;
+            var result = await _runner(
+                workspace, conversationId, arguments, cancellationToken);
+            var oversizedOpen = arguments.Action == "open"
+                                && result.Status == "output_limit_exceeded";
+            var cleanupRequired = arguments.Action == "open"
+                                      && result.Status != "succeeded"
+                                      && !oversizedOpen
+                                  || arguments.Action == "close"
+                                      && result.Status != "succeeded"
+                                  || result.Status == "timed_out";
+            var cleanupClosed = cleanupRequired && await CloseSessionBestEffortAsync(
+                    workspace, conversationId, arguments.Session);
+            lock (_sync)
+            {
+                entry.LastUsed = _timeProvider.GetUtcNow();
+                if (arguments.Action == "open")
+                    entry.Open = result.Status == "succeeded" || oversizedOpen || !cleanupClosed;
+                else if (arguments.Action == "close")
+                    entry.Open = result.Status != "succeeded" && !cleanupClosed;
+                else if (result.Status == "timed_out") entry.Open = !cleanupClosed;
+            }
+            return result;
+        }
+        catch
+        {
+            if (runnerStarted)
+            {
+                var interruptedClosed = await CloseSessionBestEffortAsync(
+                    workspace!, conversationId, arguments.Session);
+                lock (_sync) entry.Open = !interruptedClosed;
+            }
+            throw;
+        }
+        finally
+        {
+            var dispose = ephemeralClose;
+            lock (_sync)
+            {
+                entry.Users--;
+                if (!ephemeralClose && !entry.Open && entry.Users == 0
+                    && _sessions.TryGetValue(key, out var current)
+                    && ReferenceEquals(current, entry))
+                {
+                    _sessions.Remove(key);
+                    dispose = true;
+                }
+            }
+            if (gateHeld) entry.Gate.Release();
+            if (dispose) entry.Gate.Dispose();
+        }
+    }
+
+    private async Task<bool> CloseSessionBestEffortAsync(
+        string workspace,
+        Guid conversationId,
+        string? session,
+        CancellationToken cancellationToken = default)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, timeout.Token);
+        Exception? closeFailure = null;
+        try
+        {
+            var result = await _runner(
+                workspace,
+                conversationId,
+                new PlaywrightPageTool.Arguments("close", Session: session),
+                linked.Token);
+            if (result.Status == "succeeded") return true;
+        }
+        catch (Exception exception)
+        {
+            closeFailure = exception;
+        }
+        if (cancellationToken.IsCancellationRequested) return false;
+
+        var terminated = await _terminateSession(
+            workspace,
+            PlaywrightPageTool.RuntimeSession(
+                new PlaywrightPageTool.Arguments("close", Session: session), conversationId));
+        if (!terminated)
+        {
+            if (closeFailure is null)
+                _logger?.LogWarning(
+                    "Browser session cleanup failed; Harness will retain and retry the session");
+            else
+                _logger?.LogWarning(
+                    closeFailure,
+                    "Browser session cleanup failed; Harness will retain and retry the session");
+        }
+        return terminated;
+    }
+
+    internal async Task SweepIdleAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        SessionKey[] candidates;
+        lock (_sync)
+        {
+            candidates = _sessions
+                .Where(pair => pair.Value.Open
+                               && now - pair.Value.LastUsed >= IdleTimeout)
+                .Select(pair => pair.Key)
+                .ToArray();
+        }
+        foreach (var key in candidates)
+        {
+            SessionEntry? entry;
+            lock (_sync)
+            {
+                if (!_sessions.TryGetValue(key, out entry)
+                    || !entry.Open
+                    || now - entry.LastUsed < IdleTimeout
+                    || entry.IdleClosing)
+                    continue;
+                entry.IdleClosing = true;
+                entry.Users++;
+            }
+            var gateHeld = false;
+            var removed = false;
+            try
+            {
+                await entry.Gate.WaitAsync(cancellationToken);
+                gateHeld = true;
+                lock (_sync)
+                {
+                    if (!entry.Open || now - entry.LastUsed < IdleTimeout)
+                    {
+                        entry.IdleClosing = false;
+                        continue;
+                    }
+                }
+                var workspace = _workspaces.EnsureAgentWorkspace(key.AgentId);
+                var closed = await CloseSessionBestEffortAsync(
+                    workspace,
+                    key.ConversationId,
+                    string.IsNullOrEmpty(key.Session) ? null : key.Session,
+                    cancellationToken);
+                lock (_sync) entry.Open = !closed;
+            }
+            catch (Exception exception) when (IsOperationalFailure(exception))
+            {
+                _logger?.LogWarning(
+                    exception,
+                    "Idle browser session cleanup failed; Harness will retry it");
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    entry.IdleClosing = false;
+                    entry.Users--;
+                    if (!entry.Open && entry.Users == 0
+                        && _sessions.TryGetValue(key, out var current)
+                        && ReferenceEquals(current, entry))
+                        removed = _sessions.Remove(key);
+                }
+                if (gateHeld) entry.Gate.Release();
+                if (removed) entry.Gate.Dispose();
+            }
+        }
+    }
+
+    private async Task SweepLoopAsync()
+    {
+        using var timer = new PeriodicTimer(SweepInterval, _timeProvider);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_shutdown.Token))
+                await SweepIdleAsync(_timeProvider.GetUtcNow(), _shutdown.Token);
+        }
+        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
+        {
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _shutdown.Cancel();
+        try { await _sweeper; }
+        catch (OperationCanceledException) { }
+        SessionKey[] keys;
+        lock (_sync) keys = _sessions.Keys.ToArray();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        foreach (var key in keys)
+        {
+            var close = new PlaywrightPageTool.Arguments(
+                "close", Session: string.IsNullOrEmpty(key.Session) ? null : key.Session);
+            try
+            {
+                var workspace = _workspaces.EnsureAgentWorkspace(key.AgentId);
+                _ = await _runner(
+                    workspace, key.ConversationId, close, timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception exception) when (IsOperationalFailure(exception))
+            {
+                _logger?.LogWarning(
+                    exception,
+                    "Browser session cleanup failed during execution-runtime shutdown");
+            }
+        }
+        lock (_sync)
+        {
+            foreach (var entry in _sessions.Values) entry.Gate.Dispose();
+            _sessions.Clear();
+        }
+        _shutdown.Dispose();
+    }
+
+    private static PlaywrightPageResult ResourceResult(
+        PlaywrightPageTool.Arguments arguments,
+        string status,
+        string? error) => new(
+        status,
+        arguments.Action,
+        PlaywrightPageTool.SessionLabel(arguments),
+        null,
+        error);
+
+    private static bool IsOperationalFailure(Exception exception) =>
+        exception is InvalidOperationException or IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException or Win32Exception;
+
+    private readonly record struct SessionKey(Guid AgentId, Guid ConversationId, string Session);
+
+    private sealed class SessionEntry(DateTimeOffset lastUsed)
+    {
+        internal SemaphoreSlim Gate { get; } = new(1, 1);
+        internal DateTimeOffset LastUsed { get; set; } = lastUsed;
+        internal int Users { get; set; }
+        internal bool Open { get; set; }
+        internal bool IdleClosing { get; set; }
+    }
+}

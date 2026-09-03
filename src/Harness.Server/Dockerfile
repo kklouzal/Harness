@@ -6,13 +6,21 @@ COPY src/Harness.Server/ src/Harness.Server/
 COPY src/Harness.CloakAdapter/bridge.mjs src/Harness.CloakAdapter/bridge.mjs
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore
 
-FROM node:24.13.1-bookworm-slim AS cloak-adapter
+FROM node:24.20.0-bookworm-slim AS cloak-adapter
 WORKDIR /cloak
 COPY src/Harness.CloakAdapter/package.json src/Harness.CloakAdapter/package-lock.json ./
 COPY src/Harness.CloakAdapter/patches ./patches
 RUN npm ci \
     && npm cache clean --force
 COPY src/Harness.CloakAdapter/bridge.mjs ./bridge.mjs
+
+FROM node:24.20.0-bookworm-slim AS browser-tools
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/harness-browser/browsers
+WORKDIR /opt/harness-browser
+COPY src/Harness.BrowserRuntime/package.json src/Harness.BrowserRuntime/package-lock.json ./
+RUN npm ci --ignore-scripts --omit=dev \
+    && ./node_modules/.bin/playwright install --no-shell chromium \
+    && npm cache clean --force
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS codex
 ARG CODEX_VERSION=0.149.0
@@ -35,6 +43,8 @@ RUN apt-get update \
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS exec-runtime
 WORKDIR /app
 USER root
+COPY --from=browser-tools /usr/local /usr/local
+COPY --from=browser-tools /opt/harness-browser /opt/harness-browser
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         bash \
@@ -78,9 +88,11 @@ RUN apt-get update \
         xz-utils \
         zip \
         zstd \
+    && /opt/harness-browser/node_modules/.bin/playwright install-deps chromium \
     && locale-gen en_US.UTF-8 \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
+COPY --chmod=0755 src/Harness.BrowserRuntime/playwright-cli /usr/local/bin/playwright-cli
 COPY src/Harness.ExecLauncher/launcher.c /tmp/harness-exec-launcher.c
 RUN gcc -O2 -Wall -Wextra -Werror -static -s \
         -o /app/harness-exec-launcher /tmp/harness-exec-launcher.c \
@@ -98,10 +110,6 @@ ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-exec-runtime"]
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
-COPY --from=build /app .
-COPY --from=codex /usr/local/bin/codex /usr/local/bin/codex
-COPY --from=cloak-adapter /usr/local/bin/node /usr/local/bin/node
-COPY --from=cloak-adapter /cloak /app/CloakAdapter
 USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -122,6 +130,10 @@ RUN apt-get update \
         zip \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=build /app .
+COPY --from=codex /usr/local/bin/codex /usr/local/bin/codex
+COPY --from=cloak-adapter /usr/local/bin/node /usr/local/bin/node
+COPY --from=cloak-adapter /cloak /app/CloakAdapter
 RUN mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness/channels/cloak \
     && chown -R $APP_UID:$APP_UID /var/lib/harness \
     && chmod 0700 /var/lib/harness/codex /var/lib/harness/channels/cloak

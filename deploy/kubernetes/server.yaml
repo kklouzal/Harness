@@ -253,7 +253,11 @@ spec:
               command:
                 - /bin/sh
                 - -ec
-                - test -S /run/harness-exec/runtime.sock
+                - |
+                  token=$(tr -d '\n' < /run/harness-exec/token)
+                  curl --silent --fail --unix-socket /run/harness-exec/runtime.sock \
+                    --header "Authorization: Bearer ${token}" \
+                    http://localhost/health/live >/dev/null
             initialDelaySeconds: 2
             periodSeconds: 5
             timeoutSeconds: 2
@@ -263,7 +267,11 @@ spec:
               command:
                 - /bin/sh
                 - -ec
-                - test -S /run/harness-exec/runtime.sock
+                - |
+                  token=$(tr -d '\n' < /run/harness-exec/token)
+                  curl --silent --fail --unix-socket /run/harness-exec/runtime.sock \
+                    --header "Authorization: Bearer ${token}" \
+                    http://localhost/health/live >/dev/null
             initialDelaySeconds: 10
             periodSeconds: 20
             timeoutSeconds: 2

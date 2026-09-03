@@ -35,6 +35,8 @@
 #endif
 
 #define INTERACTIVE_ARGUMENT "--interactive"
+#define PLAYWRIGHT_ARGUMENT "--playwright"
+#define PLAYWRIGHT_EXECUTABLE "/usr/local/bin/playwright-cli"
 #define CONTROL_INPUT 1
 #define CONTROL_RESIZE 2
 #define CONTROL_TERMINATE 3
@@ -186,6 +188,14 @@ static void exec_command(const char *command_text)
     };
     execv("/bin/bash", command);
     fail("could not execute command shell");
+}
+
+static void exec_playwright(char **arguments)
+{
+    umask(002);
+    arguments[0] = (char *)PLAYWRIGHT_EXECUTABLE;
+    execv(PLAYWRIGHT_EXECUTABLE, arguments);
+    fail("could not execute Playwright CLI");
 }
 
 static int parse_dimension(const char *text)
@@ -574,13 +584,15 @@ static int run_interactive(const char *workspace, const char *rows_text,
 int main(int argc, char **argv)
 {
     int interactive = argc == 6 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0;
-    if ((!interactive && argc != 3) ||
-        (argc > 1 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0 && !interactive)) {
+    int playwright = argc >= 4 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0;
+    if ((!interactive && !playwright && argc != 3) ||
+        (argc > 1 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0 && !interactive) ||
+        (argc > 1 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0 && !playwright)) {
         errno = EINVAL;
         fail("invalid invocation");
     }
 
-    const char *requested_workspace = interactive ? argv[2] : argv[1];
+    const char *requested_workspace = interactive || playwright ? argv[2] : argv[1];
     const char *command_text = interactive ? argv[5] : argv[2];
     char workspace[4096];
     enter_workspace(requested_workspace, workspace);
@@ -591,6 +603,8 @@ int main(int argc, char **argv)
     apply_landlock(workspace);
     if (setsid() < 0)
         fail("could not create command process group");
+    if (playwright)
+        exec_playwright(&argv[2]);
     exec_command(command_text);
     return 125;
 }

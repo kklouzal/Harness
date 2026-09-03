@@ -124,8 +124,10 @@ internal sealed class ExecJobWorker(
         var jobToken = jobCancellation.Token;
         var stdoutRelative = ExecJobStore.JobOutputPath(claim.ConversationId, claim.Id, "stdout.log");
         var stderrRelative = ExecJobStore.JobOutputPath(claim.ConversationId, claim.Id, "stderr.log");
-        string? stdoutPath = null;
-        string? stderrPath = null;
+        string? workspace = null;
+        long stdoutBytes = 0;
+        long stderrBytes = 0;
+        var outputMeasured = false;
         string status;
         int? exitCode = null;
         string? error = null;
@@ -137,15 +139,14 @@ internal sealed class ExecJobWorker(
             var unlimited = timeoutOverride is null && timeoutSeconds == -1;
             appliedTimeout = timeoutOverride ?? (unlimited ? default : TimeSpan.FromSeconds(timeoutSeconds!.Value));
             timeoutWasApplied = !unlimited;
-            var workspace = workspaceSettings.EnsureAgentWorkspace(claim.AgentId);
+            workspace = workspaceSettings.EnsureAgentWorkspace(claim.AgentId);
             _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
             await PersistOutputPathsAsync(
                 claim, stdoutRelative, stderrRelative, jobToken);
-            stdoutPath = Path.Combine(workspace, stdoutRelative);
-            stderrPath = Path.Combine(workspace, stderrRelative);
             var result = await execRuntime.ExecuteToFilesAsync(
                 claim.AgentId,
-                claim.Command,
+                ExecTool.WithConversationBrowserSession(
+                    claim.Command, claim.ConversationId),
                 stdoutRelative,
                 stderrRelative,
                 timeoutWasApplied ? appliedTimeout : null,
@@ -153,6 +154,9 @@ internal sealed class ExecJobWorker(
             status = result.Status;
             exitCode = result.ExitCode;
             error = result.Error;
+            stdoutBytes = result.StdoutBytes;
+            stderrBytes = result.StderrBytes;
+            outputMeasured = true;
         }
         catch (OperationCanceledException) when (hostToken.IsCancellationRequested)
         {
@@ -168,11 +172,19 @@ internal sealed class ExecJobWorker(
             status = "execution_failed"; error = Bound(exception.Message, 1000);
         }
 
+        if (!outputMeasured && workspace is not null)
+        {
+            stdoutBytes = ExecJobStore.ReadTail(
+                workspace, claim.ConversationId, claim.Id, stdoutRelative, "stdout.log").Bytes;
+            stderrBytes = ExecJobStore.ReadTail(
+                workspace, claim.ConversationId, claim.Id, stderrRelative, "stderr.log").Bytes;
+        }
+
         try
         {
             await CompleteAsync(claim, status, exitCode, error, stdoutRelative, stderrRelative,
-                stdoutPath is not null && File.Exists(stdoutPath) ? new FileInfo(stdoutPath).Length : 0,
-                stderrPath is not null && File.Exists(stderrPath) ? new FileInfo(stderrPath).Length : 0,
+                stdoutBytes,
+                stderrBytes,
                 CancellationToken.None);
         }
         finally

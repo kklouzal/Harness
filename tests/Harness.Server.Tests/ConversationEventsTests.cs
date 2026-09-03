@@ -1093,6 +1093,10 @@ public sealed class ConversationEventsTests
             int? activeSessionLimit,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
+            Guid agentId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
         public Task<InteractiveResult> ReadInteractiveAsync(
             Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds,
             CancellationToken cancellationToken) => throw new NotSupportedException();

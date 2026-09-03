@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Xunit;
 
@@ -45,6 +46,11 @@ public sealed class DeploymentConfigurationTests
             RepositoryRoot, "src/Harness.Server/Dockerfile"));
 
         Assert.Contains("shm_size: 1gb", compose, StringComparison.Ordinal);
+        Assert.Matches(
+            @"(?s)trap 'chown 1654:1654 /workspaces; chmod 0750 /workspaces' EXIT\s+chown 0:0 /workspaces\s+chmod 0700 /workspaces\s+if \[ -e /workspaces/\.harness-volume \] \|\| \[ -L /workspaces/\.harness-volume \]; then\s+test ! -L /workspaces/\.harness-volume\s+test -f /workspaces/\.harness-volume\s+else\s+install -m 0640 -o 1654 -g 1654 /dev/null /workspaces/\.harness-volume\s+fi\s+chown 1654:1654 /workspaces/\.harness-volume\s+chmod 0640 /workspaces/\.harness-volume\s+chown 1654:1654 /workspaces\s+chmod 0750 /workspaces\s+trap - EXIT",
+            compose);
+        Assert.Contains("curl --silent --fail --unix-socket /run/harness-exec/runtime.sock",
+            compose, StringComparison.Ordinal);
         Assert.Contains(
             "HARNESS_EXEC_LOCALE: ${HARNESS_EXEC_LOCALE:-en_US.UTF-8}",
             compose,
@@ -60,6 +66,9 @@ public sealed class DeploymentConfigurationTests
         Assert.Matches(
             @"(?s)name: HARNESS_EXEC_LOCALE\s+value: en_US\.UTF-8.*name: HARNESS_EXEC_TIME_ZONE\s+value: America/Phoenix",
             kubernetes);
+        Assert.Equal(2, Regex.Matches(
+            kubernetes,
+            "curl --silent --fail --unix-socket /run/harness-exec/runtime\\.sock").Count);
 
         foreach (var package in new[]
                  {
@@ -67,6 +76,49 @@ public sealed class DeploymentConfigurationTests
                      "ripgrep", "sqlite3", "strace", "tmux", "unzip", "valgrind", "wget", "xxd"
                  })
             Assert.Matches($@"(?m)^\s+{Regex.Escape(package)}\s*\\?$", dockerfile);
+    }
+
+    [Fact]
+    public void ExecutionRuntimeIncludesPinnedPlaywrightBrowserAutomation()
+    {
+        var dockerfile = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.Server/Dockerfile"));
+        var packageJson = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.BrowserRuntime/package.json"));
+        var packageLock = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.BrowserRuntime/package-lock.json"));
+        var launcher = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.BrowserRuntime/playwright-cli"));
+        var sandboxLauncher = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.ExecLauncher/launcher.c"));
+        using var package = JsonDocument.Parse(packageJson);
+        using var locked = JsonDocument.Parse(packageLock);
+
+        Assert.Equal("0.1.19", package.RootElement.GetProperty("dependencies")
+            .GetProperty("@playwright/cli").GetString());
+        Assert.Equal("0.1.19", locked.RootElement.GetProperty("packages")
+            .GetProperty("node_modules/@playwright/cli").GetProperty("version").GetString());
+        Assert.Equal("1.63.0-alpha-2026-08-31", locked.RootElement.GetProperty("packages")
+            .GetProperty("node_modules/playwright-core").GetProperty("version").GetString());
+        Assert.Contains("FROM node:24.20.0-bookworm-slim AS browser-tools", dockerfile,
+            StringComparison.Ordinal);
+        Assert.Contains("npm ci --ignore-scripts --omit=dev", dockerfile,
+            StringComparison.Ordinal);
+        Assert.Contains("playwright install --no-shell chromium", dockerfile,
+            StringComparison.Ordinal);
+        Assert.Contains("playwright install-deps chromium", dockerfile, StringComparison.Ordinal);
+        Assert.Contains("PLAYWRIGHT_BROWSERS_PATH=/opt/harness-browser/browsers", launcher,
+            StringComparison.Ordinal);
+        Assert.Contains("NO_UPDATE_NOTIFIER=1", launcher, StringComparison.Ordinal);
+        Assert.Contains("PLAYWRIGHT_MCP_BROWSER:-chromium", launcher, StringComparison.Ordinal);
+        Assert.Contains("PLAYWRIGHT_MCP_SANDBOX:-false", launcher, StringComparison.Ordinal);
+        Assert.Contains("mkdir -p \"$harness_workspace/.playwright\"", launcher,
+            StringComparison.Ordinal);
+        Assert.Contains("#define PLAYWRIGHT_EXECUTABLE \"/usr/local/bin/playwright-cli\"",
+            sandboxLauncher, StringComparison.Ordinal);
+        Assert.Contains("execv(PLAYWRIGHT_EXECUTABLE, arguments)", sandboxLauncher,
+            StringComparison.Ordinal);
+        Assert.Equal("playwright_page", PlaywrightPageTool.ToolDefinition.Name);
     }
 
     [Fact]
@@ -99,7 +151,7 @@ public sealed class DeploymentConfigurationTests
         var package = File.ReadAllText(Path.Combine(
             RepositoryRoot, "src/Harness.CloakAdapter/package.json"));
 
-        Assert.Contains("FROM node:24.13.1-bookworm-slim AS cloak-adapter", dockerfile,
+        Assert.Contains("FROM node:24.20.0-bookworm-slim AS cloak-adapter", dockerfile,
             StringComparison.Ordinal);
         Assert.Contains("\"@cloak-software/bot-sdk\": \"0.4.0\"", package,
             StringComparison.Ordinal);

@@ -737,6 +737,7 @@ public sealed class RunWorkerPostgreSqlTests
             await ConfigureCodexProvider(fixture);
             var workspaceSettings = Workspace(fixture);
             var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var execRuntime = new RecordingExecRuntime(workspaceSettings);
             await File.WriteAllTextAsync(Path.Combine(workspace, "native.txt"), "native file\n");
             var callbackResults = new List<(string Id, HarnessToolResult Result)>();
             var executor = new DelegateTurnExecutor(async (_, request, cancellationToken) =>
@@ -744,7 +745,7 @@ public sealed class RunWorkerPostgreSqlTests
                 Assert.Equal(
                     new[]
                     {
-                        "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                        "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                         "file_list", "file_search", "file_read", "file_edit", "file_create",
                         "memory_search", "memory_get", "memory_edit",
                         "cron_list", "cron_edit", "yield_until", "ask_user"
@@ -765,6 +766,8 @@ public sealed class RunWorkerPostgreSqlTests
                 await Invoke("native-list", FileTools.ListName, new { path = ".", glob = "*.txt" });
                 await Invoke("native-search", FileTools.SearchName, new { path = "native.txt", query = "native file" });
                 await Invoke("native-read", FileTools.ReadName, new { path = "native.txt" });
+                await Invoke("native-browser", PlaywrightPageTool.Name,
+                    new { action = "find", text = "native" });
                 await Invoke("native-invalid", ExecTool.Name, new { background = false });
                 await Invoke("native-unknown", "not_a_harness_tool", new { });
                 await Invoke("native-failed", ExecTool.Name, new { command = "exit 7" });
@@ -790,9 +793,10 @@ public sealed class RunWorkerPostgreSqlTests
                 client,
                 claim,
                 providerTurnExecutor: executor,
-                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                execRuntime: execRuntime);
 
-            Assert.Equal(7, callbackResults.Count);
+            Assert.Equal(8, callbackResults.Count);
             Assert.True(callbackResults[0].Result.Success);
             Assert.Contains("native-ok", callbackResults[0].Result.Content, StringComparison.Ordinal);
             Assert.True(callbackResults[1].Result.Success);
@@ -801,11 +805,17 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Contains("native file", callbackResults[2].Result.Content, StringComparison.Ordinal);
             Assert.True(callbackResults[3].Result.Success);
             Assert.Contains("native file", callbackResults[3].Result.Content, StringComparison.Ordinal);
-            Assert.False(callbackResults[4].Result.Success);
-            Assert.Contains("command", callbackResults[4].Result.Content, StringComparison.OrdinalIgnoreCase);
+            Assert.True(callbackResults[4].Result.Success);
+            Assert.Contains("browser-ok", callbackResults[4].Result.Content, StringComparison.Ordinal);
             Assert.False(callbackResults[5].Result.Success);
-            Assert.Contains("unknown tool", callbackResults[5].Result.Content, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("command", callbackResults[5].Result.Content, StringComparison.OrdinalIgnoreCase);
             Assert.False(callbackResults[6].Result.Success);
+            Assert.Contains("unknown tool", callbackResults[6].Result.Content, StringComparison.OrdinalIgnoreCase);
+            Assert.False(callbackResults[7].Result.Success);
+            var browserCall = Assert.Single(execRuntime.PlaywrightCalls);
+            Assert.Equal(fixture.AgentId, browserCall.AgentId);
+            Assert.Equal(fixture.ConversationId, browserCall.ConversationId);
+            Assert.Equal("find", browserCall.Arguments.Action);
 
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
@@ -839,16 +849,16 @@ public sealed class RunWorkerPostgreSqlTests
                     reader.GetBoolean(12), reader.GetBoolean(13)));
             }
 
-            Assert.Equal(7, rows.Count);
+            Assert.Equal(8, rows.Count);
             Assert.Equal(rows.Count, rows.Select(row => row.Group).Distinct().Count());
             Assert.Equal(
                 new[]
                 {
                     "native-exec", "native-list", "native-search", "native-read",
-                    "native-invalid", "native-unknown", "native-failed"
+                    "native-browser", "native-invalid", "native-unknown", "native-failed"
                 },
                 rows.Select(row => row.Id));
-            Assert.Equal(Enumerable.Range(1, 7), rows.Select(row => row.RunSequence));
+            Assert.Equal(Enumerable.Range(1, 8), rows.Select(row => row.RunSequence));
             Assert.Equal("succeeded", rows[0].Status);
             Assert.Equal("printf native-ok", rows[0].Command);
             Assert.Equal("native-ok", rows[0].Stdout);
@@ -859,14 +869,16 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(FileTools.SearchName, rows[2].Command);
             Assert.Equal("succeeded", rows[3].Status);
             Assert.Equal(FileTools.ReadName, rows[3].Command);
-            Assert.Equal("malformed_arguments", rows[4].Status);
-            Assert.Null(rows[4].Command);
-            Assert.NotNull(rows[4].Error);
+            Assert.Equal("succeeded", rows[4].Status);
+            Assert.Equal("playwright find", rows[4].Command);
             Assert.Equal("malformed_arguments", rows[5].Status);
             Assert.Null(rows[5].Command);
             Assert.NotNull(rows[5].Error);
-            Assert.Equal("failed", rows[6].Status);
-            Assert.Equal(7, rows[6].ExitCode);
+            Assert.Equal("malformed_arguments", rows[6].Status);
+            Assert.Null(rows[6].Command);
+            Assert.NotNull(rows[6].Error);
+            Assert.Equal("failed", rows[7].Status);
+            Assert.Equal(7, rows[7].ExitCode);
             Assert.All(rows, row => Assert.True(row.Completed));
             Assert.All(rows.Where(row => row.Status != "malformed_arguments"),
                 row => Assert.True(row.Started));
@@ -880,7 +892,7 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal("turn-native-tools", reader.GetString(2));
             Assert.True(await reader.NextResultAsync());
             Assert.True(await reader.ReadAsync());
-            Assert.Equal(8, reader.GetInt32(0));
+            Assert.Equal(9, reader.GetInt32(0));
             Assert.Equal("Native tools completed.", reader.GetString(1));
         }
         finally
@@ -1469,7 +1481,7 @@ public sealed class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "memory_search", "memory_get", "memory_edit", "cron_list", "cron_edit",
                 "yield_until", "ask_user"
@@ -5018,6 +5030,7 @@ public sealed class RunWorkerPostgreSqlTests
         public Guid AgentId { get; private set; }
         public Guid InteractiveSessionId { get; } = Guid.NewGuid();
         public List<(Guid AgentId, Guid RunId, ExecInteractiveTool.Arguments Arguments, int? ActiveSessionLimit)> InteractiveCalls { get; } = [];
+        public List<(Guid AgentId, Guid ConversationId, PlaywrightPageTool.Arguments Arguments)> PlaywrightCalls { get; } = [];
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
             Guid agentId,
@@ -5058,6 +5071,16 @@ public sealed class RunWorkerPostgreSqlTests
                 : new InteractiveResult(
                     InteractiveSessionId, "succeeded", 0, "done\r\n", 8, 14, 14, false,
                     24, 80, DateTime.UtcNow, DateTime.UtcNow, null));
+        }
+
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
+            Guid agentId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
+            CancellationToken cancellationToken)
+        {
+            PlaywrightCalls.Add((agentId, conversationId, arguments));
+            return Task.FromResult(new PlaywrightPageResult(
+                "succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments),
+                JsonSerializer.SerializeToElement("browser-ok"), null));
         }
 
         public Task<InteractiveResult> ReadInteractiveAsync(
@@ -5103,6 +5126,10 @@ public sealed class RunWorkerPostgreSqlTests
                 arguments.Action == "start" ? $"terminal-{startIndex + 1}> " : "accepted\r\n",
                 0, 0, 0, false, 24, 80, DateTime.UtcNow, null, null));
         }
+
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
+            Guid agentId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ReadInteractiveAsync(
             Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds,
