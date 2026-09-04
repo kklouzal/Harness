@@ -52,6 +52,7 @@ export type ChannelAccount = {
   configuration: Record<string, unknown>
   authenticationState: 'notRequired' | 'unconfigured' | 'authenticated' | 'invalid'
   authenticationDisplayName: string | null
+  voiceFollowTargetUserId: string | null
   enabled: boolean
   revision: number
   createdAt: string
@@ -325,6 +326,7 @@ export function decodeChannelAccounts(value: unknown): ChannelAccount[] {
         || !string(item.type, 100) || !configuration
         || !['notRequired', 'unconfigured', 'authenticated', 'invalid'].includes(String(state))
         || !nullableString(item.authenticationDisplayName)
+        || !nullableString(item.voiceFollowTargetUserId)
         || typeof item.enabled !== 'boolean' || !integer(item.revision)
         || !timestamp(item.createdAt) || !timestamp(item.updatedAt)
         || !integer(item.bindingCount)) {
@@ -337,6 +339,7 @@ export function decodeChannelAccounts(value: unknown): ChannelAccount[] {
       configuration,
       authenticationState: state as ChannelAccount['authenticationState'],
       authenticationDisplayName: item.authenticationDisplayName,
+      voiceFollowTargetUserId: item.voiceFollowTargetUserId,
       enabled: item.enabled,
       revision: item.revision,
       createdAt: item.createdAt,

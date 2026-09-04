@@ -3988,6 +3988,11 @@ internal sealed class DatabaseInitializer(
                 authentication_display_name IS NULL OR (
                     authentication_display_name = btrim(authentication_display_name)
                     AND char_length(authentication_display_name) BETWEEN 1 AND 500)),
+            voice_follow_target_user_id text,
+            CONSTRAINT channel_accounts_voice_follow_target_user_id_check CHECK (
+                voice_follow_target_user_id IS NULL OR (
+                    voice_follow_target_user_id = btrim(voice_follow_target_user_id)
+                    AND char_length(voice_follow_target_user_id) BETWEEN 1 AND 500)),
             enabled boolean NOT NULL DEFAULT FALSE,
             revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
@@ -3999,6 +4004,16 @@ internal sealed class DatabaseInitializer(
 
         CREATE INDEX IF NOT EXISTS channel_accounts_owner_name_idx
             ON channel_accounts (owner_user_id, name, id);
+
+        ALTER TABLE channel_accounts
+            ADD COLUMN IF NOT EXISTS voice_follow_target_user_id text;
+        DO $$ BEGIN
+            ALTER TABLE channel_accounts
+                ADD CONSTRAINT channel_accounts_voice_follow_target_user_id_check CHECK (
+                    voice_follow_target_user_id IS NULL OR (
+                        voice_follow_target_user_id = btrim(voice_follow_target_user_id)
+                        AND char_length(voice_follow_target_user_id) BETWEEN 1 AND 500));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
         CREATE TABLE IF NOT EXISTS channel_bindings (
             id uuid PRIMARY KEY,

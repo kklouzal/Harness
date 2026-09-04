@@ -309,6 +309,23 @@ public sealed class CloakChannelAdapterTests
         Assert.All(chunks, chunk => Assert.InRange(chunk.Length, 1,
             ProviderSpeechContract.MaxTextCharacters));
         Assert.Equal("😀tail", chunks[1]);
+
+        var spoken = ChannelVoiceOutboxWorker.SpokenContent(
+            new string('x', ChannelVoiceOutboxWorker.MaxSpokenResponseCharacters) +
+            "😀 text that remains in the transcript");
+        Assert.InRange(spoken.Length, 1,
+            ChannelVoiceOutboxWorker.MaxSpokenResponseCharacters);
+        Assert.Contains("full response is available in the Harness transcript", spoken);
+        Assert.DoesNotContain('\uFFFD', spoken);
+        Assert.Single(ChannelVoiceOutboxWorker.SpeechChunks(spoken));
+
+        var noticeAt = spoken.IndexOf("\n\nThe response", StringComparison.Ordinal);
+        Assert.True(noticeAt > 1);
+        var surrogateBoundary = ChannelVoiceOutboxWorker.SpokenContent(
+            new string('x', noticeAt - 1) + "😀" + new string('y', 5_000));
+        var surrogateNoticeAt = surrogateBoundary.IndexOf(
+            "\n\nThe response", StringComparison.Ordinal);
+        Assert.False(char.IsHighSurrogate(surrogateBoundary[surrogateNoticeAt - 1]));
     }
 
     [Fact]

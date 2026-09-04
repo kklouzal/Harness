@@ -542,6 +542,32 @@ public sealed class ChannelManagementPostgreSqlTests
             Assert.Equal(HttpStatusCode.OK, leaveVoice.StatusCode);
             Assert.Equal("disconnected",
                 (await Json(leaveVoice)).GetProperty("status").GetString());
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var unavailable = new NpgsqlCommand("""
+                    UPDATE channel_bindings
+                    SET native_available=FALSE,
+                        native_availability_reason='conversation_unavailable'
+                    WHERE id=@id;
+                    """, connection);
+                unavailable.Parameters.AddWithValue("id", voiceBindingId);
+                Assert.Equal(1, await unavailable.ExecuteNonQueryAsync());
+            }
+            using var unavailableJoin = await client.PostAsync(
+                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+            Assert.Equal(HttpStatusCode.Conflict, unavailableJoin.StatusCode);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var available = new NpgsqlCommand("""
+                    UPDATE channel_bindings
+                    SET native_available=TRUE, native_availability_reason=NULL
+                    WHERE id=@id;
+                    """, connection);
+                available.Parameters.AddWithValue("id", voiceBindingId);
+                Assert.Equal(1, await available.ExecuteNonQueryAsync());
+            }
             using var rejoinVoice = await client.PostAsync(
                 $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
             Assert.Equal(HttpStatusCode.OK, rejoinVoice.StatusCode);
@@ -634,6 +660,93 @@ public sealed class ChannelManagementPostgreSqlTests
                 connectionString, owner.Id, unscopedConversation, firstAgent);
             await AssertConversationExists(
                 connectionString, owner.Id, forumTemplate, firstAgent);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CloakVoiceFollowTargetIsAccountScopedAndDoesNotInvalidateAuthentication()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var ownerConfiguration = PostgresTestSupport.Configuration(
+            connectionString, $"cloak-follow-{Guid.NewGuid():N}", "Cloak Follow Owner");
+        var owner = await DatabaseInitializer.InitializeAsync(ownerConfiguration);
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"cloak-follow-other-{Guid.NewGuid():N}",
+            "Cloak Follow Other"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(
+                connectionString, owner);
+            using var client = factory.CreateClient();
+            using var create = await client.PostAsJsonAsync("/api/channel-accounts", new
+            {
+                name = "Cloak bot",
+                type = "cloak",
+                configuration = new { }
+            });
+            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+            var account = await Json(create);
+            var accountId = account.GetProperty("id").GetGuid();
+            Assert.Equal(JsonValueKind.Null,
+                account.GetProperty("voiceFollowTargetUserId").ValueKind);
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var authenticate = new NpgsqlCommand("""
+                    UPDATE channel_accounts
+                    SET authentication_state='authenticated',
+                        authentication_display_name='Cloak bot', enabled=TRUE
+                    WHERE id=@id AND owner_user_id=@owner_user_id;
+                    """, connection);
+                authenticate.Parameters.AddWithValue("id", accountId);
+                authenticate.Parameters.AddWithValue("owner_user_id", owner.Id);
+                Assert.Equal(1, await authenticate.ExecuteNonQueryAsync());
+            }
+
+            using var save = await client.PutAsJsonAsync(
+                $"/api/channel-accounts/{accountId}/voice-follow-target", new
+                {
+                    userId = "  cloak-user-id  ",
+                    expectedRevision = account.GetProperty("revision").GetInt64()
+                });
+            Assert.Equal(HttpStatusCode.OK, save.StatusCode);
+            var saved = await Json(save);
+            Assert.Equal("cloak-user-id",
+                saved.GetProperty("voiceFollowTargetUserId").GetString());
+            Assert.Equal("authenticated",
+                saved.GetProperty("authenticationState").GetString());
+            Assert.True(saved.GetProperty("enabled").GetBoolean());
+            Assert.Equal(1, saved.GetProperty("revision").GetInt64());
+
+            await using (var otherFactory = new DatabaseApplicationFactory(
+                             connectionString, other))
+            using (var otherClient = otherFactory.CreateClient())
+            using (var foreign = await otherClient.PutAsJsonAsync(
+                       $"/api/channel-accounts/{accountId}/voice-follow-target", new
+                       { userId = "intruder", expectedRevision = 1 }))
+                Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+
+            using var stale = await client.PutAsJsonAsync(
+                $"/api/channel-accounts/{accountId}/voice-follow-target", new
+                { userId = "other", expectedRevision = 0 });
+            Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+
+            var listed = Assert.Single(
+                (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!);
+            Assert.Equal("cloak-user-id",
+                listed.GetProperty("voiceFollowTargetUserId").GetString());
+
+            using var clear = await client.PutAsJsonAsync(
+                $"/api/channel-accounts/{accountId}/voice-follow-target", new
+                { userId = "", expectedRevision = 1 });
+            Assert.Equal(HttpStatusCode.OK, clear.StatusCode);
+            Assert.Equal(JsonValueKind.Null,
+                (await Json(clear)).GetProperty("voiceFollowTargetUserId").ValueKind);
         }
         finally
         {

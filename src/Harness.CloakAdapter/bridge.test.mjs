@@ -17,6 +17,7 @@ import {
   cloakAttachmentKind,
   cloakCardProjection,
   compactForumRecoveryState,
+  createVoiceRuntime,
   attachmentMessageContent,
   fatalEnvelope,
   fetchForumRecoveryPosts,
@@ -64,10 +65,12 @@ import {
   validateSendCommand,
   validateChannelResolveCommand,
   validateForumTargetsCommand,
+  validateVoiceConfigurationCommand,
   validateActivityCommand,
   validateTypingCommand,
   validateVoiceCommand,
   voiceSessionEnvelope,
+  voiceFollowTargetPresent,
   VoicePlaybackInterlock,
   voiceUtteranceEnvelope,
 } from './bridge.mjs'
@@ -566,6 +569,327 @@ test('voice control validates exact targets and exposes no media credentials', (
   }), /invalid voice participant/)
 })
 
+test('voice configuration carries one follow user and exact allowed speakers', () => {
+  const command = {
+    type: 'voice_configuration', followUserId: 'ABC-DEF',
+    targets: [
+      { scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: ['speaker-a'] },
+      { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
+    ],
+  }
+  assert.equal(validateVoiceConfigurationCommand(command), command)
+  assert.equal(voiceFollowTargetPresent({
+    voiceRoster: () => [{ userId: 'abcdef' }],
+  }, command.targets[0], command.followUserId), true)
+  assert.equal(validateVoiceConfigurationCommand({
+    ...command, followUserId: null,
+  }).targets.length, 2)
+  assert.throws(() => validateVoiceConfigurationCommand({
+    ...command, targets: [command.targets[0], command.targets[0]],
+  }), /Duplicate/)
+  assert.throws(() => validateVoiceConfigurationCommand({
+    ...command,
+    targets: [{ ...command.targets[0], allowedSpeakerIds: ['speaker-a', 'speaker-a'] }],
+  }), /allowed voice speaker/)
+})
+
+test('voice follower joins and leaves only configured rooms occupied by its target', async () => {
+  const rosters = new Map([['voice-a', []], ['voice-b', []]])
+  let connection = null
+  const refreshes = []
+  const joins = []
+  const repairs = []
+  let leaves = 0
+  let interrupts = 0
+  const activeClient = {
+    voiceConnection: () => connection,
+    voiceRoster: (channelId) => rosters.get(channelId) ?? [],
+    refreshVoiceRoster: async (scopeId) => { refreshes.push(scopeId) },
+  }
+  const runtime = createVoiceRuntime(activeClient, {
+    join: async (target) => {
+      joins.push(target)
+      connection = { serverId: target.scopeId, channelId: target.conversationId }
+    },
+    leave: async () => { leaves++; connection = null },
+    repair: async (target) => { repairs.push(target) },
+    interrupt: () => { interrupts++ },
+    onError: (reason) => { throw reason },
+    setTimer: () => ({ unref() {} }),
+    clearTimer: () => {},
+  })
+  runtime.configure({
+    type: 'voice_configuration', followUserId: 'TARGET-ID',
+    targets: [
+      { scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: ['speaker-a'] },
+      { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
+    ],
+  })
+  await runtime.pollNow()
+  assert.deepEqual(refreshes, ['server-a'])
+  assert.equal(connection, null)
+
+  rosters.set('voice-b', [{ userId: 'targetid', reconnecting: false }])
+  await runtime.pollNow()
+  assert.deepEqual(refreshes, ['server-a', 'server-b'])
+  assert.deepEqual(joins, [{ scopeId: 'server-b', conversationId: 'voice-b' }])
+
+  runtime.configure({
+    type: 'voice_configuration', followUserId: 'targetid',
+    targets: [
+      { scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: ['speaker-a'] },
+      { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
+      { scopeId: 'server-c', conversationId: 'voice-c', allowedSpeakerIds: [] },
+    ],
+  })
+  await runtime.pollNow()
+  assert.equal(connection?.channelId, 'voice-b')
+  assert.equal(leaves, 0)
+  assert.equal(interrupts, 0)
+  assert.deepEqual(repairs, [{ scopeId: 'server-b', conversationId: 'voice-b' }])
+
+  rosters.set('voice-b', [])
+  assert.equal(runtime.voiceLeave({ userId: 'target-id', channelId: 'voice-b' }), true)
+  await runtime.pollNow()
+  assert.equal(connection, null)
+  assert.equal(leaves, 1)
+  assert.equal(interrupts, 2)
+
+  rosters.set('voice-a', [{ userId: 'target-id', reconnecting: true }])
+  assert.equal(runtime.voiceJoin({ userId: 'target-id', channelId: 'voice-a' }), true)
+  await runtime.pollNow()
+  assert.equal(connection?.channelId, 'voice-a')
+  assert.equal(runtime.speakerAllowed(connection, 'SPEAKER-A'), true)
+  assert.equal(runtime.speakerAllowed(connection, 'speaker-b'), false)
+
+  runtime.manualLeave()
+  connection = null
+  await runtime.pollNow()
+  assert.equal(connection, null)
+  rosters.set('voice-a', [])
+  runtime.voiceLeave({ userId: 'target-id', channelId: 'voice-a' })
+  await runtime.pollNow()
+  rosters.set('voice-a', [{ userId: 'target-id', reconnecting: false }])
+  runtime.voiceJoin({ userId: 'target-id', channelId: 'voice-a' })
+  await runtime.pollNow()
+  assert.equal(connection?.channelId, 'voice-a')
+  runtime.stop()
+})
+
+test('voice speaker policy remains fail-closed without a follow target', async () => {
+  const activeClient = {
+    voiceConnection: () => null,
+    voiceRoster: () => [],
+    refreshVoiceRoster: async () => {},
+  }
+  const runtime = createVoiceRuntime(activeClient, {
+    onError: (reason) => { throw reason },
+    setTimer: () => ({ unref() {} }),
+    clearTimer: () => {},
+  })
+  const target = { serverId: 'server', channelId: 'voice' }
+  runtime.configure({
+    type: 'voice_configuration', followUserId: null,
+    targets: [{
+      scopeId: 'server', conversationId: 'voice',
+      allowedSpeakerIds: ['ABC-DEF'],
+    }],
+  })
+  assert.equal(runtime.speakerAllowed(target, 'abcdef'), true)
+  assert.equal(runtime.speakerAllowed(target, 'other'), false)
+  runtime.configure({
+    type: 'voice_configuration', followUserId: null,
+    targets: [{
+      scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: [],
+    }],
+  })
+  assert.equal(runtime.speakerAllowed(target, 'abcdef'), false)
+  runtime.stop()
+})
+
+test('disabling voice follow leaves an automatically owned room but preserves speaker policy', async () => {
+  const rosters = new Map([['voice', [{ userId: 'target-id' }]]])
+  let connection = null
+  let leaves = 0
+  const activeClient = {
+    voiceConnection: () => connection,
+    voiceRoster: (channelId) => rosters.get(channelId) ?? [],
+    refreshVoiceRoster: async () => {},
+  }
+  const runtime = createVoiceRuntime(activeClient, {
+    join: async (target) => {
+      connection = { serverId: target.scopeId, channelId: target.conversationId }
+    },
+    leave: async () => { leaves++; connection = null },
+    repair: async () => {},
+    onError: (reason) => { throw reason },
+    setTimer: () => ({ unref() {} }),
+    clearTimer: () => {},
+  })
+  const target = {
+    scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: ['speaker-id'],
+  }
+  runtime.configure({
+    type: 'voice_configuration', followUserId: 'target-id', targets: [target],
+  })
+  await runtime.pollNow()
+  assert.equal(connection?.channelId, 'voice')
+
+  runtime.configure({
+    type: 'voice_configuration', followUserId: null, targets: [target],
+  })
+  await runtime.pollNow()
+  assert.equal(connection, null)
+  assert.equal(leaves, 1)
+  assert.equal(runtime.speakerAllowed({ serverId: 'server', channelId: 'voice' },
+    'speaker-id'), true)
+  runtime.stop()
+})
+
+test('voice follower unwinds a join when the target leaves while it is in flight', async () => {
+  const rosters = new Map([['voice-a', [{ userId: 'target-id' }]]])
+  let connection = null
+  let leaves = 0
+  let interrupts = 0
+  const activeClient = {
+    voiceConnection: () => connection,
+    voiceRoster: (channelId) => rosters.get(channelId) ?? [],
+    refreshVoiceRoster: async () => {},
+  }
+  let runtime
+  runtime = createVoiceRuntime(activeClient, {
+    join: async (target) => {
+      connection = { serverId: target.scopeId, channelId: target.conversationId }
+      rosters.set(target.conversationId, [])
+      runtime.voiceLeave({ userId: 'target-id', channelId: target.conversationId })
+    },
+    leave: async () => { leaves++; connection = null },
+    repair: async () => {},
+    interrupt: () => { interrupts++ },
+    onError: (reason) => { throw reason },
+    setTimer: () => ({ unref() {} }),
+    clearTimer: () => {},
+  })
+  runtime.configure({
+    type: 'voice_configuration', followUserId: 'target-id',
+    targets: [{ scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: [] }],
+  })
+  await runtime.pollNow()
+  assert.equal(connection, null)
+  assert.equal(leaves, 1)
+  assert.equal(interrupts, 1)
+  runtime.stop()
+})
+
+test('voice follower bounds cross-server roster refreshes to one per second', async () => {
+  const refreshes = []
+  const delays = []
+  const activeClient = {
+    voiceConnection: () => null,
+    voiceRoster: () => [],
+    refreshVoiceRoster: async (scopeId) => { refreshes.push(scopeId) },
+  }
+  const runtime = createVoiceRuntime(activeClient, {
+    onError: (reason) => { throw reason },
+    setTimer: (_operation, delay) => {
+      delays.push(delay)
+      return { unref() {} }
+    },
+    clearTimer: () => {},
+  })
+  runtime.configure({
+    type: 'voice_configuration', followUserId: 'target-id',
+    targets: Array.from({ length: 20 }, (_, index) => ({
+      scopeId: `server-${index}`, conversationId: `voice-${index}`,
+      allowedSpeakerIds: [],
+    })),
+  })
+  await runtime.pollNow()
+  assert.deepEqual(refreshes, ['server-0'])
+  assert.deepEqual(delays, [1_000])
+  runtime.stop()
+})
+
+test('voice follower validates its current server first after reconnect', async () => {
+  const rosters = new Map([['voice-a', []], ['voice-b', [{ userId: 'target-id' }]]])
+  const refreshes = []
+  let connection = null
+  let leaves = 0
+  const activeClient = {
+    voiceConnection: () => connection,
+    voiceRoster: (channelId) => rosters.get(channelId) ?? [],
+    refreshVoiceRoster: async (scopeId) => { refreshes.push(scopeId) },
+  }
+  const runtime = createVoiceRuntime(activeClient, {
+    join: async (target) => {
+      connection = { serverId: target.scopeId, channelId: target.conversationId }
+    },
+    leave: async () => { leaves++; connection = null },
+    repair: async () => {},
+    onError: (reason) => { throw reason },
+    setTimer: () => ({ unref() {} }),
+    clearTimer: () => {},
+  })
+  runtime.configure({
+    type: 'voice_configuration', followUserId: 'target-id',
+    targets: [
+      { scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: [] },
+      { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
+    ],
+  })
+  await runtime.pollNow()
+  await runtime.pollNow()
+  assert.equal(connection?.channelId, 'voice-b')
+  refreshes.length = 0
+
+  runtime.reconnected()
+  await runtime.pollNow()
+  assert.deepEqual(refreshes, ['server-b'])
+  assert.equal(connection?.channelId, 'voice-b')
+  assert.equal(leaves, 0)
+  runtime.stop()
+})
+
+test('ambiguous cross-server voice events defer to scoped roster snapshots', async () => {
+  const rosters = new Map([['server-a', [{ userId: 'target-id' }]], ['server-b', []]])
+  let selectedScope = null
+  let connection = null
+  let leaves = 0
+  const activeClient = {
+    voiceConnection: () => connection,
+    voiceRoster: () => rosters.get(selectedScope) ?? [],
+    refreshVoiceRoster: async (scopeId) => { selectedScope = scopeId },
+  }
+  // The SDK refresh is server-scoped even though its cached roster read is
+  // channel-scoped. These synthetic targets intentionally share a channel ID.
+  const runtime = createVoiceRuntime(activeClient, {
+    join: async (target) => {
+      connection = { serverId: target.scopeId, channelId: target.conversationId }
+    },
+    leave: async () => { leaves++; connection = null },
+    repair: async () => {},
+    onError: (reason) => { throw reason },
+    setTimer: () => ({ unref() {} }),
+    clearTimer: () => {},
+  })
+  runtime.configure({
+    type: 'voice_configuration', followUserId: 'target-id',
+    targets: [
+      { scopeId: 'server-a', conversationId: 'shared-channel', allowedSpeakerIds: [] },
+      { scopeId: 'server-b', conversationId: 'shared-channel', allowedSpeakerIds: [] },
+    ],
+  })
+  await runtime.pollNow()
+  assert.equal(connection?.serverId, 'server-a')
+  assert.equal(runtime.voiceLeave({
+    userId: 'target-id', channelId: 'shared-channel',
+  }), true)
+  await runtime.pollNow()
+  assert.equal(connection?.serverId, 'server-a')
+  assert.equal(leaves, 0)
+  runtime.stop()
+})
+
 test('voice receive has one bounded provider-neutral handoff', () => {
   const utterance = voiceUtteranceEnvelope({
     eventKey: 'voice:one', messageId: 'one', scopeId: 'server',
@@ -604,6 +928,14 @@ test('voice receive segments PCM speech and writes a valid bounded WAV payload',
   assert.equal(wave.readUInt32LE(40), pcm.length)
   assert.deepEqual(wave.subarray(44), pcm)
   assert.throws(() => pcm16Wave(Buffer.alloc(3), 8_000, 1), /Invalid Cloak PCM/)
+
+  const abandoned = new PcmUtteranceSegmenter({
+    sampleRate: 8_000, channels: 1, threshold: 100,
+    minimumSpeechMs: 10, maximumUtteranceMs: 1_000,
+  })
+  abandoned.push(frame(1_000))
+  abandoned.discard()
+  assert.equal(abandoned.finish(), null)
 })
 
 test('voice media follows the SDK control-plane rejoin after reconnect', async () => {

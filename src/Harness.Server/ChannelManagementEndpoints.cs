@@ -10,6 +10,9 @@ internal static class ChannelManagementEndpoints
         endpoints.MapGet("/api/channel-accounts", ListAccountsAsync);
         endpoints.MapPost("/api/channel-accounts", CreateAccountAsync);
         endpoints.MapPut("/api/channel-accounts/{accountId:guid}", UpdateAccountAsync);
+        endpoints.MapPut(
+            "/api/channel-accounts/{accountId:guid}/voice-follow-target",
+            UpdateVoiceFollowTargetAsync);
         endpoints.MapDelete("/api/channel-accounts/{accountId:guid}", DeleteAccountAsync);
         endpoints.MapGet(
             "/api/channel-accounts/{accountId:guid}/authentication", ReadAuthenticationAsync);
@@ -108,7 +111,7 @@ internal static class ChannelManagementEndpoints
             SELECT a.id, a.name, a.type, a.configuration::text,
                    a.authentication_state, a.authentication_display_name,
                    a.enabled, a.revision, a.created_at, a.updated_at,
-                   count(b.id)::integer
+                   count(b.id)::integer, a.voice_follow_target_user_id
             FROM channel_accounts a
             LEFT JOIN channel_bindings b
                 ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
@@ -160,7 +163,7 @@ internal static class ChannelManagementEndpoints
                 @authentication_state)
             RETURNING id, name, type, configuration::text, authentication_state,
                       authentication_display_name, enabled, revision,
-                      created_at, updated_at, 0;
+                      created_at, updated_at, 0, voice_follow_target_user_id;
             """;
         await using var connection = await OpenAsync(configuration, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
@@ -242,7 +245,8 @@ internal static class ChannelManagementEndpoints
                       created_at, updated_at,
                       (SELECT count(*)::integer FROM channel_bindings
                        WHERE account_id = channel_accounts.id
-                         AND owner_user_id = channel_accounts.owner_user_id);
+                         AND owner_user_id = channel_accounts.owner_user_id),
+                      voice_follow_target_user_id;
             """;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", accountId);
@@ -280,6 +284,67 @@ internal static class ChannelManagementEndpoints
                 return AuthenticationUnavailableResult();
             }
         }
+        channelRuntime.Signal();
+        return Results.Ok(response);
+    }
+
+    private static async Task<IResult> UpdateVoiceFollowTargetAsync(
+        Guid accountId,
+        UpdateVoiceFollowTargetRequest request,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelRuntimeWakeSignal channelRuntime,
+        CancellationToken cancellationToken)
+    {
+        if (request.ExpectedRevision < 0)
+            return Invalid("Expected revision must be non-negative.");
+        string? targetUserId;
+        try
+        {
+            targetUserId = string.IsNullOrWhiteSpace(request.UserId)
+                ? null
+                : ChannelManagementValidation.ValidateRequiredText(
+                    request.UserId, "Cloak voice follow target user ID",
+                    ChannelManagementValidation.MaxNativeIdentifierLength);
+        }
+        catch (ChannelManagementValidationException exception)
+        {
+            return Invalid(exception.Message);
+        }
+
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        var current = await ReadAccountContextAsync(
+            connection, null, identity.User.Id, accountId, false, cancellationToken);
+        if (current is null) return Results.NotFound();
+        if (current.Type != CloakChannelAdapter.Type)
+            return Invalid("Voice following is available only for Cloak accounts.");
+
+        const string sql = """
+            UPDATE channel_accounts
+            SET voice_follow_target_user_id=@target_user_id,
+                revision=revision + 1,
+                updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner_user_id
+              AND revision=@expected_revision
+            RETURNING id, name, type, configuration::text, authentication_state,
+                      authentication_display_name, enabled, revision,
+                      created_at, updated_at,
+                      (SELECT count(*)::integer FROM channel_bindings
+                       WHERE account_id=channel_accounts.id
+                         AND owner_user_id=channel_accounts.owner_user_id),
+                      voice_follow_target_user_id;
+            """;
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", accountId);
+        command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+        command.Parameters.AddWithValue("expected_revision", request.ExpectedRevision);
+        command.Parameters.Add("target_user_id", NpgsqlDbType.Text).Value =
+            (object?)targetUserId ?? DBNull.Value;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            return Conflict("Channel account changed since it was loaded. Refresh and try again.");
+        var response = ReadAccount(reader);
+        await reader.DisposeAsync();
         channelRuntime.Signal();
         return Results.Ok(response);
     }
@@ -953,9 +1018,9 @@ internal static class ChannelManagementEndpoints
             return Conflict("The channel adapter does not provide voice control.");
         if (operation == "join"
             && (!binding.BindingEnabled || !binding.AccountEnabled
-                || !binding.AuthenticationState.IsReady()))
+                || !binding.AuthenticationState.IsReady() || !binding.NativeAvailable))
             return Conflict(
-                "Enable the voice binding and its authenticated channel account before joining.");
+                "Enable the available voice binding and its authenticated channel account before joining.");
         try
         {
             var session = ChannelVoiceContract.Validate(operation switch
@@ -992,7 +1057,8 @@ internal static class ChannelManagementEndpoints
         await using var connection = await OpenAsync(configuration, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT a.id, a.owner_user_id, a.type, a.configuration::text,
-                   a.enabled, a.authentication_state, b.enabled, b.channel_mode,
+                   a.enabled, a.authentication_state, b.enabled, b.native_available,
+                   b.channel_mode,
                    b.native_scope_id, b.native_conversation_id
             FROM channel_bindings b
             INNER JOIN channel_accounts a
@@ -1008,8 +1074,8 @@ internal static class ChannelManagementEndpoints
             ChannelConfiguration.Parse(reader.GetString(3)));
         return new(account, reader.GetBoolean(4),
             ChannelAuthenticationStates.Parse(reader.GetString(5)), reader.GetBoolean(6),
-            reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
-            reader.GetString(9));
+            reader.GetBoolean(7), reader.GetString(8),
+            reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetString(10));
     }
 
     private static async Task<IResult> DeleteBindingAsync(
@@ -1024,7 +1090,8 @@ internal static class ChannelManagementEndpoints
         VoiceBindingControl binding;
         await using (var read = new NpgsqlCommand("""
             SELECT a.id, a.owner_user_id, a.type, a.configuration::text,
-                   a.enabled, a.authentication_state, b.enabled, b.channel_mode,
+                   a.enabled, a.authentication_state, b.enabled, b.native_available,
+                   b.channel_mode,
                    b.native_scope_id, b.native_conversation_id
             FROM channel_bindings b
             INNER JOIN channel_accounts a
@@ -1042,8 +1109,8 @@ internal static class ChannelManagementEndpoints
                 ChannelConfiguration.Parse(reader.GetString(3)));
             binding = new(account, reader.GetBoolean(4),
                 ChannelAuthenticationStates.Parse(reader.GetString(5)), reader.GetBoolean(6),
-                reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
-                reader.GetString(9));
+                reader.GetBoolean(7), reader.GetString(8),
+                reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetString(10));
         }
         if (binding.ChannelMode == "voice"
             && adapters.TryResolveCapability<IChannelVoiceControlCapability>(
@@ -1725,7 +1792,7 @@ internal static class ChannelManagementEndpoints
             ChannelConfiguration.Parse(reader.GetString(3)), state.ToApi(),
             reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetBoolean(6),
             reader.GetInt64(7), reader.GetDateTime(8), reader.GetDateTime(9),
-            reader.GetInt32(10));
+            reader.GetInt32(10), reader.IsDBNull(11) ? null : reader.GetString(11));
     }
 
     private static async Task<ChannelAccountRecord?> ReadAccountContextAsync(
@@ -1877,6 +1944,10 @@ internal static class ChannelManagementEndpoints
         bool Enabled,
         long ExpectedRevision);
 
+    private sealed record UpdateVoiceFollowTargetRequest(
+        string? UserId,
+        long ExpectedRevision);
+
     private sealed record ConfigureChannelAuthenticationRequest(JsonElement? Credentials);
 
     private sealed record StartFreshConversationManagementRequest(
@@ -1948,7 +2019,8 @@ internal static class ChannelManagementEndpoints
         long Revision,
         DateTime CreatedAt,
         DateTime UpdatedAt,
-        int BindingCount);
+        int BindingCount,
+        string? VoiceFollowTargetUserId);
 
     private sealed record ChannelBindingResponse(
         Guid Id,
@@ -2035,6 +2107,7 @@ internal static class ChannelManagementEndpoints
         bool AccountEnabled,
         ChannelAuthenticationState AuthenticationState,
         bool BindingEnabled,
+        bool NativeAvailable,
         string ChannelMode,
         string? ScopeId,
         string ConversationId);

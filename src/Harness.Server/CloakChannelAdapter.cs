@@ -680,10 +680,12 @@ internal sealed class CloakBridgeLauncher(
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(mediaRoot,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        foreach (var orphan in Directory.EnumerateFiles(mediaRoot, "*.audio"))
+        foreach (var orphan in Directory.EnumerateFiles(mediaRoot, "*.audio")
+                     .Concat(Directory.EnumerateFiles(mediaRoot, "*.wav")))
         {
             try { File.Delete(orphan); }
-            catch (IOException exception)
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException)
             {
                 logger.LogWarning(exception,
                     "Could not remove orphaned Cloak voice audio {AudioPath}", orphan);
@@ -692,7 +694,8 @@ internal sealed class CloakBridgeLauncher(
         foreach (var orphan in Directory.EnumerateFiles(mediaRoot, "*.attachment"))
         {
             try { File.Delete(orphan); }
-            catch (IOException exception)
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException)
             {
                 logger.LogWarning(exception,
                     "Could not remove orphaned Cloak attachment {AttachmentPath}", orphan);
@@ -701,7 +704,8 @@ internal sealed class CloakBridgeLauncher(
         foreach (var orphan in Directory.EnumerateFiles(mediaRoot, "*.outbound"))
         {
             try { File.Delete(orphan); }
-            catch (IOException exception)
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException)
             {
                 logger.LogWarning(exception,
                     "Could not remove orphaned Cloak outbound attachment {AttachmentPath}",
@@ -1034,6 +1038,21 @@ internal sealed class CloakBridgeProcess(
             })
         }, cancellationToken);
 
+    internal Task SetVoiceConfigurationAsync(
+        CloakVoiceConfiguration configuration,
+        CancellationToken cancellationToken) =>
+        WriteAsync(new
+        {
+            type = "voice_configuration",
+            followUserId = configuration.FollowUserId,
+            targets = configuration.Targets.Select(target => new
+            {
+                scopeId = target.ScopeId,
+                conversationId = target.ConversationId,
+                allowedSpeakerIds = target.AllowedSpeakerIds
+            })
+        }, cancellationToken);
+
     internal async Task SetTypingAsync(
         ChannelTypingIndicator indicator,
         bool isTyping,
@@ -1291,7 +1310,7 @@ internal sealed class CloakBridgeProcess(
                 audioPath
             }, cancellationToken);
             var result = await completion.Task.WaitAsync(
-                type == "voice_play" ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(30),
+                type == "voice_play" ? TimeSpan.FromMinutes(15) : TimeSpan.FromSeconds(30),
                 cancellationToken);
             if (!result.Succeeded)
                 throw new ChannelProtocolException(

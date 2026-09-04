@@ -11,6 +11,15 @@ internal sealed record CloakRuntimeAccount(
 
 internal sealed record CloakForumTarget(string ScopeId, string ConversationId);
 
+internal sealed record CloakVoiceTargetConfiguration(
+    string ScopeId,
+    string ConversationId,
+    IReadOnlyList<string> AllowedSpeakerIds);
+
+internal sealed record CloakVoiceConfiguration(
+    string? FollowUserId,
+    IReadOnlyList<CloakVoiceTargetConfiguration> Targets);
+
 internal sealed class CloakRuntimeControl(
     IServiceProvider services,
     ChannelRuntimeWakeSignal wakeSignal)
@@ -482,6 +491,7 @@ internal sealed class CloakRuntimeHost(
     {
         var desired = await ReadDesiredAsync(cancellationToken);
         var forumTargets = await ReadForumTargetsAsync(cancellationToken);
+        var voiceConfigurations = await ReadVoiceConfigurationsAsync(cancellationToken);
         List<(RunningAccount Account, bool Exited)> stopped = [];
         await _gate.WaitAsync(cancellationToken);
         try
@@ -563,6 +573,9 @@ internal sealed class CloakRuntimeHost(
                 await WriteStatusAsync(status.Context, status.Status, null, null,
                     status.Warning, cancellationToken);
             await running.Process.SetForumTargetsAsync(targets, cancellationToken);
+            await running.Process.SetVoiceConfigurationAsync(
+                voiceConfigurations.GetValueOrDefault(running.AccountId)
+                    ?? new(null, []), cancellationToken);
         }
     }
 
@@ -1019,6 +1032,53 @@ internal sealed class CloakRuntimeHost(
         return mutable.ToDictionary(
             item => item.Key,
             item => (IReadOnlyList<CloakForumTarget>)item.Value.AsReadOnly());
+    }
+
+    private async Task<Dictionary<Guid, CloakVoiceConfiguration>>
+        ReadVoiceConfigurationsAsync(CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT a.id, a.voice_follow_target_user_id,
+                   b.native_scope_id, b.native_conversation_id,
+                   COALESCE(ARRAY(
+                       SELECT u.native_user_id
+                       FROM channel_allowed_users u
+                       WHERE u.binding_id=b.id AND u.owner_user_id=b.owner_user_id
+                         AND u.enabled
+                       ORDER BY u.native_user_id
+                   ), ARRAY[]::text[])
+            FROM channel_accounts a
+            LEFT JOIN channel_bindings b
+              ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
+             AND b.enabled AND b.native_available AND b.channel_mode='voice'
+             AND b.conversation_kind='group' AND b.routing_mode='single'
+             AND b.native_scope_id IS NOT NULL AND b.native_thread_id IS NULL
+            WHERE a.type='cloak' AND a.enabled
+              AND a.authentication_state='authenticated'
+            ORDER BY a.id, b.native_scope_id, b.native_conversation_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var mutable = new Dictionary<Guid,
+            (string? FollowUserId, List<CloakVoiceTargetConfiguration> Targets)>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var accountId = reader.GetGuid(0);
+            if (!mutable.TryGetValue(accountId, out var item))
+            {
+                item = (reader.IsDBNull(1) ? null : reader.GetString(1), []);
+                mutable.Add(accountId, item);
+            }
+            if (!reader.IsDBNull(2) && !reader.IsDBNull(3))
+                item.Targets.Add(new(reader.GetString(2), reader.GetString(3),
+                    reader.GetFieldValue<string[]>(4)));
+        }
+        return mutable.ToDictionary(
+            item => item.Key,
+            item => new CloakVoiceConfiguration(
+                item.Value.FollowUserId, item.Value.Targets.AsReadOnly()));
     }
 
     private async Task WriteStatusAsync(

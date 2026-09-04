@@ -197,6 +197,7 @@ export function ChannelsView({
   const [showAccountForm, setShowAccountForm] = useState(false)
   const [accountDraft, setAccountDraft] = useState<AccountDraft>({ name: '', type: '', values: {} })
   const [credentialValues, setCredentialValues] = useState<Record<string, string | boolean>>({})
+  const [voiceFollowTargetUserId, setVoiceFollowTargetUserId] = useState('')
   const [editingBindingId, setEditingBindingId] = useState<string | null>(null)
   const [showBindingForm, setShowBindingForm] = useState(false)
   const [bindingDraft, setBindingDraft] = useState<BindingDraft>(() =>
@@ -296,6 +297,10 @@ export function ChannelsView({
     setEditingBindingId(null)
     setBindingDraft(emptyBinding(agents, providers, providerPlugins))
   }, [selectedAccountId, selectedPlugin?.type])
+
+  useEffect(() => {
+    setVoiceFollowTargetUserId(selectedAccount?.voiceFollowTargetUserId ?? '')
+  }, [selectedAccountId, selectedAccount?.voiceFollowTargetUserId])
 
   useEffect(() => {
     if (!showBindingForm || !bindingDraft.providerId) {
@@ -495,6 +500,19 @@ export function ChannelsView({
     }, 'Channel authentication cleared and account disabled.')
   }
 
+  function saveVoiceFollowTarget(event: FormEvent) {
+    event.preventDefault()
+    if (!selectedAccount || selectedAccount.type !== 'cloak') return
+    const userId = voiceFollowTargetUserId.trim() || null
+    void mutate(async () => {
+      await request(
+        `/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}/voice-follow-target`,
+        jsonRequest({ userId, expectedRevision: selectedAccount.revision }, 'PUT'))
+    }, userId
+      ? 'Cloak voice follow target saved.'
+      : 'Cloak voice following disabled.')
+  }
+
   function deleteAccount() {
     if (!selectedAccount || !window.confirm(`Delete channel account “${selectedAccount.name}”? Its bindings will be removed, but canonical Harness conversations and transcripts will be preserved.`)) return
     void mutate(async () => {
@@ -595,19 +613,6 @@ export function ChannelsView({
       return
     }
     void mutate(async () => {
-      const leavesActiveVoice = editing?.channelMode === 'voice'
-        && voiceSession?.status === 'connected'
-        && voiceSession.scopeId === editing.nativeScopeId
-        && voiceSession.conversationId === editing.nativeConversationId
-        && (bindingDraft.channelMode !== 'voice'
-          || bindingDraft.nativeScopeId !== (editing.nativeScopeId ?? '')
-          || bindingDraft.nativeConversationId !== editing.nativeConversationId)
-      if (leavesActiveVoice) {
-        await request(
-          `/api/channel-bindings/${encodeURIComponent(editing.id)}/voice/leave`,
-          { method: 'POST' },
-        )
-      }
       const body = {
         accountId: selectedAccount.id,
         agentId: bindingDraft.agentId,
@@ -640,14 +645,6 @@ export function ChannelsView({
   function deleteBinding(binding: ChannelBinding) {
     if (!window.confirm(`Remove routing for “${binding.displayName}”? Its Harness conversations and transcripts will be preserved.`)) return
     void mutate(async () => {
-      if (binding.channelMode === 'voice' && voiceSession?.status === 'connected'
-          && voiceSession.scopeId === binding.nativeScopeId
-          && voiceSession.conversationId === binding.nativeConversationId) {
-        await request(
-          `/api/channel-bindings/${encodeURIComponent(binding.id)}/voice/leave`,
-          { method: 'POST' },
-        )
-      }
       await request(`/api/channel-bindings/${encodeURIComponent(binding.id)}`, { method: 'DELETE' })
     }, 'Channel binding removed; its Harness transcripts were preserved.')
   }
@@ -723,6 +720,16 @@ export function ChannelsView({
             </form>}
           </section>}
 
+          {selectedAccount.type === 'cloak' && <section className={`${workspaceClasses.surface} channel-voice-follow-card`}>
+            <div><strong>Voice follow target</strong><p>When this Cloak user enters an enabled configured voice channel, the bot follows them there. The target does not need to be an allowed speaker.</p></div>
+            <form className={workspaceClasses.form} onSubmit={saveVoiceFollowTarget}>
+              <label><span>Cloak user ID</span><input maxLength={500} placeholder="cloak-user-id" value={voiceFollowTargetUserId} onChange={(event) => setVoiceFollowTargetUserId(event.target.value)} /><small>Enter one exact Cloak user ID. Voice channel bindings limit where the bot may follow; each binding’s allowed speakers independently control whose audio can reach STT and Harness.</small></label>
+              <div className={workspaceClasses.toolbar}>
+                <button disabled={mutation || voiceFollowTargetUserId.trim() === (selectedAccount.voiceFollowTargetUserId ?? '')} type="submit">{voiceFollowTargetUserId.trim() ? 'Save target' : 'Disable following'}</button>
+              </div>
+            </form>
+          </section>}
+
           <section className={`${workspaceClasses.surface} channel-runtime-card`}>
             <div><strong>Adapter runtime</strong><p>{runtime
               ? `${runtime.status}${runtime.botDisplayName ? ` · ${runtime.botDisplayName}` : ''}`
@@ -753,7 +760,7 @@ export function ChannelsView({
               {providerCatalogError && <p className="error channel-provider-selection-error" role="alert">{providerCatalogError}</p>}
               <label><span>Conversation type</span><select value={bindingDraft.conversationKind} onChange={(event) => setBindingConversationKind(event.target.value as 'direct' | 'group')}>{supportedKinds.map((kind) => <option key={kind} value={kind}>{bindingPresentation[kind]?.label ?? kind}</option>)}</select><small>{activeBindingKind.helpText}</small></label>
               {bindingDraft.conversationKind === 'group' && bindingPresentation.discoverTopology && <p className="muted">The channel format is verified with {selectedPlugin?.displayName ?? 'the adapter'} when you save. The adapter’s capability notes describe the behavior and any provider limitations for that format.</p>}
-              {bindingDraft.conversationKind === 'group' && !bindingPresentation.discoverTopology && (supportsSubconversations || supportsVoice) && <label><span>Channel format</span><select value={bindingDraft.channelMode === 'voice' ? 'voice' : bindingDraft.routingMode === 'subconversation' ? 'forum' : 'text'} onChange={(event) => setChannelFormat(event.target.value as 'text' | 'forum' | 'voice')}>{supportsTextForActiveKind && <option value="text">Text channel — one conversation</option>}{supportsSubconversations && <option value="forum">{activeBindingKind.subconversations!.label}</option>}{supportsVoice && <option value="voice">Voice channel — media foundation</option>}</select><small>{bindingDraft.channelMode === 'voice' ? 'Voice controls and provider-neutral audio orchestration use this channel.' : bindingDraft.routingMode === 'subconversation' ? activeBindingKind.subconversations!.helpText : 'All allowed messages in this channel share one active Harness conversation.'}</small></label>}
+              {bindingDraft.conversationKind === 'group' && !bindingPresentation.discoverTopology && (supportsSubconversations || supportsVoice) && <label><span>Channel format</span><select value={bindingDraft.channelMode === 'voice' ? 'voice' : bindingDraft.routingMode === 'subconversation' ? 'forum' : 'text'} onChange={(event) => setChannelFormat(event.target.value as 'text' | 'forum' | 'voice')}>{supportsTextForActiveKind && <option value="text">Text channel — one conversation</option>}{supportsSubconversations && <option value="forum">{activeBindingKind.subconversations!.label}</option>}{supportsVoice && <option value="voice">Voice channel — full duplex</option>}</select><small>{bindingDraft.channelMode === 'voice' ? 'Voice controls and provider-neutral audio orchestration use this channel.' : bindingDraft.routingMode === 'subconversation' ? activeBindingKind.subconversations!.helpText : 'All allowed messages in this channel share one active Harness conversation.'}</small></label>}
               {activeBindingKind.scopeId && <label><span>{bindingFieldLabel(activeBindingKind.scopeId)}</span><input maxLength={500} placeholder={activeBindingKind.scopeId.placeholder ?? undefined} required={activeBindingKind.scopeId.required} value={bindingDraft.nativeScopeId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeScopeId: event.target.value })} /><small>{activeBindingKind.scopeId.helpText}</small></label>}
               <label><span>{bindingFieldLabel(activeBindingKind.conversationId)}</span><input maxLength={500} placeholder={activeBindingKind.conversationId.placeholder ?? undefined} required={activeBindingKind.conversationId.required} value={bindingDraft.nativeConversationId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeConversationId: event.target.value })} /><small>{activeBindingKind.conversationId.helpText}</small></label>
               {activeBindingKind.threadId && <label><span>{bindingFieldLabel(activeBindingKind.threadId)}</span><input maxLength={500} placeholder={activeBindingKind.threadId.placeholder ?? undefined} required={activeBindingKind.threadId.required} value={bindingDraft.nativeThreadId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeThreadId: event.target.value })} /><small>{activeBindingKind.threadId.helpText}</small></label>}
@@ -781,7 +788,7 @@ export function ChannelsView({
                     {binding.channelMode === 'text' && binding.routingMode === 'single' && <button disabled={mutation} onClick={() => startFreshConversation(binding)} type="button">Start fresh</button>}
                     {binding.channelMode === 'voice' && (voiceSession?.status === 'connected' && voiceSession.scopeId === binding.nativeScopeId && voiceSession.conversationId === binding.nativeConversationId
                       ? <button disabled={mutation} onClick={() => controlVoice(binding, 'leave')} type="button">Leave voice</button>
-                      : <><button disabled={mutation || !binding.enabled || runtime?.status !== 'ready'} onClick={() => controlVoice(binding, 'join')} type="button">Join voice</button>{voiceSession?.status === 'connected' && <button disabled={mutation} onClick={() => controlVoice(binding, 'leave')} type="button">Leave current voice</button>}</>)}
+                      : <><button disabled={mutation || !binding.enabled || !binding.nativeAvailable || runtime?.status !== 'ready'} onClick={() => controlVoice(binding, 'join')} type="button">Join voice</button>{voiceSession?.status === 'connected' && <button disabled={mutation} onClick={() => controlVoice(binding, 'leave')} type="button">Leave current voice</button>}</>)}
                     <button disabled={mutation} onClick={() => openEditBinding(binding)} type="button">Edit</button>
                     <button className="danger" disabled={mutation} onClick={() => deleteBinding(binding)} type="button">Remove</button>
                   </div>
@@ -790,7 +797,7 @@ export function ChannelsView({
               {selectedBindings.length === 0 && <p className="muted">No external channels or conversations are bound to this account.</p>}
             </div>
             {selectedBindings.some((binding) => binding.routingMode === 'subconversation') && <p className="muted">Child conversations are created when the first allowed message is observed, appear in Web Chat under the selected agent, and are rotated independently with the channel adapter’s new-conversation command. “Open defaults” shows the template used only for new child conversations.</p>}
-            {selectedBindings.some((binding) => binding.channelMode === 'voice') && <p className="muted">Harness can publish encrypted TTS audio through Cloak voice sessions. Participant audio input remains disabled until Cloak exposes a supported remote-audio receive hook.</p>}
+            {selectedBindings.some((binding) => binding.channelMode === 'voice') && <p className="muted">Harness can publish encrypted TTS audio and, when Cloak grants <code>voice_listen</code>, transcribe only configured allowed speakers. A default speech-to-text and text-to-speech provider must be configured for full duplex conversation.</p>}
           </section>
 
           <section className={`${workspaceClasses.surface} channel-history-policy`}>

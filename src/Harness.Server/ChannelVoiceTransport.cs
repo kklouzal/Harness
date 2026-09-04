@@ -204,7 +204,7 @@ internal sealed class ChannelVoiceIngressWorker(
               ON u.binding_id=b.id AND u.owner_user_id=b.owner_user_id
             WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
               AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
-              AND b.enabled AND b.channel_mode='voice'
+              AND b.enabled AND b.native_available AND b.channel_mode='voice'
               AND b.conversation_kind='group' AND b.routing_mode='single'
               AND b.native_scope_id=@scope_id
               AND b.native_conversation_id=@conversation_id
@@ -284,7 +284,14 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                 WHERE status='playing' AND lease_until < clock_timestamp()
             ), candidate AS (
                 SELECT o.id,
-                       a.enabled AND b.enabled AND b.channel_mode='voice'
+                       a.type='cloak'
+                         AND a.enabled AND b.enabled AND b.native_available
+                         AND b.channel_mode='voice'
+                         AND b.conversation_kind='group'
+                         AND b.routing_mode='single'
+                         AND b.native_scope_id=o.native_scope_id
+                         AND b.native_conversation_id=o.native_conversation_id
+                         AND b.native_thread_id IS NULL
                          AND a.authentication_state IN ('not_required','authenticated')
                          AS binding_active
                 FROM channel_voice_outbox o
@@ -298,7 +305,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
             )
             UPDATE channel_voice_outbox o
             SET status='playing', attempt_count=attempt_count+1,
-                lease_until=clock_timestamp()+interval '10 minutes',
+                lease_until=clock_timestamp()+interval '30 minutes',
                 updated_at=clock_timestamp()
             FROM candidate WHERE o.id=candidate.id
             RETURNING o.id, o.owner_user_id, o.account_id, o.attempt_count,
@@ -349,6 +356,10 @@ internal sealed class ChannelVoiceOutboxWorker(
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelVoiceOutboxWorker> logger) : BackgroundService
 {
+    internal const int MaxSpokenResponseCharacters = 4_000;
+    private const string TruncationNotice =
+        "\n\nThe response was shortened for voice. The full response is available in the Harness transcript.";
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await readiness.WaitAsync(stoppingToken);
@@ -415,7 +426,7 @@ internal sealed class ChannelVoiceOutboxWorker(
             return;
         }
 
-        foreach (var chunk in SpeechChunks(item.Content))
+        foreach (var chunk in SpeechChunks(SpokenContent(item.Content)))
         {
             var directory = Path.Combine(settings.MediaRootPath,
                 item.AccountId.ToString("N"));
@@ -433,7 +444,8 @@ internal sealed class ChannelVoiceOutboxWorker(
             finally
             {
                 try { File.Delete(path); }
-                catch (IOException exception)
+                catch (Exception exception) when (
+                    exception is IOException or UnauthorizedAccessException)
                 {
                     logger.LogWarning(exception,
                         "Could not remove temporary voice audio {AudioPath}", path);
@@ -464,5 +476,15 @@ internal sealed class ChannelVoiceOutboxWorker(
             start += length;
         }
         return result;
+    }
+
+    internal static string SpokenContent(string content)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(content);
+        if (content.Length <= MaxSpokenResponseCharacters) return content;
+        var prefixLength = MaxSpokenResponseCharacters - TruncationNotice.Length;
+        if (char.IsHighSurrogate(content[prefixLength - 1])
+            && char.IsLowSurrogate(content[prefixLength])) prefixLength--;
+        return content[..prefixLength].TrimEnd() + TruncationNotice;
     }
 }

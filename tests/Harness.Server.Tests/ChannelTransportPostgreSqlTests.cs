@@ -298,7 +298,8 @@ public sealed class ChannelTransportPostgreSqlTests
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
             var accountId = Guid.NewGuid();
-            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+            var bindingId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId,
                 conversation.AgentId, conversation.Id, channelMode: "voice");
             var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
             var textOutbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
@@ -340,10 +341,34 @@ public sealed class ChannelTransportPostgreSqlTests
             var delivery = Require(await voiceOutbox.ClaimAsync(CancellationToken.None));
             Assert.Equal("voice response", delivery.Content);
             Assert.Equal(new ChannelVoiceTarget("server", "channel"), delivery.Target);
+            Assert.True(delivery.BindingActive);
             await voiceOutbox.CompleteAsync(delivery, "played", null,
                 CancellationToken.None);
             Assert.Equal("played", await ScalarAsync<string>(connectionString,
                 "SELECT status FROM channel_voice_outbox WHERE id=@id", delivery.Id));
+
+            await inbox.ReceiveAsync(account,
+                Envelope("utterance-unavailable", "allowed", "second voice turn") with
+                {
+                    ChannelMode = "voice"
+                }, CancellationToken.None);
+            var secondReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await worker.ProcessAsync(secondReceipt, CancellationToken.None);
+            var secondRunId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", secondReceipt.Id);
+            await CompleteRunAsync(connectionString, secondRunId, owner.Id, conversation.Id,
+                "second voice response");
+            await voiceOutbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            await ExecuteAsync(connectionString, """
+                UPDATE channel_bindings
+                SET native_conversation_id='different-channel'
+                WHERE id=@id;
+                """, bindingId, owner.Id);
+            var changedRouteDelivery = Require(
+                await voiceOutbox.ClaimAsync(CancellationToken.None));
+            Assert.False(changedRouteDelivery.BindingActive);
+            await voiceOutbox.CompleteAsync(changedRouteDelivery, "skipped",
+                "The source voice binding has changed.", CancellationToken.None);
         }
         finally
         {

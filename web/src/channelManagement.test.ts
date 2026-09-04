@@ -53,14 +53,20 @@ test('accounts expose no credential material and enforce authentication readines
   const [account] = decodeChannelAccounts([{
     id: 'account', name: 'Community bot', type: 'discord', configuration: {},
     authenticationState: 'unconfigured', authenticationDisplayName: null,
+    voiceFollowTargetUserId: null,
     enabled: false, revision: 0, createdAt: timestamp, updatedAt: timestamp,
     bindingCount: 0,
   }])
   assert.ok(account)
   assert.deepEqual(account.configuration, {})
+  assert.equal(account.voiceFollowTargetUserId, null)
   assert.equal(accountAuthenticationReady(account), false)
   assert.equal(accountAuthenticationReady({ ...account, authenticationState: 'authenticated' }), true)
+  assert.equal(decodeChannelAccounts([{
+    ...account, voiceFollowTargetUserId: 'cloak-user-id',
+  }])[0]?.voiceFollowTargetUserId, 'cloak-user-id')
   assert.throws(() => decodeChannelAccounts([{ ...account, configuration: 'secret' }]))
+  assert.throws(() => decodeChannelAccounts([{ ...account, voiceFollowTargetUserId: '' }]))
   assert.deepEqual(decodeChannelAuthentication({
     accountId: 'account', authenticated: true, state: 'authenticated',
     displayName: 'bot', enabled: true, revision: 2,
