@@ -297,6 +297,14 @@ public sealed class ExecToolTests : IDisposable
         var property = ExecTool.ToolDefinition.InputSchema
             .GetProperty("properties").GetProperty("steer_on_complete");
         Assert.False(property.GetProperty("default").GetBoolean());
+        Assert.Contains("when supported", property.GetProperty("description").GetString(),
+            StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("safe boundary", property.GetProperty("description").GetString(),
+            StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("$TMPDIR", ExecTool.ToolDefinition.Description,
+            StringComparison.Ordinal);
+        Assert.Contains("/sys/fs/cgroup", ExecTool.ToolDefinition.Description,
+            StringComparison.Ordinal);
     }
 
     [Fact]

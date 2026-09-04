@@ -60,6 +60,7 @@ RUN apt-get update \
         fzf \
         gdb \
         gdbserver \
+        gh \
         git \
         git-lfs \
         iproute2 \

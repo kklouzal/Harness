@@ -36,6 +36,8 @@ public sealed class PlaywrightPageToolTests : IDisposable
         }).Length, 1, 5_000);
         Assert.Contains("untrusted", PlaywrightPageTool.ToolDefinition.Description,
             StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("10 minutes", PlaywrightPageTool.ToolDefinition.Description,
+            StringComparison.OrdinalIgnoreCase);
     }
 
     [Theory]
@@ -156,6 +158,26 @@ public sealed class PlaywrightPageToolTests : IDisposable
 
         Assert.Null(arguments);
         Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    [Fact]
+    public void IrrelevantFieldErrorListsAcceptedFieldsForTheAction()
+    {
+        foreach (var json in new[]
+                 {
+                     "{\"action\":\"requests\",\"limit\":10}",
+                     "{\"limit\":10,\"action\":\"requests\"}"
+                 })
+        {
+            Assert.False(PlaywrightPageTool.TryParseArguments(
+                json, out var arguments, out var error));
+
+            Assert.Null(arguments);
+            Assert.Equal(
+                "playwright_page action 'requests' does not accept 'limit'. " +
+                "Accepted fields: action, clear, filter, include_static, session.",
+                error);
+        }
     }
 
     [Fact]
@@ -571,7 +593,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     }
 
     [Fact]
-    public async Task CancelledStartedActionClosesItsOpenSession()
+    public async Task CancelledStartedActionPreservesItsOpenSession()
     {
         var workspaces = new WorkspaceSettings(_workspaceRoot);
         var entered = new TaskCompletionSource(
@@ -607,8 +629,8 @@ public sealed class PlaywrightPageToolTests : IDisposable
         cancellation.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => navigation);
-        Assert.Equal(1, closeCalls);
-        Assert.Equal("failed", (await manager.ExecuteAsync(
+        Assert.Equal(0, closeCalls);
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
             agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
     }
 
@@ -681,7 +703,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     }
 
     [Fact]
-    public async Task TimedOutActionClosesItsSessionBeforeReleasingCapacity()
+    public async Task TimedOutActionPreservesSessionUntilIdleCleanup()
     {
         var workspaces = new WorkspaceSettings(_workspaceRoot);
         var closeCalls = 0;
@@ -705,13 +727,28 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Equal("succeeded", (await manager.ExecuteAsync(
             agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
 
-        Assert.Equal("timed_out", (await manager.ExecuteAsync(
+        var timedOut = await manager.ExecuteAsync(
             agent, conversation,
             Parse("{\"action\":\"goto\",\"url\":\"https://example.com\"}"),
-            default)).Status);
-        Assert.Equal(1, closeCalls);
-        Assert.Equal("failed", (await manager.ExecuteAsync(
+            default);
+        Assert.Equal("timed_out", timedOut.Status);
+        Assert.Contains("session remains open", timedOut.Error,
+            StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("dialog_dismiss", timedOut.Error, StringComparison.Ordinal);
+        Assert.Equal(0, closeCalls);
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
             agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+
+        await manager.SweepIdleAsync(
+            DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout
+                                  + TimeSpan.FromMinutes(1),
+            default);
+
+        Assert.Equal(1, closeCalls);
+        var expired = await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default);
+        Assert.Equal("failed", expired.Status);
+        Assert.Contains("10 idle minutes", expired.Error, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

@@ -29,7 +29,7 @@ internal static class ExecTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Execute one Bash command in this agent's persistent workspace with a fixed environment and 002 umask.",
+        "Execute Bash in this agent's persistent workspace (002 umask). Use $TMPDIR for writable scratch; /tmp is read-only. Effective CPU/memory: /sys/fs/cgroup/{cpu.max,memory.max}.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -58,7 +58,7 @@ internal static class ExecTool
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Background only; opt into immediate completion steering."
+                    description = "Background only. Request native steering when supported; otherwise deliver at the next safe boundary or follow-up."
                 },
                 timeout_seconds = new
                 {

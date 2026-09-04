@@ -308,6 +308,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     internal const int MaximumSessions = 8;
     internal static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
+    private const string MissingSessionError =
+        "Browser session is not open. It may have expired after 10 idle minutes or an execution-runtime restart; call playwright_page with action 'open', then state_load if state was saved.";
 
     private readonly WorkspaceSettings _workspaces;
     private readonly TimeProvider _timeProvider;
@@ -357,7 +359,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                     ephemeralClose = true;
                 }
                 else if (arguments.Action != "open")
-                    return ResourceResult(arguments, "failed", "Browser session is not open. Call playwright_page with action 'open' first.");
+                    return ResourceResult(arguments, "failed", MissingSessionError);
                 else if (_sessions.Count >= MaximumSessions)
                     return ResourceResult(arguments, "resource_limit", $"The execution runtime already has {MaximumSessions} native browser sessions open. Close an idle session before retrying.");
                 else if (_sessions.Keys.Count(candidate =>
@@ -387,7 +389,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             lock (_sync)
             {
                 if (arguments.Action is not ("open" or "close") && !entry.Open)
-                    return ResourceResult(arguments, "failed", "Browser session is not open. Call playwright_page with action 'open' first.");
+                    return ResourceResult(arguments, "failed", MissingSessionError);
             }
             workspace = _workspaces.EnsureAgentWorkspace(agentId);
             runnerStarted = true;
@@ -399,8 +401,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                                       && result.Status != "succeeded"
                                       && !oversizedOpen
                                   || arguments.Action == "close"
-                                      && result.Status != "succeeded"
-                                  || result.Status == "timed_out";
+                                      && result.Status != "succeeded";
             var cleanupClosed = cleanupRequired && await CloseSessionBestEffortAsync(
                     workspace, conversationId, arguments.Session);
             lock (_sync)
@@ -410,13 +411,15 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                     entry.Open = result.Status == "succeeded" || oversizedOpen || !cleanupClosed;
                 else if (arguments.Action == "close")
                     entry.Open = result.Status != "succeeded" && !cleanupClosed;
-                else if (result.Status == "timed_out") entry.Open = !cleanupClosed;
             }
-            return result;
+            return result.Status == "timed_out"
+                   && arguments.Action is not ("open" or "close")
+                ? WithRetainedSessionGuidance(result)
+                : result;
         }
         catch
         {
-            if (runnerStarted)
+            if (runnerStarted && arguments.Action is "open" or "close")
             {
                 var interruptedClosed = await CloseSessionBestEffortAsync(
                     workspace!, conversationId, arguments.Session);
@@ -613,6 +616,21 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         PlaywrightPageTool.SessionLabel(arguments),
         null,
         error);
+
+    private static PlaywrightPageResult WithRetainedSessionGuidance(
+        PlaywrightPageResult result)
+    {
+        const string guidance =
+            "The browser session remains open; handle a pending dialog with dialog_accept or dialog_dismiss before retrying if needed.";
+        if (string.IsNullOrWhiteSpace(result.Error))
+            return result with { Error = guidance };
+
+        var prefixLength = Math.Max(0, ExecTool.MaxErrorLength - guidance.Length - 1);
+        var prefix = result.Error.Length <= prefixLength
+            ? result.Error
+            : result.Error[..prefixLength];
+        return result with { Error = $"{prefix} {guidance}" };
+    }
 
     private static bool IsOperationalFailure(Exception exception) =>
         exception is InvalidOperationException or IOException or UnauthorizedAccessException

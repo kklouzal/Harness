@@ -388,7 +388,7 @@ export function CronJobsView({
                 {selectionError && <small className="field-error">{selectionError}</small>}
               </section>
               <section className={`${workspaceClasses.surface} cron-timing-controls`}>
-                <div className="surface-header"><div><strong>Timing</strong><small>The first due time is globally staggered within the next UTC day; recurring runs then use the exact cadence.</small></div></div>
+                <div className="surface-header"><div><strong>Timing</strong><small>The first run is due one cadence after creation or a cadence change; recurring runs continue at that cadence.</small></div></div>
                 <DurationFields id="cron-cadence" label="Run every" value={cadence} onChange={setCadence} />
                 {cadenceError && <small className="field-error">{cadenceError}</small>}
                 <DurationFields id="cron-duration" label="Maximum run duration" value={maximumDuration} onChange={setMaximumDuration} />
@@ -399,7 +399,7 @@ export function CronJobsView({
                 </label>
                 <label className="cron-option-control" htmlFor="cron-one-shot">
                   <input checked={oneShot} disabled={saving} id="cron-one-shot" onChange={(event) => setOneShot(event.target.checked)} type="checkbox" />
-                  <span><strong>One-shot</strong><small>Run once at its automatically staggered first-run time, then remove this job and its private execution history.</small></span>
+                  <span><strong>One-shot</strong><small>Run once at its first due time, then remove this job and its private execution history.</small></span>
                 </label>
                 <p className="muted">{oneShot ? 'Cadence is retained only if this job is changed back to recurring before it runs.' : 'A running job never overlaps itself. At most one missed occurrence waits; additional missed occurrences are skipped.'}</p>
               </section>

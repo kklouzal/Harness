@@ -22,11 +22,48 @@ On the trusted LAN, `GET /api/provider-plugins/codex/authentication` returns non
 
 ## Agent execution runtime and package lifetime
 
-Foreground and durable background commands are sent over a per-Pod Unix socket to a dedicated execution sidecar. The init container creates a random control token in the socket's memory-backed `emptyDir`; both trusted processes read it, but it is neither inherited by commands nor mounted beneath a Landlock-allowed path. The sidecar has no Codex state, database credentials, identity secret, Kubernetes service-account token, or server `/tmp` mount. It and its commands run as UID/GID `1654`, with every Linux capability dropped and a read-only container root. The image includes Node.js 24.20.0, `build-essential` (`gcc`, `g++`, and `make`), CMake, GDB with gdbserver, Valgrind, strace, ccache, `pkg-config`, Bash, Git with LFS, curl, wget, jq, ripgrep, fd, fzf, Python 3 with venv support, SQLite, FFmpeg, tmux, rsync, patch, file/process/socket tools, DNS/TCP diagnostics, less, tree, `xxd`, `unzip`, `zip`, `xz`, `zstd`, the OpenSSH client, and exact-version Playwright CLI with bundled headless Chromium. The native `playwright_page` tool and the advanced `playwright-cli` escape hatch both execute inside this same sidecar; see [Browser automation](../../docs/browser-automation.md) for their bounded contract and Chromium sandbox tradeoff.
+Foreground and durable background commands are sent over a per-Pod Unix socket to a dedicated execution sidecar. The init container creates a random control token in the socket's memory-backed `emptyDir`; both trusted processes read it, but it is neither inherited by commands nor mounted beneath a Landlock-allowed path. The sidecar has no Codex state, database credentials, identity secret, Kubernetes service-account token, or server `/tmp` mount. It and its commands run as UID/GID `1654`, with every Linux capability dropped and a read-only container root. The image includes Node.js 24.20.0, `build-essential` (`gcc`, `g++`, and `make`), CMake, GDB with gdbserver, Valgrind, strace, ccache, `pkg-config`, Bash, Git with LFS, GitHub CLI, curl, wget, jq, ripgrep, fd, fzf, Python 3 with venv support, SQLite, FFmpeg, tmux, rsync, patch, file/process/socket tools, DNS/TCP diagnostics, less, tree, `xxd`, `unzip`, `zip`, `xz`, `zstd`, the OpenSSH client, and exact-version Playwright CLI with bundled headless Chromium. The native `playwright_page` tool and the advanced `playwright-cli` escape hatch both execute inside this same sidecar; see [Browser automation](../../docs/browser-automation.md) for their bounded contract and Chromium sandbox tradeoff.
 
 Commands receive deployment-selected `LANG`/`LC_ALL` and `TZ` values through `HARNESS_EXEC_LOCALE` and `HARNESS_EXEC_TIME_ZONE`, defaulting to `en_US.UTF-8` and `America/Phoenix`. The locale must exist in the image and the time zone must resolve beneath the installed IANA zoneinfo database; malformed values or an unavailable time zone fail sidecar startup. Containers share the node's kernel clock, so node NTP synchronizes absolute time but cannot supply either locale or time-zone policy.
 
 The workspace PVC remains the sole persistent agent filesystem. Source, build artifacts, `$HOME`, `$TMPDIR`, and workspace-local tools therefore survive Pod replacement. Core and the execution sidecar intentionally mount that PVC at different roots; when a workspace is accessed, Harness converts absolute `.tools/bin` links into a UUID workspace's `.tools` tree to relative links so those shims do not retain either container's mount prefix. Runtime package installation is intentionally unsupported. Add common dependencies to the `exec-runtime` image and install occasional dependencies beneath the workspace with a workspace-owned bootstrap script. Do not mount `/usr`, `/etc`, `/var/lib/dpkg`, or the whole container root on a PVC.
+
+### Optional agent-scoped GitHub authentication
+
+The image includes the official `gh` client, but Harness does not provision a
+GitHub credential. After the agent has run once and created its workspace, an
+operator may store a fine-grained, repository-scoped token in that agent's
+persistent `$HOME`. Read the token without placing it in shell history or a
+process argument, and send it to `gh` only on standard input:
+
+```bash
+read -rp 'Harness agent UUID: ' HARNESS_GITHUB_AGENT_ID
+HARNESS_EXEC_POD=$(kubectl -n harness get pods -l app.kubernetes.io/name=harness-server -o jsonpath='{.items[0].metadata.name}')
+kubectl -n harness exec "$HARNESS_EXEC_POD" -c exec-runtime -- \
+  chmod 0700 "/workspaces/$HARNESS_GITHUB_AGENT_ID/.home"
+read -rsp 'Fine-grained GitHub token: ' HARNESS_GITHUB_TOKEN && printf '\n'
+printf '%s' "$HARNESS_GITHUB_TOKEN" | kubectl -n harness exec -i "$HARNESS_EXEC_POD" -c exec-runtime -- \
+  env HOME="/workspaces/$HARNESS_GITHUB_AGENT_ID/.home" \
+  gh auth login --hostname github.com --git-protocol https --with-token
+unset HARNESS_GITHUB_TOKEN
+kubectl -n harness exec "$HARNESS_EXEC_POD" -c exec-runtime -- \
+  env HOME="/workspaces/$HARNESS_GITHUB_AGENT_ID/.home" \
+  gh auth setup-git --hostname github.com
+kubectl -n harness exec "$HARNESS_EXEC_POD" -c exec-runtime -- \
+  env HOME="/workspaces/$HARNESS_GITHUB_AGENT_ID/.home" \
+  gh auth status --hostname github.com
+unset HARNESS_EXEC_POD HARNESS_GITHUB_AGENT_ID
+```
+
+Grant only the repositories and permissions that agent needs, prefer short
+expiry, and retain a revocation path. On this headless image `gh` may store the
+token unencrypted beneath `.home/.config/gh`; the workspace backup is therefore
+credential-bearing. Never put the token in a Kubernetes Secret, manifest,
+image, Harness message, command argument, or logged environment variable.
+Shells and Chromium for the same agent can read the same workspace, so use a
+separate uncredentialed agent for hostile browsing. `gh` plus `exec` is the
+supported surface for pull requests, issues, reviews, and CI; Harness does not
+advertise redundant native `github_*` tools.
 
 The supervisor starts each command through a statically linked launcher beneath immutable `/app`; the launcher applies Landlock and signal scoping before it executes an installed binary. Landlock limits each command's persistent writable access to its selected workspace, separately permits non-executable writes to the bounded volatile `/dev/shm`, and excludes other workspaces, system-tree mutation, and runtime control files. Kubernetes keeps the runtime in a separate PID namespace from the server, applies the default seccomp profile, drops every capability, and mounts no credential-bearing volumes.
 
