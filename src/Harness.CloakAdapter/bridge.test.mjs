@@ -53,6 +53,7 @@ import {
   resolveSubconversationKind,
   resolveThreadParent,
   releaseVoiceMediaAfterDisconnect,
+  refreshAllowedVoiceSubscriptions,
   restoreVoiceMediaAfterReconnect,
   reusableActivityMessage,
   sameActivityMessageIdentity,
@@ -963,6 +964,22 @@ test('voice receive consumes already-live merged tracks and filters before PCM w
   assert.equal(utterances[0].pcm.length, 6_400)
   await assert.rejects(() => consumeVoiceFrames({}, () => true, async () => {}),
     /Invalid Cloak voice frame consumer/)
+})
+
+test('voice receive refreshes only already-present allowed speaker tracks', async () => {
+  const subscriptions = []
+  await refreshAllowedVoiceSubscriptions({
+    identity: 'bot',
+    installedIdentities: ['bot', 'allowed', 'denied'],
+    setSubscribed: async (identity, subscribed) =>
+      subscriptions.push([identity, subscribed]),
+  }, (identity) => identity === 'allowed')
+  assert.deepEqual(subscriptions, [['allowed', false], ['allowed', true]])
+
+  await assert.rejects(() => refreshAllowedVoiceSubscriptions({
+    identity: 'bot', installedIdentities: ['allowed'],
+    setSubscribed: async () => { throw new Error('gone') },
+  }, () => true), /could not refresh an allowed voice track/)
 })
 
 test('voice media follows the SDK control-plane rejoin after reconnect', async () => {

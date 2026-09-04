@@ -625,13 +625,15 @@ async function attachVoiceMedia(connection) {
   })
   voiceMedia = session
   if (session.scope === 'room') {
+    const speakerAllowed = (identity) => session === voiceMedia
+      && voiceRuntime?.speakerAllowed(connection, identity) === true
     // audio() includes tracks that subscribed while attach() was still in
     // progress as well as tracks published later. Registering an `audio`
     // listener here can miss those already-live tracks because SDK events are
     // not replayed to listeners added after attach() returns.
-    void consumeVoiceFrames(session.audio(),
-      (identity) => session === voiceMedia
-        && voiceRuntime?.speakerAllowed(connection, identity) === true,
+    try { await refreshAllowedVoiceSubscriptions(session, speakerAllowed) }
+    catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
+    void consumeVoiceFrames(session.audio(), speakerAllowed,
       (identity, pcm) => spoolVoiceUtterance(session, connection, identity, pcm))
       .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
   }
@@ -852,6 +854,27 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance) {
       if (pcm) await onUtterance(identity, pcm)
     } else segmenter.discard()
   }
+}
+
+export async function refreshAllowedVoiceSubscriptions(session, speakerAllowed) {
+  if (!session || !Array.isArray(session.installedIdentities)
+      || !validString(session.identity) || typeof session.setSubscribed !== 'function'
+      || typeof speakerAllowed !== 'function') {
+    throw new Error('Invalid Cloak voice subscription refresh.')
+  }
+  const failures = []
+  for (const identity of session.installedIdentities) {
+    if (identity === session.identity || !speakerAllowed(identity)) continue
+    // A participant can already have subscribed while VoiceMediaSession.attach
+    // is wiring its receive callback. Re-subscribing the small configured
+    // allowlist once guarantees a fresh event without cycling the room.
+    try { await session.setSubscribed(identity, false) }
+    catch (reason) { failures.push(reason) }
+    try { await session.setSubscribed(identity, true) }
+    catch (reason) { failures.push(reason) }
+  }
+  if (failures.length > 0)
+    throw new AggregateError(failures, 'Cloak could not refresh an allowed voice track.')
 }
 
 async function spoolVoiceUtterance(session, connection, identity, pcm) {
