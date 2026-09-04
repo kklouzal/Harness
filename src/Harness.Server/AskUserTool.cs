@@ -119,6 +119,12 @@ internal static class AskUserTool
                 }
                 choices.Add(new(label!, description));
             }
+            if (choices.Select(choice => choice.Label).Distinct(StringComparer.Ordinal).Count()
+                != choices.Count)
+            {
+                error = "Each ask_user choice label must be unique.";
+                return false;
+            }
             arguments = new(prompt!, choices.AsReadOnly(), allowMultiple, allowCustom);
             return true;
         }

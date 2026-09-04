@@ -2,9 +2,10 @@
 
 Harness treats `ask_user` as durable interaction state. A successful terminal
 `ask_user` call atomically completes its run and records one pending question for
-the conversation. That row remains until an ordinary user turn is admitted or
-the question is explicitly dismissed. Internal timer, cron, and job-completion
-turns do not clear or supersede it.
+the conversation. That row remains until user input is durably accepted (as a
+normal turn, standalone user message, or provider-acknowledged steering
+follow-up) or the question is explicitly dismissed. Internal timer, cron, and
+job-completion turns do not clear or supersede it.
 
 The web UI opens one owner-scoped global SSE stream. It receives the current
 pending-question set on every connection, updates the Chat badge and document
@@ -24,6 +25,8 @@ for it. Questions themselves do not expire automatically.
 Web Push is optional. When configured, Settings lets a user enable notifications
 for the current browser and independently select questions, completed turns, and
 failed/cancelled turns. Subscriptions and retry state are durable in PostgreSQL.
+A browser endpoint belongs to one Harness identity at a time, and each identity
+is limited to 32 browser subscriptions.
 Harness retries transient push-service failures at most five times, removes
 endpoints rejected as expired (`404` or `410`), retains question pushes for at
 most 24 hours at the push service, and retains other turn pushes for at most one

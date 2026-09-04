@@ -5143,6 +5143,15 @@ internal sealed class DatabaseInitializer(
             UNIQUE (owner_user_id, endpoint),
             UNIQUE (id, owner_user_id)
         );
+        -- One browser endpoint must never receive notifications for two Harness
+        -- identities. Keep the most recently seen row when upgrading a database
+        -- that predates global endpoint ownership; dependent retries cascade.
+        DELETE FROM web_push_subscriptions older
+        USING web_push_subscriptions newer
+        WHERE older.endpoint=newer.endpoint
+          AND (older.updated_at, older.id) < (newer.updated_at, newer.id);
+        CREATE UNIQUE INDEX IF NOT EXISTS web_push_subscriptions_endpoint_idx
+            ON web_push_subscriptions (endpoint);
 
         CREATE TABLE IF NOT EXISTS web_push_deliveries (
             event_id bigint NOT NULL REFERENCES user_notification_events (id) ON DELETE CASCADE,

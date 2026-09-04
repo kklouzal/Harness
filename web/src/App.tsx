@@ -1071,7 +1071,12 @@ export function App() {
       .then((items) => {
         setAgents(items)
         const requestedAgent = initialNotificationRouteRef.current?.agentId
-        const firstAgent = items.find((agent) => agent.id === requestedAgent) ?? items[0]
+        const requestedMatch = items.find((agent) => agent.id === requestedAgent)
+        if (requestedAgent && !requestedMatch) {
+          initialNotificationRouteRef.current = null
+          window.history.replaceState(null, '', window.location.pathname)
+        }
+        const firstAgent = requestedMatch ?? items[0]
         if (firstAgent) setSelectedAgentId(firstAgent.id)
       })
       .catch((reason: Error) => !controller.signal.aborted &&
@@ -2964,7 +2969,13 @@ export function App() {
   }
 
   function openChannelConversation(agentId: string, conversationId: string) {
-    if (!agentsRef.current.some((agent) => agent.id === agentId)) return
+    if (!agentsRef.current.some((agent) => agent.id === agentId)) {
+      if (agentsRef.current.length === 0) {
+        initialNotificationRouteRef.current = { agentId, conversationId }
+        setActiveView('chat')
+      }
+      return
+    }
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = {
       generation: ++unsentNavigationGenerationRef.current,
@@ -3629,6 +3640,28 @@ export function App() {
             title="Conversations"
             titleId="conversations-title"
           />
+          {pendingQuestions.length > 0 && <>
+            <p className="context-label">Needs input</p>
+            <div aria-label="Conversations needing input" className={workspaceClasses.list}>
+              {pendingQuestions.map((question) => (
+                <button
+                  aria-current={question.conversationId === selectedConversationId
+                    ? 'true' : undefined}
+                  className={`${workspaceClasses.row} conversation-needs-input`}
+                  key={question.executionId}
+                  onClick={() => openChannelConversation(
+                    question.agentId, question.conversationId)}
+                  type="button"
+                >
+                  <span className="agent-list-copy">
+                    <strong>{question.conversationTitle}</strong>
+                    <small>{question.agentName}</small>
+                  </span>
+                  <span className="needs-input-label">Needs input</span>
+                </button>
+              ))}
+            </div>
+          </>}
           {!selectedAgent && (
             <div className="empty-state padded">
               <p className="muted">No agent is available for chat.</p>

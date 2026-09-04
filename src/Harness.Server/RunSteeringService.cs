@@ -23,7 +23,8 @@ internal sealed class RunSteeringService(
     ProviderPluginDescriptorCatalog providerPlugins,
     RunSteeringCoordinator steeringCoordinator,
     RunCancellationCoordinator cancellationCoordinator,
-    AssistantDeltaBroadcaster broadcaster)
+    AssistantDeltaBroadcaster broadcaster,
+    UserNotificationBroadcaster notificationBroadcaster)
 {
     private const int MaxTranscriptBytes = 1_048_576;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -44,7 +45,11 @@ internal sealed class RunSteeringService(
         const string stateSql = """
             SELECT r.conversation_id, r.status, COALESCE(r.provider_type, p.type),
                    (SELECT octet_length(m.content)
-                    FROM messages m WHERE m.run_id=r.id AND m.role='user')
+                    FROM messages m WHERE m.run_id=r.id AND m.role='user'),
+                   (SELECT question.tool_execution_id
+                    FROM pending_user_questions question
+                    WHERE question.owner_user_id=r.owner_user_id
+                      AND question.conversation_id=r.conversation_id)
             FROM runs r
             INNER JOIN conversations c
               ON c.id=r.conversation_id AND c.owner_user_id=r.owner_user_id
@@ -57,6 +62,7 @@ internal sealed class RunSteeringService(
         string runStatus;
         string providerType;
         int transcriptBytes;
+        Guid? pendingQuestionExecutionId;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("run", runId);
@@ -68,6 +74,7 @@ internal sealed class RunSteeringService(
             runStatus = reader.GetString(1);
             providerType = reader.GetString(2);
             transcriptBytes = reader.GetInt32(3);
+            pendingQuestionExecutionId = reader.IsDBNull(4) ? null : reader.GetGuid(4);
         }
 
         const string replaySql = """
@@ -199,8 +206,12 @@ internal sealed class RunSteeringService(
         // The native provider acknowledged the exact active turn. Finish its
         // durable receipt even if the HTTP client disconnected during handoff.
         using var deliveryCommit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await MarkDeliveredAsync(runId, requestId, content, deliveryCommit.Token);
+        var clearedPendingQuestion = await MarkDeliveredAsync(
+            ownerUserId, conversationId, runId, requestId, content,
+            pendingQuestionExecutionId, deliveryCommit.Token);
         broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+        if (clearedPendingQuestion)
+            notificationBroadcaster.NotifyAttentionChanged(ownerUserId);
         return new(RunSteeringRequestStatus.Steered, conversationId);
     }
 
@@ -237,10 +248,13 @@ internal sealed class RunSteeringService(
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private async Task MarkDeliveredAsync(
+    private async Task<bool> MarkDeliveredAsync(
+        Guid ownerUserId,
+        Guid conversationId,
         Guid runId,
         string requestId,
         string content,
+        Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -258,7 +272,8 @@ internal sealed class RunSteeringService(
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("run", runId);
         command.Parameters.AddWithValue("request_id", requestId);
         command.Parameters.AddWithValue(
@@ -272,13 +287,25 @@ internal sealed class RunSteeringService(
                 WHERE run_id=@run AND request_id=@request_id
                   AND disposition='steer';
                 """;
-            await using var replay = new NpgsqlCommand(replaySql, connection);
+            await using var replay = new NpgsqlCommand(replaySql, connection, transaction);
             replay.Parameters.AddWithValue("run", runId);
             replay.Parameters.AddWithValue("request_id", requestId);
             if (await replay.ExecuteScalarAsync(cancellationToken) is not true)
                 throw new InvalidOperationException(
                     "Steering delivery could not be committed to the transcript.");
+            await transaction.CommitAsync(cancellationToken);
+            return false;
         }
+
+        // A provider-acknowledged steering follow-up is durable user activity just
+        // like a newly admitted turn. Clear an older ask_user in the same atomic
+        // receipt so a crash cannot leave the conversation stuck as needing input.
+        var clearedPendingQuestion = pendingQuestionExecutionId is not null
+            && await PendingUserQuestionStore.ClearAsync(
+                connection, transaction, ownerUserId, conversationId,
+                pendingQuestionExecutionId, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return clearedPendingQuestion;
     }
 
     private static async Task ConvertPendingToRestartAsync(

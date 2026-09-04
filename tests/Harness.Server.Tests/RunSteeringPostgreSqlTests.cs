@@ -25,6 +25,12 @@ public sealed class RunSteeringPostgreSqlTests
                 connectionString, owner.Id, conversation.Id, turn.Run.Id, "codex");
 
             var coordinator = factory.Services.GetRequiredService<RunSteeringCoordinator>();
+            var notificationBroadcaster = factory.Services
+                .GetRequiredService<UserNotificationBroadcaster>();
+            using var notificationSubscription = notificationBroadcaster.Subscribe(owner.Id);
+            Assert.NotNull(notificationSubscription);
+            var pendingExecutionId = await InsertPendingQuestionAsync(
+                connectionString, owner.Id, conversation.Id, conversation.AgentId);
             using var registration = coordinator.Register(turn.Run.Id);
             const string requestId = "queued-turn-steer-1";
             const string followUp = "Use the queued follow-up now";
@@ -48,6 +54,16 @@ public sealed class RunSteeringPostgreSqlTests
                 Assert.Equal("steered",
                     body.RootElement.GetProperty("disposition").GetString());
             }
+            Assert.Null(await ScalarOrDefaultAsync<Guid>(connectionString,
+                "SELECT tool_execution_id FROM pending_user_questions WHERE conversation_id=@id",
+                conversation.Id));
+            Assert.False(await ScalarAsync<bool>(connectionString, """
+                SELECT EXISTS (SELECT 1 FROM user_notification_events
+                               WHERE question_execution_id=@id);
+                """, pendingExecutionId));
+            var attention = await notificationSubscription!.Reader.ReadAsync()
+                .AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.True(attention.AttentionChanged);
 
             using (var replay = await client.PostAsJsonAsync(
                        $"/api/runs/{turn.Run.Id}/steer",
@@ -173,6 +189,48 @@ public sealed class RunSteeringPostgreSqlTests
         Assert.True(await command.ExecuteNonQueryAsync() >= 2);
     }
 
+    private static async Task<Guid> InsertPendingQuestionAsync(
+        string connectionString,
+        Guid ownerId,
+        Guid conversationId,
+        Guid agentId)
+    {
+        var runId = Guid.NewGuid();
+        var executionId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, status)
+            VALUES (@run, @owner, @conversation, 'succeeded');
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id,
+                sequence, run_sequence, provider_call_id, provider_turn_id,
+                provider_tool_name, provider_arguments_json,
+                provider_result_content, command, status, exit_code,
+                requested_at, completed_at)
+            VALUES (
+                @execution, @owner, @agent, @conversation, @run,
+                1, 1, 'pending-steering-question', @turn,
+                'ask_user', '{"prompt":"Continue?","choices":[{"label":"Yes"},{"label":"No"}]}',
+                '{"status":"awaiting_user"}', 'ask_user', 'succeeded', 0,
+                clock_timestamp() - interval '1 second', clock_timestamp());
+            INSERT INTO pending_user_questions (
+                conversation_id, owner_user_id, run_id, tool_execution_id)
+            VALUES (@conversation, @owner, @run, @execution);
+            INSERT INTO user_notification_events (
+                owner_user_id, conversation_id, run_id, question_execution_id, kind)
+            VALUES (@owner, @conversation, @run, @execution, 'needs_input');
+            """, connection);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("execution", executionId);
+        command.Parameters.AddWithValue("turn", Guid.NewGuid());
+        await command.ExecuteNonQueryAsync();
+        return executionId;
+    }
+
     private static async Task<T> ScalarAsync<T>(
         string connectionString,
         string sql,
@@ -183,6 +241,18 @@ public sealed class RunSteeringPostgreSqlTests
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", id);
         return (T)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<T?> ScalarOrDefaultAsync<T>(
+        string connectionString,
+        string sql,
+        Guid id) where T : struct
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", id);
+        return await command.ExecuteScalarAsync() is T value ? value : null;
     }
 
     private static int Count(string value, string fragment) =>

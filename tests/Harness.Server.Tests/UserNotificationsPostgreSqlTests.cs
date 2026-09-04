@@ -1,6 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
@@ -9,6 +12,137 @@ namespace Harness.Server.Tests;
 
 public sealed class UserNotificationsPostgreSqlTests
 {
+    [PostgreSqlFact]
+    public async Task PushSubscriptionsAreBoundedAndEndpointOwnershipTransfers()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"push-owner-{Guid.NewGuid():N}", "Push Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"push-other-{Guid.NewGuid():N}", "Push Other"));
+        var keys = P256Keys();
+        var settings = new WebPushSettings(
+            true, keys.Public, keys.Private, "mailto:operator@example.test");
+        try
+        {
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var fill = new NpgsqlCommand("""
+                    INSERT INTO web_push_subscriptions (
+                        id, owner_user_id, endpoint, p256dh, auth)
+                    SELECT gen_random_uuid(), @owner,
+                           'https://fcm.googleapis.com/fcm/send/existing-' || ordinal,
+                           @p256dh, @auth
+                    FROM generate_series(1, @maximum) ordinal;
+                    """, connection);
+                fill.Parameters.AddWithValue("owner", owner.Id);
+                fill.Parameters.AddWithValue("p256dh", keys.Public);
+                fill.Parameters.AddWithValue("auth", Encode(new byte[16]));
+                fill.Parameters.AddWithValue(
+                    "maximum", UserNotificationEndpoints.MaxPushSubscriptionsPerOwner);
+                Assert.Equal(UserNotificationEndpoints.MaxPushSubscriptionsPerOwner,
+                    await fill.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
+            }
+
+            await using var ownerFactory = PushFactory(connectionString, owner, settings);
+            using var ownerClient = ownerFactory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(ownerClient);
+            var request = new
+            {
+                endpoint = "https://fcm.googleapis.com/fcm/send/overflow",
+                p256dh = keys.Public,
+                auth = Encode(new byte[16]),
+                notifyNeedsInput = true,
+                notifyTurnCompleted = false,
+                notifyTurnFailed = true
+            };
+            using (var overflow = await ownerClient.PostAsJsonAsync(
+                       "/api/push/subscriptions", request,
+                       TestContext.Current.CancellationToken))
+                Assert.Equal(HttpStatusCode.Conflict, overflow.StatusCode);
+
+            var pendingDeliveryRunId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var queueDelivery = new NpgsqlCommand("""
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                    VALUES (@run, @owner, @conversation, 'succeeded');
+                    WITH notification AS (
+                        INSERT INTO user_notification_events (
+                            owner_user_id, conversation_id, run_id, kind)
+                        VALUES (@owner, @conversation, @run, 'turn_completed')
+                        RETURNING id)
+                    INSERT INTO web_push_deliveries (
+                        event_id, subscription_id, owner_user_id)
+                    SELECT notification.id, subscription.id, subscription.owner_user_id
+                    FROM notification
+                    JOIN web_push_subscriptions subscription
+                      ON subscription.owner_user_id=@owner
+                     AND subscription.endpoint=@endpoint;
+                    """, connection);
+                queueDelivery.Parameters.AddWithValue("run", pendingDeliveryRunId);
+                queueDelivery.Parameters.AddWithValue("owner", owner.Id);
+                queueDelivery.Parameters.AddWithValue("conversation", conversation.Id);
+                queueDelivery.Parameters.AddWithValue(
+                    "endpoint", "https://fcm.googleapis.com/fcm/send/existing-1");
+                Assert.Equal(2, await queueDelivery.ExecuteNonQueryAsync(
+                    TestContext.Current.CancellationToken));
+            }
+
+            var existingRequest = new
+            {
+                endpoint = "https://fcm.googleapis.com/fcm/send/existing-1",
+                request.p256dh,
+                request.auth,
+                request.notifyNeedsInput,
+                request.notifyTurnCompleted,
+                request.notifyTurnFailed
+            };
+            using (var update = await ownerClient.PostAsJsonAsync(
+                       "/api/push/subscriptions", existingRequest,
+                       TestContext.Current.CancellationToken))
+                update.EnsureSuccessStatusCode();
+            Assert.False(await ExistsAsync(connectionString, """
+                SELECT EXISTS (
+                    SELECT 1 FROM web_push_deliveries delivery
+                    JOIN user_notification_events event ON event.id=delivery.event_id
+                    WHERE event.run_id=@id);
+                """, pendingDeliveryRunId));
+
+            await using var otherFactory = PushFactory(connectionString, other, settings);
+            using var otherClient = otherFactory.CreateClient();
+            using (var transfer = await otherClient.PostAsJsonAsync(
+                       "/api/push/subscriptions", existingRequest,
+                       TestContext.Current.CancellationToken))
+                transfer.EnsureSuccessStatusCode();
+
+            await using var verify = new NpgsqlConnection(connectionString);
+            await verify.OpenAsync(TestContext.Current.CancellationToken);
+            await using var counts = new NpgsqlCommand("""
+                SELECT count(*) FILTER (WHERE owner_user_id=@owner),
+                       count(*) FILTER (WHERE owner_user_id=@other),
+                       count(*) FILTER (WHERE endpoint=@endpoint)
+                FROM web_push_subscriptions
+                WHERE owner_user_id IN (@owner, @other);
+                """, verify);
+            counts.Parameters.AddWithValue("owner", owner.Id);
+            counts.Parameters.AddWithValue("other", other.Id);
+            counts.Parameters.AddWithValue("endpoint", existingRequest.endpoint);
+            await using var reader = await counts.ExecuteReaderAsync(
+                TestContext.Current.CancellationToken);
+            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+            Assert.Equal(31, reader.GetInt64(0));
+            Assert.Equal(1, reader.GetInt64(1));
+            Assert.Equal(1, reader.GetInt64(2));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task PostingStandaloneUserMessageAlsoClearsPendingQuestion()
     {
@@ -211,13 +345,14 @@ public sealed class UserNotificationsPostgreSqlTests
                         id, owner_user_id, agent_id, conversation_id, run_id,
                         sequence, run_sequence, provider_call_id, provider_turn_id,
                         provider_tool_name, provider_arguments_json,
-                        provider_result_content, command, status, exit_code, completed_at)
+                        provider_result_content, command, status, exit_code,
+                        requested_at, completed_at)
                     VALUES (
                         @execution, @owner, @agent, @conversation, @run,
                         1, 1, 'pending-question', @turn,
                         'ask_user', '{"prompt":"Continue?","choices":[{"label":"Yes"},{"label":"No"}]}',
                         '{"status":"awaiting_user"}', 'ask_user', 'succeeded', 0,
-                        clock_timestamp());
+                        clock_timestamp() - interval '1 second', clock_timestamp());
                     INSERT INTO pending_user_questions (
                         conversation_id, owner_user_id, run_id, tool_execution_id)
                     VALUES (@conversation, @owner, @run, @execution);
@@ -304,13 +439,14 @@ public sealed class UserNotificationsPostgreSqlTests
                         id, owner_user_id, agent_id, conversation_id, run_id,
                         sequence, run_sequence, provider_call_id, provider_turn_id,
                         provider_tool_name, provider_arguments_json,
-                        provider_result_content, command, status, exit_code, completed_at)
+                        provider_result_content, command, status, exit_code,
+                        requested_at, completed_at)
                     VALUES (
                         @execution, @owner, @agent, @conversation, @run,
                         1, 1, 'historical-question', @turn,
                         'ask_user', '{"prompt":"Continue?","choices":[{"label":"Yes"},{"label":"No"}]}',
                         '{"status":"awaiting_user"}', 'ask_user', 'succeeded', 0,
-                        clock_timestamp());
+                        clock_timestamp() - interval '1 second', clock_timestamp());
                     DELETE FROM harness_schema_migrations
                     WHERE name='2026-09-04-pending-user-question-backfill';
                     """, connection);
@@ -378,13 +514,14 @@ public sealed class UserNotificationsPostgreSqlTests
                 id, owner_user_id, agent_id, conversation_id, run_id,
                 sequence, run_sequence, provider_call_id, provider_turn_id,
                 provider_tool_name, provider_arguments_json,
-                provider_result_content, command, status, exit_code, completed_at)
+                provider_result_content, command, status, exit_code,
+                requested_at, completed_at)
             VALUES (
                 @execution, @owner, @agent, @conversation, @run,
                 1, 1, 'pending-question', @turn,
                 'ask_user', '{"prompt":"Continue?","choices":[{"label":"Yes"},{"label":"No"}]}',
                 '{"status":"awaiting_user"}', 'ask_user', 'succeeded', 0,
-                clock_timestamp());
+                clock_timestamp() - interval '1 second', clock_timestamp());
             INSERT INTO pending_user_questions (
                 conversation_id, owner_user_id, run_id, tool_execution_id)
             VALUES (@conversation, @owner, @run, @execution);
@@ -409,4 +546,22 @@ public sealed class UserNotificationsPostgreSqlTests
         return (bool)(await command.ExecuteScalarAsync(
             TestContext.Current.CancellationToken))!;
     }
+
+    private static DatabaseApplicationFactory PushFactory(
+        string connectionString, CurrentUser owner, WebPushSettings settings) =>
+        new(connectionString, owner, configureServices: services =>
+        {
+            services.RemoveAll<WebPushSettings>();
+            services.AddSingleton(settings);
+        });
+
+    private static (string Public, string Private) P256Keys()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var parameters = key.ExportParameters(true);
+        return (Encode([4, .. parameters.Q.X!, .. parameters.Q.Y!]), Encode(parameters.D!));
+    }
+
+    private static string Encode(byte[] value) => Convert.ToBase64String(value)
+        .TrimEnd('=').Replace('+', '-').Replace('/', '_');
 }

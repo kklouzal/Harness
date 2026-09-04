@@ -3106,6 +3106,9 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         if (executionId is null) return;
+        _ = await PendingUserQuestionStore.ClearAsync(
+            connection, transaction, claim.OwnerUserId, claim.ConversationId,
+            null, cancellationToken);
         const string sql = """
             INSERT INTO pending_user_questions (
                 conversation_id, owner_user_id, run_id, tool_execution_id)

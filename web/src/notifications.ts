@@ -126,7 +126,7 @@ function subscriptionUsesKey(subscription: PushSubscription, value: string): boo
   return bytes.length === expected.length && bytes.every((byte, index) => byte === expected[index])
 }
 
-async function removeSavedSubscription(subscription: PushSubscription): Promise<void> {
+async function removeSavedSubscription(subscription?: PushSubscription | null): Promise<void> {
   const id = localStorage.getItem(subscriptionIdKey)
   if (id) {
     try {
@@ -135,7 +135,7 @@ async function removeSavedSubscription(subscription: PushSubscription): Promise<
       // Unsubscribing in the browser invalidates the endpoint even if server cleanup fails.
     }
   }
-  await subscription.unsubscribe()
+  if (subscription) await subscription.unsubscribe()
   localStorage.removeItem(subscriptionIdKey)
 }
 
@@ -165,11 +165,19 @@ export async function inspectPushState(
   if (!configuration.available || !configuration.publicKey || !window.isSecureContext ||
       !('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window))
     return 'unavailable'
-  if (Notification.permission === 'denied') return 'denied'
+  if (Notification.permission === 'denied') {
+    const registration = await navigator.serviceWorker.getRegistration('/')
+    const subscription = await registration?.pushManager.getSubscription()
+    await removeSavedSubscription(subscription)
+    return 'denied'
+  }
   const registration = await registerHarnessServiceWorker()
   const subscription = await registration?.pushManager.getSubscription()
   if (!subscription) return 'disabled'
-  if (!subscriptionUsesKey(subscription, configuration.publicKey)) return 'disabled'
+  if (!subscriptionUsesKey(subscription, configuration.publicKey)) {
+    await removeSavedSubscription(subscription)
+    return 'disabled'
+  }
   await saveSubscription(subscription, preferences)
   return 'enabled'
 }
@@ -206,6 +214,5 @@ export async function updatePushPreferences(preferences: PushPreferences): Promi
 export async function disablePush(): Promise<void> {
   const registration = await navigator.serviceWorker.ready
   const subscription = await registration.pushManager.getSubscription()
-  if (subscription) await removeSavedSubscription(subscription)
-  else localStorage.removeItem(subscriptionIdKey)
+  await removeSavedSubscription(subscription)
 }

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Xunit;
@@ -9,6 +10,7 @@ public sealed class UserNotificationsTests
     [Fact]
     public void WebPushConfigurationIsOptionalButNeverPartiallyEnabled()
     {
+        var keys = P256Keys();
         var disabled = WebPushSettings.FromConfiguration(new ConfigurationBuilder().Build());
         Assert.False(disabled.Enabled);
         Assert.False(WebPushSettings.FromConfiguration(new ConfigurationBuilder()
@@ -20,41 +22,56 @@ public sealed class UserNotificationsTests
             }).Build()).Enabled);
 
         var partial = new ConfigurationBuilder().AddInMemoryCollection(
-            new Dictionary<string, string?> { ["WebPush:PublicKey"] = Key(65) }).Build();
+            new Dictionary<string, string?> { ["WebPush:PublicKey"] = keys.Public }).Build();
         Assert.Throws<InvalidOperationException>(() =>
             WebPushSettings.FromConfiguration(partial));
 
         var enabled = WebPushSettings.FromConfiguration(new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["WebPush:PublicKey"] = Key(65),
-                ["WebPush:PrivateKey"] = Key(32),
+                ["WebPush:PublicKey"] = keys.Public,
+                ["WebPush:PrivateKey"] = keys.Private,
                 ["WebPush:Subject"] = "https://harness.example.test"
             }).Build());
         Assert.True(enabled.Enabled);
         Assert.Equal(65, WebPushSettings.DecodeBase64Url(enabled.PublicKey!)!.Length);
+
+        var mismatched = P256Keys();
+        Assert.Throws<InvalidOperationException>(() =>
+            WebPushSettings.FromConfiguration(new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["WebPush:PublicKey"] = keys.Public,
+                    ["WebPush:PrivateKey"] = mismatched.Private,
+                    ["WebPush:Subject"] = "mailto:operator@example.test"
+                }).Build()));
     }
 
     [Fact]
     public void PushSubscriptionsAcceptOnlyKnownHttpsServicesAndExactKeyMaterial()
     {
+        var publicKey = P256Keys().Public;
         Assert.True(UserNotificationEndpoints.TryValidateSubscription(new(
-            "https://fcm.googleapis.com/fcm/send/example", Key(65), Key(16)),
+            "https://fcm.googleapis.com/fcm/send/example", publicKey, Key(16)),
             out var endpoint, out var error), error);
         Assert.Equal("fcm.googleapis.com", endpoint!.Host);
 
         Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
-            "http://fcm.googleapis.com/fcm/send/example", Key(65), Key(16)),
+            "http://fcm.googleapis.com/fcm/send/example", publicKey, Key(16)),
             out _, out _));
         Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
-            "https://127.0.0.1/push", Key(65), Key(16)), out _, out _));
+            "https://127.0.0.1/push", publicKey, Key(16)), out _, out _));
         Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
-            "https://fcm.googleapis.com:8443/push", Key(65), Key(16)), out _, out _));
+            "https://fcm.googleapis.com:8443/push", publicKey, Key(16)), out _, out _));
         Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
             "https://fcm.googleapis.com/fcm/send/example", Key(64), Key(16)),
             out _, out _));
         Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
-            "https://fcm.googleapis.com/fcm/send/example", $" {Key(65)}", Key(16)),
+            "https://fcm.googleapis.com/fcm/send/example", $" {publicKey}", Key(16)),
+            out _, out _));
+        Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
+            "https://fcm.googleapis.com/fcm/send/example",
+            Encode([4, .. new byte[64]]), Key(16)),
             out _, out _));
         Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
             "https://fcm.googleapis.com/fcm/send/example", null!, Key(16)),
@@ -76,6 +93,24 @@ public sealed class UserNotificationsTests
         var item = await a!.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1));
         Assert.True(item.AttentionChanged);
         Assert.False(b!.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task OwnerBroadcasterEnforcesItsConnectionCapUnderConcurrency()
+    {
+        using var broadcaster = new UserNotificationBroadcaster();
+        var owner = Guid.NewGuid();
+        var subscriptions = await Task.WhenAll(Enumerable.Range(0, 64)
+            .Select(_ => Task.Run(() => broadcaster.Subscribe(owner))));
+
+        var accepted = subscriptions.Where(subscription => subscription is not null).ToArray();
+        Assert.Equal(UserNotificationBroadcaster.MaxSubscribersPerOwner, accepted.Length);
+        Assert.Null(broadcaster.Subscribe(owner));
+
+        accepted[0]!.Dispose();
+        using var replacement = broadcaster.Subscribe(owner);
+        Assert.NotNull(replacement);
+        foreach (var subscription in accepted.Skip(1)) subscription!.Dispose();
     }
 
     [Fact]
@@ -104,5 +139,15 @@ public sealed class UserNotificationsTests
 
     private static string Key(int bytes) => Convert.ToBase64String(
             Enumerable.Range(0, bytes).Select(value => (byte)value).ToArray())
+        .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static (string Public, string Private) P256Keys()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var parameters = key.ExportParameters(true);
+        return (Encode([4, .. parameters.Q.X!, .. parameters.Q.Y!]), Encode(parameters.D!));
+    }
+
+    private static string Encode(byte[] value) => Convert.ToBase64String(value)
         .TrimEnd('=').Replace('+', '-').Replace('/', '_');
 }

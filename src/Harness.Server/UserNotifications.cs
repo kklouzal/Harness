@@ -1,5 +1,5 @@
-using System.Collections.Concurrent;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -94,25 +94,29 @@ internal sealed record UserNotification(
 internal sealed class UserNotificationBroadcaster : IDisposable
 {
     internal const int MaxSubscribersPerOwner = 8;
-    private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<Guid, Channel<Event>>> _owners = [];
-    private int _disposed;
+    private readonly object _gate = new();
+    private readonly Dictionary<Guid, Dictionary<Guid, Channel<Event>>> _owners = [];
+    private bool _disposed;
 
     internal Subscription? Subscribe(Guid ownerUserId)
     {
-        if (Volatile.Read(ref _disposed) != 0) return null;
-        var owner = _owners.GetOrAdd(ownerUserId, _ => []);
-        if (owner.Count >= MaxSubscribersPerOwner) return null;
-        var id = Guid.NewGuid();
-        var channel = Channel.CreateBounded<Event>(new BoundedChannelOptions(64)
+        lock (_gate)
         {
-            SingleReader = true,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.DropOldest,
-            AllowSynchronousContinuations = false
-        });
-        return owner.TryAdd(id, channel)
-            ? new Subscription(this, ownerUserId, id, channel.Reader)
-            : null;
+            if (_disposed) return null;
+            if (!_owners.TryGetValue(ownerUserId, out var owner))
+                _owners.Add(ownerUserId, owner = []);
+            if (owner.Count >= MaxSubscribersPerOwner) return null;
+            var id = Guid.NewGuid();
+            var channel = Channel.CreateBounded<Event>(new BoundedChannelOptions(64)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.DropOldest,
+                AllowSynchronousContinuations = false
+            });
+            owner.Add(id, channel);
+            return new Subscription(this, ownerUserId, id, channel.Reader);
+        }
     }
 
     internal void Publish(Guid ownerUserId, UserNotification notification) =>
@@ -123,24 +127,38 @@ internal sealed class UserNotificationBroadcaster : IDisposable
 
     private void Broadcast(Guid ownerUserId, Event value)
     {
-        if (!_owners.TryGetValue(ownerUserId, out var owner)) return;
-        foreach (var channel in owner.Values) channel.Writer.TryWrite(value);
+        Channel<Event>[] channels;
+        lock (_gate)
+        {
+            if (!_owners.TryGetValue(ownerUserId, out var owner)) return;
+            channels = [.. owner.Values];
+        }
+        foreach (var channel in channels) channel.Writer.TryWrite(value);
     }
 
     private void Unsubscribe(Guid ownerUserId, Guid id)
     {
-        if (!_owners.TryGetValue(ownerUserId, out var owner)
-            || !owner.TryRemove(id, out var channel)) return;
+        Channel<Event>? channel;
+        lock (_gate)
+        {
+            if (!_owners.TryGetValue(ownerUserId, out var owner)
+                || !owner.Remove(id, out channel)) return;
+            if (owner.Count == 0) _owners.Remove(ownerUserId);
+        }
         channel.Writer.TryComplete();
-        if (owner.IsEmpty) _owners.TryRemove(new(ownerUserId, owner));
     }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        foreach (var owner in _owners.Values)
-            foreach (var channel in owner.Values) channel.Writer.TryComplete();
-        _owners.Clear();
+        Channel<Event>[] channels;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            channels = [.. _owners.Values.SelectMany(owner => owner.Values)];
+            _owners.Clear();
+        }
+        foreach (var channel in channels) channel.Writer.TryComplete();
     }
 
     internal sealed record Event(UserNotification? Notification, bool AttentionChanged);
@@ -176,7 +194,9 @@ internal sealed record WebPushSettings(
         if (publicKey is null || privateKey is null || subject is null)
             throw new InvalidOperationException(
                 "WebPush:PublicKey, WebPush:PrivateKey, and WebPush:Subject must be configured together.");
-        if (DecodeBase64Url(publicKey)?.Length != 65 || DecodeBase64Url(privateKey)?.Length != 32)
+        var publicKeyBytes = DecodeBase64Url(publicKey);
+        var privateKeyBytes = DecodeBase64Url(privateKey);
+        if (!IsMatchingP256KeyPair(publicKeyBytes, privateKeyBytes))
             throw new InvalidOperationException("Web Push VAPID keys are invalid.");
         if (!Uri.TryCreate(subject, UriKind.Absolute, out var subjectUri)
             || subjectUri.Scheme is not ("https" or "mailto"))
@@ -205,11 +225,52 @@ internal sealed record WebPushSettings(
             return null;
         }
     }
+
+    internal static bool IsValidP256PublicKey(byte[]? value)
+    {
+        if (value is not { Length: 65 } || value[0] != 4) return false;
+        try
+        {
+            using var key = ECDiffieHellman.Create(new ECParameters
+            {
+                Curve = ECCurve.NamedCurves.nistP256,
+                Q = new ECPoint { X = value[1..33], Y = value[33..65] }
+            });
+            _ = key.ExportSubjectPublicKeyInfo();
+            return true;
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsMatchingP256KeyPair(byte[]? publicKey, byte[]? privateKey)
+    {
+        if (!IsValidP256PublicKey(publicKey) || privateKey is not { Length: 32 }) return false;
+        try
+        {
+            using var key = ECDsa.Create(new ECParameters
+            {
+                Curve = ECCurve.NamedCurves.nistP256,
+                D = privateKey
+            });
+            var derived = key.ExportParameters(false).Q;
+            return derived.X is not null && derived.Y is not null
+                && CryptographicOperations.FixedTimeEquals(derived.X, publicKey![1..33])
+                && CryptographicOperations.FixedTimeEquals(derived.Y, publicKey[33..65]);
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
+    }
 }
 
 internal static class UserNotificationEndpoints
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    internal const int MaxPushSubscriptionsPerOwner = 32;
 
     internal static void MapUserNotifications(this WebApplication app)
     {
@@ -278,7 +339,7 @@ internal static class UserNotificationEndpoints
                     if (item.Notification is not null)
                         await WriteEventAsync(context.Response, "notification",
                             item.Notification, cancellationToken);
-                    if (item.AttentionChanged || item.Notification is not null)
+                    if (item.AttentionChanged || item.Notification?.Kind == "needs_input")
                         await WriteAttentionAsync(context.Response, await ReadPendingQuestionsAsync(
                             configuration.GetConnectionString("Postgres"), currentIdentity.User.Id,
                             cancellationToken), cancellationToken);
@@ -337,8 +398,13 @@ internal static class UserNotificationEndpoints
             INSERT INTO web_push_subscriptions (
                 id, owner_user_id, endpoint, p256dh, auth,
                 notify_needs_input, notify_turn_completed, notify_turn_failed)
-            VALUES (@id, @owner, @endpoint, @p256dh, @auth,
-                    @needs_input, @turn_completed, @turn_failed)
+            SELECT @id, @owner, @endpoint, @p256dh, @auth,
+                   @needs_input, @turn_completed, @turn_failed
+            WHERE EXISTS (
+                      SELECT 1 FROM web_push_subscriptions
+                      WHERE owner_user_id=@owner AND endpoint=@endpoint)
+               OR (SELECT count(*) < @maximum
+                   FROM web_push_subscriptions WHERE owner_user_id=@owner)
             ON CONFLICT (owner_user_id, endpoint) DO UPDATE
             SET p256dh=EXCLUDED.p256dh, auth=EXCLUDED.auth,
                 notify_needs_input=EXCLUDED.notify_needs_input,
@@ -350,7 +416,19 @@ internal static class UserNotificationEndpoints
         await using var connection = new NpgsqlConnection(
             configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var serialize = new NpgsqlCommand("""
+            SELECT pg_advisory_xact_lock(hashtextextended(@endpoint, 0));
+            DELETE FROM web_push_subscriptions
+            WHERE endpoint=@endpoint AND owner_user_id<>@owner;
+            SELECT id FROM users WHERE id=@owner FOR UPDATE;
+            """, connection, transaction))
+        {
+            serialize.Parameters.AddWithValue("endpoint", endpoint!.AbsoluteUri);
+            serialize.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            await serialize.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", Guid.NewGuid());
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
         command.Parameters.AddWithValue("endpoint", endpoint!.AbsoluteUri);
@@ -359,8 +437,34 @@ internal static class UserNotificationEndpoints
         command.Parameters.AddWithValue("needs_input", request.NotifyNeedsInput);
         command.Parameters.AddWithValue("turn_completed", request.NotifyTurnCompleted);
         command.Parameters.AddWithValue("turn_failed", request.NotifyTurnFailed);
-        var id = (Guid)(await command.ExecuteScalarAsync(cancellationToken))!;
-        return Results.Ok(new { id });
+        command.Parameters.AddWithValue("maximum", MaxPushSubscriptionsPerOwner);
+        var id = await command.ExecuteScalarAsync(cancellationToken);
+        if (id is not Guid subscriptionId)
+            return Results.Conflict(new
+            {
+                error = $"At most {MaxPushSubscriptionsPerOwner} browser subscriptions are allowed."
+            });
+        await using (var prune = new NpgsqlCommand("""
+            DELETE FROM web_push_deliveries delivery
+            USING user_notification_events event
+            WHERE delivery.subscription_id=@subscription
+              AND delivery.event_id=event.id
+              AND delivery.delivered_at IS NULL AND delivery.abandoned_at IS NULL
+              AND ((event.kind IN ('needs_input', 'needs_input_reminder')
+                    AND NOT @needs_input)
+                OR (event.kind='turn_completed' AND NOT @turn_completed)
+                OR (event.kind IN ('turn_failed', 'turn_cancelled')
+                    AND NOT @turn_failed));
+            """, connection, transaction))
+        {
+            prune.Parameters.AddWithValue("subscription", subscriptionId);
+            prune.Parameters.AddWithValue("needs_input", request.NotifyNeedsInput);
+            prune.Parameters.AddWithValue("turn_completed", request.NotifyTurnCompleted);
+            prune.Parameters.AddWithValue("turn_failed", request.NotifyTurnFailed);
+            await prune.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return Results.Ok(new { id = subscriptionId });
     }
 
     private static async Task<IResult> DeleteSubscriptionAsync(
@@ -397,7 +501,8 @@ internal static class UserNotificationEndpoints
             error = "The browser returned an unsupported push endpoint.";
             return false;
         }
-        if (WebPushSettings.DecodeBase64Url(request.P256dh)?.Length != 65
+        if (!WebPushSettings.IsValidP256PublicKey(
+                WebPushSettings.DecodeBase64Url(request.P256dh))
             || WebPushSettings.DecodeBase64Url(request.Auth)?.Length != 16)
         {
             error = "The browser returned invalid push encryption keys.";
@@ -486,6 +591,7 @@ internal sealed class UserNotificationWorker(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await readiness.WaitAsync(stoppingToken);
+        var nextCleanupAt = DateTime.MinValue;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -493,6 +599,11 @@ internal sealed class UserNotificationWorker(
                 await EnqueueDueRemindersAsync(stoppingToken);
                 await PublishEventsAsync(stoppingToken);
                 if (_pushClient is not null) await DeliverPushAsync(stoppingToken);
+                if (DateTime.UtcNow >= nextCleanupAt)
+                {
+                    await CleanupAsync(stoppingToken);
+                    nextCleanupAt = DateTime.UtcNow.AddHours(6);
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -569,18 +680,14 @@ internal sealed class UserNotificationWorker(
             await reader.DisposeAsync();
             await transaction.CommitAsync(cancellationToken);
         }
-        foreach (var id in ids)
-        {
-            var notification = await ReadNotificationAsync(id, cancellationToken);
-            if (notification is null) continue;
+        foreach (var notification in await ReadNotificationsAsync(ids, cancellationToken))
             broadcaster.Publish(notification.OwnerUserId, notification);
-        }
-        if (ids.Count > 0) await CleanupAsync(cancellationToken);
     }
 
-    private async Task<UserNotification?> ReadNotificationAsync(
-        long id, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<UserNotification>> ReadNotificationsAsync(
+        IReadOnlyCollection<long> ids, CancellationToken cancellationToken)
     {
+        if (ids.Count == 0) return [];
         const string sql = """
             SELECT event.id, event.owner_user_id, event.kind, event.conversation_id,
                    conversation.agent_id, event.run_id,
@@ -591,19 +698,21 @@ internal sealed class UserNotificationWorker(
               AND conversation.owner_user_id=event.owner_user_id
             JOIN agents agent ON agent.id=conversation.agent_id
               AND agent.owner_user_id=conversation.owner_user_id
-            WHERE event.id=@id;
+            WHERE event.id=ANY(@ids)
+            ORDER BY event.created_at, event.id;
             """;
+        var notifications = new List<UserNotification>(ids.Count);
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("ids", ids.ToArray());
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken)
-            ? new(reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3),
+        while (await reader.ReadAsync(cancellationToken))
+            notifications.Add(new(reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3),
                 reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetGuid(5),
                 reader.IsDBNull(6) ? null : reader.GetGuid(6), reader.GetString(7),
-                reader.GetString(8), reader.GetDateTime(9))
-            : null;
+                reader.GetString(8), reader.GetDateTime(9)));
+        return notifications;
     }
 
     private async Task DeliverPushAsync(CancellationToken cancellationToken)
@@ -633,6 +742,12 @@ internal sealed class UserNotificationWorker(
                     AND event.created_at >= clock_timestamp() - interval '24 hours')
                 OR (event.kind NOT IN ('needs_input', 'needs_input_reminder')
                     AND event.created_at >= clock_timestamp() - interval '1 hour'))
+              AND ((event.kind IN ('needs_input', 'needs_input_reminder')
+                    AND subscription.notify_needs_input)
+                OR (event.kind='turn_completed'
+                    AND subscription.notify_turn_completed)
+                OR (event.kind IN ('turn_failed', 'turn_cancelled')
+                    AND subscription.notify_turn_failed))
               AND (event.kind NOT IN ('needs_input', 'needs_input_reminder')
                    OR EXISTS (
                        SELECT 1 FROM pending_user_questions question
@@ -653,10 +768,13 @@ internal sealed class UserNotificationWorker(
                 deliveries.Add((reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2),
                     reader.GetString(3), reader.GetString(4)));
         }
+        var notifications = (await ReadNotificationsAsync(
+                deliveries.Select(delivery => delivery.EventId).Distinct().ToArray(),
+                cancellationToken))
+            .ToDictionary(notification => notification.Id);
         foreach (var delivery in deliveries)
         {
-            var notification = await ReadNotificationAsync(delivery.EventId, cancellationToken);
-            if (notification is null) continue;
+            if (!notifications.TryGetValue(delivery.EventId, out var notification)) continue;
             try
             {
                 var subscription = new PushSubscription { Endpoint = delivery.Endpoint };
@@ -674,12 +792,31 @@ internal sealed class UserNotificationWorker(
                 await _pushClient!.RequestPushMessageDeliveryAsync(
                     subscription, message, cancellationToken);
                 await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
-                    succeeded: true, null, cancellationToken);
+                    succeeded: true, abandon: false, null, cancellationToken);
             }
             catch (PushServiceClientException exception) when (
                 exception.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
             {
                 await DeleteExpiredSubscriptionAsync(delivery.SubscriptionId, cancellationToken);
+            }
+            catch (PushServiceClientException exception) when (
+                IsPermanentPushRejection(exception.StatusCode))
+            {
+                logger.LogWarning(
+                    "Web Push service permanently rejected event {EventId} with {StatusCode}",
+                    delivery.EventId, exception.StatusCode);
+                await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
+                    succeeded: false, abandon: true,
+                    "Push service permanently rejected delivery.", cancellationToken);
+            }
+            catch (Exception exception) when (
+                exception is CryptographicException or FormatException or ArgumentException)
+            {
+                logger.LogWarning("Invalid Web Push subscription {SubscriptionId}: {ErrorType}",
+                    delivery.SubscriptionId, exception.GetType().Name);
+                await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
+                    succeeded: false, abandon: true,
+                    "Push subscription is invalid.", cancellationToken);
             }
             catch (Exception exception) when (
                 exception is PushServiceClientException or HttpRequestException or TaskCanceledException)
@@ -687,19 +824,20 @@ internal sealed class UserNotificationWorker(
                 logger.LogWarning("Web Push delivery failed for event {EventId}: {ErrorType}",
                     delivery.EventId, exception.GetType().Name);
                 await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
-                    succeeded: false, "Push service delivery failed.", cancellationToken);
+                    succeeded: false, abandon: false,
+                    "Push service delivery failed.", cancellationToken);
             }
         }
     }
 
     private async Task MarkDeliveryAsync(long eventId, Guid subscriptionId, bool succeeded,
-        string? error, CancellationToken cancellationToken)
+        bool abandon, string? error, CancellationToken cancellationToken)
     {
         const string sql = """
             UPDATE web_push_deliveries
             SET attempts=attempts + 1,
                 delivered_at=CASE WHEN @succeeded THEN clock_timestamp() ELSE NULL END,
-                abandoned_at=CASE WHEN NOT @succeeded AND attempts + 1 >= 5
+                abandoned_at=CASE WHEN NOT @succeeded AND (@abandon OR attempts + 1 >= 5)
                                   THEN clock_timestamp() ELSE NULL END,
                 next_attempt_at=CASE WHEN @succeeded THEN next_attempt_at ELSE
                     clock_timestamp() + make_interval(secs => LEAST(900,
@@ -714,8 +852,17 @@ internal sealed class UserNotificationWorker(
         command.Parameters.AddWithValue("event", eventId);
         command.Parameters.AddWithValue("subscription", subscriptionId);
         command.Parameters.AddWithValue("succeeded", succeeded);
+        command.Parameters.AddWithValue("abandon", abandon);
         command.Parameters.AddWithValue("error", (object?)error ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static bool IsPermanentPushRejection(HttpStatusCode statusCode)
+    {
+        var numeric = (int)statusCode;
+        return numeric is >= 400 and < 500
+            && statusCode is not (HttpStatusCode.RequestTimeout
+                or HttpStatusCode.TooManyRequests);
     }
 
     private async Task DeleteExpiredSubscriptionAsync(

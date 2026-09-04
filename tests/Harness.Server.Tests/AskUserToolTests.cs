@@ -50,6 +50,7 @@ public sealed class AskUserToolTests
     [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"A\",\"description\":null},{\"label\":\"B\"}]}")]
     [InlineData("{\"prompt\":\"Question?\",\"prompt\":\"Other?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}]}")]
     [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"A\",\"label\":\"B\"},{\"label\":\"C\"}]}")]
+    [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"Same\"},{\"label\":\"Same\"}]}")]
     public void RejectsMalformedQuestionArguments(string json)
     {
         Assert.False(AskUserTool.TryParseArguments(json, out _, out var error));
