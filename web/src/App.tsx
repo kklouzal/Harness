@@ -207,6 +207,7 @@ import type {
   ConversationState,
   CurrentUser,
   Health,
+  HttpsAutomationStatus,
   MemoryMaintenanceStatus,
   MemoryWikiPage,
   MemoryWikiPageSummary,
@@ -296,6 +297,12 @@ export function App() {
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
+  const [httpsAutomation, setHttpsAutomation] = useState<HttpsAutomationStatus | null>(null)
+  const [httpsHostname, setHttpsHostname] = useState('')
+  const [httpsLoading, setHttpsLoading] = useState(false)
+  const [httpsSaving, setHttpsSaving] = useState(false)
+  const [httpsError, setHttpsError] = useState<string | null>(null)
+  const [httpsNotice, setHttpsNotice] = useState<string | null>(null)
   const [pendingQuestions, setPendingQuestions] = useState<PendingUserQuestion[]>([])
   const [toasts, setToasts] = useState<HarnessNotification[]>([])
   const [pushConfiguration, setPushConfiguration] = useState<PushConfiguration | null>(null)
@@ -2571,6 +2578,58 @@ export function App() {
     }
   }
 
+  async function loadHttpsAutomation() {
+    setHttpsLoading(true)
+    setHttpsError(null)
+    try {
+      const loaded = await api<HttpsAutomationStatus>('/api/https')
+      setHttpsAutomation(loaded)
+      if (loaded.hostname) setHttpsHostname(loaded.hostname)
+    } catch (error) {
+      setHttpsError(error instanceof Error ? error.message : 'Automatic HTTPS status could not be loaded.')
+    } finally {
+      setHttpsLoading(false)
+    }
+  }
+
+  async function configureHttps(event: FormEvent) {
+    event.preventDefault()
+    const hostname = httpsHostname.trim()
+    if (!hostname) { setHttpsError('Enter a DNS hostname.'); return }
+    setHttpsSaving(true)
+    setHttpsError(null)
+    setHttpsNotice(null)
+    try {
+      const updated = await api<HttpsAutomationStatus>('/api/https', jsonRequest({ hostname }, 'PUT'))
+      setHttpsAutomation(updated)
+      setHttpsHostname(updated.hostname ?? hostname)
+      setHttpsNotice(updated.state === 'ready'
+        ? 'Managed HTTPS is ready.'
+        : 'Hostname saved. cert-manager is issuing the certificate; refresh status shortly.')
+    } catch (error) {
+      setHttpsError(error instanceof Error ? error.message : 'Automatic HTTPS could not be configured.')
+    } finally {
+      setHttpsSaving(false)
+    }
+  }
+
+  async function disableHttps() {
+    if (!window.confirm('Disable the managed HTTPS route? Existing HTTPS tabs will need the direct HTTP address. The private CA is retained so future certificates remain trusted.')) return
+    setHttpsSaving(true)
+    setHttpsError(null)
+    setHttpsNotice(null)
+    try {
+      const updated = await api<HttpsAutomationStatus>('/api/https', { method: 'DELETE' })
+      setHttpsAutomation(updated)
+      setHttpsHostname('')
+      setHttpsNotice('Managed HTTPS is disabled. The private CA was retained for trust continuity.')
+    } catch (error) {
+      setHttpsError(error instanceof Error ? error.message : 'Automatic HTTPS could not be disabled.')
+    } finally {
+      setHttpsSaving(false)
+    }
+  }
+
   async function loadStorageStatus() {
     setStorageLoading(true)
     setStorageError(null)
@@ -2939,6 +2998,7 @@ export function App() {
     setActiveView(view)
     if (view === 'settings') {
       void loadRuntimeSettings()
+      void loadHttpsAutomation()
       void loadStorageStatus()
       void loadProviders()
     }
@@ -3418,6 +3478,39 @@ export function App() {
               <section className={`${workspaceClasses.surface} compaction-defaults`}>
                 <div><strong>Voice providers</strong><p>Speech-to-text and text-to-speech defaults are independent and provider-neutral. Voice channels can consume them without coupling channel adapters to a specific inference server.</p></div>
                 <div className="form-actions"><button disabled={!providers.some((provider) => provider.isDefaultSpeechToText) || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(), 'DELETE', 'clear-speech-to-text', 'Speech-to-text default cleared.')} type="button">Clear STT default</button><button disabled={!providers.some((provider) => provider.isDefaultTextToSpeech) || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(), 'DELETE', 'clear-text-to-speech', 'Text-to-speech default cleared.')} type="button">Clear TTS default</button></div>
+              </section>
+              <section aria-labelledby="managed-https-title">
+                <WorkspaceHeader eyebrow="Browser trust" meta="Private CA · automatic leaf renewal" title="Managed HTTPS" titleId="managed-https-title" />
+                <form aria-labelledby="managed-https-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} https-settings`} onSubmit={configureHttps}>
+                  {httpsLoading && <p className="muted" role="status">Loading HTTPS status…</p>}
+                  {httpsError && <p className="error" role="alert">{httpsError}</p>}
+                  {!httpsLoading && httpsError && !httpsAutomation && <button onClick={() => void loadHttpsAutomation()} type="button">Retry HTTPS status</button>}
+                  {!httpsLoading && httpsAutomation && <>
+                    <div className="https-status-line">
+                      <strong>{httpsAutomation.state === 'ready' ? 'HTTPS ready' : httpsAutomation.state === 'provisioning' ? 'Certificate provisioning' : httpsAutomation.supported ? 'HTTPS disabled' : 'Unavailable in this deployment'}</strong>
+                      <span className={`status-chip ${httpsAutomation.state === 'ready' ? 'reachable' : httpsAutomation.state === 'provisioning' ? 'checking' : 'unavailable'}`}>{httpsAutomation.state}</span>
+                    </div>
+                    <p>Set one DNS hostname to create an 825-day server certificate. cert-manager renews it with a new leaf key when 95 days remain; the stable Harness private CA keeps that renewal transparent to trusted clients.</p>
+                    {httpsAutomation.externalAddress && <p className="muted">Point the hostname’s DNS record to the ingress address <strong>{httpsAutomation.externalAddress}</strong>.</p>}
+                    <label htmlFor="settings-https-hostname">Hostname</label>
+                    <input autoCapitalize="none" autoComplete="off" disabled={!httpsAutomation.supported || httpsSaving} id="settings-https-hostname" maxLength={253} placeholder="harness.example.internal" spellCheck={false} type="text" value={httpsHostname} onChange={(event) => { setHttpsHostname(event.target.value); setHttpsNotice(null) }} />
+                    {httpsAutomation.configured && <dl className="https-certificate-details">
+                      <div><dt>HTTPS address</dt><dd>{httpsAutomation.httpsUrl}</dd></div>
+                      <div><dt>Certificate expires</dt><dd>{httpsAutomation.notAfter ? new Date(httpsAutomation.notAfter).toLocaleString() : 'Issuing…'}</dd></div>
+                      <div><dt>Automatic renewal</dt><dd>{httpsAutomation.renewAt ? new Date(httpsAutomation.renewAt).toLocaleString() : `At ${httpsAutomation.certificateRenewBeforeDays} days remaining`}</dd></div>
+                      <div><dt>CA trust expires</dt><dd>{httpsAutomation.caNotAfter ? new Date(httpsAutomation.caNotAfter).toLocaleString() : 'Issuing…'}</dd></div>
+                    </dl>}
+                    {httpsAutomation.message && httpsAutomation.state !== 'ready' && <p className="muted">{httpsAutomation.message}</p>}
+                    <p className="muted">Browsers must trust the Harness CA before this HTTPS origin—and closed-browser Web Push—will be trusted. Install the downloaded CA as a trusted root; bypassing a browser warning is not equivalent.</p>
+                    {httpsNotice && <p className="settings-success" role="status">{httpsNotice}</p>}
+                    <div className="form-actions">
+                      <button disabled={!httpsAutomation.supported || httpsSaving || httpsHostname.trim().length === 0} type="submit">{httpsSaving ? 'Saving…' : httpsAutomation.configured ? 'Update hostname' : 'Enable HTTPS'}</button>
+                      <button disabled={httpsLoading || httpsSaving} onClick={() => void loadHttpsAutomation()} type="button">Refresh status</button>
+                      {httpsAutomation.caCertificateAvailable && <a className="button-link" download href="/api/https/ca-certificate">Download Harness CA</a>}
+                      {httpsAutomation.configured && <button className="danger-button" disabled={httpsSaving} onClick={() => void disableHttps()} type="button">Disable HTTPS</button>}
+                    </div>
+                  </>}
+                </form>
               </section>
               <section aria-labelledby="desktop-notifications-title">
                 <WorkspaceHeader eyebrow="Attention" meta="No provider call is made by reminders." title="Desktop notifications" titleId="desktop-notifications-title" />

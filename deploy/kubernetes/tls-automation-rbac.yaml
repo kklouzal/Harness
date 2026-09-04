@@ -1,0 +1,92 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: harness-server
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: harness-tls-automation
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+rules:
+  # Server-side apply requires create in addition to patch. Kubernetes cannot
+  # resourceName-scope create, so this is the narrowest namespace-local grant;
+  # every read, mutation, and deletion remains fixed-name scoped below.
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - issuers
+      - certificates
+    verbs:
+      - create
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - ingresses
+    verbs:
+      - create
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - issuers
+    resourceNames:
+      - harness-selfsigned-bootstrap
+      - harness-local-ca
+    verbs:
+      - patch
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - certificates
+    resourceNames:
+      - harness-local-ca
+      - harness-tls
+    verbs:
+      - get
+      - patch
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - certificates
+    resourceNames:
+      - harness-tls
+    verbs:
+      - delete
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - ingresses
+    resourceNames:
+      - harness
+    verbs:
+      - get
+      - patch
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: harness-tls-automation
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+subjects:
+  - kind: ServiceAccount
+    name: harness-server
+    namespace: harness
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: harness-tls-automation

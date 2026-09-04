@@ -123,6 +123,11 @@ builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
 builder.Services.AddSingleton<UserNotificationBroadcaster>();
 builder.Services.AddSingleton(sp => WebPushSettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton(sp => HttpsAutomationSettings.FromConfiguration(
+    sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<KubernetesHttpsAutomation>();
+builder.Services.AddSingleton<IHttpsAutomation>(sp =>
+    sp.GetRequiredService<KubernetesHttpsAutomation>());
 builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());
 builder.Services.AddSingleton<RunWorkerWakeSignal>();
 builder.Services.AddSingleton<ConversationTurnAdmissionService>();
@@ -345,6 +350,7 @@ app.MapStorageGovernance();
 app.MapProviderAuthentication();
 app.MapChannelManagement();
 app.MapUserNotifications();
+app.MapHttpsAutomation();
 
 await app.RunAsync();
 

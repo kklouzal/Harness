@@ -1,6 +1,6 @@
 # Kubernetes deployment
 
-These manifests deploy source commit `87d4d22e917bf33b324fd0f6cc64960608280217` as one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. The default kustomization intentionally does not deploy PostgreSQL, DNS, TLS certificates, or secret values. `ingress.yaml` is an operator-applied HTTPS route and is intentionally excluded until its DNS record and trusted certificate Secret exist.
+These manifests deploy source commit `87d4d22e917bf33b324fd0f6cc64960608280217` as one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. The default kustomization intentionally does not deploy PostgreSQL, DNS, cert-manager, ingress-nginx, or secret values. Harness creates its fixed-name private-CA, leaf Certificate, and Ingress resources only after a hostname is saved in Settings.
 
 ## Assumptions
 
@@ -15,6 +15,7 @@ These manifests deploy source commit `87d4d22e917bf33b324fd0f6cc64960608280217` 
 - `172.16.8.18` remains free in the Cilium LB pool immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
 - The web image's NGINX config resolves the Compose hostname `server:8080`; the internal Service intentionally keeps that name. `publishNotReadyAddresses` lets NGINX start before the database readiness check succeeds.
 - Web Push is optional and disabled when the `harness-web-push` Secret is absent. Native browser notifications require a secure origin; the retained plain-HTTP LoadBalancer remains useful for health/recovery but does not satisfy that browser requirement.
+- cert-manager and the `nginx` IngressClass must already exist. Only the server container receives a short-lived projected service-account token. Its namespaced Role can create Issuer, Certificate, and Ingress objects because Kubernetes cannot name-scope `create`; all reads, patches, and deletions are restricted to Harness's fixed resource names. The execution sidecar receives neither that token nor any Kubernetes API permission.
 - The interactive server container mounts `/tmp` from its own `1Gi` memory-backed `emptyDir`. The execution sidecar separately mounts two `1Gi` memory-backed `emptyDir` volumes at `/tmp` and `/dev/shm`; the init container makes all three sticky and world-writable, while Kubernetes may also apply the setgid bit for Pod `fsGroup` inheritance. The server retains its `2Gi` memory limit and the execution sidecar has a `3Gi` limit, preserving command headroom because memory-backed volume use counts against the writing container. These volumes survive a restart of their respective container within the same Pod, but Kubernetes removes them when the Pod is removed or replaced. Agent commands cannot access the server's `/tmp`; execution `/tmp` is volatile and shared by commands in that sidecar, so `TMPDIR` and `TMUX_TMPDIR` remain the private, persistent `<workspace>/.tmp` defaults (`<workspace>` is documentation notation, not an exported variable). Native exec output beyond each 65,536-byte inline stream preview is preserved beneath that workspace PVC. The static NGINX web container has no command-execution surface or interactive tooling, so it does not carry the added tools or a separate `/tmp` mount.
 
 ## Provider authentication API
@@ -123,35 +124,36 @@ node -e '
 
 ## HTTPS and browser notifications
 
-Web Push and service-worker notifications are ready in the application, but the
-browser will expose them only on a secure origin. Before applying the optional
-Ingress:
+Web Push, service workers, and persistent browser notifications require a
+trustworthy HTTPS origin. Open **Settings → Managed HTTPS**, enter one DNS
+hostname, and save. Harness uses the installed cert-manager controller to:
 
-1. Create the internal DNS `A` record `harness.kklouzal.com` pointing to the
-   ingress-nginx LoadBalancer at `172.16.8.17`.
-2. Issue a server certificate trusted by client browsers with
-   `harness.kklouzal.com` in its SAN, and store it without committing key
-   material:
+1. Bootstrap a private ECDSA Harness CA on first use.
+2. Issue an ECDSA server certificate containing only the configured DNS SAN.
+3. Create the ingress-nginx route backed by `harness-web`.
+4. Renew the 825-day server certificate when 95 days remain, rotating the leaf
+   key while keeping the private CA stable.
 
-   ```bash
-   kubectl -n harness create secret tls harness-tls \
-     --cert=/secure/path/harness-fullchain.pem \
-     --key=/secure/path/harness.key \
-     --dry-run=client -o yaml | kubectl apply -f -
-   ```
+Point the hostname to the ingress-nginx LoadBalancer at `172.16.8.17`. Download
+the public CA from Settings over the recovery HTTP address, install it as a
+trusted root on each client, then open the displayed HTTPS URL. A browser-warning
+bypass is not an equivalent trust configuration and may not enable secure-context
+features. CA installation is deliberately never automated by a website. The CA
+private key remains in the `harness-local-ca` Kubernetes Secret and is never
+returned by the API, mounted into either Harness container, or written to source
+control.
 
-3. Apply and verify the route:
+Disabling managed HTTPS removes the Ingress and leaf Certificate but retains the
+CA so a later hostname remains trusted. The fixed-name `harness-tls` Secret may
+remain inert until reconfiguration because cert-manager does not delete issued
+Secrets by default. The plain HTTP service at `172.16.8.18` remains available for
+recovery and CA download.
 
-   ```bash
-   kubectl apply -f deploy/kubernetes/ingress.yaml
-   kubectl -n harness get ingress harness
-   curl --fail https://harness.kklouzal.com/api/health/ready
-   ```
-
-The ingress keeps proxy buffering disabled and its read timeout above Harness's
-15-second SSE heartbeat. Users grant notification permission explicitly in
-**Settings → Desktop notifications**. The server sends one notification-only
-reminder 900 seconds after an unanswered `ask_user`; it never wakes the LLM.
+The managed ingress keeps proxy buffering disabled and its read timeout above
+Harness's 15-second SSE heartbeat. After the CA is trusted and the HTTPS page is
+open, grant notification permission explicitly in **Settings → Desktop
+notifications**. The server sends one notification-only reminder 900 seconds
+after an unanswered `ask_user`; it never wakes the LLM.
 
 ## Build, distribute, and deploy
 

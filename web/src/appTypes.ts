@@ -25,6 +25,23 @@ export type RuntimeSettings = {
   revision: number
 }
 
+export type HttpsAutomationStatus = {
+  supported: boolean
+  configured: boolean
+  hostname: string | null
+  state: 'unavailable' | 'disabled' | 'provisioning' | 'ready'
+  message: string | null
+  httpsUrl: string | null
+  externalAddress: string | null
+  notBefore: string | null
+  notAfter: string | null
+  renewAt: string | null
+  caCertificateAvailable: boolean
+  caNotAfter: string | null
+  certificateDurationDays: number
+  certificateRenewBeforeDays: number
+}
+
 export type StorageGovernanceStatus = {
   minimumAgeDays: number
   eligibleBefore: string

@@ -133,6 +133,10 @@ JSON properties use camel case. Every non-2xx `/api` response is JSON with a non
 | `GET /api/push/configuration` | — | non-secret Web Push availability, VAPID public key, and reminder interval |
 | `POST /api/push/subscriptions` | browser subscription plus preferences | upserts one validated owned browser endpoint; Web Push must be configured |
 | `DELETE /api/push/subscriptions/{subscriptionId}` | — | removes one exact owned browser subscription |
+| `GET /api/https` | — | managed HTTPS support, hostname, certificate readiness/validity, renewal time, and public-CA availability |
+| `PUT /api/https` | `{ hostname }` | normalizes one DNS hostname and reconciles the fixed-name cert-manager private CA, 825-day leaf certificate, and ingress route |
+| `DELETE /api/https` | — | removes the managed route and leaf Certificate while retaining the private CA for trust continuity |
+| `GET /api/https/ca-certificate` | — | downloads only the public Harness CA certificate; `409` while issuance is pending |
 | `GET /api/runs/{runId}` | — | owned run record with timestamps and bounded failure text |
 | `POST /api/runs/{runId}/cancel` | empty | terminal `cancelled` run; `409` if already terminal |
 | `POST /api/runs/{runId}/steer` | `{ content, requestId }` | idempotently steers a capable running provider (`disposition: steered`), or cancels for normal queue-head promotion (`disposition: restart`); `202`, terminal/content-reuse conflicts are `409` |
@@ -198,6 +202,14 @@ Required server settings use normal ASP.NET Core configuration keys:
 | `WebPush:PublicKey` | `HARNESS_WEB_PUSH_PUBLIC_KEY` | optional URL-safe base64 VAPID P-256 public key; configure all three Web Push values together |
 | `WebPush:PrivateKey` | `HARNESS_WEB_PUSH_PRIVATE_KEY` | matching URL-safe base64 32-byte VAPID private scalar; server-only secret |
 | `WebPush:Subject` | `HARNESS_WEB_PUSH_SUBJECT` | absolute `https:` or `mailto:` VAPID contact URI |
+| `HttpsAutomation:Enabled` | Kubernetes manifest only | opt-in cert-manager/ingress reconciliation; disabled outside a prepared Kubernetes deployment |
+| `HttpsAutomation:ApiBaseUrl` | Kubernetes manifest only | Kubernetes API HTTPS origin; defaults to the in-cluster service |
+| `HttpsAutomation:Namespace` | Kubernetes manifest only | namespace containing Harness and its fixed-name TLS resources; defaults to `harness` |
+| `HttpsAutomation:TokenPath` | Kubernetes manifest only | absolute path to the server-only projected Kubernetes token |
+| `HttpsAutomation:CaCertificatePath` | Kubernetes manifest only | absolute path to the Kubernetes API CA certificate |
+| `HttpsAutomation:PublicCaCertificatePath` | Kubernetes manifest only | absolute path to the projection containing only the public Harness CA certificate |
+| `HttpsAutomation:IngressClassName` | Kubernetes manifest only | ingress class used for the managed route; defaults to `nginx` |
+| `HttpsAutomation:ExternalAddress` | Kubernetes manifest only | optional operator-facing DNS target shown in Settings |
 
 The execution sidecar separately accepts `HARNESS_EXEC_LOCALE` and `HARNESS_EXEC_TIME_ZONE`; Compose defaults them to `en_US.UTF-8` and `America/Phoenix`. The locale must exist in the image, while the time zone must name an installed IANA zone. Containers share the host kernel clock, so node/host NTP keeps their absolute time synchronized; NTP does not determine locale or time zone. The execution container receives separate 1 GiB memory-backed `/tmp` and `/dev/shm` mounts in both Compose and Kubernetes.
 

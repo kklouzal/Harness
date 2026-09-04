@@ -486,6 +486,15 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .desktop-notification-settings label { display: flex; align-items: flex-start; gap: 0.5rem; font-size: 0.78rem; }
 .desktop-notification-settings input { flex: none; }
 .desktop-notification-settings > button { justify-self: start; }
+.https-settings { display: grid; gap: 0.8rem; }
+.https-settings p { margin: 0; line-height: 1.45; }
+.https-status-line { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.https-certificate-details { display: grid; gap: 0.35rem; margin: 0; padding: 0.7rem; border-radius: var(--radius-control); background: var(--color-surface-raised); }
+.https-certificate-details div { display: grid; grid-template-columns: minmax(8rem, 0.45fr) 1fr; gap: 0.75rem; }
+.https-certificate-details dt { color: var(--color-muted); }
+.https-certificate-details dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: var(--color-text-soft); }
+.https-settings .button-link { display: inline-grid; min-height: var(--control-height); padding: var(--space-2) 0.7rem; place-items: center; border: 1px solid var(--color-accent-border); border-radius: var(--radius-control); color: #06110f; background: var(--color-accent); font-weight: 800; text-decoration: none; }
+.https-settings .button-link:hover { background: #80e4d2; }
 .provider-auth-card { border-color: var(--color-border-strong); }
 .provider-auth-card .surface-header { align-items: center; }
 .provider-auth-card .secondary-button, .provider-auth-login-flow .secondary-button { min-height: 2.15rem; padding: 0.35rem 0.55rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); font-size: 0.7rem; font-weight: 750; }
@@ -718,6 +727,8 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
   .cron-danger-zone { align-items: stretch; flex-direction: column; }
   .cron-danger-zone .danger-button { width: 100%; }
   .settings-body { max-width: none; overflow: visible; }
+  .https-status-line { align-items: flex-start; flex-direction: column; }
+  .https-certificate-details div { grid-template-columns: minmax(0, 1fr); gap: 0.15rem; }
   .provider-auth-error, .provider-auth-connected { align-items: stretch; flex-direction: column; }
   .provider-auth-error button { width: 100%; }
   .messages { padding-inline: var(--space-2); }

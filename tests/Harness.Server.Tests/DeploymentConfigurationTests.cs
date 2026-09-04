@@ -167,6 +167,35 @@ public sealed class DeploymentConfigurationTests
     }
 
     [Fact]
+    public void ManagedHttpsUsesCertManagerWithServerOnlyLeastPrivilegeCredentials()
+    {
+        var deployment = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        var rbac = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "deploy/kubernetes/tls-automation-rbac.yaml"));
+        var kustomization = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "deploy/kubernetes/kustomization.yaml"));
+
+        Assert.Contains("serviceAccountName: harness-server", deployment, StringComparison.Ordinal);
+        Assert.Contains("automountServiceAccountToken: false", deployment, StringComparison.Ordinal);
+        Assert.Single(Regex.Matches(
+            deployment,
+            "mountPath: /var/run/secrets/harness-kubernetes"));
+        Assert.Single(Regex.Matches(deployment, "mountPath: /var/run/harness-ca"));
+        Assert.Matches(
+            @"(?s)name: harness-public-ca\s+secret:\s+secretName: harness-local-ca\s+optional: true\s+items:\s+- key: tls\.crt\s+path: ca\.crt",
+            deployment);
+        Assert.Contains("HttpsAutomation__Enabled", deployment, StringComparison.Ordinal);
+        Assert.Contains("tls-automation-rbac.yaml", kustomization, StringComparison.Ordinal);
+        Assert.Contains("resourceNames:", rbac, StringComparison.Ordinal);
+        Assert.Contains("- harness-selfsigned-bootstrap", rbac, StringComparison.Ordinal);
+        Assert.Contains("- harness-local-ca", rbac, StringComparison.Ordinal);
+        Assert.Contains("- harness-tls", rbac, StringComparison.Ordinal);
+        Assert.DoesNotContain("secrets", rbac, StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(Path.Combine(RepositoryRoot, "deploy/kubernetes/ingress.yaml")));
+    }
+
+    [Fact]
     public void CloakRuntimeIsPinnedAndUsesDedicatedPersistentSecretState()
     {
         var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
