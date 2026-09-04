@@ -138,6 +138,8 @@ services:
       - exec-control:/run/harness-exec
     read_only: true
     shm_size: 1gb
+    tmpfs:
+      - /tmp:size=1073741824,mode=1777
     user: "1654:1654"
     cap_drop:
       - ALL

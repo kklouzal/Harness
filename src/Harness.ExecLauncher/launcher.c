@@ -142,7 +142,7 @@ static void apply_landlock(const char *workspace)
         if (faccessat(AT_FDCWD, executable_system[index], F_OK, AT_EACCESS) == 0)
             add_path_rule(ruleset, executable_system[index], read_execute & handled);
     }
-    const char *readable_system[] = { "/etc", "/var", "/tmp" };
+    const char *readable_system[] = { "/etc", "/var" };
     for (size_t index = 0; index < sizeof(readable_system) / sizeof(readable_system[0]); index++) {
         if (faccessat(AT_FDCWD, readable_system[index], F_OK, AT_EACCESS) == 0)
             add_path_rule(ruleset, readable_system[index], read_only & handled);
@@ -161,11 +161,13 @@ static void apply_landlock(const char *workspace)
         if (faccessat(AT_FDCWD, devices[index], F_OK, AT_EACCESS) == 0)
             add_path_rule(ruleset, devices[index], device_access);
     }
-    if (faccessat(AT_FDCWD, "/dev/shm", F_OK, AT_EACCESS) == 0) {
-        uint64_t shared_memory_access = handled &
-            ~(LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_MAKE_CHAR |
-                LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_IOCTL_DEV);
-        add_path_rule(ruleset, "/dev/shm", shared_memory_access);
+    const char *writable_temporary[] = { "/tmp", "/dev/shm" };
+    uint64_t temporary_access = handled &
+        ~(LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_MAKE_CHAR |
+            LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_IOCTL_DEV);
+    for (size_t index = 0; index < sizeof(writable_temporary) / sizeof(writable_temporary[0]); index++) {
+        if (faccessat(AT_FDCWD, writable_temporary[index], F_OK, AT_EACCESS) == 0)
+            add_path_rule(ruleset, writable_temporary[index], temporary_access);
     }
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)

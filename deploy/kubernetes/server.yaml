@@ -52,6 +52,7 @@ spec:
               chmod 0640 /run/harness-exec/token
               install -d -m 0700 -o 1654 -g 1654 /run/harness-exec/tmp
               chmod 1777 /tmp
+              chmod 1777 /exec-tmp
               chmod 1777 /dev/shm
           resources:
             requests:
@@ -85,6 +86,8 @@ spec:
               mountPath: /tmp
             - name: exec-control
               mountPath: /run/harness-exec
+            - name: execution-temporary-files
+              mountPath: /exec-tmp
             - name: execution-shared-memory
               mountPath: /dev/shm
       containers:
@@ -282,7 +285,7 @@ spec:
               memory: 128Mi
             limits:
               cpu: "2"
-              memory: 2Gi
+              memory: 3Gi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -299,6 +302,8 @@ spec:
               mountPath: /workspaces
             - name: exec-control
               mountPath: /run/harness-exec
+            - name: execution-temporary-files
+              mountPath: /tmp
             - name: execution-shared-memory
               mountPath: /dev/shm
       securityContext:
@@ -324,6 +329,10 @@ spec:
             medium: Memory
             sizeLimit: 1Mi
         - name: execution-shared-memory
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+        - name: execution-temporary-files
           emptyDir:
             medium: Memory
             sizeLimit: 1Gi

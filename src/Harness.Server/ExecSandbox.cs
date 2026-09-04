@@ -195,6 +195,14 @@ internal static class ExecSandbox
                     AddPathRule(ruleset, device, (ReadFile | WriteFile | IoctlDevice) & handled);
             }
 
+            var temporaryAccess = handled
+                                  & ~(Execute | MakeCharacterDevice | MakeBlockDevice | IoctlDevice);
+            foreach (var path in new[] { "/tmp", "/dev/shm" })
+            {
+                if (Directory.Exists(path))
+                    AddPathRule(ruleset, path, temporaryAccess);
+            }
+
             if (Prctl(PrSetNoNewPrivileges, 1, 0, 0, 0) != 0)
                 ThrowLastError("PR_SET_NO_NEW_PRIVS failed");
             if (SyscallRestrictSelf(ruleset, 0) != 0)

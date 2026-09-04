@@ -79,6 +79,32 @@ public sealed class DeploymentConfigurationTests
     }
 
     [Fact]
+    public void ExecutionRuntimeProvidesBoundedMemoryBackedTemporaryFiles()
+    {
+        var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
+        var kubernetes = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        var launcher = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.ExecLauncher/launcher.c"));
+
+        Assert.Contains("/tmp:size=1073741824,mode=1777", compose, StringComparison.Ordinal);
+        Assert.Matches(
+            @"(?s)name: execution-temporary-files\s+emptyDir:\s+medium: Memory\s+sizeLimit: 1Gi",
+            kubernetes);
+        Assert.Matches(
+            @"(?s)- name: exec-runtime.*?limits:\s+cpu: \""2\""\s+memory: 3Gi.*?name: execution-temporary-files\s+mountPath: /tmp",
+            kubernetes);
+        Assert.Matches(
+            @"(?s)chmod 1777 /exec-tmp.*?name: execution-temporary-files\s+mountPath: /exec-tmp",
+            kubernetes);
+        Assert.Contains(
+            "const char *writable_temporary[] = { \"/tmp\", \"/dev/shm\" };",
+            launcher,
+            StringComparison.Ordinal);
+        Assert.Contains("~(LANDLOCK_ACCESS_FS_EXECUTE", launcher, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ExecutionRuntimeIncludesPinnedPlaywrightBrowserAutomation()
     {
         var dockerfile = File.ReadAllText(Path.Combine(

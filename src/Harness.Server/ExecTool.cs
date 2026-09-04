@@ -29,7 +29,7 @@ internal static class ExecTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Execute Bash in this agent's persistent workspace (002 umask). Use $TMPDIR for writable scratch; /tmp is read-only. Effective CPU/memory: /sys/fs/cgroup/{cpu.max,memory.max}.",
+        "Execute Bash in this agent's persistent workspace (002 umask). Use $TMPDIR for private persistent scratch; /tmp is a shared volatile 1 GiB tmpfs. Effective CPU/memory: /sys/fs/cgroup/{cpu.max,memory.max}.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

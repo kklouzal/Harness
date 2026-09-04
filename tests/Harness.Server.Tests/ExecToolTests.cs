@@ -303,6 +303,8 @@ public sealed class ExecToolTests : IDisposable
             StringComparison.OrdinalIgnoreCase);
         Assert.Contains("$TMPDIR", ExecTool.ToolDefinition.Description,
             StringComparison.Ordinal);
+        Assert.Contains("/tmp is a shared volatile 1 GiB tmpfs", ExecTool.ToolDefinition.Description,
+            StringComparison.Ordinal);
         Assert.Contains("/sys/fs/cgroup", ExecTool.ToolDefinition.Description,
             StringComparison.Ordinal);
     }
@@ -556,7 +558,9 @@ public sealed class ExecToolTests : IDisposable
     public async Task ExecuteCannotReadOutsideWorkspaceDirectlyOrThroughSymbolicLink()
     {
         var outside = Path.Combine(
-            Path.GetTempPath(), "harness-exec-private", Guid.NewGuid().ToString("N"));
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".harness-exec-private",
+            Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(outside);
         var secretPath = Path.Combine(outside, "secret.txt");
         const string secret = "must-not-cross-sandbox";
@@ -577,6 +581,21 @@ public sealed class ExecToolTests : IDisposable
         {
             Directory.Delete(outside, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task ExecuteCanUseSharedTemporaryDirectory()
+    {
+        var path = $"/tmp/harness-exec-test-{Guid.NewGuid():N}";
+        var quotedPath = "'" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+
+        var result = await ExecTool.ExecuteAsync(
+            $"printf temporary > {quotedPath}; cat -- {quotedPath}; rm -- {quotedPath}",
+            _workspace);
+
+        Assert.Equal("succeeded", result.Status);
+        Assert.Equal("temporary", result.Stdout);
+        Assert.False(File.Exists(path));
     }
 
     [Fact]
