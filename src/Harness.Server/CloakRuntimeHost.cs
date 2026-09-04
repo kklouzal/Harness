@@ -11,6 +11,16 @@ internal sealed record CloakRuntimeAccount(
 
 internal sealed record CloakForumTarget(string ScopeId, string ConversationId);
 
+internal static class CloakBridgeConfigurationLimits
+{
+    internal const int MaxTargets = 100;
+    internal const int MaxVoiceSpeakerIds = 10_000;
+}
+
+internal sealed record CloakForumTargetSet(
+    IReadOnlyList<CloakForumTarget> Targets,
+    bool Overflowed);
+
 internal sealed record CloakVoiceTargetConfiguration(
     string ScopeId,
     string ConversationId,
@@ -18,7 +28,158 @@ internal sealed record CloakVoiceTargetConfiguration(
 
 internal sealed record CloakVoiceConfiguration(
     string? FollowUserId,
-    IReadOnlyList<CloakVoiceTargetConfiguration> Targets);
+    IReadOnlyList<CloakVoiceTargetConfiguration> Targets,
+    bool TargetsOverflowed = false,
+    bool SpeakersOverflowed = false);
+
+internal sealed record CloakBindingTarget(
+    string? ScopeId,
+    string ConversationId,
+    string? ThreadId,
+    string ConversationKind,
+    string RoutingMode,
+    string ChannelMode);
+
+internal sealed record CloakBindingTargetSet(
+    IReadOnlyList<CloakBindingTarget> Targets,
+    bool Overflowed);
+
+internal sealed record CloakBindingVisibilityObservation(
+    string? ScopeId,
+    string ConversationId,
+    string? ThreadId,
+    bool Available,
+    string? Reason);
+
+internal sealed record CloakBindingVisibilitySnapshot(
+    IReadOnlyList<CloakBindingVisibilityObservation> Observations,
+    DateTime ObservedAt);
+
+internal static class CloakBindingVisibilityMapper
+{
+    internal static CloakBindingVisibilitySnapshot Parse(JsonElement value)
+    {
+        if (!value.TryGetProperty("observations", out var observations)
+            || observations.ValueKind != JsonValueKind.Array
+            || observations.GetArrayLength() > CloakBridgeConfigurationLimits.MaxTargets)
+            throw new ChannelProtocolException(
+                "Cloak bridge returned invalid binding-visibility observations.");
+        if (!value.TryGetProperty("observedAt", out var observedAtValue)
+            || observedAtValue.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(observedAtValue.GetString())
+            || observedAtValue.GetString()!.Length > 100
+            || !DateTime.TryParse(observedAtValue.GetString(), null,
+                System.Globalization.DateTimeStyles.RoundtripKind, out var observedAt)
+            || observedAt.Kind == DateTimeKind.Unspecified)
+            throw new ChannelProtocolException(
+                "Cloak bridge returned an invalid binding-visibility timestamp.");
+
+        var parsed = new List<CloakBindingVisibilityObservation>(
+            observations.GetArrayLength());
+        var keys = new HashSet<(string? ScopeId, string ConversationId, string? ThreadId)>();
+        foreach (var observation in observations.EnumerateArray())
+        {
+            if (observation.ValueKind != JsonValueKind.Object
+                || !TryNullableString(observation, "scopeId", out var scopeId)
+                || !TryRequiredString(observation, "conversationId", out var conversationId)
+                || !TryNullableString(observation, "threadId", out var threadId)
+                || !observation.TryGetProperty("available", out var availableValue)
+                || availableValue.ValueKind is not (
+                    JsonValueKind.True or JsonValueKind.False)
+                || !TryNullableString(observation, "reason", out var reason))
+                throw new ChannelProtocolException(
+                    "Cloak bridge returned an invalid binding-visibility observation.");
+            var available = availableValue.GetBoolean();
+            if (scopeId is null
+                || reason == "subconversation_unavailable" && threadId is null)
+                throw new ChannelProtocolException(
+                    "Cloak bridge returned inconsistent binding-visibility topology.");
+            if (available != (reason is null))
+                throw new ChannelProtocolException(
+                    "Cloak bridge returned inconsistent binding-visibility state.");
+            if (reason is not (null or "visibility_unknown"
+                    or "view_permission_missing"
+                    or "conversation_unavailable"
+                    or "conversation_type_mismatch"
+                    or "subconversation_unavailable"))
+                throw new ChannelProtocolException(
+                    "Cloak bridge returned an unknown binding-visibility reason.");
+            if (!keys.Add((scopeId, conversationId!, threadId)))
+                throw new ChannelProtocolException(
+                    "Cloak bridge returned duplicate binding-visibility observations.");
+            parsed.Add(new(scopeId, conversationId!, threadId, available, reason));
+        }
+        return new(parsed.AsReadOnly(), observedAt.ToUniversalTime());
+    }
+
+    private static bool TryRequiredString(
+        JsonElement value,
+        string name,
+        out string? result)
+    {
+        result = null;
+        if (!value.TryGetProperty(name, out var property)
+            || property.ValueKind != JsonValueKind.String) return false;
+        result = property.GetString();
+        return IsValidString(result);
+    }
+
+    private static bool TryNullableString(
+        JsonElement value,
+        string name,
+        out string? result)
+    {
+        result = null;
+        if (!value.TryGetProperty(name, out var property)) return false;
+        if (property.ValueKind == JsonValueKind.Null) return true;
+        if (property.ValueKind != JsonValueKind.String) return false;
+        result = property.GetString();
+        return IsValidString(result);
+    }
+
+    private static bool IsValidString(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.Length <= 500
+        && value == value.Trim();
+}
+
+internal sealed record CloakDisconnectRecoveryResult(
+    bool Complete,
+    int RecoveredCount,
+    string? Warning);
+
+internal static class CloakDisconnectRecoveryMapper
+{
+    internal static CloakDisconnectRecoveryResult Parse(JsonElement value)
+    {
+        if (!value.TryGetProperty("complete", out var completeValue)
+            || completeValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !value.TryGetProperty("recoveredCount", out var recoveredCountValue)
+            || !recoveredCountValue.TryGetInt32(out var recoveredCount)
+            || recoveredCount is < 0 or > 1_000
+            || !value.TryGetProperty("warning", out var warningValue))
+            throw new ChannelProtocolException(
+                "Cloak bridge returned an invalid disconnect-recovery result.");
+        var complete = completeValue.GetBoolean();
+        string? warning = null;
+        if (warningValue.ValueKind == JsonValueKind.String)
+        {
+            warning = warningValue.GetString();
+            if (string.IsNullOrWhiteSpace(warning)
+                || warning.Length > 1_000
+                || warning != warning.Trim())
+                throw new ChannelProtocolException(
+                    "Cloak bridge returned an invalid disconnect-recovery warning.");
+        }
+        else if (warningValue.ValueKind != JsonValueKind.Null)
+            throw new ChannelProtocolException(
+                "Cloak bridge returned an invalid disconnect-recovery warning.");
+        if (complete != (warning is null))
+            throw new ChannelProtocolException(
+                "Cloak bridge returned inconsistent disconnect-recovery state.");
+        return new(complete, recoveredCount, warning);
+    }
+}
 
 internal sealed class CloakRuntimeControl(
     IServiceProvider services,
@@ -322,6 +483,13 @@ internal sealed class CloakRuntimeHost(
     private readonly Dictionary<Guid, Dictionary<string, string>> _forumWarnings = [];
     private readonly Dictionary<Guid, HashSet<string>> _forumTargetKeys = [];
     private readonly Dictionary<Guid, string> _attachmentWarnings = [];
+    private readonly Dictionary<Guid, string> _bindingWarnings = [];
+    private readonly Dictionary<Guid,
+        HashSet<(string? ScopeId, string ConversationId, string? ThreadId)>>
+        _visibilityUnknowns = [];
+    private readonly Dictionary<Guid, string> _recoveryWarnings = [];
+    private readonly Dictionary<Guid, string> _durableErrors = [];
+    private readonly Dictionary<Guid, string> _transportErrors = [];
 
     public string ChannelType => CloakChannelAdapter.Type;
 
@@ -339,6 +507,11 @@ internal sealed class CloakRuntimeHost(
             _forumWarnings.Remove(accountId);
             _forumTargetKeys.Remove(accountId);
             _attachmentWarnings.Remove(accountId);
+            _bindingWarnings.Remove(accountId);
+            _visibilityUnknowns.Remove(accountId);
+            _recoveryWarnings.Remove(accountId);
+            _durableErrors.Remove(accountId);
+            _transportErrors.Remove(accountId);
         }
         finally { _gate.Release(); }
         if (running is not null) await running.Process.DisposeAsync();
@@ -490,8 +663,12 @@ internal sealed class CloakRuntimeHost(
     private async Task SynchronizeAsync(CancellationToken cancellationToken)
     {
         var desired = await ReadDesiredAsync(cancellationToken);
-        var forumTargets = await ReadForumTargetsAsync(cancellationToken);
-        var voiceConfigurations = await ReadVoiceConfigurationsAsync(cancellationToken);
+        var forumTargets = await ReadForumTargetsAsync(
+            _connectionString, cancellationToken);
+        var voiceConfigurations = await ReadVoiceConfigurationsAsync(
+            _connectionString, cancellationToken);
+        var bindingTargets = await ReadBindingTargetsAsync(
+            _connectionString, cancellationToken);
         List<(RunningAccount Account, bool Exited)> stopped = [];
         await _gate.WaitAsync(cancellationToken);
         try
@@ -515,6 +692,11 @@ internal sealed class CloakRuntimeHost(
                         _permissionWarnings.Remove(id);
                         _forumWarnings.Remove(id);
                         _attachmentWarnings.Remove(id);
+                        _bindingWarnings.Remove(id);
+                        _visibilityUnknowns.Remove(id);
+                        _recoveryWarnings.Remove(id);
+                        _durableErrors.Remove(id);
+                        _transportErrors.Remove(id);
                     }
                 }
             }
@@ -522,7 +704,14 @@ internal sealed class CloakRuntimeHost(
         finally { _gate.Release(); }
         foreach (var (running, _) in stopped) await running.Process.DisposeAsync();
         foreach (var (running, exited) in stopped)
-            if (exited) await MarkExitedAsync(running.AccountId, cancellationToken);
+            if (exited)
+            {
+                logger.LogWarning(
+                    "Cloak account {AccountId} adapter process exited unexpectedly; " +
+                    "restart is scheduled",
+                    running.AccountId);
+                await MarkExitedAsync(running.AccountId, cancellationToken);
+            }
             else await MarkStoppedAsync(running.AccountId, cancellationToken);
 
         foreach (var account in desired.Values)
@@ -549,11 +738,24 @@ internal sealed class CloakRuntimeHost(
         finally { _gate.Release(); }
         foreach (var running in runningAccounts)
         {
-            var targets = forumTargets.GetValueOrDefault(running.AccountId) ?? [];
-            var targetKeys = targets.Select(target =>
+            var forum = forumTargets.GetValueOrDefault(running.AccountId)
+                ?? new(Array.Empty<CloakForumTarget>(), false);
+            var targets = forum.Targets;
+            var bindings = bindingTargets.GetValueOrDefault(running.AccountId)
+                ?? new(Array.Empty<CloakBindingTarget>(), false);
+            var voice = voiceConfigurations.GetValueOrDefault(running.AccountId)
+                ?? new(null, []);
+            var dispatchedForumTargets = forum.Overflowed
+                ? Array.Empty<CloakForumTarget>()
+                : targets;
+            var voiceOverflowed = voice.TargetsOverflowed || voice.SpeakersOverflowed;
+            var dispatchedVoice = voiceOverflowed
+                ? new CloakVoiceConfiguration(null, [])
+                : voice;
+            var targetKeys = dispatchedForumTargets.Select(target =>
                     $"{target.ScopeId}\n{target.ConversationId}")
                 .ToHashSet(StringComparer.Ordinal);
-            (ChannelAccountContext Context, string Status, string? Warning)? update = null;
+            ChannelAccountContext? update = null;
             await _gate.WaitAsync(cancellationToken);
             try
             {
@@ -561,21 +763,35 @@ internal sealed class CloakRuntimeHost(
                     && ReferenceEquals(current.Process, running.Process))
                 {
                     _forumTargetKeys[running.AccountId] = targetKeys;
-                    if (PruneForumWarningsLocked(running.AccountId, targetKeys)
-                        && desired.TryGetValue(running.AccountId, out var account))
-                        update = (account.Context,
-                            current.Ready ? "ready" : "starting",
-                            RuntimeWarningLocked(running.AccountId));
+                    var changed = PruneForumWarningsLocked(
+                        running.AccountId, targetKeys);
+                    changed |= SetBindingWarningLocked(
+                        running.AccountId,
+                        ConfigurationOverflowWarning(
+                            bindings.Overflowed, forum.Overflowed,
+                            voice.TargetsOverflowed, voice.SpeakersOverflowed));
+                    changed |= PruneVisibilityUnknownsLocked(
+                        running.AccountId,
+                        bindings.Overflowed
+                            ? Array.Empty<CloakBindingTarget>()
+                            : bindings.Targets);
+                    if (changed && desired.TryGetValue(
+                            running.AccountId, out var account))
+                        update = account.Context;
                 }
             }
             finally { _gate.Release(); }
-            if (update is { } status)
-                await WriteStatusAsync(status.Context, status.Status, null, null,
-                    status.Warning, cancellationToken);
-            await running.Process.SetForumTargetsAsync(targets, cancellationToken);
+            if (update is { } context)
+                await PersistRuntimeWarningAsync(context, cancellationToken);
+            await running.Process.SetForumTargetsAsync(
+                dispatchedForumTargets, cancellationToken);
             await running.Process.SetVoiceConfigurationAsync(
-                voiceConfigurations.GetValueOrDefault(running.AccountId)
-                    ?? new(null, []), cancellationToken);
+                dispatchedVoice, cancellationToken);
+            await running.Process.SetBindingTargetsAsync(
+                bindings.Overflowed
+                    ? Array.Empty<CloakBindingTarget>()
+                    : bindings.Targets,
+                cancellationToken);
         }
     }
 
@@ -583,8 +799,6 @@ internal sealed class CloakRuntimeHost(
         CloakRuntimeAccount account,
         CancellationToken cancellationToken)
     {
-        await WriteStatusAsync(account.Context, "starting", null, null, null,
-            cancellationToken);
         await _gate.WaitAsync(cancellationToken);
         try
         {
@@ -592,8 +806,15 @@ internal sealed class CloakRuntimeHost(
             _forumWarnings.Remove(account.Context.Id);
             _forumTargetKeys.Remove(account.Context.Id);
             _attachmentWarnings.Remove(account.Context.Id);
+            _bindingWarnings.Remove(account.Context.Id);
+            _visibilityUnknowns.Remove(account.Context.Id);
+            _recoveryWarnings.Remove(account.Context.Id);
+            _durableErrors.Remove(account.Context.Id);
+            _transportErrors.Remove(account.Context.Id);
         }
         finally { _gate.Release(); }
+        await WriteStatusAsync(
+            account.Context, "starting", null, null, null, cancellationToken);
         try
         {
             var token = await credentials.ReadTokenAsync(account.Context, cancellationToken)
@@ -627,8 +848,12 @@ internal sealed class CloakRuntimeHost(
         {
             logger.LogWarning(exception, "Cloak account {AccountId} could not start",
                 account.Context.Id);
+            var error = SafeError(exception);
+            await _gate.WaitAsync(cancellationToken);
+            try { _durableErrors[account.Context.Id] = error; }
+            finally { _gate.Release(); }
             await WriteStatusAsync(account.Context, "error", null, null,
-                SafeError(exception), cancellationToken);
+                error, cancellationToken);
             await _gate.WaitAsync(cancellationToken);
             try { ScheduleRetryLocked(account.Context.Id, account.Revision); }
             finally { _gate.Release(); }
@@ -646,18 +871,21 @@ internal sealed class CloakRuntimeHost(
             case "ready":
                 {
                     var identity = CloakBridgeLauncher.ReadIdentity(value);
-                    string? warning;
                     await _gate.WaitAsync();
                     try
                     {
                         if (_running.TryGetValue(account.Id, out var running))
                             _running[account.Id] = running with { Ready = true };
                         _retries.Remove(account.Id);
-                        warning = RuntimeWarningLocked(account.Id);
+                        _transportErrors.Remove(account.Id);
+                        await WriteStatusAsync(account, "ready", identity.BotId,
+                            identity.DisplayName, RuntimeWarningLocked(account.Id),
+                            CancellationToken.None);
                     }
                     finally { _gate.Release(); }
-                    await WriteStatusAsync(account, "ready", identity.BotId,
-                        identity.DisplayName, warning, CancellationToken.None);
+                    logger.LogInformation(
+                        "Cloak account {AccountId} connected as bot {BotId}",
+                        account.Id, identity.BotId);
                     break;
                 }
             case "permissions":
@@ -672,8 +900,6 @@ internal sealed class CloakRuntimeHost(
                         out var voiceConnect,
                         out var voiceListen,
                         out var voiceSpeak)) break;
-                    string? warning;
-                    bool ready;
                     await _gate.WaitAsync();
                     try
                     {
@@ -700,13 +926,10 @@ internal sealed class CloakRuntimeHost(
                             warnings[serverId!] =
                                 $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
                         }
-                        warning = RuntimeWarningLocked(account.Id);
-                        ready = _running.TryGetValue(account.Id, out var running)
-                                && running.Ready;
                     }
                     finally { _gate.Release(); }
-                    await WriteStatusAsync(account, ready ? "ready" : "starting",
-                        null, null, warning, CancellationToken.None);
+                    await PersistRuntimeWarningAsync(
+                        account, CancellationToken.None);
                     break;
                 }
             case "inbound":
@@ -718,6 +941,32 @@ internal sealed class CloakRuntimeHost(
                     account, CloakMessageMutationMapper.Parse(value),
                     CancellationToken.None);
                 break;
+            case "binding_visibility":
+                {
+                    var snapshot = CloakBindingVisibilityMapper.Parse(value);
+                    await ApplyBindingVisibilityAsync(
+                        _connectionString, account, snapshot,
+                        CancellationToken.None);
+                    var unknown = snapshot.Observations.Count(
+                        observation => observation.Reason == "visibility_unknown");
+                    bool changed;
+                    await _gate.WaitAsync();
+                    try
+                    {
+                        changed = UpdateVisibilityUnknownsLocked(
+                            account.Id, snapshot.Observations);
+                    }
+                    finally { _gate.Release(); }
+                    if (unknown > 0)
+                        logger.LogWarning(
+                            "Cloak account {AccountId} reported unknown visibility " +
+                            "for {BindingCount} configured bindings",
+                            account.Id, unknown);
+                    if (changed)
+                        await PersistRuntimeWarningAsync(
+                            account, CancellationToken.None);
+                    break;
+                }
             case "topology":
                 {
                     var topologyEvent = CloakTopologyMapper.Parse(value);
@@ -726,8 +975,6 @@ internal sealed class CloakRuntimeHost(
                     if (topologyEvent.Kind is not (
                             "scope_unavailable" or "conversation_unavailable"))
                         break;
-                    string? warning;
-                    bool ready;
                     bool changed;
                     await _gate.WaitAsync();
                     try
@@ -768,14 +1015,11 @@ internal sealed class CloakRuntimeHost(
                             if (targetKeys.Count == 0)
                                 _forumTargetKeys.Remove(account.Id);
                         }
-                        warning = RuntimeWarningLocked(account.Id);
-                        ready = _running.TryGetValue(account.Id, out var running)
-                                && running.Ready;
                     }
                     finally { _gate.Release(); }
                     if (changed)
-                        await WriteStatusAsync(account, ready ? "ready" : "starting",
-                            null, null, warning, CancellationToken.None);
+                        await PersistRuntimeWarningAsync(
+                            account, CancellationToken.None);
                     break;
                 }
             case "attachment_capability":
@@ -783,8 +1027,6 @@ internal sealed class CloakRuntimeHost(
                     if (!value.TryGetProperty("available", out var availableValue)
                         || availableValue.ValueKind is not (
                             JsonValueKind.True or JsonValueKind.False)) break;
-                    string? warning;
-                    bool ready;
                     await _gate.WaitAsync();
                     try
                     {
@@ -795,13 +1037,10 @@ internal sealed class CloakRuntimeHost(
                                 "Cloak encrypted attachments are unavailable: " +
                                 (ReadOptionalError(value)
                                  ?? "the bot REST lane could not be opened.");
-                        warning = RuntimeWarningLocked(account.Id);
-                        ready = _running.TryGetValue(account.Id, out var running)
-                                && running.Ready;
                     }
                     finally { _gate.Release(); }
-                    await WriteStatusAsync(account, ready ? "ready" : "starting",
-                        null, null, warning, CancellationToken.None);
+                    await PersistRuntimeWarningAsync(
+                        account, CancellationToken.None);
                     break;
                 }
             case "voice_utterance":
@@ -850,8 +1089,6 @@ internal sealed class CloakRuntimeHost(
                         : "(unknown)";
                     var targetKey = $"{scopeId}\n{conversationId}";
                     var pollError = ReadOptionalError(value);
-                    string? warning;
-                    bool ready;
                     await _gate.WaitAsync();
                     try
                     {
@@ -861,13 +1098,10 @@ internal sealed class CloakRuntimeHost(
                             _forumWarnings[account.Id] = warnings = [];
                         if (pollError is null) warnings.Remove(targetKey);
                         else warnings[targetKey] = $"Cloak forum recovery failed: {pollError}";
-                        warning = RuntimeWarningLocked(account.Id);
-                        ready = _running.TryGetValue(account.Id, out var running)
-                                && running.Ready;
                     }
                     finally { _gate.Release(); }
-                    await WriteStatusAsync(account, ready ? "ready" : "error",
-                        null, null, warning, CancellationToken.None);
+                    await PersistRuntimeWarningAsync(
+                        account, CancellationToken.None);
                     if (pollError is not null)
                         logger.LogWarning(
                             "Cloak forum polling failed for {ScopeId}/{ConversationId} " +
@@ -897,24 +1131,64 @@ internal sealed class CloakRuntimeHost(
                         account, rejection.DeliveryId, rejection.Code, rejection.Error,
                         "best_effort", CancellationToken.None);
                 break;
+            case "disconnect_recovery":
+                {
+                    var recovery = CloakDisconnectRecoveryMapper.Parse(value);
+                    bool changed;
+                    await _gate.WaitAsync();
+                    try
+                    {
+                        changed = recovery.Complete
+                            ? _recoveryWarnings.Remove(account.Id)
+                            : SetRecoveryWarningLocked(account.Id, recovery.Warning!);
+                    }
+                    finally { _gate.Release(); }
+                    if (recovery.Complete)
+                        logger.LogInformation(
+                            "Cloak account {AccountId} completed disconnect recovery " +
+                            "with {RecoveredCount} recovered messages",
+                            account.Id, recovery.RecoveredCount);
+                    else
+                        logger.LogWarning(
+                            "Cloak account {AccountId} completed partial disconnect " +
+                            "recovery with {RecoveredCount} recovered messages: {Warning}",
+                            account.Id, recovery.RecoveredCount, recovery.Warning);
+                    if (changed)
+                        await PersistRuntimeWarningAsync(
+                            account, CancellationToken.None);
+                    break;
+                }
             case "lifecycle":
                 {
                     var status = value.TryGetProperty("status", out var statusValue)
                         ? statusValue.GetString() : null;
                     if (status is "reconnecting" or "disconnected")
                     {
+                        var error = status == "disconnected"
+                            ? ReadOptionalError(value)
+                              ?? "Cloak transport disconnected unexpectedly."
+                            : null;
+                        string? warning;
                         await _gate.WaitAsync();
                         try
                         {
                             if (_running.TryGetValue(account.Id, out var running))
                                 _running[account.Id] = running with { Ready = false };
+                            _transportErrors[account.Id] = error
+                                ?? "Cloak transport is reconnecting.";
+                            warning = RuntimeWarningLocked(account.Id);
+                            await WriteStatusAsync(account,
+                                status == "reconnecting" ? "reconnecting" : "error",
+                                null, null, warning, CancellationToken.None);
                         }
                         finally { _gate.Release(); }
-                        await WriteStatusAsync(account,
-                            status == "reconnecting" ? "reconnecting" : "error",
-                            null, null,
-                            status == "disconnected" ? ReadOptionalError(value) : null,
-                            CancellationToken.None);
+                        if (status == "reconnecting")
+                            logger.LogInformation(
+                                "Cloak account {AccountId} is reconnecting", account.Id);
+                        else
+                            logger.LogWarning(
+                                "Cloak account {AccountId} disconnected: {Error}",
+                                account.Id, error);
                     }
                     else if (status == "ready")
                     {
@@ -924,27 +1198,35 @@ internal sealed class CloakRuntimeHost(
                         {
                             if (_running.TryGetValue(account.Id, out var running))
                                 _running[account.Id] = running with { Ready = true };
+                            _transportErrors.Remove(account.Id);
                             warning = RuntimeWarningLocked(account.Id);
+                            await WriteStatusAsync(account, "ready", null, null, warning,
+                                CancellationToken.None);
                         }
                         finally { _gate.Release(); }
-                        await WriteStatusAsync(account, "ready", null, null, warning,
-                            CancellationToken.None);
+                        logger.LogInformation(
+                            "Cloak account {AccountId} reconnected", account.Id);
                     }
                     break;
                 }
             case "fatal":
                 {
+                    var error = ReadOptionalError(value) ?? "Cloak adapter failed.";
                     await _gate.WaitAsync();
                     try
                     {
                         if (_running.TryGetValue(account.Id, out var running))
                             _running[account.Id] = running with { Ready = false };
+                        _durableErrors[account.Id] = error;
+                        await WriteStatusAsync(account, "error", null, null,
+                            error, CancellationToken.None);
                     }
                     finally { _gate.Release(); }
                     var category = CloakBridgeLauncher.ReadFatalCategory(value);
-                    await WriteStatusAsync(account, "error", null, null,
-                        ReadOptionalError(value) ?? "Cloak adapter failed.",
-                        CancellationToken.None);
+                    logger.LogWarning(
+                        "Cloak account {AccountId} reported fatal adapter failure " +
+                        "({Category}): {Error}",
+                        account.Id, category ?? "unclassified", error);
                     if (category == "credentials_rejected")
                     {
                         if (await MarkAuthenticationInvalidAsync(
@@ -959,17 +1241,11 @@ internal sealed class CloakRuntimeHost(
                 }
             case "error":
                 {
-                    bool ready;
-                    await _gate.WaitAsync();
-                    try
-                    {
-                        ready = _running.TryGetValue(account.Id, out var running)
-                                && running.Ready;
-                    }
-                    finally { _gate.Release(); }
-                    await WriteStatusAsync(account, ready ? "ready" : "error", null, null,
-                        ReadOptionalError(value) ?? "Cloak adapter reported an error.",
-                        CancellationToken.None);
+                    var error = ReadOptionalError(value)
+                                ?? "Cloak adapter reported an error.";
+                    logger.LogWarning(
+                        "Cloak account {AccountId} adapter error: {Error}",
+                        account.Id, error);
                     break;
                 }
         }
@@ -1000,88 +1276,349 @@ internal sealed class CloakRuntimeHost(
         return result;
     }
 
-    private async Task<Dictionary<Guid, IReadOnlyList<CloakForumTarget>>>
-        ReadForumTargetsAsync(CancellationToken cancellationToken)
+    internal static async Task<Dictionary<Guid, CloakForumTargetSet>>
+        ReadForumTargetsAsync(
+            string connectionString,
+            CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT b.account_id, b.native_scope_id, b.native_conversation_id
-            FROM channel_accounts a
-            INNER JOIN channel_bindings b
-              ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
-            WHERE a.type='cloak' AND a.enabled
-              AND a.authentication_state='authenticated'
-              AND b.enabled AND b.native_available AND b.channel_mode='text'
-              AND b.conversation_kind='group'
-              AND b.routing_mode='subconversation'
-              AND b.native_scope_id IS NOT NULL
-              AND b.native_thread_id IS NULL
-            ORDER BY b.account_id, b.native_scope_id, b.native_conversation_id;
+            SELECT account.id, target.native_scope_id,
+                   target.native_conversation_id
+            FROM channel_accounts account
+            CROSS JOIN LATERAL (
+                SELECT binding.native_scope_id,
+                       binding.native_conversation_id, binding.id
+                FROM channel_bindings binding
+                WHERE binding.account_id=account.id
+                  AND binding.owner_user_id=account.owner_user_id
+                  AND binding.enabled AND binding.native_available
+                  AND binding.channel_mode='text'
+                  AND binding.conversation_kind='group'
+                  AND binding.routing_mode='subconversation'
+                  AND binding.native_scope_id IS NOT NULL
+                  AND binding.native_thread_id IS NULL
+                LIMIT @overflow_ordinal
+            ) target
+            WHERE account.type='cloak' AND account.enabled
+              AND account.authentication_state='authenticated'
+            ORDER BY account.id, target.native_scope_id,
+                     target.native_conversation_id, target.id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
+        await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue(
+            "overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        var mutable = new Dictionary<Guid, List<CloakForumTarget>>();
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            var accountId = reader.GetGuid(0);
-            if (!mutable.TryGetValue(accountId, out var targets))
-                mutable.Add(accountId, targets = []);
-            targets.Add(new(reader.GetString(1), reader.GetString(2)));
-        }
-        return mutable.ToDictionary(
-            item => item.Key,
-            item => (IReadOnlyList<CloakForumTarget>)item.Value.AsReadOnly());
-    }
-
-    private async Task<Dictionary<Guid, CloakVoiceConfiguration>>
-        ReadVoiceConfigurationsAsync(CancellationToken cancellationToken)
-    {
-        const string sql = """
-            SELECT a.id, a.voice_follow_target_user_id,
-                   b.native_scope_id, b.native_conversation_id,
-                   COALESCE(ARRAY(
-                       SELECT u.native_user_id
-                       FROM channel_allowed_users u
-                       WHERE u.binding_id=b.id AND u.owner_user_id=b.owner_user_id
-                         AND u.enabled
-                       ORDER BY u.native_user_id
-                   ), ARRAY[]::text[])
-            FROM channel_accounts a
-            LEFT JOIN channel_bindings b
-              ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
-             AND b.enabled AND b.native_available AND b.channel_mode='voice'
-             AND b.conversation_kind='group' AND b.routing_mode='single'
-             AND b.native_scope_id IS NOT NULL AND b.native_thread_id IS NULL
-            WHERE a.type='cloak' AND a.enabled
-              AND a.authentication_state='authenticated'
-            ORDER BY a.id, b.native_scope_id, b.native_conversation_id;
-            """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        var mutable = new Dictionary<Guid,
-            (string? FollowUserId, List<CloakVoiceTargetConfiguration> Targets)>();
+        var mutable = new Dictionary<Guid, (List<CloakForumTarget> Targets, bool Overflowed)>();
         while (await reader.ReadAsync(cancellationToken))
         {
             var accountId = reader.GetGuid(0);
             if (!mutable.TryGetValue(accountId, out var item))
             {
-                item = (reader.IsDBNull(1) ? null : reader.GetString(1), []);
+                item = ([], false);
                 mutable.Add(accountId, item);
             }
-            if (!reader.IsDBNull(2) && !reader.IsDBNull(3))
-                item.Targets.Add(new(reader.GetString(2), reader.GetString(3),
-                    reader.GetFieldValue<string[]>(4)));
+            if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
+            {
+                mutable[accountId] = (item.Targets, true);
+                continue;
+            }
+            item.Targets.Add(new(reader.GetString(1), reader.GetString(2)));
+        }
+        return mutable.ToDictionary(
+            item => item.Key,
+            item => new CloakForumTargetSet(
+                item.Value.Targets.AsReadOnly(), item.Value.Overflowed));
+    }
+
+    internal static async Task<Dictionary<Guid, CloakVoiceConfiguration>>
+        ReadVoiceConfigurationsAsync(
+            string connectionString,
+            CancellationToken cancellationToken)
+    {
+        const string sql = """
+            WITH accounts AS (
+                SELECT id, owner_user_id, voice_follow_target_user_id
+                FROM channel_accounts
+                WHERE type='cloak' AND enabled
+                  AND authentication_state='authenticated'
+            )
+            SELECT a.id, a.voice_follow_target_user_id, target.binding_id,
+                   target.native_scope_id, target.native_conversation_id
+            FROM accounts a
+            LEFT JOIN LATERAL (
+                SELECT binding.id AS binding_id, binding.native_scope_id,
+                       binding.native_conversation_id
+                FROM channel_bindings binding
+                WHERE binding.account_id=a.id
+                  AND binding.owner_user_id=a.owner_user_id
+                  AND binding.enabled AND binding.native_available
+                  AND binding.channel_mode='voice'
+                  AND binding.conversation_kind='group'
+                  AND binding.routing_mode='single'
+                  AND binding.native_scope_id IS NOT NULL
+                  AND binding.native_thread_id IS NULL
+                LIMIT @target_overflow_ordinal
+            ) target ON TRUE
+            ORDER BY a.id, target.native_scope_id,
+                     target.native_conversation_id, target.binding_id;
+
+            WITH accounts AS (
+                SELECT id, owner_user_id
+                FROM channel_accounts
+                WHERE type='cloak' AND enabled
+                  AND authentication_state='authenticated'
+            )
+            SELECT a.id, speaker.binding_id, speaker.native_user_id
+            FROM accounts a
+            CROSS JOIN LATERAL (
+                SELECT target.binding_id, target.native_scope_id,
+                       target.native_conversation_id,
+                       user_entry.native_user_id, user_entry.id AS user_entry_id
+                FROM (
+                    SELECT binding.id AS binding_id, binding.owner_user_id,
+                           binding.native_scope_id, binding.native_conversation_id
+                    FROM channel_bindings binding
+                    WHERE binding.account_id=a.id
+                      AND binding.owner_user_id=a.owner_user_id
+                      AND binding.enabled AND binding.native_available
+                      AND binding.channel_mode='voice'
+                      AND binding.conversation_kind='group'
+                      AND binding.routing_mode='single'
+                      AND binding.native_scope_id IS NOT NULL
+                      AND binding.native_thread_id IS NULL
+                    LIMIT @target_limit
+                ) target
+                CROSS JOIN LATERAL (
+                    SELECT entry.native_user_id, entry.id
+                    FROM channel_allowed_users entry
+                    WHERE entry.binding_id=target.binding_id
+                      AND entry.owner_user_id=target.owner_user_id
+                      AND entry.enabled
+                    LIMIT @speaker_overflow_ordinal
+                ) user_entry
+                LIMIT @speaker_overflow_ordinal
+            ) speaker
+            ORDER BY a.id, speaker.native_scope_id,
+                     speaker.native_conversation_id, speaker.binding_id,
+                     speaker.native_user_id, speaker.user_entry_id;
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue(
+            "target_overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
+        command.Parameters.AddWithValue(
+            "target_limit", CloakBridgeConfigurationLimits.MaxTargets);
+        command.Parameters.AddWithValue(
+            "speaker_overflow_ordinal",
+            CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds + 1);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var mutable = new Dictionary<Guid, MutableVoiceConfiguration>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var accountId = reader.GetGuid(0);
+            if (!mutable.TryGetValue(accountId, out var item))
+            {
+                item = new(reader.IsDBNull(1) ? null : reader.GetString(1));
+                mutable.Add(accountId, item);
+            }
+            if (reader.IsDBNull(2)) continue;
+            if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
+            {
+                item.TargetsOverflowed = true;
+                continue;
+            }
+            var target = new MutableVoiceTarget(
+                reader.GetGuid(2), reader.GetString(3), reader.GetString(4));
+            item.Targets.Add(target);
+            item.TargetsByBinding.Add(target.BindingId, target);
+        }
+        if (!await reader.NextResultAsync(cancellationToken))
+            throw new ChannelProtocolException(
+                "Cloak voice configuration query returned incomplete results.");
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var accountId = reader.GetGuid(0);
+            if (!mutable.TryGetValue(accountId, out var item)) continue;
+            if (item.SpeakerCount >= CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds)
+            {
+                item.SpeakersOverflowed = true;
+                continue;
+            }
+            item.SpeakerCount++;
+            if (item.TargetsByBinding.TryGetValue(reader.GetGuid(1), out var target))
+                target.AllowedSpeakerIds.Add(reader.GetString(2));
         }
         return mutable.ToDictionary(
             item => item.Key,
             item => new CloakVoiceConfiguration(
-                item.Value.FollowUserId, item.Value.Targets.AsReadOnly()));
+                item.Value.FollowUserId,
+                item.Value.Targets.Select(target =>
+                    new CloakVoiceTargetConfiguration(
+                        target.ScopeId, target.ConversationId,
+                        target.AllowedSpeakerIds.AsReadOnly())).ToArray(),
+                item.Value.TargetsOverflowed,
+                item.Value.SpeakersOverflowed));
     }
 
-    private async Task WriteStatusAsync(
+    internal static async Task<Dictionary<Guid, CloakBindingTargetSet>>
+        ReadBindingTargetsAsync(
+            string connectionString,
+            CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT account.id, target.native_scope_id,
+                   target.native_conversation_id, target.native_thread_id,
+                   target.conversation_kind, target.routing_mode,
+                   target.channel_mode
+            FROM channel_accounts account
+            CROSS JOIN LATERAL (
+                SELECT binding.native_scope_id,
+                       binding.native_conversation_id, binding.native_thread_id,
+                       binding.conversation_kind, binding.routing_mode,
+                       binding.channel_mode, binding.id
+                FROM channel_bindings binding
+                WHERE binding.account_id=account.id
+                  AND binding.owner_user_id=account.owner_user_id
+                  AND binding.enabled
+                LIMIT @overflow_ordinal
+            ) target
+            WHERE account.type='cloak' AND account.enabled
+              AND account.authentication_state='authenticated'
+            ORDER BY account.id, target.native_scope_id NULLS FIRST,
+                     target.native_conversation_id,
+                     target.native_thread_id NULLS FIRST, target.id;
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue(
+            "overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var mutable = new Dictionary<Guid, (List<CloakBindingTarget> Targets, bool Overflowed)>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var accountId = reader.GetGuid(0);
+            if (!mutable.TryGetValue(accountId, out var item))
+            {
+                item = ([], false);
+                mutable.Add(accountId, item);
+            }
+            if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
+            {
+                mutable[accountId] = (item.Targets, true);
+                continue;
+            }
+            item.Targets.Add(new(
+                reader.IsDBNull(1) ? null : reader.GetString(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.GetString(4), reader.GetString(5), reader.GetString(6)));
+        }
+        return mutable.ToDictionary(
+            item => item.Key,
+            item => new CloakBindingTargetSet(
+                item.Value.Targets.AsReadOnly(), item.Value.Overflowed));
+    }
+
+    internal static async Task ApplyBindingVisibilityAsync(
+        string connectionString,
+        ChannelAccountContext account,
+        CloakBindingVisibilitySnapshot snapshot,
+        CancellationToken cancellationToken)
+    {
+        var definitive = snapshot.Observations
+            .Where(observation => observation.Reason != "visibility_unknown")
+            .ToArray();
+        if (definitive.Length == 0) return;
+        const string sql = """
+            UPDATE channel_bindings
+            SET native_available=@available,
+                native_availability_reason=@reason,
+                native_observed_at=@observed,
+                updated_at=clock_timestamp()
+            WHERE owner_user_id=@owner AND account_id=@account
+              AND enabled
+              AND native_scope_id IS NOT DISTINCT FROM @scope
+              AND native_conversation_id=@conversation
+              AND native_thread_id IS NOT DISTINCT FROM @thread
+              AND (native_observed_at IS NULL OR native_observed_at < @observed);
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        foreach (var observation in definitive)
+        {
+            await using var command = new NpgsqlCommand(sql, connection, transaction);
+            command.Parameters.AddWithValue("available", observation.Available);
+            command.Parameters.Add("reason", NpgsqlDbType.Text).Value =
+                (object?)observation.Reason ?? DBNull.Value;
+            command.Parameters.AddWithValue("observed", snapshot.ObservedAt);
+            command.Parameters.AddWithValue("owner", account.OwnerUserId);
+            command.Parameters.AddWithValue("account", account.Id);
+            command.Parameters.Add("scope", NpgsqlDbType.Text).Value =
+                (object?)observation.ScopeId ?? DBNull.Value;
+            command.Parameters.AddWithValue(
+                "conversation", observation.ConversationId);
+            command.Parameters.Add("thread", NpgsqlDbType.Text).Value =
+                (object?)observation.ThreadId ?? DBNull.Value;
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    private Task WriteStatusAsync(
+        ChannelAccountContext account,
+        string status,
+        string? botId,
+        string? displayName,
+        string? error,
+        CancellationToken cancellationToken) =>
+        WriteStatusAsync(
+            _connectionString, account, status, botId, displayName, error,
+            cancellationToken);
+
+    private async Task PersistRuntimeWarningAsync(
+        ChannelAccountContext account,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            await WriteRuntimeWarningAsync(
+                _connectionString, account, RuntimeWarningLocked(account.Id),
+                cancellationToken);
+        }
+        finally { _gate.Release(); }
+    }
+
+    internal static async Task WriteRuntimeWarningAsync(
+        string connectionString,
+        ChannelAccountContext account,
+        string? warning,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_account_runtime
+            SET last_error=@warning, updated_at=clock_timestamp()
+            WHERE account_id=@account_id AND owner_user_id=@owner_user_id;
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("account_id", account.Id);
+        command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
+        command.Parameters.Add("warning", NpgsqlDbType.Text).Value =
+            (object?)(warning is null
+                ? null
+                : CloakBridgeLauncher.Bound(warning, 1_000)) ?? DBNull.Value;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal static async Task WriteStatusAsync(
+        string connectionString,
         ChannelAccountContext account,
         string status,
         string? botId,
@@ -1102,14 +1639,18 @@ internal sealed class CloakRuntimeHost(
                 bot_display_name = COALESCE(
                     EXCLUDED.bot_display_name, channel_account_runtime.bot_display_name),
                 last_error = EXCLUDED.last_error,
-                connected_at = CASE WHEN EXCLUDED.status = 'ready'
-                    THEN COALESCE(channel_account_runtime.connected_at, clock_timestamp())
-                    ELSE channel_account_runtime.connected_at END,
+                connected_at = CASE
+                    WHEN EXCLUDED.status = 'ready'
+                         AND channel_account_runtime.status <> 'ready'
+                      THEN clock_timestamp()
+                    WHEN EXCLUDED.status <> 'ready' THEN NULL
+                    ELSE channel_account_runtime.connected_at
+                END,
                 updated_at = clock_timestamp();
             """;
         try
         {
-            await using var connection = new NpgsqlConnection(_connectionString);
+            await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync(cancellationToken);
             await using var command = new NpgsqlCommand(sql, connection);
             command.Parameters.AddWithValue("account_id", account.Id);
@@ -1120,7 +1661,9 @@ internal sealed class CloakRuntimeHost(
             command.Parameters.Add("display_name", NpgsqlDbType.Text).Value =
                 (object?)displayName ?? DBNull.Value;
             command.Parameters.Add("error", NpgsqlDbType.Text).Value =
-                (object?)error ?? DBNull.Value;
+                (object?)(error is null
+                    ? null
+                    : CloakBridgeLauncher.Bound(error, 1_000)) ?? DBNull.Value;
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         catch (PostgresException exception) when (exception.SqlState == "23503")
@@ -1219,17 +1762,100 @@ internal sealed class CloakRuntimeHost(
 
     private string? RuntimeWarningLocked(Guid accountId)
     {
+        if (_durableErrors.TryGetValue(accountId, out var durableError))
+            return durableError;
+        if (_transportErrors.TryGetValue(accountId, out var transportError))
+            return transportError;
+        if (_recoveryWarnings.TryGetValue(accountId, out var recoveryWarning))
+            return recoveryWarning;
         if (_permissionWarnings.TryGetValue(accountId, out var permissionWarnings)
             && permissionWarnings.Count > 0)
             return permissionWarnings.OrderBy(
                 item => item.Key, StringComparer.Ordinal).First().Value;
         if (_attachmentWarnings.TryGetValue(accountId, out var attachmentWarning))
             return attachmentWarning;
+        if (_bindingWarnings.TryGetValue(accountId, out var bindingWarning))
+            return bindingWarning;
+        if (_visibilityUnknowns.TryGetValue(accountId, out var visibilityUnknowns)
+            && visibilityUnknowns.Count > 0)
+            return $"Cloak could not determine visibility for " +
+                   $"{visibilityUnknowns.Count} configured binding" +
+                   (visibilityUnknowns.Count == 1 ? "." : "s.");
         return _forumWarnings.TryGetValue(accountId, out var forumWarnings)
                && forumWarnings.Count > 0
             ? forumWarnings.OrderBy(
                 item => item.Key, StringComparer.Ordinal).First().Value
             : null;
+    }
+
+    internal static string? ConfigurationOverflowWarning(
+        bool bindingTargets,
+        bool forumTargets,
+        bool voiceTargets,
+        bool voiceSpeakers)
+    {
+        var paused = new List<string>(3);
+        if (bindingTargets)
+            paused.Add(
+                "binding visibility reconciliation and single-route disconnect recovery");
+        if (forumTargets)
+            paused.Add("forum monitoring");
+        if (voiceTargets || voiceSpeakers)
+            paused.Add("voice configuration");
+        return paused.Count == 0
+            ? null
+            : $"Cloak configuration exceeds the bounded limits; " +
+              $"{string.Join(", ", paused)} " +
+              (paused.Count == 1 ? "is" : "are") + " paused.";
+    }
+
+    private bool SetBindingWarningLocked(Guid accountId, string? warning)
+    {
+        if (warning is null) return _bindingWarnings.Remove(accountId);
+        if (_bindingWarnings.TryGetValue(accountId, out var existing)
+            && existing == warning) return false;
+        _bindingWarnings[accountId] = warning;
+        return true;
+    }
+
+    private bool SetRecoveryWarningLocked(Guid accountId, string warning)
+    {
+        if (_recoveryWarnings.TryGetValue(accountId, out var existing)
+            && existing == warning) return false;
+        _recoveryWarnings[accountId] = warning;
+        return true;
+    }
+
+    private bool UpdateVisibilityUnknownsLocked(
+        Guid accountId,
+        IReadOnlyList<CloakBindingVisibilityObservation> observations)
+    {
+        if (!_visibilityUnknowns.TryGetValue(accountId, out var unknowns))
+            _visibilityUnknowns[accountId] = unknowns = [];
+        var changed = false;
+        foreach (var observation in observations)
+        {
+            var key = (observation.ScopeId, observation.ConversationId,
+                observation.ThreadId);
+            changed |= observation.Reason == "visibility_unknown"
+                ? unknowns.Add(key)
+                : unknowns.Remove(key);
+        }
+        if (unknowns.Count == 0) _visibilityUnknowns.Remove(accountId);
+        return changed;
+    }
+
+    private bool PruneVisibilityUnknownsLocked(
+        Guid accountId,
+        IReadOnlyList<CloakBindingTarget> targets)
+    {
+        if (!_visibilityUnknowns.TryGetValue(accountId, out var unknowns))
+            return false;
+        var configured = targets.Select(target => (
+            target.ScopeId, target.ConversationId, target.ThreadId)).ToHashSet();
+        var changed = unknowns.RemoveWhere(key => !configured.Contains(key)) > 0;
+        if (unknowns.Count == 0) _visibilityUnknowns.Remove(accountId);
+        return changed;
     }
 
     private bool PruneForumWarningsLocked(
@@ -1248,7 +1874,8 @@ internal sealed class CloakRuntimeHost(
     {
         const string sql = """
             UPDATE channel_account_runtime
-            SET status='stopped', last_error=NULL, updated_at=clock_timestamp()
+            SET status='stopped', last_error=NULL, connected_at=NULL,
+                updated_at=clock_timestamp()
             WHERE account_id=@account_id;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -1267,6 +1894,7 @@ internal sealed class CloakRuntimeHost(
                     WHEN status='error' AND last_error IS NOT NULL THEN last_error
                     ELSE 'Cloak adapter process exited; restart is scheduled.'
                 END,
+                connected_at=NULL,
                 updated_at=clock_timestamp()
             WHERE account_id=@account_id;
             """;
@@ -1329,6 +1957,27 @@ internal sealed class CloakRuntimeHost(
         long Revision,
         CloakBridgeProcess Process,
         bool Ready);
+
+    private sealed class MutableVoiceConfiguration(string? followUserId)
+    {
+        internal string? FollowUserId { get; } = followUserId;
+        internal List<MutableVoiceTarget> Targets { get; } = [];
+        internal Dictionary<Guid, MutableVoiceTarget> TargetsByBinding { get; } = [];
+        internal int SpeakerCount { get; set; }
+        internal bool TargetsOverflowed { get; set; }
+        internal bool SpeakersOverflowed { get; set; }
+    }
+
+    private sealed class MutableVoiceTarget(
+        Guid bindingId,
+        string scopeId,
+        string conversationId)
+    {
+        internal Guid BindingId { get; } = bindingId;
+        internal string ScopeId { get; } = scopeId;
+        internal string ConversationId { get; } = conversationId;
+        internal List<string> AllowedSpeakerIds { get; } = [];
+    }
 
     private sealed record RetryState(
         long Revision,

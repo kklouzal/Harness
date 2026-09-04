@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { CloakActionError, Op } from '@cloak-software/bot-sdk'
+import { ChannelType, CloakActionError, Op } from '@cloak-software/bot-sdk'
 import {
   attributeRejection,
   activityCounterReactionCleanupIds,
@@ -18,6 +18,7 @@ import {
   cloakCardProjection,
   compactForumRecoveryState,
   consumeVoiceFrames,
+  createBindingRuntime,
   createVoiceRuntime,
   attachmentMessageContent,
   fatalEnvelope,
@@ -32,6 +33,7 @@ import {
   inboundAttachments,
   inboundEnvelope,
   inboundMentions,
+  inspectBindingScope,
   interactionInboundEnvelope,
   nativeSendProjection,
   isRegisteredControlText,
@@ -48,16 +50,21 @@ import {
   questionSelectionContent,
   readyEnvelope,
   reconcileActivityReactions,
+  reconcileForumTargets,
+  recoverDisconnectWindow,
   REQUIRED_PERMISSIONS,
   resolveActivityReactionIds,
   resolveSubconversationKind,
   resolveThreadParent,
   releaseVoiceMediaAfterDisconnect,
+  refreshBindingAfterTopology,
   refreshAllowedVoiceSubscriptions,
   restoreVoiceMediaAfterReconnect,
+  resumeBindingAfterReconnect,
   reusableActivityMessage,
   sameActivityMessageIdentity,
   selectActivityHistoryMessage,
+  selectDisconnectRecoveryMessages,
   selectThreadRecoveryMessages,
   splitForSend,
   shouldStopAfterStartupFailure,
@@ -66,6 +73,7 @@ import {
   validateAttachmentCommand,
   validateSendCommand,
   validateChannelResolveCommand,
+  validateBindingTargetsCommand,
   validateForumTargetsCommand,
   validateVoiceConfigurationCommand,
   validateActivityCommand,
@@ -377,6 +385,696 @@ test('forum polling accepts only bounded, unique configured parent channels', ()
   }), /Invalid/)
 })
 
+test('new forum targets start now while same-process reconfiguration retains catch-up state', () => {
+  const targets = new Map()
+  const command = { type: 'forum_targets', targets: [
+    { scopeId: 'server', conversationId: 'forum' },
+  ] }
+  const desired = reconcileForumTargets(targets, command, 1_000)
+  const key = JSON.stringify(['server', 'forum'])
+  const target = targets.get(key)
+  assert.deepEqual([...desired], [key])
+  assert.equal(target.scanFloor, 1_000)
+  assert.deepEqual([...target.postCursors], [])
+
+  // A failed poll records its warning without advancing this cursor. A target
+  // refresh after an in-process reconnect must retain that exact state so the
+  // next successful poll can consume only rows newer than the observed floor.
+  target.lastError = 'transient poll failure'
+  target.postCursors.set('post', 1_100)
+  assert.equal(reconcileForumTargets(targets, command, 9_000).has(key), true)
+  assert.equal(targets.get(key), target)
+  assert.equal(target.scanFloor, 1_000)
+  assert.equal(target.postCursors.get('post'), 1_100)
+  assert.equal(target.lastError, 'transient poll failure')
+  assert.deepEqual(forumRecoveryBatch([
+    { messageId: 'old', createdAt: new Date(1_100) },
+    { messageId: 'missed-while-disconnected', createdAt: new Date(1_200) },
+  ], target.postCursors.get('post')).messages.map((message) => message.messageId),
+  ['missed-while-disconnected'])
+})
+
+test('binding targets validate bounded provider-neutral topology without ambiguous routes', () => {
+  const targets = [
+    { scopeId: 'server', conversationId: 'text', threadId: null,
+      conversationKind: 'group', routingMode: 'single', channelMode: 'text' },
+    { scopeId: null, conversationId: 'dm', threadId: null,
+      conversationKind: 'direct', routingMode: 'single', channelMode: 'text' },
+    { scopeId: 'server', conversationId: 'forum', threadId: null,
+      conversationKind: 'group', routingMode: 'subconversation', channelMode: 'text' },
+    { scopeId: 'server', conversationId: 'voice', threadId: null,
+      conversationKind: 'group', routingMode: 'single', channelMode: 'voice' },
+  ]
+  const command = { type: 'binding_targets', targets }
+  assert.equal(validateBindingTargetsCommand(command), command)
+  assert.throws(() => validateBindingTargetsCommand({ ...command,
+    targets: [...targets, { ...targets[0] }] }), /Duplicate/)
+  assert.throws(() => validateBindingTargetsCommand({ ...command,
+    targets: [targets[0], {
+      ...targets[0], scopeId: 'SER-VER', conversationId: 'TE-XT',
+    }] }), /Duplicate/)
+  assert.throws(() => validateBindingTargetsCommand({ ...command,
+    targets: [{ ...targets[1], scopeId: 'server' }] }), /Invalid/)
+  assert.throws(() => validateBindingTargetsCommand({ ...command,
+    targets: [{ ...targets[2], threadId: 'thread' }] }), /Invalid/)
+  assert.throws(() => validateBindingTargetsCommand({ ...command,
+    targets: [{ ...targets[3], routingMode: 'subconversation' }] }), /Invalid/)
+  assert.throws(() => validateBindingTargetsCommand({ ...command,
+    targets: Array.from({ length: 101 }, (_, index) => ({
+      ...targets[0], conversationId: `channel-${index}`,
+    })) }), /Invalid/)
+})
+
+test('binding visibility primes metadata but preserves an unknown permission verdict', async () => {
+  let fetches = 0
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const observations = await inspectBindingScope({
+    fetchChannels: async () => { fetches++; return [] },
+    visibleChannelIds: () => [],
+  }, 'server', [target], false)
+  assert.equal(fetches, 1)
+  assert.deepEqual(observations, [{ scopeId: 'server', conversationId: 'text',
+    threadId: null, available: false, reason: 'visibility_unknown' }])
+})
+
+test('pre-ready binding configuration stays inert and initial ready reconciles metadata only', async () => {
+  let runtime
+  let fetches = 0
+  let historyReads = 0
+  const events = []
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const activeClient = {
+    fetchChannels: async () => {
+      fetches++
+      runtime.permissionVerdict('server', 'stable-verdict')
+      return [{ id: 'text', type: ChannelType.TEXT }]
+    },
+    visibleChannelIds: () => ['text'],
+    fetchMessages: async () => { historyReads++; return [] },
+  }
+  runtime = createBindingRuntime(activeClient, {
+    emitEvent: (event) => events.push(event),
+  })
+  const command = { type: 'binding_targets', targets: [target] }
+  runtime.configure(command)
+  assert.equal(runtime.permissionVerdict('server', 'stable-verdict'), true)
+  await runtime.settled()
+  assert.equal(fetches, 0)
+  assert.equal(historyReads, 0)
+  assert.deepEqual(events, [])
+  assert.equal(runtime.initialReady(), true)
+  assert.equal(runtime.initialReady(), false)
+  await runtime.settled()
+  assert.equal(fetches, 1)
+  assert.equal(historyReads, 0)
+  assert.deepEqual(events.map((event) => [
+    event.observations[0].available, event.observations[0].reason,
+  ]), [[true, null]])
+  assert.equal(runtime.configure(command), false)
+  await runtime.settled()
+  assert.equal(fetches, 1)
+  assert.equal(historyReads, 0)
+  assert.equal(events.some((event) => event.type === 'disconnect_recovery'), false)
+})
+
+test('binding metadata priming converges when it provokes a definitive verdict', async () => {
+  let runtime
+  let fetches = 0
+  const events = []
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const activeClient = {
+    fetchChannels: async () => {
+      fetches++
+      runtime.permissionVerdict('server', 'stable-verdict')
+      return [{ id: 'text', type: ChannelType.TEXT }]
+    },
+    visibleChannelIds: () => ['text'],
+    fetchMessages: async () => [],
+  }
+  runtime = createBindingRuntime(activeClient, {
+    emitEvent: (event) => events.push(event),
+  })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.initialReady()
+  await runtime.settled()
+  assert.equal(fetches, 2)
+  assert.deepEqual(events.map((event) => [
+    event.observations[0].available, event.observations[0].reason,
+  ]), [[false, 'visibility_unknown'], [true, null]])
+})
+
+test('binding visibility checks each scope once and reports exact unavailable prerequisites', async () => {
+  let fetches = 0
+  const base = { scopeId: 'server', threadId: null, conversationKind: 'group',
+    routingMode: 'single', channelMode: 'text' }
+  const targets = [
+    { ...base, conversationId: 'visible' },
+    { ...base, conversationId: 'hidden' },
+    { ...base, conversationId: 'gone' },
+    { ...base, conversationId: 'wrong' },
+    { ...base, conversationId: 'parent', threadId: 'missing' },
+    { ...base, conversationId: 'voice', channelMode: 'voice' },
+  ]
+  const activeClient = {
+    fetchChannels: async () => {
+      fetches++
+      return [
+        { id: 'visible', type: ChannelType.TEXT },
+        { id: 'hidden', type: ChannelType.TEXT },
+        { id: 'wrong', type: ChannelType.VOICE },
+        { id: 'parent', type: ChannelType.TEXT },
+        { id: 'voice', type: ChannelType.VOICE },
+      ]
+    },
+    visibleChannelIds: () => ['visible', 'wrong', 'parent', 'voice'],
+    fetchThreads: async () => ({ threads: [], hasMore: false }),
+  }
+  const observations = await inspectBindingScope(
+    activeClient, 'server', targets, true)
+  assert.equal(fetches, 1)
+  assert.deepEqual(observations.map(({ conversationId, available, reason }) =>
+    [conversationId, available, reason]), [
+    ['visible', true, null],
+    ['hidden', false, 'view_permission_missing'],
+    ['gone', false, 'conversation_unavailable'],
+    ['wrong', false, 'conversation_type_mismatch'],
+    ['parent', false, 'subconversation_unavailable'],
+    ['voice', true, null],
+  ])
+})
+
+test('binding visibility scans fixed threads once per shared parent', async () => {
+  let threadPages = 0
+  const base = { scopeId: 'server', conversationId: 'parent',
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const targets = [
+    { ...base, threadId: 'first' },
+    { ...base, threadId: 'second' },
+  ]
+  const observations = await inspectBindingScope({
+    fetchChannels: async () => [{ id: 'parent', type: ChannelType.TEXT }],
+    visibleChannelIds: () => ['parent'],
+    fetchThreads: async () => {
+      threadPages++
+      return { threads: targets.map((target) => ({
+        threadId: target.threadId, serverId: 'server', parentChannelId: 'parent',
+      })), hasMore: false }
+    },
+  }, 'server', targets, true)
+  assert.equal(threadPages, 1)
+  assert.deepEqual(observations.map(({ available, reason }) => [available, reason]), [
+    [true, null], [true, null],
+  ])
+})
+
+test('binding reconciliation shares one fair 100-page thread budget across scopes', async () => {
+  const pagesByScope = new Map()
+  const events = []
+  const targets = ['server-a', 'server-b'].map((scopeId) => ({
+    scopeId, conversationId: 'parent', threadId: 'deep-thread',
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text',
+  }))
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => [{ id: 'parent', type: ChannelType.TEXT }],
+    visibleChannelIds: () => ['parent'],
+    fetchThreads: async (scopeId) => {
+      const count = (pagesByScope.get(scopeId) ?? 0) + 1
+      pagesByScope.set(scopeId, count)
+      return { threads: [{
+        threadId: `other-${count}`, serverId: scopeId, parentChannelId: 'parent',
+        lastActiveAt: new Date(1_000_000 - count), pinned: false,
+      }], hasMore: true }
+    },
+    fetchMessages: async () => [],
+  }, { emitEvent: (event) => events.push(event) })
+  runtime.configure({ type: 'binding_targets', targets })
+  runtime.permissionVerdict('server-a')
+  runtime.permissionVerdict('server-b')
+  runtime.initialReady()
+  await runtime.settled()
+  assert.deepEqual([...pagesByScope.entries()], [
+    ['server-a', 50], ['server-b', 50],
+  ])
+  assert.equal([...pagesByScope.values()].reduce((total, count) => total + count), 100)
+  assert.deepEqual(events.map((event) => [
+    event.observations[0].available, event.observations[0].reason,
+  ]), [[false, 'visibility_unknown'], [false, 'visibility_unknown']])
+})
+
+test('binding reconciliation coalesces target configuration with a definitive verdict', async () => {
+  let fetches = 0
+  const events = []
+  const errors = []
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => {
+      fetches++
+      return [{ id: 'text', type: ChannelType.TEXT }]
+    },
+    visibleChannelIds: () => ['text'],
+    fetchMessages: async () => { throw new Error('cold-start history read') },
+  }, { emitEvent: (event) => events.push(event), emitError: (error) => errors.push(error),
+    now: () => Date.parse('2026-09-04T12:00:00Z') })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.permissionVerdict('server')
+  runtime.initialReady()
+  await runtime.settled()
+  assert.equal(fetches, 1)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].observations[0].available, true)
+  assert.ok(Number.isFinite(Date.parse(events[0].observedAt)))
+  assert.deepEqual(errors, [])
+  // Reconfiguration with byte-identical targets does not perform extra work,
+  // and a cold start never asks for message history.
+  assert.equal(runtime.configure({ type: 'binding_targets', targets: [target] }), false)
+  await runtime.settled()
+  assert.equal(fetches, 1)
+})
+
+test('transient binding probe failures emit unknown then a definitive success', async () => {
+  let fail = false
+  const events = []
+  const errors = []
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => {
+      if (fail) throw new Error('temporary failure')
+      return [{ id: 'text', type: ChannelType.TEXT }]
+    },
+    visibleChannelIds: () => ['text'],
+    fetchMessages: async () => [],
+  }, { emitEvent: (event) => events.push(event), emitError: (error) => errors.push(error) })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.permissionVerdict('server')
+  runtime.initialReady()
+  await runtime.settled()
+  fail = true
+  runtime.permissionVerdict('server')
+  await runtime.settled()
+  fail = false
+  runtime.permissionVerdict('server')
+  await runtime.settled()
+  assert.equal(events.length, 3)
+  assert.deepEqual(events.map((event) => [
+    event.observations[0].available, event.observations[0].reason,
+  ]), [[true, null], [false, 'visibility_unknown'], [true, null]])
+  assert.deepEqual(errors, [])
+})
+
+test('binding topology refresh is exact and coalesces only matching configured targets', async () => {
+  let fetches = 0
+  let threadPresent = true
+  const events = []
+  const target = { scopeId: 'server', conversationId: 'parent', threadId: 'fixed',
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => {
+      fetches++
+      return [{ id: 'parent', type: ChannelType.TEXT }]
+    },
+    visibleChannelIds: () => ['parent'],
+    fetchThreads: async () => ({ threads: threadPresent ? [{
+      threadId: 'fixed', serverId: 'server', parentChannelId: 'parent',
+    }] : [], hasMore: false }),
+    fetchMessages: async () => [],
+  }, { emitEvent: (event) => events.push(event) })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.permissionVerdict('server')
+  runtime.initialReady()
+  await runtime.settled()
+  assert.equal(fetches, 1)
+  assert.equal(events.at(-1).observations[0].available, true)
+
+  assert.equal(runtime.refreshScope('server', 'unrelated'), false)
+  assert.equal(runtime.refreshScope('server', 'parent', 'other-thread'), false)
+  await runtime.settled()
+  assert.equal(fetches, 1)
+
+  threadPresent = false
+  assert.equal(runtime.refreshScope('server', 'parent', 'fixed'), true)
+  assert.equal(runtime.refreshScope('server', 'parent', 'fixed'), true)
+  await runtime.settled()
+  assert.equal(fetches, 2)
+  assert.deepEqual(events.at(-1).observations.map((observation) => [
+    observation.available, observation.reason,
+  ]), [[false, 'subconversation_unavailable']])
+})
+
+test('topology refresh maps scope, conversation, and fixed-thread corrections exactly', () => {
+  const calls = []
+  const runtime = { refreshScope: (...args) => { calls.push(args); return true } }
+  assert.equal(refreshBindingAfterTopology(runtime, {
+    kind: 'scope_available', scopeId: 'server',
+  }), true)
+  assert.equal(refreshBindingAfterTopology(runtime, {
+    kind: 'scope_changed', scopeId: 'server',
+  }), true)
+  assert.equal(refreshBindingAfterTopology(runtime, {
+    kind: 'scope_unavailable', scopeId: 'server',
+  }), false)
+  assert.equal(refreshBindingAfterTopology(runtime, {
+    kind: 'conversation_unavailable', scopeId: 'server', conversationId: 'parent',
+  }), true)
+  assert.equal(refreshBindingAfterTopology(runtime, {
+    kind: 'subconversation_changed', scopeId: 'server',
+    conversationId: 'parent', subconversationId: 'fixed',
+  }), true)
+  assert.deepEqual(calls, [
+    ['server'], ['server'], ['server', 'parent'], ['server', 'parent', 'fixed'],
+  ])
+})
+
+test('topology and binding visibility share monotonic same-millisecond observations', async () => {
+  const at = Date.parse('2099-01-01T00:00:00Z')
+  const topology = topologyEnvelope('scope_changed', { serverId: 'server' }, at)
+  const events = []
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => [{ id: 'text', type: ChannelType.TEXT }],
+    visibleChannelIds: () => ['text'],
+    fetchMessages: async () => [],
+  }, { now: () => at, emitEvent: (event) => events.push(event) })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.permissionVerdict('server')
+  runtime.initialReady()
+  await runtime.settled()
+  assert.equal(events.length, 1)
+  assert.ok(Date.parse(events[0].observedAt) > Date.parse(topology.occurredAt))
+})
+
+test('disconnect recovery selects only the exact observed interval in chronological order', async () => {
+  const from = Date.parse('2026-09-04T12:00:00Z')
+  const through = from + 10_000
+  const rows = [
+    { messageId: 'after', createdAt: new Date(through + 1) },
+    { messageId: 'middle', createdAt: new Date(from + 5_000) },
+    { messageId: 'before', createdAt: new Date(from - 1) },
+    { messageId: 'first', createdAt: new Date(from) },
+    { messageId: 'last', createdAt: new Date(through) },
+    { messageId: 'middle', createdAt: new Date(from + 5_000) },
+    { messageId: 'invalid', createdAt: null },
+  ]
+  assert.deepEqual(selectDisconnectRecoveryMessages(rows, from, through)
+    .map((message) => message.messageId), ['first', 'middle', 'last'])
+
+  const ingested = []
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const result = await recoverDisconnectWindow({
+    fetchMessages: async () => rows,
+  }, [target], from, through,
+  (message, recovered) => { ingested.push([message.messageId, recovered]); return true })
+  assert.deepEqual(ingested, [
+    ['first', true], ['middle', true], ['last', true],
+  ])
+  assert.deepEqual(result, { complete: true, recovered: 3, warning: null })
+})
+
+test('disconnect recovery shares one fair account-wide read and row budget', async () => {
+  const from = Date.parse('2026-09-04T10:00:00Z')
+  const through = from + 2 * 60 * 60_000
+  const calls = []
+  const base = { scopeId: 'server', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const targets = ['a', 'b', 'c'].map((conversationId) => ({
+    ...base, conversationId,
+  }))
+  const result = await recoverDisconnectWindow({
+    fetchMessages: async (_scope, conversationId, { after }) => {
+      calls.push(conversationId)
+      return Array.from({ length: 100 }, (_, index) => ({
+        messageId: `${conversationId}-${after.getTime()}-${index}`,
+        createdAt: new Date(after.getTime() + index + 1),
+      }))
+    },
+  }, targets, from, through, () => true)
+  assert.equal(calls.length, 10)
+  assert.deepEqual(calls.slice(0, 6), ['a', 'b', 'c', 'a', 'b', 'c'])
+  assert.equal(calls.filter((value) => value === 'a').length, 4)
+  assert.equal(calls.filter((value) => value === 'b').length, 3)
+  assert.equal(calls.filter((value) => value === 'c').length, 3)
+  assert.equal(result.recovered, 1_000)
+  assert.equal(result.complete, false)
+  assert.match(result.warning, /most recent hour/)
+  assert.match(result.warning, /account-wide limit of 10 history reads\/1,000 rows/)
+})
+
+test('disconnect recovery reports a target read failure as incomplete', async () => {
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const result = await recoverDisconnectWindow({
+    fetchMessages: async () => { throw new Error('history unavailable') },
+  }, [target], 1_000, 2_000, () => true)
+  assert.equal(result.complete, false)
+  assert.equal(result.recovered, 0)
+  assert.match(result.warning, /history unavailable/)
+})
+
+test('disconnect recovery ignores forum parents and voice targets without false warnings', async () => {
+  let reads = 0
+  const base = { scopeId: 'server', threadId: null, conversationKind: 'group' }
+  const result = await recoverDisconnectWindow({
+    fetchMessages: async () => { reads++; return [] },
+  }, [
+    { ...base, conversationId: 'forum', routingMode: 'subconversation',
+      channelMode: 'text' },
+    { ...base, conversationId: 'voice', routingMode: 'single',
+      channelMode: 'voice' },
+  ], 1_000, 3_600_002_000, () => true)
+  assert.deepEqual(result, { complete: true, recovered: 0, warning: null })
+  assert.equal(reads, 0)
+})
+
+test('reconnect recovery stays cold until an in-process disconnect and emits its owned result', async () => {
+  let historyReads = 0
+  const events = []
+  const target = { scopeId: null, conversationId: 'dm', threadId: null,
+    conversationKind: 'direct', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => [], visibleChannelIds: () => [],
+    fetchMessages: async () => { historyReads++; return [] },
+  }, { now: () => 2_000, emitEvent: (event) => events.push(event) })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.initialReady()
+  await runtime.settled()
+  runtime.reconnected(2_000)
+  await runtime.settled()
+  assert.equal(historyReads, 0)
+  assert.deepEqual(events, [])
+  runtime.disconnected(1_000)
+  runtime.reconnected(2_000)
+  await runtime.settled()
+  assert.equal(historyReads, 1)
+  assert.deepEqual(events, [{ type: 'disconnect_recovery', complete: true,
+    recoveredCount: 0, warning: null }])
+})
+
+test('rapid reconnect flaps keep one in-flight read and one merged pending window', async () => {
+  let releaseFirst
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve })
+  let reads = 0
+  let activeReads = 0
+  let maximumActiveReads = 0
+  const afters = []
+  const ingested = []
+  const events = []
+  const errors = []
+  const target = { scopeId: null, conversationId: 'dm', threadId: null,
+    conversationKind: 'direct', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => [],
+    visibleChannelIds: () => [],
+    fetchMessages: async (_scope, _conversation, { after }) => {
+      reads++
+      afters.push(after.getTime())
+      activeReads++
+      maximumActiveReads = Math.max(maximumActiveReads, activeReads)
+      if (reads === 1) await firstGate
+      activeReads--
+      return reads === 1
+        ? [{ messageId: 'superseded', createdAt: new Date(1_500) }]
+        : [
+          { messageId: 'first-window', createdAt: new Date(1_500) },
+          { messageId: 'latest-window', createdAt: new Date(5_500) },
+        ]
+    },
+  }, { emitEvent: (event) => events.push(event),
+    emitError: (error) => errors.push(error),
+    ingest: (message) => { ingested.push(message.messageId); return true } })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.initialReady()
+  await runtime.settled()
+
+  runtime.disconnected(1_000)
+  runtime.reconnected(2_000)
+  runtime.disconnected(3_000)
+  runtime.reconnected(4_000)
+  runtime.disconnected(5_000)
+  runtime.reconnected(6_000)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(reads, 1)
+  assert.equal(activeReads, 1)
+  releaseFirst()
+  await runtime.settled()
+  assert.equal(reads, 2)
+  assert.equal(maximumActiveReads, 1)
+  assert.deepEqual(afters, [999, 999])
+  assert.deepEqual(ingested, ['first-window', 'latest-window'])
+  assert.deepEqual(events, [{ type: 'disconnect_recovery', complete: true,
+    recoveredCount: 2, warning: null }])
+  assert.deepEqual(errors, [])
+})
+
+test('identical binding configuration does not invalidate in-flight recovery', async () => {
+  let releaseRead
+  const gate = new Promise((resolve) => { releaseRead = resolve })
+  let reads = 0
+  const ingested = []
+  const events = []
+  const target = { scopeId: null, conversationId: 'dm', threadId: null,
+    conversationKind: 'direct', routingMode: 'single', channelMode: 'text' }
+  const command = { type: 'binding_targets', targets: [target] }
+  const runtime = createBindingRuntime({
+    fetchMessages: async () => {
+      reads++
+      await gate
+      return [{ messageId: 'kept', createdAt: new Date(1_500) }]
+    },
+  }, { emitEvent: (event) => events.push(event),
+    ingest: (message) => { ingested.push(message.messageId); return true } })
+  runtime.configure(command)
+  runtime.initialReady()
+  await runtime.settled()
+  runtime.disconnected(1_000)
+  runtime.reconnected(2_000)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(runtime.configure(command), false)
+  releaseRead()
+  await runtime.settled()
+  assert.equal(reads, 1)
+  assert.deepEqual(ingested, ['kept'])
+  assert.deepEqual(events, [{ type: 'disconnect_recovery', complete: true,
+    recoveredCount: 1, warning: null }])
+})
+
+test('changed binding configuration retries one recovery window with only the latest targets', async () => {
+  let releaseFirst
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve })
+  const reads = []
+  const ingested = []
+  const events = []
+  const target = (conversationId) => ({
+    scopeId: null, conversationId, threadId: null,
+    conversationKind: 'direct', routingMode: 'single', channelMode: 'text',
+  })
+  const runtime = createBindingRuntime({
+    fetchMessages: async (_scope, conversationId) => {
+      reads.push(conversationId)
+      if (reads.length === 1) await firstGate
+      return [{ messageId: `row-${conversationId}`, createdAt: new Date(1_500) }]
+    },
+  }, { emitEvent: (event) => events.push(event),
+    ingest: (message) => { ingested.push(message.messageId); return true } })
+  runtime.configure({ type: 'binding_targets', targets: [target('old')] })
+  runtime.initialReady()
+  await runtime.settled()
+  runtime.disconnected(1_000)
+  runtime.reconnected(2_000)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(runtime.configure({
+    type: 'binding_targets', targets: [target('intermediate')],
+  }), true)
+  const latest = { type: 'binding_targets', targets: [target('latest')] }
+  assert.equal(runtime.configure(latest), true)
+  assert.equal(runtime.configure(latest), false)
+  releaseFirst()
+  await runtime.settled()
+  assert.deepEqual(reads, ['old', 'latest'])
+  assert.deepEqual(ingested, ['row-latest'])
+  assert.deepEqual(events, [{ type: 'disconnect_recovery', complete: true,
+    recoveredCount: 1, warning: null }])
+})
+
+test('stopping invalidates an in-flight recovery and clears pending work', async () => {
+  let releaseRead
+  const gate = new Promise((resolve) => { releaseRead = resolve })
+  let reads = 0
+  const events = []
+  const target = { scopeId: null, conversationId: 'dm', threadId: null,
+    conversationKind: 'direct', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => [], visibleChannelIds: () => [],
+    fetchMessages: async () => { reads++; await gate; return [] },
+  }, { emitEvent: (event) => events.push(event) })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.initialReady()
+  await runtime.settled()
+  runtime.disconnected(1_000)
+  runtime.reconnected(2_000)
+  await new Promise((resolve) => setImmediate(resolve))
+  runtime.disconnected(3_000)
+  runtime.reconnected(4_000)
+  runtime.stop()
+  releaseRead()
+  await runtime.settled()
+  assert.equal(reads, 1)
+  assert.deepEqual(events, [])
+})
+
+test('disconnect recovery emits one strict incomplete result without a generic error', async () => {
+  const events = []
+  const errors = []
+  let reads = 0
+  const target = { scopeId: 'server', conversationId: 'busy', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => [{ id: 'busy', type: ChannelType.TEXT }],
+    visibleChannelIds: () => ['busy'],
+    fetchMessages: async (_scope, _conversation, { after }) => {
+      reads++
+      return Array.from({ length: 100 }, (_, index) => ({
+        messageId: `${reads}-${index}`,
+        createdAt: new Date(after.getTime() + index + 1),
+      }))
+    },
+  }, { emitEvent: (event) => events.push(event),
+    emitError: (error) => errors.push(error), ingest: () => true })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.permissionVerdict('server')
+  runtime.initialReady()
+  await runtime.settled()
+  events.length = 0
+  runtime.disconnected(1_000)
+  runtime.reconnected(100_000)
+  await runtime.settled()
+  assert.equal(reads, 10)
+  assert.equal(events.length, 2)
+  assert.equal(events[0].type, 'binding_visibility')
+  assert.deepEqual(events[1], {
+    type: 'disconnect_recovery', complete: false, recoveredCount: 1_000,
+    warning: events[1].warning,
+  })
+  assert.match(events[1].warning, /account-wide limit/)
+  assert.deepEqual(errors, [])
+})
+
+test('transport-ready reporting does not await asynchronous recovery work', () => {
+  const calls = []
+  const never = new Promise(() => {})
+  resumeBindingAfterReconnect({
+    reconnected: () => { calls.push('recovery-scheduled'); return never },
+  }, (event) => calls.push(`${event.type}:${event.status}`))
+  assert.deepEqual(calls, ['recovery-scheduled', 'lifecycle:ready'])
+  assert.equal(resumeBindingAfterReconnect({ reconnected: () => false },
+    () => { throw new Error('pre-initial reconnect reported ready') }), false)
+})
+
 test('forum polling advances only through history rows actually observed', () => {
   const previous = Date.parse('2026-09-01T00:00:00Z')
   const first = { messageId: 'first', createdAt: new Date(previous + 1) }
@@ -593,6 +1291,30 @@ test('voice configuration carries one follow user and exact allowed speakers', (
     ...command,
     targets: [{ ...command.targets[0], allowedSpeakerIds: ['speaker-a', 'speaker-a'] }],
   }), /allowed voice speaker/)
+  const boundedTargets = Array.from({ length: 100 }, (_, targetIndex) => ({
+    scopeId: `server-${targetIndex}`,
+    conversationId: `voice-${targetIndex}`,
+    allowedSpeakerIds: Array.from(
+      { length: 100 }, (_, speakerIndex) => `speaker-${speakerIndex}`),
+  }))
+  assert.equal(validateVoiceConfigurationCommand({
+    type: 'voice_configuration', followUserId: null, targets: boundedTargets,
+  }).targets.length, 100)
+  assert.throws(() => validateVoiceConfigurationCommand({
+    type: 'voice_configuration', followUserId: null,
+    targets: [...boundedTargets, {
+      scopeId: 'server-overflow', conversationId: 'voice-overflow',
+      allowedSpeakerIds: [],
+    }],
+  }), /voice configuration command/)
+  assert.throws(() => validateVoiceConfigurationCommand({
+    type: 'voice_configuration', followUserId: null,
+    targets: [{
+      scopeId: 'server', conversationId: 'voice',
+      allowedSpeakerIds: Array.from(
+        { length: 10_001 }, (_, index) => `speaker-${index}`),
+    }],
+  }), /speaker limit/)
 })
 
 test('voice follower joins and leaves only configured rooms occupied by its target', async () => {

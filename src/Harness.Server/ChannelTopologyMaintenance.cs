@@ -183,6 +183,8 @@ internal sealed class ChannelTopologyStore(
                     native_observed_at=@observed, updated_at=clock_timestamp()
                 WHERE owner_user_id=@owner AND account_id=@account
                   AND native_scope_id=@scope
+                  AND (NOT @available
+                       OR native_availability_reason='scope_unavailable')
                   AND (native_observed_at IS NULL OR native_observed_at < @observed);
                 """,
             "conversation_available" or "conversation_changed"
@@ -209,6 +211,8 @@ internal sealed class ChannelTopologyStore(
                 WHERE owner_user_id=@owner AND account_id=@account
                   AND native_scope_id=@scope
                   AND native_conversation_id=@conversation
+                  AND (NOT @available
+                       OR native_availability_reason='conversation_unavailable')
                   AND (native_observed_at IS NULL OR native_observed_at < @observed);
                 """,
             "subconversation_available" or "subconversation_changed"
@@ -226,6 +230,8 @@ internal sealed class ChannelTopologyStore(
                       AND binding.native_scope_id=@scope
                       AND binding.native_conversation_id=@conversation
                       AND child.native_subconversation_id=@subconversation
+                      AND (NOT @available OR child.native_availability_reason=
+                           'subconversation_unavailable')
                       AND (child.native_observed_at IS NULL
                            OR child.native_observed_at < @observed)
                     RETURNING child.id
@@ -251,6 +257,8 @@ internal sealed class ChannelTopologyStore(
                   AND native_conversation_id=@conversation
                   AND native_thread_id=@subconversation
                   AND routing_mode='single'
+                  AND (NOT @available OR native_availability_reason=
+                       'subconversation_unavailable')
                   AND (native_observed_at IS NULL OR native_observed_at < @observed);
                 """,
             "group_changed" => "SELECT 1;",

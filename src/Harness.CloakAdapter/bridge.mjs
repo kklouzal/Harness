@@ -32,9 +32,14 @@ const MAX_RECENT_MESSAGES = 1_000
 const THREAD_RECOVERY_MAX_AGE_MS = 60_000
 const THREAD_RECOVERY_CLOCK_SKEW_MS = 2_000
 const FORUM_POLL_INTERVAL_MS = 2_000
-const FORUM_INITIAL_LOOKBACK_MS = 60 * 60_000
 const FORUM_POLL_OVERLAP_MS = 60_000
 const MAX_FORUM_TARGETS = 100
+const MAX_BINDING_TARGETS = 100
+const MAX_BINDING_THREAD_DISCOVERY_PAGES = 100
+const MAX_VOICE_TARGETS = 100
+const MAX_DISCONNECT_RECOVERY_MS = 60 * 60_000
+const MAX_DISCONNECT_RECOVERY_CALLS = 10
+const DISCONNECT_RECOVERY_PAGE_SIZE = 100
 const VOICE_FOLLOW_RECONCILE_WINDOW_MS = 10_000
 const VOICE_FOLLOW_MIN_POLL_INTERVAL_MS = 1_000
 const MAX_THREAD_DISCOVERY_PAGES = 100
@@ -72,13 +77,14 @@ let mediaRoot = null
 let voiceMedia = null
 let forumPollTimer = null
 let configureForumTargets = null
+let bindingRuntime = null
 let voiceRuntime = null
 let activityReactionIds = null
 const forumParentKeys = new Set()
 const recentSends = []
 const recentMessages = new Map()
 let topologySequence = 0
-let topologyObservedAt = 0
+let nativeObservedAt = 0
 
 export class VoicePlaybackInterlock {
   #generation = 0
@@ -104,6 +110,18 @@ function safeError(reason) {
     .replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[credential]')
     .replace(/(?:[0-9a-f-]{8,}\.){2}[A-Za-z0-9_-]{8,}/gi, '[credential]')
     .slice(0, 1_000)
+}
+
+function nextNativeObservedAt(value) {
+  if (!Number.isSafeInteger(value) || value < 0
+      || value > 8_640_000_000_000_000) {
+    throw new Error('Invalid Cloak native observation timestamp.')
+  }
+  const observedAt = Math.max(value, nativeObservedAt + 1)
+  if (observedAt > 8_640_000_000_000_000)
+    throw new Error('Invalid Cloak native observation timestamp.')
+  nativeObservedAt = observedAt
+  return observedAt
 }
 
 export function fatalEnvelope(reason) {
@@ -408,14 +426,571 @@ export function validateForumTargetsCommand(command) {
   return command
 }
 
+export function reconcileForumTargets(
+  forumTargets, command, configuredAt = Date.now(),
+) {
+  if (!(forumTargets instanceof Map) || !Number.isFinite(configuredAt))
+    throw new Error('Invalid Cloak forum target state.')
+  validateForumTargetsCommand(command)
+  const desired = new Set(command.targets.map(
+    (target) => forumParentKey(target.scopeId, target.conversationId)))
+  for (const key of forumTargets.keys())
+    if (!desired.has(key)) forumTargets.delete(key)
+  for (const target of command.targets) {
+    const key = forumParentKey(target.scopeId, target.conversationId)
+    if (!forumTargets.has(key)) {
+      forumTargets.set(key, {
+        ...target, scanFloor: configuredAt,
+        postCursors: new Map(), starterIds: new Set(), reported: false, lastError: null,
+      })
+    }
+  }
+  return desired
+}
+
+export function validateBindingTargetsCommand(command) {
+  if (!command || typeof command !== 'object' || command.type !== 'binding_targets'
+      || !Array.isArray(command.targets)
+      || command.targets.length > MAX_BINDING_TARGETS) {
+    throw new Error('Invalid Cloak binding-target command.')
+  }
+  const keys = new Set()
+  for (const target of command.targets) {
+    if (!target || typeof target !== 'object'
+        || !['group', 'direct'].includes(target.conversationKind)
+        || !['single', 'subconversation'].includes(target.routingMode)
+        || !['text', 'voice'].includes(target.channelMode)
+        || !validString(target.conversationId)
+        || target.threadId !== null && !validString(target.threadId)
+        || target.conversationKind === 'group' && !validString(target.scopeId)
+        || target.conversationKind === 'direct' && target.scopeId !== null
+        || target.conversationKind === 'direct'
+          && (target.threadId !== null || target.routingMode !== 'single'
+            || target.channelMode !== 'text')
+        || target.routingMode === 'subconversation'
+          && (target.conversationKind !== 'group' || target.threadId !== null
+            || target.channelMode !== 'text')
+        || target.channelMode === 'voice'
+          && (target.conversationKind !== 'group' || target.threadId !== null
+            || target.routingMode !== 'single')) {
+      throw new Error('Invalid Cloak binding target.')
+    }
+    const key = JSON.stringify([
+      target.scopeId === null ? null : normalizedCloakId(target.scopeId),
+      normalizedCloakId(target.conversationId),
+      target.threadId === null ? null : normalizedCloakId(target.threadId),
+    ])
+    if (keys.has(key)) throw new Error('Duplicate Cloak binding target.')
+    keys.add(key)
+  }
+  return command
+}
+
+function bindingObservation(target, available, reason = null) {
+  return {
+    scopeId: target.scopeId,
+    conversationId: target.conversationId,
+    threadId: target.threadId,
+    available,
+    reason: available ? null : reason,
+  }
+}
+
+function expectedChannelType(target) {
+  if (target.channelMode === 'voice') return ChannelType.VOICE
+  if (target.routingMode === 'subconversation') return ChannelType.FORUM
+  return ChannelType.TEXT
+}
+
+function bindingThreadKey(parentChannelId, threadId) {
+  return JSON.stringify([
+    normalizedCloakId(parentChannelId), normalizedCloakId(threadId),
+  ])
+}
+
+async function inspectBindingThreads(activeClient, scopeId, targets, pageBudget) {
+  const results = new Map()
+  if (targets.length === 0) return results
+  if (typeof activeClient.fetchThreads !== 'function')
+    throw new Error('Cloak thread visibility is unavailable.')
+  if (!pageBudget || !Number.isSafeInteger(pageBudget.remaining)
+      || pageBudget.remaining < 0
+      || pageBudget.allowance != null
+        && (!Number.isSafeInteger(pageBudget.allowance) || pageBudget.allowance < 0)) {
+    throw new Error('Invalid Cloak binding thread-discovery budget.')
+  }
+  const parents = new Map()
+  for (const target of targets) {
+    const parentKey = normalizedCloakId(target.conversationId)
+    let state = parents.get(parentKey)
+    if (!state) {
+      state = {
+        parentChannelId: target.conversationId,
+        threadIds: new Map(), before: undefined,
+        previousCursor: Number.POSITIVE_INFINITY,
+      }
+      parents.set(parentKey, state)
+    }
+    state.threadIds.set(normalizedCloakId(target.threadId), target.threadId)
+  }
+  const pending = [...parents.values()]
+  let allowance = Math.min(
+    pageBudget.remaining, pageBudget.allowance ?? pageBudget.remaining)
+  while (pending.length > 0 && pageBudget.remaining > 0 && allowance > 0) {
+    const state = pending.shift()
+    pageBudget.remaining--
+    allowance--
+    const page = await activeClient.fetchThreads(scopeId, state.parentChannelId, {
+      sort: 'activity', includeArchived: true, limit: 50,
+      ...(state.before === undefined ? {} : { before: state.before }),
+    })
+    if (!page || !Array.isArray(page.threads) || typeof page.hasMore !== 'boolean')
+      throw new Error('Cloak returned an invalid thread page.')
+    for (const thread of page.threads) {
+      if (!validString(thread?.threadId)) continue
+      const normalizedThreadId = normalizedCloakId(thread?.threadId)
+      if (!state.threadIds.has(normalizedThreadId)) continue
+      if (!validString(thread.serverId) || !validString(thread.parentChannelId)
+          || normalizedCloakId(thread.serverId) !== normalizedCloakId(scopeId)
+          || normalizedCloakId(thread.parentChannelId)
+            !== normalizedCloakId(state.parentChannelId)) {
+        throw new Error('Cloak returned a thread under the wrong parent channel.')
+      }
+      results.set(bindingThreadKey(
+        state.parentChannelId, state.threadIds.get(normalizedThreadId)), true)
+      state.threadIds.delete(normalizedThreadId)
+    }
+    if (state.threadIds.size === 0) continue
+    if (!page.hasMore) {
+      for (const threadId of state.threadIds.values())
+        results.set(bindingThreadKey(state.parentChannelId, threadId), false)
+      continue
+    }
+    const cursorThread = [...page.threads].reverse()
+      .find((thread) => thread?.pinned !== true) ?? page.threads.at(-1)
+    const cursor = threadActivityAt(cursorThread)
+    if (cursor === null || cursor >= state.previousCursor)
+      throw new Error('Cloak thread discovery did not advance its cursor.')
+    state.previousCursor = cursor
+    state.before = new Date(cursor)
+    pending.push(state)
+  }
+  return results
+}
+
+export async function inspectBindingScope(
+  activeClient, scopeId, targets, permissionVerdictObserved,
+  threadPageBudget = { remaining: MAX_BINDING_THREAD_DISCOVERY_PAGES },
+) {
+  if (!activeClient || typeof activeClient.fetchChannels !== 'function'
+      || typeof activeClient.visibleChannelIds !== 'function'
+      || !validString(scopeId) || !Array.isArray(targets)
+      || !threadPageBudget || !Number.isSafeInteger(threadPageBudget.remaining)
+      || threadPageBudget.remaining < 0
+      || threadPageBudget.allowance != null
+        && (!Number.isSafeInteger(threadPageBudget.allowance)
+          || threadPageBudget.allowance < 0)
+      || targets.some((target) => normalizedCloakId(target?.scopeId)
+          !== normalizedCloakId(scopeId)
+        || target.conversationKind !== 'group')) {
+    throw new Error('Invalid Cloak binding visibility probe.')
+  }
+  const channels = await activeClient.fetchChannels(scopeId)
+  if (!permissionVerdictObserved) {
+    return targets.map((target) =>
+      bindingObservation(target, false, 'visibility_unknown'))
+  }
+  if (!Array.isArray(channels))
+    throw new Error('Cloak returned invalid channel metadata.')
+  const channelById = new Map(channels.map(
+    (channel) => [normalizedCloakId(channel?.id), channel]))
+  const visible = activeClient.visibleChannelIds(scopeId)
+  if (!Array.isArray(visible))
+    throw new Error('Cloak returned invalid channel visibility metadata.')
+  const visibleIds = new Set(visible.map(normalizedCloakId))
+  const fixedThreadVisibility = await inspectBindingThreads(
+    activeClient, scopeId, targets.filter((target) => {
+      if (target.threadId === null) return false
+      const channel = channelById.get(normalizedCloakId(target.conversationId))
+      return channel !== undefined
+        && visibleIds.has(normalizedCloakId(target.conversationId))
+        && channel.type === expectedChannelType(target)
+    }), threadPageBudget)
+  const observations = []
+  for (const target of targets) {
+    const channel = channelById.get(normalizedCloakId(target.conversationId))
+    if (!channel) {
+      observations.push(bindingObservation(
+        target, false, 'conversation_unavailable'))
+      continue
+    }
+    if (!visibleIds.has(normalizedCloakId(target.conversationId))) {
+      observations.push(bindingObservation(
+        target, false, 'view_permission_missing'))
+      continue
+    }
+    if (channel.type !== expectedChannelType(target)) {
+      observations.push(bindingObservation(
+        target, false, 'conversation_type_mismatch'))
+      continue
+    }
+    if (target.threadId !== null) {
+      const available = fixedThreadVisibility.get(bindingThreadKey(
+        target.conversationId, target.threadId))
+      if (available !== true) {
+        observations.push(bindingObservation(target, false,
+          available === false ? 'subconversation_unavailable' : 'visibility_unknown'))
+        continue
+      }
+    }
+    observations.push(bindingObservation(target, true))
+  }
+  return observations
+}
+
+export function selectDisconnectRecoveryMessages(messages, from, through) {
+  if (!Array.isArray(messages) || !Number.isFinite(from)
+      || !Number.isFinite(through) || from > through) {
+    throw new Error('Invalid Cloak disconnect recovery window.')
+  }
+  const seen = new Set()
+  return messages.filter((message) => {
+    const at = message?.createdAt instanceof Date
+      ? message.createdAt.getTime() : NaN
+    if (!validString(message?.messageId) || seen.has(message.messageId)
+        || !Number.isFinite(at) || at < from || at > through) return false
+    seen.add(message.messageId)
+    return true
+  }).sort((left, right) => left.createdAt - right.createdAt)
+}
+
+export async function recoverDisconnectWindow(
+  activeClient, targets, disconnectedAt, reconnectedAt, ingest,
+  shouldContinue = () => true,
+) {
+  if (!activeClient || typeof activeClient.fetchMessages !== 'function'
+      || !Array.isArray(targets) || typeof ingest !== 'function'
+      || typeof shouldContinue !== 'function' || !Number.isFinite(disconnectedAt)
+      || !Number.isFinite(reconnectedAt) || disconnectedAt > reconnectedAt) {
+    throw new Error('Invalid Cloak disconnect recovery request.')
+  }
+  const eligible = targets.filter((target) => target.channelMode === 'text'
+    && target.routingMode === 'single')
+  if (!shouldContinue()) return null
+  if (eligible.length === 0)
+    return { complete: true, recovered: 0, warning: null }
+  const windowStart = Math.max(
+    disconnectedAt, reconnectedAt - MAX_DISCONNECT_RECOVERY_MS)
+  const warnings = []
+  if (windowStart !== disconnectedAt) warnings.push(
+    'Cloak disconnect recovery was limited to the most recent hour; older messages may have been missed.')
+  let recovered = 0
+  let calls = 0
+  let returnedRows = 0
+  let failedTargets = 0
+  let firstFailure = null
+  let stalledTargets = 0
+  const pending = eligible.map((target) => ({
+    target, cursor: windowStart - 1,
+  }))
+  while (pending.length > 0 && calls < MAX_DISCONNECT_RECOVERY_CALLS
+      && returnedRows < MAX_DISCONNECT_RECOVERY_CALLS
+        * DISCONNECT_RECOVERY_PAGE_SIZE) {
+    if (!shouldContinue()) return null
+    const state = pending.shift()
+    const { target } = state
+    const options = {
+      after: new Date(state.cursor), limit: DISCONNECT_RECOVERY_PAGE_SIZE,
+      ...(target.threadId === null ? {} : { threadId: target.threadId }),
+    }
+    calls++
+    try {
+      const messages = await activeClient.fetchMessages(
+        target.scopeId, target.conversationId, options)
+      if (!shouldContinue()) return null
+      if (!Array.isArray(messages)
+          || messages.length > DISCONNECT_RECOVERY_PAGE_SIZE)
+        throw new Error('Cloak returned invalid disconnect recovery history.')
+      returnedRows += messages.length
+      for (const message of selectDisconnectRecoveryMessages(
+        messages, windowStart, reconnectedAt)) {
+        if (ingest(message, true)) recovered++
+      }
+      const timestamps = messages.map((message) =>
+        message?.createdAt instanceof Date ? message.createdAt.getTime() : NaN)
+        .filter(Number.isFinite)
+      const newest = timestamps.length === 0
+        ? state.cursor : Math.max(...timestamps)
+      if (messages.length === DISCONNECT_RECOVERY_PAGE_SIZE
+          && newest < reconnectedAt) {
+        if (newest <= state.cursor) stalledTargets++
+        else pending.push({ target, cursor: newest })
+      }
+    } catch (reason) {
+      failedTargets++
+      firstFailure ??= safeError(reason).slice(0, 200)
+    }
+  }
+  if (!shouldContinue()) return null
+  if (failedTargets > 0) warnings.push(
+    `Cloak disconnect recovery could not read ${failedTargets} configured target(s); `
+      + `messages may have been missed. First failure: ${firstFailure}`)
+  if (stalledTargets > 0) warnings.push(
+    `Cloak disconnect recovery could not advance ${stalledTargets} configured target cursor(s); messages may have been missed.`)
+  if (pending.length > 0) warnings.push(
+    'Cloak disconnect recovery reached the account-wide limit of 10 history reads/1,000 rows; messages may remain.')
+  const complete = warnings.length === 0
+  return {
+    complete, recovered,
+    warning: complete ? null : warnings.join(' ').slice(0, 1_000),
+  }
+}
+
+export function createBindingRuntime(activeClient, {
+  emitEvent = emit,
+  emitError = (reason) => emit({ type: 'error', error: safeError(reason) }),
+  ingest = () => false,
+  now = () => Date.now(),
+} = {}) {
+  if (!activeClient || typeof emitEvent !== 'function'
+      || typeof emitError !== 'function' || typeof ingest !== 'function'
+      || typeof now !== 'function') {
+    throw new Error('Invalid Cloak binding runtime.')
+  }
+  let targets = []
+  let signature = null
+  let stopped = false
+  let hasInitialReady = false
+  let connected = false
+  let openWindow = null
+  let pendingWindow = null
+  let activeWindow = null
+  let recoveryGeneration = 0
+  let recoveryTask = null
+  const permissionVerdicts = new Map()
+  const dirtyScopes = new Set()
+  let reconcileChain = Promise.resolve()
+  let reconcileQueued = false
+
+  const groupTargets = (scopeId) => targets.filter((target) =>
+    target.conversationKind === 'group'
+      && normalizedCloakId(target.scopeId) === normalizedCloakId(scopeId))
+  const queueReconcile = (scopeIds) => {
+    if (stopped || !connected) return reconcileChain
+    for (const scopeId of scopeIds)
+      if (groupTargets(scopeId).length > 0) dirtyScopes.add(scopeId)
+    if (reconcileQueued) return reconcileChain
+    reconcileQueued = true
+    reconcileChain = reconcileChain.then(async () => {
+      let threadPagesRemaining = MAX_BINDING_THREAD_DISCOVERY_PAGES
+      while (!stopped && dirtyScopes.size > 0) {
+        const scopes = [...dirtyScopes]
+        dirtyScopes.clear()
+        const fixedParentCounts = scopes.map((scopeId) => new Set(
+          groupTargets(scopeId)
+            .filter((target) => target.threadId !== null)
+            .map((target) => normalizedCloakId(target.conversationId))).size)
+        for (let scopeIndex = 0; scopeIndex < scopes.length; scopeIndex++) {
+          const scopeId = scopes[scopeIndex]
+          const remainingParents = fixedParentCounts.slice(scopeIndex)
+            .reduce((total, count) => total + count, 0)
+          const sharedExtra = Math.max(
+            0, threadPagesRemaining - remainingParents)
+          const threadPageBudget = {
+            remaining: threadPagesRemaining,
+            allowance: fixedParentCounts[scopeIndex] + Math.ceil(
+              sharedExtra / (scopes.length - scopeIndex)),
+          }
+          try {
+            const observations = await inspectBindingScope(
+              activeClient, scopeId, groupTargets(scopeId),
+              permissionVerdicts.has(normalizedCloakId(scopeId)), threadPageBudget)
+            if (!stopped && observations.length > 0) emitEvent({
+              type: 'binding_visibility', observations,
+              observedAt: new Date(nextNativeObservedAt(now())).toISOString(),
+            })
+          } catch (reason) {
+            if (stopped) continue
+            const currentTargets = groupTargets(scopeId)
+            try {
+              if (currentTargets.length === 0)
+                throw new Error('No configured targets remain for this scope.')
+              emitEvent({
+                type: 'binding_visibility',
+                observations: currentTargets.map((target) =>
+                  bindingObservation(target, false, 'visibility_unknown')),
+                observedAt: new Date(nextNativeObservedAt(now())).toISOString(),
+              })
+            } catch (structuredReason) {
+              emitError(
+                `Cloak binding visibility probe failed for ${scopeId}: ${safeError(reason)}; `
+                + `the structured visibility warning also failed: ${safeError(structuredReason)}`)
+            }
+          }
+          threadPagesRemaining = threadPageBudget.remaining
+        }
+      }
+    }).finally(() => { reconcileQueued = false })
+    return reconcileChain
+  }
+  const allScopes = () => [...targets.reduce((scopes, target) => {
+    if (target.conversationKind === 'group')
+      scopes.set(normalizedCloakId(target.scopeId), target.scopeId)
+    return scopes
+  }, new Map()).values()]
+  const mergeWindows = (...windows) => {
+    const present = windows.filter(Boolean)
+    return present.length === 0 ? null : {
+      from: Math.min(...present.map((window) => window.from)),
+      through: Math.max(...present.map((window) => window.through)),
+    }
+  }
+  const pumpRecovery = () => {
+    if (stopped || !connected || recoveryTask !== null || pendingWindow === null)
+      return recoveryTask
+    const window = pendingWindow
+    pendingWindow = null
+    activeWindow = window
+    const generation = recoveryGeneration
+    const recoveryTargets = targets.map((target) => ({ ...target }))
+    const canContinue = () => !stopped && connected
+      && recoveryGeneration === generation && activeWindow === window
+    let task
+    task = (async () => {
+      const result = await recoverDisconnectWindow(
+        activeClient, recoveryTargets, window.from, window.through,
+        (...args) => canContinue() && ingest(...args), canContinue)
+      if (result === null || !canContinue()) return
+      emitEvent({
+        type: 'disconnect_recovery', complete: result.complete,
+        recoveredCount: result.recovered, warning: result.warning,
+      })
+    })().catch((reason) => {
+      if (canContinue())
+        emitError(`Cloak disconnect recovery manager failed: ${safeError(reason)}`)
+    }).finally(() => {
+      if (activeWindow === window) activeWindow = null
+      if (recoveryTask === task) recoveryTask = null
+      pumpRecovery()
+    })
+    recoveryTask = task
+    return task
+  }
+
+  return {
+    configure(command) {
+      validateBindingTargetsCommand(command)
+      const nextSignature = JSON.stringify(command.targets)
+      if (nextSignature === signature) return false
+      signature = nextSignature
+      targets = command.targets.map((target) => ({ ...target }))
+      recoveryGeneration++
+      if (connected && activeWindow !== null)
+        pendingWindow = mergeWindows(pendingWindow, activeWindow)
+      queueReconcile(allScopes())
+      pumpRecovery()
+      return true
+    },
+    initialReady() {
+      if (stopped || hasInitialReady) return false
+      hasInitialReady = true
+      connected = true
+      queueReconcile(allScopes())
+      return true
+    },
+    permissionVerdict(scopeId, verdictSignature = null) {
+      if (!validString(scopeId)) return false
+      const normalized = normalizedCloakId(scopeId)
+      if (verdictSignature !== null && !validString(verdictSignature, 10_000))
+        return false
+      if (verdictSignature !== null
+          && permissionVerdicts.get(normalized) === verdictSignature) return false
+      permissionVerdicts.set(normalized, verdictSignature)
+      queueReconcile(allScopes().filter(
+        (candidate) => normalizedCloakId(candidate) === normalized))
+      return true
+    },
+    refreshScope(scopeId, conversationId = null, threadId = null) {
+      if (!validString(scopeId)
+          || conversationId !== null && !validString(conversationId)
+          || threadId !== null && !validString(threadId)) return false
+      const normalizedScope = normalizedCloakId(scopeId)
+      const matching = targets.filter((target) =>
+        target.conversationKind === 'group'
+        && normalizedCloakId(target.scopeId) === normalizedScope
+        && (conversationId === null
+          || normalizedCloakId(target.conversationId)
+            === normalizedCloakId(conversationId))
+        && (threadId === null
+          || normalizedCloakId(target.threadId) === normalizedCloakId(threadId)))
+      if (matching.length === 0) return false
+      queueReconcile([...new Set(matching.map((target) => target.scopeId))])
+      return true
+    },
+    disconnected(at = now()) {
+      if (stopped || !hasInitialReady || !Number.isFinite(at)) return false
+      recoveryGeneration++
+      connected = false
+      openWindow = mergeWindows(
+        openWindow, pendingWindow, activeWindow, { from: at, through: at })
+      pendingWindow = null
+      permissionVerdicts.clear()
+      return true
+    },
+    reconnected(at = now()) {
+      if (stopped || !hasInitialReady || !Number.isFinite(at)) return false
+      connected = true
+      queueReconcile(allScopes())
+      if (openWindow !== null) {
+        pendingWindow = mergeWindows(pendingWindow, {
+          from: openWindow.from, through: Math.max(openWindow.through, at),
+        })
+        openWindow = null
+      }
+      pumpRecovery()
+      return true
+    },
+    stop() {
+      stopped = true
+      connected = false
+      recoveryGeneration++
+      openWindow = null
+      pendingWindow = null
+      activeWindow = null
+      dirtyScopes.clear()
+    },
+    async settled() {
+      while (true) {
+        const visibility = reconcileChain
+        const recovery = recoveryTask
+        await visibility
+        if (recovery) await recovery
+        if (visibility === reconcileChain && recoveryTask === null) return
+      }
+    },
+  }
+}
+
+export function resumeBindingAfterReconnect(runtime, emitEvent = emit) {
+  if (runtime != null && typeof runtime.reconnected !== 'function'
+      || typeof emitEvent !== 'function') {
+    throw new Error('Invalid Cloak reconnect completion target.')
+  }
+  if (runtime?.reconnected() === false) return false
+  emitEvent({ type: 'lifecycle', status: 'ready' })
+  return true
+}
+
 export function validateVoiceConfigurationCommand(command) {
   if (!command || typeof command !== 'object'
       || command.type !== 'voice_configuration'
       || command.followUserId !== null && !validString(command.followUserId)
-      || !Array.isArray(command.targets)) {
+      || !Array.isArray(command.targets)
+      || command.targets.length > MAX_VOICE_TARGETS) {
     throw new Error('Invalid Cloak voice configuration command.')
   }
   const keys = new Set()
+  let speakerCount = 0
   for (const target of command.targets) {
     if (!target || typeof target !== 'object' || !validString(target.scopeId)
         || !validString(target.conversationId)
@@ -430,6 +1005,9 @@ export function validateVoiceConfigurationCommand(command) {
       if (!validString(userId) || speakers.has(userId))
         throw new Error('Invalid Cloak allowed voice speaker.')
       speakers.add(userId)
+      speakerCount++
+      if (speakerCount > MAX_VOICE_PARTICIPANTS)
+        throw new Error('Cloak voice configuration exceeds the allowed speaker limit.')
     }
   }
   return command
@@ -480,8 +1058,7 @@ export function topologyEnvelope(kind, value, now = Date.now()) {
     'conversation_available', 'conversation_changed', 'conversation_unavailable',
     'subconversation_available', 'subconversation_changed',
     'subconversation_unavailable', 'group_changed',
-  ].includes(kind) || !Number.isSafeInteger(now) || now < 0
-      || now > 8_640_000_000_000_000)
+  ].includes(kind))
     throw new Error('Invalid Cloak topology event kind.')
   const scopeId = value?.serverId ?? value?.id ?? null
   const conversationId = value?.forumChannelId ?? value?.channelId
@@ -495,16 +1072,33 @@ export function topologyEnvelope(kind, value, now = Date.now()) {
       || kind === 'group_changed' && !validString(groupId))
     throw new Error('Invalid Cloak topology event identity.')
   topologySequence = topologySequence >= Number.MAX_SAFE_INTEGER ? 1 : topologySequence + 1
-  const observedAt = Math.max(now, topologyObservedAt + 1)
-  if (observedAt > 8_640_000_000_000_000)
-    throw new Error('Invalid Cloak topology event timestamp.')
-  topologyObservedAt = observedAt
+  const observedAt = nextNativeObservedAt(now)
   return {
     type: 'topology',
     eventKey: `topology:${kind}:${observedAt.toString(36)}:${topologySequence.toString(36)}`,
     kind, scopeId, conversationId, subconversationId, groupId,
     occurredAt: new Date(observedAt).toISOString(),
   }
+}
+
+export function refreshBindingAfterTopology(runtime, envelope) {
+  if (runtime == null) return false
+  if (typeof runtime.refreshScope !== 'function' || !envelope
+      || typeof envelope !== 'object' || !validString(envelope.kind)) {
+    throw new Error('Invalid Cloak binding topology refresh target.')
+  }
+  if (['scope_available', 'scope_changed'].includes(envelope.kind))
+    return runtime.refreshScope(envelope.scopeId)
+  if (['conversation_available', 'conversation_changed', 'conversation_unavailable']
+    .includes(envelope.kind)) {
+    return runtime.refreshScope(envelope.scopeId, envelope.conversationId)
+  }
+  if (['subconversation_changed', 'subconversation_unavailable']
+    .includes(envelope.kind)) {
+    return runtime.refreshScope(
+      envelope.scopeId, envelope.conversationId, envelope.subconversationId)
+  }
+  return false
 }
 
 export function validateActivityCommand(command) {
@@ -2475,6 +3069,8 @@ async function handleVoice(command) {
 async function shutdown(exitCode = 0) {
   if (stopping) return
   stopping = true
+  bindingRuntime?.stop()
+  bindingRuntime = null
   voiceRuntime?.stop()
   voiceRuntime = null
   if (forumPollTimer) clearTimeout(forumPollTimer)
@@ -2503,6 +3099,8 @@ async function shutdown(exitCode = 0) {
 }
 
 async function quiesce() {
+  bindingRuntime?.stop()
+  bindingRuntime = null
   voiceRuntime?.stop()
   voiceRuntime = null
   if (forumPollTimer) clearTimeout(forumPollTimer)
@@ -2532,9 +3130,16 @@ async function start(raw) {
     ...(config.restUrl ? { restUrl: config.restUrl } : {}),
     ...(config.livekitUrl ? { livekitUrl: config.livekitUrl } : {}),
     ...(config.allowInsecure ? { allowInsecure: true } : {}),
+    idleTimeoutMs: 60_000,
     requiredPermissions: REQUIRED_PERMISSIONS,
   })
   client = activeClient
+  bindingRuntime = createBindingRuntime(activeClient, {
+    ingest: (message, recovered) => {
+      if (recentMessages.has(message?.messageId)) return false
+      return ingestMessage(message, recovered)
+    },
+  })
   voiceRuntime = createVoiceRuntime(activeClient, {
     enqueue: (operation) => {
       const work = voiceChain.then(operation, operation)
@@ -2584,14 +3189,11 @@ async function start(raw) {
       `Cloak /${name ?? 'unknown'} command ${reason ?? 'handler'} failed: ${safeError(error)}`) })
   })
   activeClient.on('error', (reason) => emit({ type: 'error', error: safeError(reason) }))
-  activeClient.on('reconnecting', ({ attempt, delayMs }) =>
-    emit({ type: 'lifecycle', status: 'reconnecting', attempt, delayMs }))
-  activeClient.on('draining', ({ delayMs }) =>
-    emit({ type: 'lifecycle', status: 'reconnecting', attempt: 0, delayMs }))
+  activeClient.on('reconnecting', ({ attempt, delayMs }) => {
+    bindingRuntime?.disconnected()
+    emit({ type: 'lifecycle', status: 'reconnecting', attempt, delayMs })
+  })
   activeClient.on('reconnected', () => {
-    // The account-level base presence is persisted; reconnect liveness alone
-    // restores the displayed online state, so do not write the status again.
-    emit({ type: 'lifecycle', status: 'ready' })
     const hadMediaSession = voiceMedia !== null
     interruptVoicePlayback()
     voiceChain = voiceChain.then(async () => {
@@ -2602,6 +3204,7 @@ async function start(raw) {
     })
       .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
     voiceRuntime?.reconnected()
+    if (!stopping) resumeBindingAfterReconnect(bindingRuntime)
   })
   activeClient.on('disconnect', (reason) => {
     if (stopping || terminalFailure) return
@@ -2610,28 +3213,49 @@ async function start(raw) {
       terminalFailure = true
       emit(terminal)
       void quiesce()
-    } else emit({ type: 'lifecycle', status: 'disconnected', error: safeError(reason) })
+    } else {
+      bindingRuntime?.disconnected()
+      emit({ type: 'lifecycle', status: 'disconnected', error: safeError(reason) })
+    }
+  })
+  activeClient.on('raw', (frame) => {
+    if (Array.isArray(frame) && frame[0] === Op.BOT_PERMISSION_VERDICT
+        && validString(String(frame[1] ?? ''))) {
+      const visibleIds = Array.isArray(frame[4])
+        ? frame[4].map(normalizedCloakId).sort() : frame[4] ?? null
+      const signature = createHash('sha256').update(JSON.stringify([
+        frame[2] ?? null, frame[3] ?? null, visibleIds,
+      ])).digest('hex')
+      bindingRuntime?.permissionVerdict(String(frame[1]), signature)
+    }
   })
   activeClient.on('permissionsUpdate', (permissions) => emit(permissionsEnvelope(permissions)))
-  const emitTopology = (kind, value) => {
-    try { emit(topologyEnvelope(kind, value)) }
-    catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
+  const emitTopology = (kind, value, refreshBinding = false) => {
+    try {
+      const envelope = topologyEnvelope(kind, value)
+      emit(envelope)
+      if (refreshBinding) refreshBindingAfterTopology(bindingRuntime, envelope)
+      return envelope
+    } catch (reason) {
+      emit({ type: 'error', error: safeError(reason) })
+      return null
+    }
   }
-  activeClient.on('guildCreate', (guild) => emitTopology('scope_available', guild))
+  activeClient.on('guildCreate', (guild) => emitTopology('scope_available', guild, true))
   activeClient.on('guildDelete', (guild) => emitTopology('scope_unavailable', guild))
-  activeClient.on('serverUpdate', (event) => emitTopology('scope_changed', event))
+  activeClient.on('serverUpdate', (event) => emitTopology('scope_changed', event, true))
   activeClient.on('serverDelete', (event) => emitTopology('scope_unavailable', event))
   activeClient.on('channelCreate', (event) =>
-    emitTopology('conversation_available', event))
+    emitTopology('conversation_available', event, true))
   activeClient.on('channelUpdate', (event) =>
-    emitTopology('conversation_changed', event))
+    emitTopology('conversation_changed', event, true))
   activeClient.on('channelDelete', (event) =>
-    emitTopology('conversation_unavailable', event))
+    emitTopology('conversation_unavailable', event, true))
   activeClient.on('groupCreate', (event) => emitTopology('group_changed', event))
   activeClient.on('groupUpdate', (event) => emitTopology('group_changed', event))
   activeClient.on('groupDelete', (event) => emitTopology('group_changed', event))
   activeClient.on('threadDelete', (event) =>
-    emitTopology('subconversation_unavailable', event))
+    emitTopology('subconversation_unavailable', event, true))
   activeClient.on('forumPostUpdate', (event) =>
     emitTopology('subconversation_changed', event))
   activeClient.on('forumPostDelete', (event) =>
@@ -2923,7 +3547,7 @@ async function start(raw) {
   })
   activeClient.on('threadUpdate', recoverThreadActivity)
   activeClient.on('threadUpdate', (event) =>
-    emitTopology('subconversation_changed', event))
+    emitTopology('subconversation_changed', event, true))
   activeClient.on('systemMessage', (event) => {
     if (event.type !== 'thread_created' || !validString(event.threadId)) return
     // The starter row can land immediately after the system row. Give that
@@ -3037,20 +3661,7 @@ async function start(raw) {
     }
   }
   configureForumTargets = (command) => {
-    validateForumTargetsCommand(command)
-    const desired = new Set(command.targets.map(
-      (target) => forumParentKey(target.scopeId, target.conversationId)))
-    for (const key of forumTargets.keys())
-      if (!desired.has(key)) forumTargets.delete(key)
-    for (const target of command.targets) {
-      const key = forumParentKey(target.scopeId, target.conversationId)
-      if (!forumTargets.has(key)) {
-        forumTargets.set(key, {
-          ...target, scanFloor: Date.now() - FORUM_INITIAL_LOOKBACK_MS,
-          postCursors: new Map(), starterIds: new Set(), reported: false, lastError: null,
-        })
-      }
-    }
+    const desired = reconcileForumTargets(forumTargets, command)
     forumParentKeys.clear()
     for (const key of desired) forumParentKeys.add(key)
     if (forumPollTimer) clearTimeout(forumPollTimer)
@@ -3062,6 +3673,7 @@ async function start(raw) {
   // status, and its reconnect loop retains the same live session semantics.
   await publishRuntimePresence(activeClient, config.mode)
   activityReactionIds = resolveActivityReactionIds(await activeClient.fetchEmojis())
+  bindingRuntime?.initialReady()
   emit(readyEnvelope(activeClient.user))
   if (config.mode === 'runtime') void attachmentCapabilityEnvelope(activeClient).then(emit)
   scheduleForumPoll(0)
@@ -3114,6 +3726,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       }))
     } else if (value?.type === 'forum_targets') {
       try { configureForumTargets?.(value) }
+      catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
+    } else if (value?.type === 'binding_targets') {
+      try { bindingRuntime?.configure(value) }
       catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
     } else if (value?.type === 'voice_configuration') {
       try { voiceRuntime?.configure(value) }

@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Net;
+using System.Text.Json;
 using Npgsql;
 using Xunit;
 
@@ -1691,6 +1692,10 @@ public sealed class ChannelTransportPostgreSqlTests
                 connectionString,
                 "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
                 bindingId));
+            var conversationObservedAt = await ScalarAsync<DateTime>(connectionString,
+                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                bindingId);
+            Assert.Equal(observed.Ticks / 10, conversationObservedAt.Ticks / 10);
             Assert.Equal(1L, await ScalarAsync<long>(connectionString,
                 "SELECT count(*) FROM channel_topology_events WHERE account_id=@id",
                 accountId));
@@ -1706,6 +1711,10 @@ public sealed class ChannelTransportPostgreSqlTests
             Assert.Equal("conversation_unavailable", await ScalarAsync<string>(
                 connectionString,
                 "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
+                bindingId));
+            Assert.Equal(conversationObservedAt, await ScalarAsync<DateTime>(
+                connectionString,
+                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
                 bindingId));
 
             await store.ReceiveAsync(account, new(
@@ -1760,9 +1769,70 @@ public sealed class ChannelTransportPostgreSqlTests
 
             await ExecuteAsync(connectionString, """
                 UPDATE channel_bindings
+                SET native_available=FALSE,
+                    native_availability_reason='view_permission_missing',
+                    native_observed_at=clock_timestamp()
+                WHERE id=@id;
+                """, bindingId);
+            var viewObservedAt = await ScalarAsync<DateTime>(connectionString,
+                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                bindingId);
+            await store.ReceiveAsync(account, new(
+                "topology:view-parent-return", "conversation_available", "server",
+                "channel", null, null, observed.AddMinutes(1)), CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.Equal("view_permission_missing", await ScalarAsync<string>(
+                connectionString,
+                "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
+                bindingId));
+            Assert.Equal(viewObservedAt, await ScalarAsync<DateTime>(connectionString,
+                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                bindingId));
+
+            await ExecuteAsync(connectionString, """
+                UPDATE channel_bindings
+                SET native_availability_reason='conversation_type_mismatch',
+                    native_observed_at=clock_timestamp()
+                WHERE id=@id;
+                """, bindingId);
+            var typeObservedAt = await ScalarAsync<DateTime>(connectionString,
+                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                bindingId);
+            await store.ReceiveAsync(account, new(
+                "topology:type-parent-change", "conversation_changed", "server",
+                "channel", null, null, observed.AddMinutes(2)), CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.Equal("conversation_type_mismatch", await ScalarAsync<string>(
+                connectionString,
+                "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
+                bindingId));
+            Assert.Equal(typeObservedAt, await ScalarAsync<DateTime>(connectionString,
+                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                bindingId));
+
+            await ExecuteAsync(connectionString, """
+                UPDATE channel_bindings
                 SET native_thread_id='thread', native_observed_at=NULL
                 WHERE id=@id;
                 """, bindingId);
+            await store.ReceiveAsync(account, new(
+                "topology:unrelated-thread-return", "subconversation_changed", "server",
+                "channel", "thread", null, observed.AddSeconds(4)),
+                CancellationToken.None);
+            await store.ApplyAsync(
+                Require(await store.ClaimAsync(CancellationToken.None)),
+                CancellationToken.None);
+            Assert.Equal("conversation_type_mismatch", await ScalarAsync<string>(
+                connectionString,
+                "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
+                bindingId));
+            Assert.True(await IsNullAsync(connectionString,
+                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                bindingId));
             await store.ReceiveAsync(account, new(
                 "topology:thread-delete", "subconversation_unavailable", "server", "channel",
                 "thread", null, observed.AddSeconds(5)), CancellationToken.None);
@@ -1775,6 +1845,9 @@ public sealed class ChannelTransportPostgreSqlTests
                 connectionString,
                 "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
                 bindingId));
+            var childObservedAt = await ScalarAsync<DateTime>(connectionString,
+                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                bindingId);
 
             await store.ReceiveAsync(account, new(
                 "topology:parent-observed", "conversation_changed", "server", "channel",
@@ -1784,6 +1857,9 @@ public sealed class ChannelTransportPostgreSqlTests
                 CancellationToken.None);
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.Equal(childObservedAt, await ScalarAsync<DateTime>(connectionString,
+                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                bindingId));
 
             await store.ReceiveAsync(account, new(
                 "topology:thread-return", "subconversation_changed", "server", "channel",
@@ -1802,6 +1878,368 @@ public sealed class ChannelTransportPostgreSqlTests
             await store.ApplyAsync(timestamped, CancellationToken.None);
             Assert.Equal(conversation.Id, await ScalarAsync<Guid>(connectionString,
                 "SELECT conversation_id FROM channel_bindings WHERE id=@id", bindingId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CloakBindingVisibilityTargetsAndSnapshotsAreBoundedAndExact()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"cloak-visibility-{Guid.NewGuid():N}",
+            "Cloak Visibility"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            var bindingId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId,
+                conversation.AgentId, conversation.Id);
+            await ExecuteAsync(connectionString, """
+                UPDATE channel_bindings
+                SET native_available=FALSE,
+                    native_availability_reason='conversation_unavailable',
+                    native_observed_at=clock_timestamp()
+                WHERE id=@id;
+                """, bindingId);
+
+            var targets = await CloakRuntimeHost.ReadBindingTargetsAsync(
+                connectionString, CancellationToken.None);
+            var accountTargets = targets[accountId];
+            Assert.False(accountTargets.Overflowed);
+            var target = Assert.Single(accountTargets.Targets);
+            Assert.Equal("server", target.ScopeId);
+            Assert.Equal("channel", target.ConversationId);
+            Assert.Equal("group", target.ConversationKind);
+            Assert.Equal("single", target.RoutingMode);
+            Assert.Equal("text", target.ChannelMode);
+
+            var account = new ChannelAccountContext(
+                accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { }));
+            var topology = factory.Services.GetRequiredService<ChannelTopologyStore>();
+            var observed = DateTime.UtcNow.AddMinutes(1);
+            await CloakRuntimeHost.ApplyBindingVisibilityAsync(
+                connectionString, account,
+                new([
+                    new("server", "channel", null, true, null),
+                    new("server", "not-configured", null, false,
+                        "conversation_unavailable")
+                ], observed), CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.True(await IsNullAsync(connectionString,
+                "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
+                bindingId));
+            Assert.Equal(observed.Ticks / 10,
+                (await ScalarAsync<DateTime>(connectionString,
+                    "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                    bindingId)).Ticks / 10);
+
+            await CloakRuntimeHost.ApplyBindingVisibilityAsync(
+                connectionString, account,
+                new([
+                    new("server", "channel", null, false, "visibility_unknown")
+                ], observed.AddSeconds(1)), CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.Equal(observed.Ticks / 10,
+                (await ScalarAsync<DateTime>(connectionString,
+                    "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                    bindingId)).Ticks / 10);
+
+            await CloakRuntimeHost.ApplyBindingVisibilityAsync(
+                connectionString, account,
+                new([
+                    new("server", "channel", null, false,
+                        "conversation_unavailable")
+                ], observed.AddSeconds(-1)), CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+
+            await topology.ApplyAsync(new(
+                    Guid.NewGuid(), owner.Id, accountId,
+                    new("topology:ordered-delete", "conversation_unavailable",
+                        "server", "channel", null, null, observed.AddSeconds(2)), 1),
+                CancellationToken.None);
+            Assert.False(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            await CloakRuntimeHost.ApplyBindingVisibilityAsync(
+                connectionString, account,
+                new([new("server", "channel", null, true, null)],
+                    observed.AddSeconds(3)), CancellationToken.None);
+            await topology.ApplyAsync(new(
+                    Guid.NewGuid(), owner.Id, accountId,
+                    new("topology:stale-delete", "conversation_unavailable",
+                        "server", "channel", null, null, observed.AddSeconds(2.5)), 1),
+                CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.Equal(observed.AddSeconds(3).Ticks / 10,
+                (await ScalarAsync<DateTime>(connectionString,
+                    "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                    bindingId)).Ticks / 10);
+
+            await ExecuteAsync(connectionString,
+                "UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", bindingId);
+            await CloakRuntimeHost.ApplyBindingVisibilityAsync(
+                connectionString, account,
+                new([
+                    new("server", "channel", null, false,
+                        "conversation_unavailable")
+                ], observed.AddSeconds(1)), CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            Assert.DoesNotContain(accountId,
+                await CloakRuntimeHost.ReadBindingTargetsAsync(
+                    connectionString, CancellationToken.None));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CloakConfigurationQueriesStopAtOverflowDetectionRows()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"cloak-config-bounds-{Guid.NewGuid():N}",
+            "Cloak Configuration Bounds"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT indexrelid::regclass::text, pg_get_indexdef(indexrelid),
+                           pg_get_expr(indpred, indrelid)
+                    FROM pg_index
+                    WHERE indexrelid IN (
+                        'channel_bindings_enabled_account_idx'::regclass,
+                        'channel_bindings_forum_runtime_idx'::regclass,
+                        'channel_bindings_voice_runtime_idx'::regclass,
+                        'channel_allowed_users_enabled_binding_idx'::regclass)
+                    ORDER BY indexrelid::regclass::text;
+                    """, connection);
+                await using var reader = await command.ExecuteReaderAsync();
+                var indexes = new Dictionary<string, (string Definition, string Predicate)>();
+                while (await reader.ReadAsync())
+                    indexes.Add(reader.GetString(0), (reader.GetString(1), reader.GetString(2)));
+                Assert.Equal(4, indexes.Count);
+                Assert.Contains("(account_id, owner_user_id, id)",
+                    indexes["channel_bindings_enabled_account_idx"].Definition,
+                    StringComparison.Ordinal);
+                Assert.Equal("enabled",
+                    indexes["channel_bindings_enabled_account_idx"].Predicate);
+                Assert.Contains("(account_id, owner_user_id, id)",
+                    indexes["channel_bindings_forum_runtime_idx"].Definition,
+                    StringComparison.Ordinal);
+                Assert.Contains("(channel_mode = 'text'::text)",
+                    indexes["channel_bindings_forum_runtime_idx"].Predicate,
+                    StringComparison.Ordinal);
+                Assert.Contains("(routing_mode = 'subconversation'::text)",
+                    indexes["channel_bindings_forum_runtime_idx"].Predicate,
+                    StringComparison.Ordinal);
+                Assert.Contains("(account_id, owner_user_id, id)",
+                    indexes["channel_bindings_voice_runtime_idx"].Definition,
+                    StringComparison.Ordinal);
+                Assert.Contains("(channel_mode = 'voice'::text)",
+                    indexes["channel_bindings_voice_runtime_idx"].Predicate,
+                    StringComparison.Ordinal);
+                Assert.Contains("(routing_mode = 'single'::text)",
+                    indexes["channel_bindings_voice_runtime_idx"].Predicate,
+                    StringComparison.Ordinal);
+                Assert.Contains("(binding_id, owner_user_id, id)",
+                    indexes["channel_allowed_users_enabled_binding_idx"].Definition,
+                    StringComparison.Ordinal);
+                Assert.Equal("enabled",
+                    indexes["channel_allowed_users_enabled_binding_idx"].Predicate);
+            }
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            var bindingId = Guid.NewGuid();
+            await InsertRoutingAsync(
+                connectionString, owner.Id, accountId, bindingId,
+                conversation.AgentId, conversation.Id,
+                routingMode: "subconversation");
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    WITH generated AS MATERIALIZED (
+                        SELECT gen_random_uuid() AS conversation_id,
+                               generate_series(1, 100) AS ordinal
+                    ), inserted AS (
+                        INSERT INTO conversations (
+                            id, owner_user_id, agent_id, title)
+                        SELECT conversation_id, @owner, @agent,
+                               'Overflow conversation ' || ordinal
+                        FROM generated
+                        RETURNING id
+                    )
+                    INSERT INTO channel_bindings (
+                        id, owner_user_id, account_id, agent_id, conversation_id,
+                        display_name, conversation_kind, native_scope_id,
+                        native_conversation_id, routing_mode, channel_mode, enabled)
+                    SELECT gen_random_uuid(), @owner, @account, @agent, id,
+                           'Overflow forum', 'group', 'server', id::text,
+                           'subconversation', 'text', TRUE
+                    FROM inserted;
+                    """, connection);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("agent", conversation.AgentId);
+                command.Parameters.AddWithValue("account", accountId);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var forumTargets = (await CloakRuntimeHost.ReadForumTargetsAsync(
+                connectionString, CancellationToken.None))[accountId];
+            Assert.True(forumTargets.Overflowed);
+            Assert.Equal(
+                CloakBridgeConfigurationLimits.MaxTargets,
+                forumTargets.Targets.Count);
+            var bindingTargets = (await CloakRuntimeHost.ReadBindingTargetsAsync(
+                connectionString, CancellationToken.None))[accountId];
+            Assert.True(bindingTargets.Overflowed);
+            Assert.Equal(CloakBridgeConfigurationLimits.MaxTargets,
+                bindingTargets.Targets.Count);
+
+            await ExecuteAsync(connectionString, """
+                UPDATE channel_bindings
+                SET routing_mode='single', channel_mode='voice'
+                WHERE account_id=@id;
+                """, accountId);
+            var voiceTargets = (await CloakRuntimeHost.ReadVoiceConfigurationsAsync(
+                connectionString, CancellationToken.None))[accountId];
+            Assert.True(voiceTargets.TargetsOverflowed);
+            Assert.Equal(CloakBridgeConfigurationLimits.MaxTargets,
+                voiceTargets.Targets.Count);
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    UPDATE channel_bindings
+                    SET enabled=FALSE
+                    WHERE account_id=@account AND id<>@binding;
+                    UPDATE channel_bindings
+                    SET routing_mode='single', channel_mode='voice'
+                    WHERE id=@binding;
+                    INSERT INTO channel_allowed_users (
+                        id, owner_user_id, binding_id, native_user_id,
+                        display_name, enabled)
+                    SELECT gen_random_uuid(), @owner, @binding,
+                           'speaker-' || generate_series,
+                           'Overflow speaker', TRUE
+                    FROM generate_series(
+                        1, @speaker_limit);
+                    """, connection);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("account", accountId);
+                command.Parameters.AddWithValue("binding", bindingId);
+                command.Parameters.AddWithValue(
+                    "speaker_limit", CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var voice = (await CloakRuntimeHost.ReadVoiceConfigurationsAsync(
+                connectionString, CancellationToken.None))[accountId];
+            Assert.False(voice.TargetsOverflowed);
+            Assert.True(voice.SpeakersOverflowed);
+            Assert.Equal(CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds,
+                Assert.Single(voice.Targets).AllowedSpeakerIds.Count);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CloakRuntimeConnectionTimestampTracksTheCurrentReadyEpoch()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"cloak-runtime-epoch-{Guid.NewGuid():N}",
+            "Cloak Runtime Epoch"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(
+                connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id);
+            var account = new ChannelAccountContext(
+                accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { }));
+
+            await CloakRuntimeHost.WriteStatusAsync(
+                connectionString, account, "starting", null, null,
+                "prior diagnostic", CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString, """
+                SELECT connected_at IS NULL
+                FROM channel_account_runtime WHERE account_id=@id;
+                """, accountId));
+            await CloakRuntimeHost.WriteStatusAsync(
+                connectionString, account, "ready", "bot", "Harness", null,
+                CancellationToken.None);
+            var first = await ScalarAsync<DateTime>(connectionString, """
+                SELECT connected_at
+                FROM channel_account_runtime WHERE account_id=@id;
+                """, accountId);
+            await CloakRuntimeHost.WriteRuntimeWarningAsync(
+                connectionString, account, "non-terminal warning",
+                CancellationToken.None);
+            Assert.Equal("ready", await ScalarAsync<string>(connectionString, """
+                SELECT status
+                FROM channel_account_runtime WHERE account_id=@id;
+                """, accountId));
+            Assert.Equal(first, await ScalarAsync<DateTime>(connectionString, """
+                SELECT connected_at
+                FROM channel_account_runtime WHERE account_id=@id;
+                """, accountId));
+            await CloakRuntimeHost.WriteStatusAsync(
+                connectionString, account, "ready", null, null,
+                "non-terminal warning", CancellationToken.None);
+            Assert.Equal(first, await ScalarAsync<DateTime>(connectionString, """
+                SELECT connected_at
+                FROM channel_account_runtime WHERE account_id=@id;
+                """, accountId));
+
+            await CloakRuntimeHost.WriteStatusAsync(
+                connectionString, account, "reconnecting", null, null,
+                "transport reconnecting", CancellationToken.None);
+            Assert.True(await ScalarAsync<bool>(connectionString, """
+                SELECT connected_at IS NULL
+                FROM channel_account_runtime WHERE account_id=@id;
+                """, accountId));
+            await CloakRuntimeHost.WriteRuntimeWarningAsync(
+                connectionString, account, "recovery warning", CancellationToken.None);
+            Assert.Equal("reconnecting", await ScalarAsync<string>(connectionString, """
+                SELECT status
+                FROM channel_account_runtime WHERE account_id=@id;
+                """, accountId));
+            await Task.Delay(10);
+            await CloakRuntimeHost.WriteStatusAsync(
+                connectionString, account, "ready", null, null, null,
+                CancellationToken.None);
+            Assert.True(await ScalarAsync<DateTime>(connectionString, """
+                SELECT connected_at
+                FROM channel_account_runtime WHERE account_id=@id;
+                """, accountId) > first);
         }
         finally
         {

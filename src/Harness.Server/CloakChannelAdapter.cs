@@ -1028,7 +1028,16 @@ internal sealed class CloakBridgeProcess(
     internal Task SetForumTargetsAsync(
         IReadOnlyList<CloakForumTarget> targets,
         CancellationToken cancellationToken) =>
-        WriteAsync(new
+        WriteAsync(CreateForumTargetsCommand(targets), cancellationToken);
+
+    internal static object CreateForumTargetsCommand(
+        IReadOnlyList<CloakForumTarget> targets)
+    {
+        ArgumentNullException.ThrowIfNull(targets);
+        if (targets.Count > CloakBridgeConfigurationLimits.MaxTargets)
+            throw new ChannelProtocolException(
+                "Cloak forum targets exceed the monitoring limit.");
+        return new
         {
             type = "forum_targets",
             targets = targets.Select(target => new
@@ -1036,12 +1045,34 @@ internal sealed class CloakBridgeProcess(
                 scopeId = target.ScopeId,
                 conversationId = target.ConversationId
             })
-        }, cancellationToken);
+        };
+    }
 
     internal Task SetVoiceConfigurationAsync(
         CloakVoiceConfiguration configuration,
         CancellationToken cancellationToken) =>
-        WriteAsync(new
+        WriteAsync(CreateVoiceConfigurationCommand(configuration), cancellationToken);
+
+    internal static object CreateVoiceConfigurationCommand(
+        CloakVoiceConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        if (configuration.TargetsOverflowed
+            || configuration.Targets.Count > CloakBridgeConfigurationLimits.MaxTargets)
+            throw new ChannelProtocolException(
+                "Cloak voice targets exceed the configuration limit.");
+        if (configuration.SpeakersOverflowed)
+            throw new ChannelProtocolException(
+                "Cloak allowed voice speakers exceed the configuration limit.");
+        long speakerCount = 0;
+        foreach (var target in configuration.Targets)
+        {
+            speakerCount += target.AllowedSpeakerIds.Count;
+            if (speakerCount > CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds)
+                throw new ChannelProtocolException(
+                    "Cloak allowed voice speakers exceed the configuration limit.");
+        }
+        return new
         {
             type = "voice_configuration",
             followUserId = configuration.FollowUserId,
@@ -1051,7 +1082,35 @@ internal sealed class CloakBridgeProcess(
                 conversationId = target.ConversationId,
                 allowedSpeakerIds = target.AllowedSpeakerIds
             })
-        }, cancellationToken);
+        };
+    }
+
+    internal Task SetBindingTargetsAsync(
+        IReadOnlyList<CloakBindingTarget> targets,
+        CancellationToken cancellationToken) =>
+        WriteAsync(CreateBindingTargetsCommand(targets), cancellationToken);
+
+    internal static object CreateBindingTargetsCommand(
+        IReadOnlyList<CloakBindingTarget> targets)
+    {
+        ArgumentNullException.ThrowIfNull(targets);
+        if (targets.Count > CloakBridgeConfigurationLimits.MaxTargets)
+            throw new ChannelProtocolException(
+                "Cloak binding targets exceed the reconciliation limit.");
+        return new
+        {
+            type = "binding_targets",
+            targets = targets.Select(target => new
+            {
+                scopeId = target.ScopeId,
+                conversationId = target.ConversationId,
+                threadId = target.ThreadId,
+                conversationKind = target.ConversationKind,
+                routingMode = target.RoutingMode,
+                channelMode = target.ChannelMode
+            })
+        };
+    }
 
     internal async Task SetTypingAsync(
         ChannelTypingIndicator indicator,

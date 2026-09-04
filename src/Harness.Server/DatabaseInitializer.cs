@@ -4102,6 +4102,21 @@ internal sealed class DatabaseInitializer(
                     AND native_scope_id IS NOT NULL
                     AND native_thread_id IS NULL));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        CREATE INDEX IF NOT EXISTS channel_bindings_enabled_account_idx
+            ON channel_bindings (account_id, owner_user_id, id)
+            WHERE enabled;
+        CREATE INDEX IF NOT EXISTS channel_bindings_forum_runtime_idx
+            ON channel_bindings (account_id, owner_user_id, id)
+            WHERE enabled AND native_available
+              AND channel_mode='text' AND conversation_kind='group'
+              AND routing_mode='subconversation'
+              AND native_scope_id IS NOT NULL AND native_thread_id IS NULL;
+        CREATE INDEX IF NOT EXISTS channel_bindings_voice_runtime_idx
+            ON channel_bindings (account_id, owner_user_id, id)
+            WHERE enabled AND native_available
+              AND channel_mode='voice' AND conversation_kind='group'
+              AND routing_mode='single'
+              AND native_scope_id IS NOT NULL AND native_thread_id IS NULL;
 
         -- Dynamic child routes are used by forum posts, topics, and equivalent
         -- provider-native containers. The binding conversation remains the
@@ -4169,6 +4184,9 @@ internal sealed class DatabaseInitializer(
 
         CREATE INDEX IF NOT EXISTS channel_allowed_users_binding_idx
             ON channel_allowed_users (owner_user_id, binding_id, native_user_id);
+        CREATE INDEX IF NOT EXISTS channel_allowed_users_enabled_binding_idx
+            ON channel_allowed_users (binding_id, owner_user_id, id)
+            WHERE enabled;
 
         -- One durable receipt per adapter/management command makes conversation
         -- rotation idempotent across retries and restarts. Conversation IDs remain

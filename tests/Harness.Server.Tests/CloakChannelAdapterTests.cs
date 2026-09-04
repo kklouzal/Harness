@@ -191,6 +191,254 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void BindingVisibilityMapperRequiresBoundedExactObservations()
+    {
+        var snapshot = CloakBindingVisibilityMapper.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "binding_visibility",
+                observations = new object[]
+                {
+                    new
+                    {
+                        scopeId = "server",
+                        conversationId = "channel",
+                        threadId = (string?)null,
+                        available = true,
+                        reason = (string?)null
+                    },
+                    new
+                    {
+                        scopeId = "server-2",
+                        conversationId = "missing-channel",
+                        threadId = (string?)null,
+                        available = false,
+                        reason = "conversation_unavailable"
+                    }
+                },
+                observedAt = "2026-09-04T21:54:08.712Z"
+            }));
+        Assert.Equal(2, snapshot.Observations.Count);
+        Assert.True(snapshot.Observations[0].Available);
+        Assert.Equal("server-2", snapshot.Observations[1].ScopeId);
+        Assert.Equal(DateTimeKind.Utc, snapshot.ObservedAt.Kind);
+
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakBindingVisibilityMapper.Parse(JsonSerializer.SerializeToElement(new
+            {
+                observations = new[]
+                {
+                    new
+                    {
+                        scopeId = "server",
+                        conversationId = "channel",
+                        threadId = (string?)null,
+                        available = true,
+                        reason = "contradiction"
+                    }
+                },
+                observedAt = "2026-09-04T21:54:08.712Z"
+            })));
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakBindingVisibilityMapper.Parse(JsonSerializer.SerializeToElement(new
+            {
+                observations = new[]
+                {
+                    new
+                    {
+                        scopeId = "server",
+                        conversationId = "channel",
+                        threadId = (string?)null,
+                        available = false,
+                        reason = "conversation_key_pending"
+                    }
+                },
+                observedAt = "2026-09-04T21:54:08.712Z"
+            })));
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakBindingVisibilityMapper.Parse(JsonSerializer.SerializeToElement(new
+            {
+                observations = new[]
+                {
+                    new
+                    {
+                        scopeId = "server",
+                        conversationId = "channel",
+                        threadId = (string?)null,
+                        available = true
+                    }
+                },
+                observedAt = "2026-09-04T21:54:08.712Z"
+            })));
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakBindingVisibilityMapper.Parse(JsonSerializer.SerializeToElement(new
+            {
+                observations = new[]
+                {
+                    new
+                    {
+                        scopeId = (string?)null,
+                        conversationId = "dm",
+                        threadId = (string?)null,
+                        available = false,
+                        reason = "conversation_unavailable"
+                    }
+                },
+                observedAt = "2026-09-04T21:54:08.712Z"
+            })));
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakBindingVisibilityMapper.Parse(JsonSerializer.SerializeToElement(new
+            {
+                observations = new[]
+                {
+                    new
+                    {
+                        scopeId = "server",
+                        conversationId = "channel",
+                        threadId = (string?)null,
+                        available = false,
+                        reason = "subconversation_unavailable"
+                    }
+                },
+                observedAt = "2026-09-04T21:54:08.712Z"
+            })));
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakBindingVisibilityMapper.Parse(JsonSerializer.SerializeToElement(new
+            {
+                observations = Enumerable.Range(
+                        0, CloakBridgeConfigurationLimits.MaxTargets + 1)
+                    .Select(index => new
+                    {
+                        scopeId = "server",
+                        conversationId = $"channel-{index}",
+                        threadId = (string?)null,
+                        available = true,
+                        reason = (string?)null
+                    }),
+                observedAt = "2026-09-04T21:54:08.712Z"
+            })));
+    }
+
+    [Fact]
+    public void DisconnectRecoveryMapperRequiresAnExactClearableResult()
+    {
+        var complete = CloakDisconnectRecoveryMapper.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "disconnect_recovery",
+                complete = true,
+                recoveredCount = 3,
+                warning = (string?)null
+            }));
+        Assert.True(complete.Complete);
+        Assert.Equal(3, complete.RecoveredCount);
+        Assert.Null(complete.Warning);
+
+        var partial = CloakDisconnectRecoveryMapper.Parse(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "disconnect_recovery",
+                complete = false,
+                recoveredCount = 1,
+                warning = "Recovery was limited to the configured window."
+            }));
+        Assert.False(partial.Complete);
+        Assert.NotNull(partial.Warning);
+
+        foreach (var invalid in new[]
+                 {
+                     new { complete = true, recoveredCount = 0,
+                         warning = (string?)"unexpected" },
+                     new { complete = false, recoveredCount = 0,
+                         warning = (string?)null },
+                     new { complete = false, recoveredCount = 1_001,
+                         warning = (string?)"too many" }
+                 })
+            Assert.Throws<ChannelProtocolException>(() =>
+                CloakDisconnectRecoveryMapper.Parse(
+                    JsonSerializer.SerializeToElement(invalid)));
+    }
+
+    [Fact]
+    public void BindingTargetCommandUsesTheProviderNeutralBoundedContract()
+    {
+        var command = JsonSerializer.SerializeToElement(
+            CloakBridgeProcess.CreateBindingTargetsCommand([
+                new("server", "channel", "thread", "group", "single", "text"),
+                new(null, "dm", null, "direct", "single", "text")
+            ]));
+        Assert.Equal("binding_targets", command.GetProperty("type").GetString());
+        var targets = command.GetProperty("targets");
+        Assert.Equal(2, targets.GetArrayLength());
+        var first = targets[0];
+        Assert.Equal("server", first.GetProperty("scopeId").GetString());
+        Assert.Equal("channel", first.GetProperty("conversationId").GetString());
+        Assert.Equal("thread", first.GetProperty("threadId").GetString());
+        Assert.Equal("group", first.GetProperty("conversationKind").GetString());
+        Assert.Equal("single", first.GetProperty("routingMode").GetString());
+        Assert.Equal("text", first.GetProperty("channelMode").GetString());
+
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakBridgeProcess.CreateBindingTargetsCommand(
+                Enumerable.Range(0, CloakBridgeConfigurationLimits.MaxTargets + 1)
+                    .Select(index => new CloakBindingTarget(
+                        "server", $"channel-{index}", null,
+                        "group", "single", "text"))
+                    .ToArray()));
+    }
+
+    [Fact]
+    public void ForumAndVoiceCommandsEnforceBoundedConfigurations()
+    {
+        var forum = JsonSerializer.SerializeToElement(
+            CloakBridgeProcess.CreateForumTargetsCommand([
+                new("server", "forum")
+            ]));
+        Assert.Equal("forum_targets", forum.GetProperty("type").GetString());
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakBridgeProcess.CreateForumTargetsCommand(
+                Enumerable.Range(0, CloakBridgeConfigurationLimits.MaxTargets + 1)
+                    .Select(index => new CloakForumTarget(
+                        "server", $"forum-{index}"))
+                    .ToArray()));
+
+        var voice = JsonSerializer.SerializeToElement(
+            CloakBridgeProcess.CreateVoiceConfigurationCommand(new(
+                "follow-user",
+                [new("server", "voice", ["speaker"])])));
+        Assert.Equal("voice_configuration", voice.GetProperty("type").GetString());
+        Assert.Single(voice.GetProperty("targets").EnumerateArray());
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakBridgeProcess.CreateVoiceConfigurationCommand(new(
+                "follow-user",
+                Enumerable.Range(0, CloakBridgeConfigurationLimits.MaxTargets + 1)
+                    .Select(index => new CloakVoiceTargetConfiguration(
+                        "server", $"voice-{index}", []))
+                    .ToArray())));
+        Assert.Throws<ChannelProtocolException>(() =>
+            CloakBridgeProcess.CreateVoiceConfigurationCommand(new(
+                "follow-user",
+                [new("server", "voice",
+                    Enumerable.Range(
+                            0, CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds + 1)
+                        .Select(index => $"speaker-{index}")
+                        .ToArray())])));
+
+        Assert.Contains("forum monitoring",
+            CloakRuntimeHost.ConfigurationOverflowWarning(
+                bindingTargets: true, forumTargets: true,
+                voiceTargets: false, voiceSpeakers: false));
+        Assert.Contains("single-route disconnect recovery",
+            CloakRuntimeHost.ConfigurationOverflowWarning(
+                bindingTargets: true, forumTargets: false,
+                voiceTargets: false, voiceSpeakers: false));
+        Assert.Contains("voice configuration",
+            CloakRuntimeHost.ConfigurationOverflowWarning(
+                bindingTargets: false, forumTargets: false,
+                voiceTargets: false, voiceSpeakers: true));
+    }
+
+    [Fact]
     public void MessageMutationMapperPreservesOnlyCorrelationAndReplacementContent()
     {
         var edit = CloakMessageMutationMapper.Parse(JsonSerializer.SerializeToElement(new
