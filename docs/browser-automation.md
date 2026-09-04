@@ -24,6 +24,10 @@ explicit session troubleshooting.
 - Keep one session on one control path. Use `playwright_page` for the native
   conversation session; direct CLI troubleshooting should use an explicit
   `-s=<name>` and close it when finished so native accounting cannot drift.
+  Direct CLI sessions are best-effort diagnostics: the one-minute reconciler
+  closes them after 24 hours and prunes the oldest when all Playwright daemons
+  exceed the shared eight-session ceiling. Pressure cleanup may interrupt a
+  direct CLI operation, so use the native tool for managed work.
 - The wrapper creates a `.playwright` workspace marker. This keeps the same
   session addressable after `cd` into a child directory. Daemon state lives
   beneath the workspace-scoped `.home`; snapshots, screenshots, traces, videos,
@@ -85,7 +89,11 @@ a short conversation-local alias, not a global name. Native operations for the
 same session are serialized. A conversation may hold two native sessions and
 the runtime may hold eight. A one-minute sweep closes sessions after ten idle
 minutes and retries failed cleanup, so sessions cannot accumulate without
-bound; an execution-sidecar restart also ends every live session. `close` is
+bound. The same sweep recognizes CLI daemons started outside the native tool,
+gives those unmanaged diagnostics a 24-hour hard lifetime, and prunes their
+oldest processes whenever the combined daemon count exceeds eight. It never
+pressure-prunes a manager-tracked native session; an execution-sidecar restart
+also ends every live session. `close` is
 idempotent and can also clean up the matching default session opened through
 `exec`. A canceled or timed-out ordinary action terminates only that action's
 client process and retains the browser session so dialog handling or another

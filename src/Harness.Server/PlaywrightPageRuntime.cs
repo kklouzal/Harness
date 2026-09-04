@@ -16,6 +16,12 @@ internal sealed record PlaywrightRuntimeRequest(
     Guid ConversationId,
     PlaywrightPageTool.Arguments Arguments);
 
+internal sealed record PlaywrightDaemonSession(
+    int ProcessId,
+    string Workspace,
+    string RuntimeSession,
+    DateTimeOffset StartedAt);
+
 internal static class PlaywrightPageRunner
 {
     private const string NodeExecutable = "/usr/local/bin/node";
@@ -261,43 +267,138 @@ internal static class PlaywrightPageRunner
 
     internal static bool IsSessionDaemonCommandLine(
         ReadOnlySpan<byte> commandLine,
-        string runtimeSession) => commandLine.SequenceEqual(
-        SessionDaemonCommandLine(runtimeSession));
+        string runtimeSession) => TryParseSessionDaemonCommandLine(
+            commandLine, out var parsedSession)
+        && string.Equals(parsedSession, runtimeSession, StringComparison.Ordinal);
 
-    private static int? FindSessionDaemonProcessId(
-        string workspace,
-        string runtimeSession)
+    internal static IReadOnlyList<PlaywrightDaemonSession> EnumerateSessionDaemons(
+        string workspaceRoot)
     {
-        var expected = SessionDaemonCommandLine(runtimeSession);
-        var expectedWorkingDirectory = Path.TrimEndingDirectorySeparator(
-            Path.GetFullPath(workspace));
+        if (!OperatingSystem.IsLinux()) return [];
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
+        var sessions = new List<PlaywrightDaemonSession>();
         foreach (var path in Directory.EnumerateDirectories("/proc"))
         {
             if (!int.TryParse(Path.GetFileName(path), out var processId)) continue;
             try
             {
                 var commandLine = File.ReadAllBytes(Path.Combine(path, "cmdline"));
+                if (!TryParseSessionDaemonCommandLine(commandLine, out var runtimeSession))
+                    continue;
                 var workingDirectory = new DirectoryInfo(
                     Path.Combine(path, "cwd")).ResolveLinkTarget(returnFinalTarget: true);
-                if (commandLine.AsSpan().SequenceEqual(expected)
-                    && workingDirectory is not null
-                    && string.Equals(
-                        Path.TrimEndingDirectorySeparator(workingDirectory.FullName),
-                        expectedWorkingDirectory,
-                        StringComparison.Ordinal))
-                    return processId;
+                if (workingDirectory is null
+                    || !TryGetAgentWorkspace(root, workingDirectory.FullName, out var workspace))
+                    continue;
+                using var process = Process.GetProcessById(processId);
+                sessions.Add(new PlaywrightDaemonSession(
+                    processId,
+                    workspace,
+                    runtimeSession,
+                    new DateTimeOffset(process.StartTime.ToUniversalTime())));
             }
             catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException)
+                exception is IOException or UnauthorizedAccessException
+                    or ArgumentException or InvalidOperationException)
             {
                 // Processes routinely exit while /proc is being enumerated.
             }
         }
-        return null;
+        return sessions;
     }
 
-    private static byte[] SessionDaemonCommandLine(string runtimeSession) =>
-        Encoding.UTF8.GetBytes($"{NodeExecutable}\0{DaemonScript}\0{runtimeSession}\0");
+    internal static async Task<bool> TerminateDaemonBestEffortAsync(
+        PlaywrightDaemonSession session,
+        string workspaceRoot)
+    {
+        try
+        {
+            var current = EnumerateSessionDaemons(workspaceRoot)
+                .FirstOrDefault(candidate => candidate.ProcessId == session.ProcessId);
+            if (current is null
+                || !string.Equals(current.Workspace, session.Workspace, StringComparison.Ordinal)
+                || !string.Equals(
+                    current.RuntimeSession, session.RuntimeSession, StringComparison.Ordinal))
+                return current is null;
+            await ExecTool.TerminateProcessGroupAsync(session.ProcessId);
+            return EnumerateSessionDaemons(workspaceRoot)
+                .All(candidate => candidate.ProcessId != session.ProcessId);
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException
+                or ArgumentException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static int? FindSessionDaemonProcessId(
+        string workspace,
+        string runtimeSession)
+    {
+        var expectedWorkingDirectory = Path.TrimEndingDirectorySeparator(
+            Path.GetFullPath(workspace));
+        return EnumerateSessionDaemons(Path.GetDirectoryName(expectedWorkingDirectory)!)
+            .FirstOrDefault(candidate =>
+                string.Equals(candidate.Workspace, expectedWorkingDirectory, StringComparison.Ordinal)
+                && string.Equals(
+                    candidate.RuntimeSession, runtimeSession, StringComparison.Ordinal))
+            ?.ProcessId;
+    }
+
+    private static bool TryParseSessionDaemonCommandLine(
+        ReadOnlySpan<byte> commandLine,
+        out string runtimeSession)
+    {
+        runtimeSession = "";
+        string[] arguments;
+        try
+        {
+            arguments = new UTF8Encoding(false, true).GetString(commandLine)
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        }
+        catch (DecoderFallbackException)
+        {
+            return false;
+        }
+        if (arguments.Length < 3
+            || !string.Equals(arguments[0], NodeExecutable, StringComparison.Ordinal)
+            || !string.Equals(arguments[1], DaemonScript, StringComparison.Ordinal))
+            return false;
+        runtimeSession = arguments[2];
+        return runtimeSession.Length > 0
+               && arguments.Skip(3).All(argument => IsDaemonOption(argument));
+    }
+
+    private static bool IsDaemonOption(string value)
+    {
+        return value is "--headed" or "--mobile" or "--persistent" or "--extension"
+               || value.StartsWith("--device=", StringComparison.Ordinal)
+               || value.StartsWith("--browser=", StringComparison.Ordinal)
+               || value.StartsWith("--profile=", StringComparison.Ordinal)
+               || value.StartsWith("--config=", StringComparison.Ordinal)
+               || value.StartsWith("--cdp=", StringComparison.Ordinal)
+               || value.StartsWith("--endpoint=", StringComparison.Ordinal);
+    }
+
+    private static bool TryGetAgentWorkspace(
+        string workspaceRoot,
+        string workingDirectory,
+        out string workspace)
+    {
+        workspace = "";
+        var relative = Path.GetRelativePath(workspaceRoot, Path.GetFullPath(workingDirectory));
+        if (relative == "." || Path.IsPathRooted(relative)
+                            || relative.StartsWith($"..{Path.DirectorySeparatorChar}",
+                                StringComparison.Ordinal)
+                            || relative == "..")
+            return false;
+        var separator = relative.IndexOf(Path.DirectorySeparatorChar);
+        var agentSegment = separator < 0 ? relative : relative[..separator];
+        if (!Guid.TryParseExact(agentSegment, "D", out _)) return false;
+        workspace = Path.Combine(workspaceRoot, agentSegment);
+        return true;
+    }
 
     private sealed record BoundedText(string Text, bool Truncated);
 }
@@ -307,6 +408,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     internal const int MaximumSessionsPerConversation = 2;
     internal const int MaximumSessions = 8;
     internal static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan UnmanagedSessionLifetime = TimeSpan.FromHours(24);
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
     private const string MissingSessionError =
         "Browser session is not open. It may have expired after 10 idle minutes or an execution-runtime restart; call playwright_page with action 'open', then state_load if state was saved.";
@@ -316,6 +418,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     private readonly Func<string, Guid, PlaywrightPageTool.Arguments, CancellationToken,
         Task<PlaywrightPageResult>> _runner;
     private readonly Func<string, string, Task<bool>> _terminateSession;
+    private readonly Func<IReadOnlyList<PlaywrightDaemonSession>> _listDaemonSessions;
+    private readonly Func<PlaywrightDaemonSession, Task<bool>> _terminateDaemon;
     private readonly ILogger? _logger;
     private readonly object _sync = new();
     private readonly Dictionary<SessionKey, SessionEntry> _sessions = [];
@@ -329,6 +433,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         Func<string, Guid, PlaywrightPageTool.Arguments, CancellationToken,
             Task<PlaywrightPageResult>>? runner = null,
         Func<string, string, Task<bool>>? terminateSession = null,
+        Func<IReadOnlyList<PlaywrightDaemonSession>>? listDaemonSessions = null,
+        Func<PlaywrightDaemonSession, Task<bool>>? terminateDaemon = null,
         ILogger? logger = null)
     {
         _workspaces = workspaces;
@@ -336,6 +442,12 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         _runner = runner ?? PlaywrightPageRunner.ExecuteAsync;
         _terminateSession = terminateSession
                             ?? PlaywrightPageRunner.TerminateSessionBestEffortAsync;
+        _listDaemonSessions = listDaemonSessions
+                              ?? (() => PlaywrightPageRunner.EnumerateSessionDaemons(
+                                  _workspaces.RootPath));
+        _terminateDaemon = terminateDaemon
+                           ?? (session => PlaywrightPageRunner.TerminateDaemonBestEffortAsync(
+                               session, _workspaces.RootPath));
         _logger = logger;
         _sweeper = startSweeper ? SweepLoopAsync() : Task.CompletedTask;
     }
@@ -555,6 +667,85 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                 if (removed) entry.Gate.Dispose();
             }
         }
+        await SweepUnmanagedSessionsAsync(now, cancellationToken);
+    }
+
+    private async Task SweepUnmanagedSessionsAsync(
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<PlaywrightDaemonSession> daemons;
+        try
+        {
+            daemons = _listDaemonSessions();
+        }
+        catch (Exception exception) when (IsOperationalFailure(exception))
+        {
+            _logger?.LogWarning(
+                exception,
+                "Playwright daemon reconciliation failed; Harness will retry it");
+            return;
+        }
+
+        HashSet<SessionIdentity> tracked;
+        lock (_sync)
+        {
+            tracked = _sessions.Keys.Select(key => new SessionIdentity(
+                Path.Combine(_workspaces.RootPath, key.AgentId.ToString("D")),
+                PlaywrightPageTool.RuntimeSession(
+                    new PlaywrightPageTool.Arguments(
+                        "status", Session: string.IsNullOrEmpty(key.Session)
+                            ? null
+                            : key.Session),
+                    key.ConversationId))).ToHashSet();
+        }
+        var unmanaged = daemons
+            .OrderByDescending(daemon => daemon.StartedAt)
+            .ThenByDescending(daemon => daemon.ProcessId)
+            .Where(daemon => !tracked.Remove(new SessionIdentity(
+                daemon.Workspace, daemon.RuntimeSession)))
+            .OrderBy(daemon => daemon.StartedAt)
+            .ThenBy(daemon => daemon.ProcessId)
+            .ToArray();
+        var terminated = new HashSet<int>();
+        foreach (var daemon in unmanaged.Where(daemon =>
+                     now - daemon.StartedAt >= UnmanagedSessionLifetime))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (await TerminateUnmanagedDaemonAsync(daemon))
+                terminated.Add(daemon.ProcessId);
+        }
+
+        var excess = daemons.Count - terminated.Count - MaximumSessions;
+        if (excess <= 0) return;
+        foreach (var daemon in unmanaged)
+        {
+            if (excess <= 0) break;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (terminated.Contains(daemon.ProcessId)) continue;
+            if (await TerminateUnmanagedDaemonAsync(daemon)) excess--;
+        }
+    }
+
+    private async Task<bool> TerminateUnmanagedDaemonAsync(PlaywrightDaemonSession daemon)
+    {
+        try
+        {
+            var terminated = await _terminateDaemon(daemon);
+            if (!terminated)
+                _logger?.LogWarning(
+                    "Unmanaged Playwright session cleanup failed for process {ProcessId}; Harness will retry it",
+                    daemon.ProcessId);
+            return terminated;
+        }
+        catch (Exception exception) when (IsOperationalFailure(exception))
+        {
+            _logger?.LogWarning(
+                exception,
+                "Unmanaged Playwright session cleanup failed for process {ProcessId}; Harness will retry it",
+                daemon.ProcessId);
+            return false;
+        }
     }
 
     private async Task SweepLoopAsync()
@@ -637,6 +828,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             or ArgumentException or NotSupportedException or Win32Exception;
 
     private readonly record struct SessionKey(Guid AgentId, Guid ConversationId, string Session);
+
+    private readonly record struct SessionIdentity(string Workspace, string RuntimeSession);
 
     private sealed class SessionEntry(DateTimeOffset lastUsed)
     {

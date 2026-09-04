@@ -346,6 +346,18 @@ public sealed class PlaywrightPageToolTests : IDisposable
             [.. exact, (byte)'x'], session));
         Assert.False(PlaywrightPageRunner.IsSessionDaemonCommandLine(
             exact, session + "-other"));
+        Assert.True(PlaywrightPageRunner.IsSessionDaemonCommandLine(
+            Encoding.UTF8.GetBytes(
+                "/usr/local/bin/node\0" +
+                "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js\0" +
+                session + "\0--mobile\0--device=Pixel 10\0"),
+            session));
+        Assert.False(PlaywrightPageRunner.IsSessionDaemonCommandLine(
+            Encoding.UTF8.GetBytes(
+                "/usr/local/bin/node\0" +
+                "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js\0" +
+                session + "\0--unexpected\0"),
+            session));
         Assert.True(await PlaywrightPageRunner.TerminateSessionBestEffortAsync(
             _workspaceRoot, "conversation-00000000000040008000000000000000"));
     }
@@ -471,6 +483,67 @@ public sealed class PlaywrightPageToolTests : IDisposable
             default);
         Assert.Equal("close", actions[^1]);
         Assert.Equal("failed", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task SessionManagerReapsExpiredAndExcessUnmanagedCliSessions()
+    {
+        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        static Task<PlaywrightPageResult> Succeed(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___) =>
+            Task.FromResult(new PlaywrightPageResult(
+                "succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments),
+                null, null));
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var workspace = workspaces.EnsureAgentWorkspace(agent);
+        var now = DateTimeOffset.UtcNow;
+        var managedSession = new PlaywrightDaemonSession(
+            1,
+            workspace,
+            PlaywrightPageTool.RuntimeSession(
+                new PlaywrightPageTool.Arguments("open"), conversation),
+            now - TimeSpan.FromHours(23));
+        var staleDuplicate = managedSession with
+        {
+            ProcessId = 11,
+            StartedAt = now - PlaywrightSessionManager.UnmanagedSessionLifetime
+                            - TimeSpan.FromMinutes(2)
+        };
+        var unmanaged = Enumerable.Range(0, 9)
+            .Select(index => new PlaywrightDaemonSession(
+                index + 2,
+                workspace,
+                $"diagnostic-{index}",
+                now - (index == 0
+                    ? PlaywrightSessionManager.UnmanagedSessionLifetime
+                      + TimeSpan.FromMinutes(1)
+                    : TimeSpan.FromHours(index))))
+            .ToArray();
+        var daemons = new[] { managedSession, staleDuplicate }.Concat(unmanaged).ToArray();
+        var terminated = new List<PlaywrightDaemonSession>();
+        await using var manager = new PlaywrightSessionManager(
+            workspaces,
+            startSweeper: false,
+            runner: Succeed,
+            listDaemonSessions: () => daemons,
+            terminateDaemon: daemon =>
+            {
+                terminated.Add(daemon);
+                return Task.FromResult(true);
+            });
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
+
+        await manager.SweepIdleAsync(now, default);
+
+        Assert.Equal(3, terminated.Count);
+        Assert.Contains(staleDuplicate, terminated);
+        Assert.Contains(unmanaged[0], terminated);
+        Assert.Contains(unmanaged[^1], terminated);
+        Assert.DoesNotContain(managedSession, terminated);
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
             agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
     }
 
