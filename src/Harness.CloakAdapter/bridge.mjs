@@ -625,10 +625,15 @@ async function attachVoiceMedia(connection) {
   })
   voiceMedia = session
   if (session.scope === 'room') {
-    session.on('audio', (stream) => {
-      void consumeParticipantAudio(session, connection, stream)
-        .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
-    })
+    // audio() includes tracks that subscribed while attach() was still in
+    // progress as well as tracks published later. Registering an `audio`
+    // listener here can miss those already-live tracks because SDK events are
+    // not replayed to listeners added after attach() returns.
+    void consumeVoiceFrames(session.audio(),
+      (identity) => session === voiceMedia
+        && voiceRuntime?.speakerAllowed(connection, identity) === true,
+      (identity, pcm) => spoolVoiceUtterance(session, connection, identity, pcm))
+      .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
   }
 }
 
@@ -817,42 +822,61 @@ export function pcm16Wave(pcm, sampleRate = VOICE_RECEIVE_SAMPLE_RATE,
   return wave
 }
 
-async function consumeParticipantAudio(session, connection, stream) {
-  const segmenter = new PcmUtteranceSegmenter()
-  const spool = async (pcm) => {
-    if (!pcm || session !== voiceMedia) return
-    const id = randomUUID()
-    // Preserve the actual container in the multipart filename. Some otherwise
-    // OpenAI-compatible transcription endpoints use the extension as part of
-    // format validation even when the media type is audio/wav.
-    const path = resolve(mediaRoot, `${id}.wav`)
-    const occurredAt = new Date()
-    await writeFile(path, pcm16Wave(pcm), { flag: 'wx', mode: 0o600 })
-    if (session !== voiceMedia) {
-      await unlink(path).catch(() => {})
-      return
-    }
-    emit(voiceUtteranceEnvelope({
-      eventKey: `voice:${id}`,
-      messageId: `voice:${id}`,
-      scopeId: connection.serverId,
-      conversationId: connection.channelId,
-      userId: stream.identity,
-      audioPath: path,
-      mediaType: 'audio/wav',
-      occurredAt: occurredAt.toISOString(),
-    }))
+export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance) {
+  if (!frames || typeof frames[Symbol.asyncIterator] !== 'function'
+      || typeof speakerAllowed !== 'function' || typeof onUtterance !== 'function') {
+    throw new Error('Invalid Cloak voice frame consumer.')
   }
-  for await (const frame of stream.frames) {
-    if (!voiceRuntime?.speakerAllowed(connection, stream.identity)) {
-      segmenter.discard()
+  // Only allowed identities receive state, so this map is bounded by the
+  // binding's configured speaker allowlist rather than the room population.
+  const segmenters = new Map()
+  for await (const item of frames) {
+    const identity = item?.identity
+    if (!validString(identity)) throw new Error('Cloak voice delivered an invalid identity.')
+    if (!speakerAllowed(identity)) {
+      segmenters.get(identity)?.discard()
+      segmenters.delete(identity)
       continue
     }
-    await spool(segmenter.push(frame))
+    let segmenter = segmenters.get(identity)
+    if (!segmenter) {
+      segmenter = new PcmUtteranceSegmenter()
+      segmenters.set(identity, segmenter)
+    }
+    const pcm = segmenter.push(item.frame)
+    if (pcm) await onUtterance(identity, pcm)
   }
-  if (voiceRuntime?.speakerAllowed(connection, stream.identity))
-    await spool(segmenter.finish())
-  else segmenter.discard()
+  for (const [identity, segmenter] of segmenters) {
+    if (speakerAllowed(identity)) {
+      const pcm = segmenter.finish()
+      if (pcm) await onUtterance(identity, pcm)
+    } else segmenter.discard()
+  }
+}
+
+async function spoolVoiceUtterance(session, connection, identity, pcm) {
+  if (!pcm || session !== voiceMedia) return
+  const id = randomUUID()
+  // Preserve the actual container in the multipart filename. Some otherwise
+  // OpenAI-compatible transcription endpoints use the extension as part of
+  // format validation even when the media type is audio/wav.
+  const path = resolve(mediaRoot, `${id}.wav`)
+  const occurredAt = new Date()
+  await writeFile(path, pcm16Wave(pcm), { flag: 'wx', mode: 0o600 })
+  if (session !== voiceMedia) {
+    await unlink(path).catch(() => {})
+    return
+  }
+  emit(voiceUtteranceEnvelope({
+    eventKey: `voice:${id}`,
+    messageId: `voice:${id}`,
+    scopeId: connection.serverId,
+    conversationId: connection.channelId,
+    userId: identity,
+    audioPath: path,
+    mediaType: 'audio/wav',
+    occurredAt: occurredAt.toISOString(),
+  }))
 }
 
 function normalizedEmojiCharacter(value) {

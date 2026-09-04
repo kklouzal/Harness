@@ -17,6 +17,7 @@ import {
   cloakAttachmentKind,
   cloakCardProjection,
   compactForumRecoveryState,
+  consumeVoiceFrames,
   createVoiceRuntime,
   attachmentMessageContent,
   fatalEnvelope,
@@ -936,6 +937,32 @@ test('voice receive segments PCM speech and writes a valid bounded WAV payload',
   abandoned.push(frame(1_000))
   abandoned.discard()
   assert.equal(abandoned.finish(), null)
+})
+
+test('voice receive consumes already-live merged tracks and filters before PCM work', async () => {
+  const frame = (sample) => ({
+    data: new Int16Array(160).fill(sample), sampleRate: 16_000,
+    channels: 1, samplesPerChannel: 160,
+  })
+  const utterances = []
+  const frames = {
+    async *[Symbol.asyncIterator]() {
+      // A denied stream never enters the segmenter, even if its frame is bad.
+      yield { identity: 'denied', frame: null }
+      // These frames model a track that was already live when the consumer was
+      // opened. The merged SDK iterator replays that tap without a new event.
+      for (let index = 0; index < 20; index++)
+        yield { identity: 'speaker', frame: frame(1_000) }
+    },
+  }
+  await consumeVoiceFrames(frames, (identity) => identity === 'speaker',
+    async (identity, pcm) => utterances.push({ identity, pcm }))
+  assert.equal(utterances.length, 1)
+  assert.equal(utterances[0].identity, 'speaker')
+  assert.ok(Buffer.isBuffer(utterances[0].pcm))
+  assert.equal(utterances[0].pcm.length, 6_400)
+  await assert.rejects(() => consumeVoiceFrames({}, () => true, async () => {}),
+    /Invalid Cloak voice frame consumer/)
 })
 
 test('voice media follows the SDK control-plane rejoin after reconnect', async () => {
