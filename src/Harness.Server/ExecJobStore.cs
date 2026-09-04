@@ -18,16 +18,17 @@ internal sealed class ExecJobStore(
 
     internal async Task<Guid> EnqueueAsync(
         RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string command,
-        string timeoutPolicy, int timeoutSeconds,
+        string timeoutPolicy, int timeoutSeconds, bool steerOnComplete,
         NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken token)
     {
         var id = Guid.NewGuid();
         await using var insert = new NpgsqlCommand("""
             INSERT INTO exec_jobs (
                 id, owner_user_id, agent_id, conversation_id, originating_run_id,
-                tool_execution_id, command, timeout_policy, timeout_seconds, status)
+                tool_execution_id, command, timeout_policy, timeout_seconds,
+                steer_on_complete, status)
             VALUES (@id, @owner, @agent, @conversation, @run, @tool, @command,
-                    @timeout_policy, @timeout, 'queued');
+                    @timeout_policy, @timeout, @steer_on_complete, 'queued');
             """, connection, transaction);
         insert.Parameters.AddWithValue("id", id);
         insert.Parameters.AddWithValue("owner", claim.OwnerUserId);
@@ -38,6 +39,7 @@ internal sealed class ExecJobStore(
         insert.Parameters.AddWithValue("command", command);
         insert.Parameters.AddWithValue("timeout_policy", timeoutPolicy);
         insert.Parameters.AddWithValue("timeout", timeoutSeconds);
+        insert.Parameters.AddWithValue("steer_on_complete", steerOnComplete);
         await insert.ExecuteNonQueryAsync(token);
         return id;
     }
@@ -132,21 +134,35 @@ internal sealed class ExecJobStore(
         Guid conversationId,
         Guid jobId,
         CancellationToken token,
-        TimeSpan waitTimeout = default)
+        TimeSpan waitTimeout = default,
+        int tailBytes = TailBytes) =>
+        (await GetProviderPayloadReadAsync(
+            ownerId, conversationId, jobId, token, waitTimeout, tailBytes)).Payload;
+
+    internal async Task<ProviderPayloadRead> GetProviderPayloadReadAsync(
+        Guid ownerId,
+        Guid conversationId,
+        Guid jobId,
+        CancellationToken token,
+        TimeSpan waitTimeout = default,
+        int tailBytes = TailBytes)
     {
         if (waitTimeout < TimeSpan.Zero
             || waitTimeout > TimeSpan.FromSeconds(ExecStatusTool.MaxWaitSeconds))
             throw new ArgumentOutOfRangeException(nameof(waitTimeout));
+        if (tailBytes is < 0 or > TailBytes)
+            throw new ArgumentOutOfRangeException(nameof(tailBytes));
 
         var current = await ReadProviderPayloadAsync(
-            ownerId, conversationId, jobId, token);
-        if (waitTimeout == TimeSpan.Zero || !IsActive(current.Status)) return current.Payload;
+            ownerId, conversationId, jobId, tailBytes, token);
+        if (waitTimeout == TimeSpan.Zero || !IsActive(current.Status)) return current;
 
         // Register between two reads so completion cannot be lost in the read/register race.
         // SignalCompleted runs only after the terminal database update is visible.
         using var registration = wakeSignal.RegisterCompletion(jobId);
-        current = await ReadProviderPayloadAsync(ownerId, conversationId, jobId, token);
-        if (!IsActive(current.Status)) return current.Payload;
+        current = await ReadProviderPayloadAsync(
+            ownerId, conversationId, jobId, tailBytes, token);
+        if (!IsActive(current.Status)) return current;
         try
         {
             await registration.Completion.WaitAsync(waitTimeout, token);
@@ -155,17 +171,20 @@ internal sealed class ExecJobStore(
         {
             // A deadline is an ordinary status read, not a failed tool call.
         }
-        return (await ReadProviderPayloadAsync(ownerId, conversationId, jobId, token)).Payload;
+        return await ReadProviderPayloadAsync(
+            ownerId, conversationId, jobId, tailBytes, token);
     }
 
     private async Task<ProviderPayloadRead> ReadProviderPayloadAsync(
-        Guid ownerId, Guid conversationId, Guid jobId, CancellationToken token)
+        Guid ownerId, Guid conversationId, Guid jobId, int tailBytes,
+        CancellationToken token)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
-                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id,
+                   steer_on_complete
             FROM exec_jobs
             WHERE id = @id AND owner_user_id = @owner AND conversation_id = @conversation;
             """, connection);
@@ -180,8 +199,10 @@ internal sealed class ExecJobStore(
         var stderrPath = VisibleOutputPath(
             conversationId, jobId, reader.IsDBNull(11) ? null : reader.GetString(11), "stderr.log");
         var agentWorkspace = workspaceSettings.EnsureAgentWorkspace(reader.GetGuid(12));
-        var stdoutTail = ReadTail(agentWorkspace, conversationId, jobId, stdoutPath, "stdout.log");
-        var stderrTail = ReadTail(agentWorkspace, conversationId, jobId, stderrPath, "stderr.log");
+        var stdoutTail = ReadTail(
+            agentWorkspace, conversationId, jobId, stdoutPath, "stdout.log", tailBytes);
+        var stderrTail = ReadTail(
+            agentWorkspace, conversationId, jobId, stderrPath, "stderr.log", tailBytes);
         var stdoutBytes = Math.Max(reader.GetInt64(8), stdoutTail.Bytes);
         var stderrBytes = Math.Max(reader.GetInt64(9), stderrTail.Bytes);
         var status = reader.GetString(2);
@@ -199,10 +220,11 @@ internal sealed class ExecJobStore(
             stderr_bytes = stderrBytes,
             stdout_tail = stdoutTail.Text,
             stderr_tail = stderrTail.Text,
-            stdout_truncated = stdoutBytes > TailBytes,
-            stderr_truncated = stderrBytes > TailBytes,
+            stdout_truncated = stdoutBytes > tailBytes,
+            stderr_truncated = stderrBytes > tailBytes,
             stdout_path = stdoutPath,
-            stderr_path = stderrPath
+            stderr_path = stderrPath,
+            steer_on_complete = reader.GetBoolean(13)
         }, status);
     }
 
@@ -218,7 +240,8 @@ internal sealed class ExecJobStore(
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             SELECT id, status, created_at, started_at, completed_at, exit_code,
-                   stdout_bytes, stderr_bytes, stdout_path, stderr_path
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path,
+                   steer_on_complete
             FROM exec_jobs
             WHERE owner_user_id = @owner AND conversation_id = @conversation
               AND (@since IS NULL OR created_at >= @since)
@@ -256,15 +279,19 @@ internal sealed class ExecJobStore(
                 stdout_path = VisibleOutputPath(
                     conversationId, id, reader.IsDBNull(8) ? null : reader.GetString(8), "stdout.log"),
                 stderr_path = VisibleOutputPath(
-                    conversationId, id, reader.IsDBNull(9) ? null : reader.GetString(9), "stderr.log")
+                    conversationId, id, reader.IsDBNull(9) ? null : reader.GetString(9), "stderr.log"),
+                steer_on_complete = reader.GetBoolean(10)
             });
         }
         return new { jobs };
     }
 
     internal static TailResult ReadTail(
-        string agentWorkspace, Guid conversationId, Guid jobId, string? relativePath, string fileName)
+        string agentWorkspace, Guid conversationId, Guid jobId, string? relativePath,
+        string fileName, int maximumBytes = TailBytes)
     {
+        if (maximumBytes is < 0 or > TailBytes)
+            throw new ArgumentOutOfRangeException(nameof(maximumBytes));
         if (relativePath is null) return new("", false, 0);
         try
         {
@@ -272,9 +299,9 @@ internal sealed class ExecJobStore(
                 return new("", false, 0);
             using var stream = WorkspaceFileSystem.OpenFileForRead(relativePath, agentWorkspace);
             var length = stream.Length;
-            var truncated = length > TailBytes;
-            stream.Seek(Math.Max(0, length - TailBytes), SeekOrigin.Begin);
-            var bytes = new byte[Math.Min(length, TailBytes)];
+            var truncated = length > maximumBytes;
+            stream.Seek(Math.Max(0, length - maximumBytes), SeekOrigin.Begin);
+            var bytes = new byte[Math.Min(length, maximumBytes)];
             stream.ReadExactly(bytes);
             return new(DecodeUtf8Tail(bytes), truncated, length);
         }
@@ -287,7 +314,10 @@ internal sealed class ExecJobStore(
     internal static string JobOutputPath(Guid conversationId, Guid jobId, string fileName) =>
         $".harness/exec-jobs/{conversationId:D}/{jobId:D}/{fileName}";
 
-    private sealed record ProviderPayloadRead(object Payload, string? Status);
+    internal sealed record ProviderPayloadRead(object Payload, string? Status)
+    {
+        internal bool ObservedTerminal => Status is not null && !IsActive(Status);
+    }
 
     internal static string? VisibleOutputPath(
         Guid conversationId, Guid jobId, string? storedPath, string fileName)

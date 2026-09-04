@@ -20,7 +20,7 @@ internal static class ExecInteractiveTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "PTY for terminal programs or ongoing stdin; prefer exec otherwise. Actions: start(command), " +
+        "Run-scoped PTY for terminal programs or ongoing stdin; prefer exec otherwise. Actions: start(command), " +
         "interact(input or input_hex, optional raw/wait/size), close. Text submits a line; raw omits " +
         "the added LF; input_hex sends exact bytes. Omit session_id only when one session exists.",
         JsonSerializer.SerializeToElement(new

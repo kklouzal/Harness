@@ -255,6 +255,51 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
+    public void CompletionSteeringIsExplicitBackgroundOnlyAndDefaultsOff()
+    {
+        Assert.True(ExecTool.TryParseArguments(
+            "{\"command\":\"printf hello\",\"background\":true}",
+            out _, out var background, out _, out var steerOnComplete,
+            out _, out var error));
+        Assert.True(background);
+        Assert.False(steerOnComplete);
+        Assert.Null(error);
+
+        Assert.True(ExecTool.TryParseArguments(
+            "{\"steer_on_complete\":true,\"background\":true,\"command\":\"printf hello\"}",
+            out _, out background, out _, out steerOnComplete,
+            out _, out error));
+        Assert.True(background);
+        Assert.True(steerOnComplete);
+        Assert.Null(error);
+
+        Assert.True(ExecTool.TryParseArguments(
+            "{\"command\":\"pwd\",\"steer_on_complete\":false}",
+            out _, out background, out _, out steerOnComplete,
+            out _, out error));
+        Assert.False(background);
+        Assert.False(steerOnComplete);
+
+        Assert.False(ExecTool.TryParseArguments(
+            "{\"command\":\"pwd\",\"background\":false,\"steer_on_complete\":true}",
+            out _, out _, out _, out _, out _, out error));
+        Assert.Contains("background", error, StringComparison.OrdinalIgnoreCase);
+
+        Assert.False(ExecTool.TryParseArguments(
+            "{\"command\":\"pwd\",\"background\":true,\"steer_on_complete\":1}",
+            out _, out _, out _, out _, out _, out error));
+        Assert.Contains("boolean", error, StringComparison.OrdinalIgnoreCase);
+        Assert.False(ExecTool.TryParseArguments(
+            "{\"command\":\"pwd\",\"background\":true,\"steer_on_complete\":true,\"steer_on_complete\":false}",
+            out _, out _, out _, out _, out _, out error));
+        Assert.Contains("duplicate", error, StringComparison.OrdinalIgnoreCase);
+
+        var property = ExecTool.ToolDefinition.InputSchema
+            .GetProperty("properties").GetProperty("steer_on_complete");
+        Assert.False(property.GetProperty("default").GetBoolean());
+    }
+
+    [Fact]
     public void ArgumentsEnforceForegroundAndBackgroundTimeoutBoundsAfterParsingAllProperties()
     {
         Assert.True(ExecTool.TryParseArguments(

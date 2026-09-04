@@ -6,24 +6,6 @@ internal static class CronSchedule
     internal const int MinimumRunDurationSeconds = 60;
     internal const int MaximumRunDurationSeconds = 30 * SecondsPerDay;
 
-    internal static int[] EvenOffsets(int count)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if (count == 0) return [];
-        return Enumerable.Range(0, count)
-            .Select(index => (int)((long)index * SecondsPerDay / count))
-            .ToArray();
-    }
-
-    internal static DateTime FirstAtOrAfterPhase(DateTime utcNow, int offsetSeconds)
-    {
-        if (offsetSeconds is < 0 or >= SecondsPerDay)
-            throw new ArgumentOutOfRangeException(nameof(offsetSeconds));
-        utcNow = AsUtc(utcNow);
-        var phase = utcNow.Date.AddSeconds(offsetSeconds);
-        return phase >= utcNow ? phase : phase.AddDays(1);
-    }
-
     internal static DateTime AdvanceAfter(
         DateTime scheduledAt,
         DateTime utcNow,

@@ -27,6 +27,9 @@ public sealed class CronJobStorePostgreSqlTests
             var created = await store.CreateAsync(
                 owner.Id, agentId, input, now, TestContext.Current.CancellationToken);
             Assert.Equal(CronMutationStatus.Succeeded, created.Status);
+            Assert.InRange(
+                Math.Abs((created.Job!.NextRunAt - now.AddSeconds(input.IntervalSeconds)).Ticks),
+                0, 10);
             var otherAgentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, otherAgentId);
             Assert.Empty((await store.ListForToolAsync(
@@ -50,6 +53,9 @@ public sealed class CronJobStorePostgreSqlTests
             Assert.Equal(CronMutationStatus.Succeeded, updated.Status);
             Assert.Equal("Revised prompt.", updated.Job!.Prompt);
             Assert.Equal(1, updated.Job.Revision);
+            Assert.InRange(
+                Math.Abs((updated.Job.NextRunAt - now.AddSeconds(120)).Ticks),
+                0, 10);
             var stale = await store.UpdateAsync(
                 owner.Id, created.Job.Id, created.Job.Revision, input,
                 now, TestContext.Current.CancellationToken);
@@ -59,7 +65,7 @@ public sealed class CronJobStorePostgreSqlTests
             var queued = await store.ProcessOneAsync(now, TestContext.Current.CancellationToken);
             Assert.NotNull(queued.QueuedRunId);
             Assert.Equal(CronMutationStatus.Active, await store.DeleteAsync(
-                owner.Id, created.Job.Id, now, TestContext.Current.CancellationToken));
+                owner.Id, created.Job.Id, TestContext.Current.CancellationToken));
             Assert.Equal(CronMutationStatus.Active, (await store.UpdateAsync(
                 owner.Id, created.Job.Id, updated.Job.Revision, input,
                 now, TestContext.Current.CancellationToken)).Status);
@@ -70,7 +76,7 @@ public sealed class CronJobStorePostgreSqlTests
             Assert.True(cancelled.Progressed);
             Assert.Null(cancelled.CancelledRunId);
             Assert.Equal(CronMutationStatus.Succeeded, await store.DeleteAsync(
-                owner.Id, created.Job.Id, now, TestContext.Current.CancellationToken));
+                owner.Id, created.Job.Id, TestContext.Current.CancellationToken));
             Assert.Empty((await store.ListAsync(
                 owner.Id, agentId, TestContext.Current.CancellationToken))!);
         }
@@ -152,7 +158,7 @@ public sealed class CronJobStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task OneShotQueuesOnceThenRemovesItsPrivateHistoryAndRestaggers()
+    public async Task OneShotQueuesOnceThenRemovesOnlyItsPrivateHistory()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -242,7 +248,7 @@ public sealed class CronJobStorePostgreSqlTests
                 SELECT
                     (SELECT count(*) FROM cron_jobs WHERE id=@one_shot_id),
                     (SELECT count(*) FROM runs WHERE id=@run_id),
-                    (SELECT schedule_offset_seconds FROM cron_jobs WHERE id=@recurring_id);
+                    (SELECT next_run_at FROM cron_jobs WHERE id=@recurring_id);
                 """, verify);
             query.Parameters.AddWithValue("one_shot_id", oneShot.Job.Id);
             query.Parameters.AddWithValue("run_id", queued.QueuedRunId.Value);
@@ -252,7 +258,7 @@ public sealed class CronJobStorePostgreSqlTests
             Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
             Assert.Equal(0, reader.GetInt64(0));
             Assert.Equal(0, reader.GetInt64(1));
-            Assert.Equal(0, reader.GetInt32(2));
+            Assert.Equal(recurring.Job!.NextRunAt, reader.GetDateTime(2));
         }
         finally
         {
@@ -342,7 +348,7 @@ public sealed class CronJobStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task StoreStaggersGloballyHidesConversationsAndCollapsesMissedRuns()
+    public async Task StoreSchedulesFromCadenceHidesConversationsAndCollapsesMissedRuns()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -373,25 +379,35 @@ public sealed class CronJobStorePostgreSqlTests
                 owner.Id, otherAgentId, input with { Prompt = "Check another agent." }, now,
                 TestContext.Current.CancellationToken);
             Assert.Equal(CronMutationStatus.Succeeded, third.Status);
+            Assert.All(new[] { first.Job, second.Job, third.Job }, job =>
+                Assert.Equal(now.AddSeconds(input.IntervalSeconds), job!.NextRunAt));
 
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
-                await using var offsets = new NpgsqlCommand("""
-                    SELECT schedule_offset_seconds
+                await using var schedules = new NpgsqlCommand("""
+                    SELECT count(*)
                     FROM cron_jobs
                     WHERE owner_user_id=@owner_user_id
-                    ORDER BY schedule_offset_seconds;
+                      AND schedule_offset_seconds=0
+                      AND next_run_at=@next_run_at;
                     """, connection);
-                offsets.Parameters.AddWithValue("owner_user_id", owner.Id);
-                var actual = new List<int>();
-                await using (var reader = await offsets.ExecuteReaderAsync(
-                    TestContext.Current.CancellationToken))
-                {
-                    while (await reader.ReadAsync(TestContext.Current.CancellationToken))
-                        actual.Add(reader.GetInt32(0));
-                }
-                Assert.Equal([0, 28_800, 57_600], actual);
+                schedules.Parameters.AddWithValue("owner_user_id", owner.Id);
+                schedules.Parameters.AddWithValue("next_run_at", now.AddSeconds(60));
+                Assert.Equal(3L, await schedules.ExecuteScalarAsync(
+                    TestContext.Current.CancellationToken));
+
+                Assert.Equal(CronMutationStatus.Succeeded, await store.DeleteAsync(
+                    owner.Id, third.Job!.Id, TestContext.Current.CancellationToken));
+                schedules.CommandText = """
+                    SELECT count(*)
+                    FROM cron_jobs
+                    WHERE id=ANY(@ids) AND next_run_at=@next_run_at;
+                    """;
+                schedules.Parameters.AddWithValue(
+                    "ids", new[] { first.Job!.Id, second.Job!.Id });
+                Assert.Equal(2L, await schedules.ExecuteScalarAsync(
+                    TestContext.Current.CancellationToken));
 
                 await using var due = new NpgsqlCommand("""
                     UPDATE cron_jobs

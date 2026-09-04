@@ -1275,9 +1275,9 @@ internal sealed class DatabaseInitializer(
             ON run_steering_requests (conversation_id, created_at, id);
 
         -- Provider-neutral, conversation-local wakeups. The producer records one
-        -- bounded event; the wake worker either steers a compatible active run or
-        -- admits the event as the next ordinary turn. A nullable delivered_at keeps
-        -- the lifecycle intentionally small and restart-safe.
+        -- bounded event; Core either steers an opted-in compatible active run,
+        -- appends at a safe provider boundary, or admits the next ordinary turn.
+        -- A nullable delivered_at keeps the lifecycle small and restart-safe.
         CREATE TABLE IF NOT EXISTS conversation_wakes (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -1290,7 +1290,7 @@ internal sealed class DatabaseInitializer(
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             delivered_at timestamp with time zone,
             delivery_kind text CHECK (
-                delivery_kind IS NULL OR delivery_kind IN ('steer','turn','observed')),
+                delivery_kind IS NULL OR delivery_kind IN ('steer','boundary','turn','observed')),
             delivered_run_id uuid,
             channel_origin_event_id uuid,
             FOREIGN KEY (conversation_id, owner_user_id)
@@ -1305,6 +1305,12 @@ internal sealed class DatabaseInitializer(
 
         ALTER TABLE conversation_wakes
             ADD COLUMN IF NOT EXISTS channel_origin_event_id uuid;
+        ALTER TABLE conversation_wakes
+            DROP CONSTRAINT IF EXISTS conversation_wakes_delivery_kind_check;
+        ALTER TABLE conversation_wakes
+            ADD CONSTRAINT conversation_wakes_delivery_kind_check CHECK (
+                delivery_kind IS NULL
+                OR delivery_kind IN ('steer','boundary','turn','observed'));
 
         CREATE INDEX IF NOT EXISTS conversation_wakes_due_idx
             ON conversation_wakes (wake_at, created_at, id)
@@ -3157,6 +3163,7 @@ internal sealed class DatabaseInitializer(
                 CHECK (timeout_policy IN ('default', 'override', 'unlimited')),
             timeout_seconds integer NOT NULL DEFAULT 3600
                 CHECK (timeout_seconds = -1 OR timeout_seconds BETWEEN 1 AND 604800),
+            steer_on_complete boolean NOT NULL DEFAULT false,
             status text NOT NULL CHECK (status IN (
                 'queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled',
                 'execution_failed', 'interrupted')),
@@ -3185,6 +3192,7 @@ internal sealed class DatabaseInitializer(
 
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS timeout_policy text;
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS timeout_seconds integer;
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS steer_on_complete boolean;
         UPDATE exec_jobs SET timeout_policy = 'default' WHERE timeout_policy IS NULL;
         UPDATE exec_jobs
         SET timeout_seconds = COALESCE(
@@ -3197,6 +3205,9 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE exec_jobs ALTER COLUMN timeout_policy SET NOT NULL;
         ALTER TABLE exec_jobs ALTER COLUMN timeout_seconds SET DEFAULT 3600;
         ALTER TABLE exec_jobs ALTER COLUMN timeout_seconds SET NOT NULL;
+        UPDATE exec_jobs SET steer_on_complete = false WHERE steer_on_complete IS NULL;
+        ALTER TABLE exec_jobs ALTER COLUMN steer_on_complete SET DEFAULT false;
+        ALTER TABLE exec_jobs ALTER COLUMN steer_on_complete SET NOT NULL;
         ALTER TABLE exec_jobs DROP CONSTRAINT IF EXISTS exec_jobs_timeout_policy_check;
         ALTER TABLE exec_jobs ADD CONSTRAINT exec_jobs_timeout_policy_check
             CHECK (timeout_policy IN ('default', 'override', 'unlimited'));

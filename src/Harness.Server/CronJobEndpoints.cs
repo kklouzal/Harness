@@ -95,12 +95,10 @@ internal static class CronJobEndpoints
         CronJobStore store,
         CurrentIdentity currentIdentity,
         CronJobWakeSignal wakeSignal,
-        TimeProvider timeProvider,
         CancellationToken cancellationToken)
     {
         var result = await store.DeleteAsync(
-            currentIdentity.User.Id, jobId,
-            timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
+            currentIdentity.User.Id, jobId, cancellationToken);
         if (result == CronMutationStatus.NotFound) return Results.NotFound();
         if (result == CronMutationStatus.Active)
             return Results.Conflict(new

@@ -166,11 +166,12 @@ internal sealed class CronJobStore(IConfiguration configuration)
         {
             AddDefinitionParameters(command, ownerUserId, agentId, conversationId, input);
             command.Parameters.AddWithValue("id", jobId);
-            command.Parameters.AddWithValue("next_run_at", NpgsqlDbType.TimestampTz, utcNow);
+            command.Parameters.AddWithValue(
+                "next_run_at", NpgsqlDbType.TimestampTz,
+                utcNow.AddSeconds(input.IntervalSeconds));
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        await RebalanceAsync(connection, transaction, utcNow, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         var created = await GetAsync(ownerUserId, jobId, cancellationToken);
         return created is null
@@ -233,8 +234,7 @@ internal sealed class CronJobStore(IConfiguration configuration)
 
         var nextRunAt = oldInterval == input.IntervalSeconds
             ? oldNextRunAt
-            : await NextForJobAsync(
-                connection, transaction, jobId, utcNow, cancellationToken);
+            : utcNow.AddSeconds(input.IntervalSeconds);
         await using (var command = new NpgsqlCommand("""
             UPDATE conversations
             SET provider_continuation_id = CASE
@@ -284,7 +284,6 @@ internal sealed class CronJobStore(IConfiguration configuration)
     internal async Task<CronMutationStatus> DeleteAsync(
         Guid ownerUserId,
         Guid jobId,
-        DateTime utcNow,
         CancellationToken cancellationToken,
         long? expectedRevision = null,
         Guid? expectedAgentId = null)
@@ -326,7 +325,6 @@ internal sealed class CronJobStore(IConfiguration configuration)
             command.Parameters.AddWithValue("owner_user_id", ownerUserId);
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
-        await RebalanceAsync(connection, transaction, utcNow, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return CronMutationStatus.Succeeded;
     }
@@ -646,7 +644,6 @@ internal sealed class CronJobStore(IConfiguration configuration)
                     throw new InvalidOperationException(
                         "Completed one-shot conversation could not be removed.");
             }
-            await RebalanceAsync(connection, transaction, utcNow, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return new(true);
         }
@@ -816,13 +813,6 @@ internal sealed class CronJobStore(IConfiguration configuration)
         CancellationToken cancellationToken) =>
         LockScheduleAsync(connection, transaction, cancellationToken);
 
-    internal Task RebalanceLockedAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        DateTime utcNow,
-        CancellationToken cancellationToken) =>
-        RebalanceAsync(connection, transaction, utcNow, cancellationToken);
-
     private async Task<CronJobRecord?> GetAsync(
         Guid ownerUserId,
         Guid jobId,
@@ -889,57 +879,6 @@ internal sealed class CronJobStore(IConfiguration configuration)
         command.Parameters.AddWithValue("namespace", ScheduleLockNamespace);
         command.Parameters.AddWithValue("key", ScheduleLockKey);
         await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    private static async Task RebalanceAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        DateTime utcNow,
-        CancellationToken cancellationToken)
-    {
-        var jobIds = new List<Guid>();
-        await using (var command = new NpgsqlCommand("""
-            SELECT id
-            FROM cron_jobs
-            ORDER BY created_at, id
-            FOR UPDATE;
-            """, connection, transaction))
-        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
-        {
-            while (await reader.ReadAsync(cancellationToken))
-                jobIds.Add(reader.GetGuid(0));
-        }
-
-        var offsets = CronSchedule.EvenOffsets(jobIds.Count);
-        for (var index = 0; index < jobIds.Count; index++)
-        {
-            var next = CronSchedule.FirstAtOrAfterPhase(utcNow, offsets[index]);
-            await using var command = new NpgsqlCommand("""
-                UPDATE cron_jobs
-                SET schedule_offset_seconds=@offset,
-                    next_run_at=@next_run_at
-                WHERE id=@id;
-                """, connection, transaction);
-            command.Parameters.AddWithValue("id", jobIds[index]);
-            command.Parameters.AddWithValue("offset", offsets[index]);
-            command.Parameters.AddWithValue("next_run_at", NpgsqlDbType.TimestampTz, next);
-            await command.ExecuteNonQueryAsync(cancellationToken);
-        }
-    }
-
-    private static async Task<DateTime> NextForJobAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        Guid jobId,
-        DateTime utcNow,
-        CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand(
-            "SELECT schedule_offset_seconds FROM cron_jobs WHERE id=@id",
-            connection, transaction);
-        command.Parameters.AddWithValue("id", jobId);
-        var offset = (int)(await command.ExecuteScalarAsync(cancellationToken))!;
-        return CronSchedule.FirstAtOrAfterPhase(utcNow, offset);
     }
 
     private static async Task<bool> LockProviderSnapshotAsync(

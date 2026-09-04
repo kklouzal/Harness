@@ -1032,6 +1032,7 @@ public sealed class DatabaseInitializerTests
                 ALTER TABLE exec_jobs DROP CONSTRAINT exec_jobs_timeout_policy_check;
                 ALTER TABLE exec_jobs DROP COLUMN timeout_seconds;
                 ALTER TABLE exec_jobs DROP COLUMN timeout_policy;
+                ALTER TABLE exec_jobs DROP COLUMN steer_on_complete;
                 """, connection))
             {
                 seedLegacyJob.Parameters.AddWithValue("agent", agentId);
@@ -1046,7 +1047,8 @@ public sealed class DatabaseInitializerTests
             await DatabaseInitializer.InitializeAsync(configuration);
 
             await using (var verifyBackfill = new NpgsqlCommand("""
-                SELECT timeout_policy, timeout_seconds, status, exit_code
+                SELECT timeout_policy, timeout_seconds, status, exit_code,
+                       steer_on_complete
                 FROM exec_jobs WHERE id = @job;
                 """, connection))
             {
@@ -1057,6 +1059,7 @@ public sealed class DatabaseInitializerTests
                 Assert.Equal(4321, reader.GetInt32(1));
                 Assert.Equal("succeeded", reader.GetString(2));
                 Assert.Equal(0, reader.GetInt32(3));
+                Assert.False(reader.GetBoolean(4));
             }
 
             await using (var changeDurableSetting = new NpgsqlCommand("""

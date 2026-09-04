@@ -75,7 +75,7 @@ public sealed class ExecJobPostgreSqlTests
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
                 ? Sse(ToolStream("background_1", ExecTool.Name,
-                    "{\"command\":\"test -w \\\"$HOME\\\"; printf persistent > \\\"$HOME/background-state\\\"; printf '%s' \\\"$HOME\\\"; printf exact-err >&2; exit 7\",\"background\":true}"))
+                    "{\"command\":\"test -w \\\"$HOME\\\"; printf persistent > \\\"$HOME/background-state\\\"; printf '%s' \\\"$HOME\\\"; printf exact-err >&2; exit 7\",\"background\":true,\"steer_on_complete\":true}"))
                 : Sse(TextStream("done")))));
 
             var factory = new FixedClientFactory(client);
@@ -94,6 +94,8 @@ public sealed class ExecJobPostgreSqlTests
             Assert.Equal(fixture.ConversationId, job.ConversationId);
             Assert.Equal(fixture.RunId, job.RunId);
             Assert.Equal("queued", job.Status);
+            Assert.True(await Scalar<bool>(fixture.ConnectionString,
+                "SELECT steer_on_complete FROM exec_jobs WHERE id=@id", job.Id));
             Assert.Equal(1L, await Scalar<long>(fixture.ConnectionString,
                 "SELECT count(*) FROM exec_jobs j JOIN tool_executions t ON t.id=j.tool_execution_id WHERE j.id=@id AND t.status='succeeded'", job.Id));
 
@@ -132,6 +134,22 @@ public sealed class ExecJobPostgreSqlTests
             Assert.Equal("exact-err", payloadJson.RootElement.GetProperty("stderr_tail").GetString());
             Assert.Equal(job.StdoutPath, payloadJson.RootElement.GetProperty("stdout_path").GetString());
             Assert.Equal(job.StderrPath, payloadJson.RootElement.GetProperty("stderr_path").GetString());
+            Assert.True(payloadJson.RootElement.GetProperty("steer_on_complete").GetBoolean());
+
+            var boundedRead = await store.GetProviderPayloadReadAsync(
+                fixture.UserId, fixture.ConversationId, job.Id, CancellationToken.None,
+                tailBytes: 5);
+            Assert.True(boundedRead.ObservedTerminal);
+            using (var boundedJson = JsonDocument.Parse(
+                JsonSerializer.Serialize(boundedRead.Payload)))
+            {
+                Assert.Equal(".home", boundedJson.RootElement
+                    .GetProperty("stdout_tail").GetString());
+                Assert.True(boundedJson.RootElement
+                    .GetProperty("stdout_truncated").GetBoolean());
+                Assert.Equal("t-err", boundedJson.RootElement
+                    .GetProperty("stderr_tail").GetString());
+            }
 
             var historyPayload = JsonSerializer.Serialize(await store.ListProviderPayloadAsync(
                 fixture.UserId,
@@ -145,6 +163,7 @@ public sealed class ExecJobPostgreSqlTests
             Assert.Equal(job.Id, historyJob.GetProperty("job_id").GetGuid());
             Assert.Equal(7, historyJob.GetProperty("exit_code").GetInt32());
             Assert.Equal(job.StdoutPath, historyJob.GetProperty("stdout_path").GetString());
+            Assert.True(historyJob.GetProperty("steer_on_complete").GetBoolean());
             Assert.False(historyJob.TryGetProperty("command", out _));
         }
         finally
@@ -208,13 +227,15 @@ public sealed class ExecJobPostgreSqlTests
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 while (true)
                 {
-                    var payload = JsonSerializer.Serialize(await store.GetProviderPayloadAsync(
-                        fixture.UserId, fixture.ConversationId, jobId, timeout.Token));
-                    using var document = JsonDocument.Parse(payload);
+                    var read = await store.GetProviderPayloadReadAsync(
+                        fixture.UserId, fixture.ConversationId, jobId, timeout.Token);
+                    using var document = JsonDocument.Parse(
+                        JsonSerializer.Serialize(read.Payload));
                     var root = document.RootElement;
                     if (root.GetProperty("status").GetString() == "running"
                         && root.GetProperty("stdout_tail").GetString() == "live-output")
                     {
+                        Assert.False(read.ObservedTerminal);
                         Assert.Equal(11, root.GetProperty("stdout_bytes").GetInt64());
                         Assert.Equal(
                             ExecJobStore.JobOutputPath(
@@ -455,6 +476,17 @@ public sealed class ExecJobPostgreSqlTests
         {
             Assert.Equal("owner-output", ExecJobStore.ReadTail(
                 owningAgent, conversationId, jobId, relativePath, "stdout.log").Text);
+            var shortTail = ExecJobStore.ReadTail(
+                owningAgent, conversationId, jobId, relativePath, "stdout.log", 6);
+            Assert.Equal(("output", true, 12L),
+                (shortTail.Text, shortTail.Truncated, shortTail.Bytes));
+            var noTail = ExecJobStore.ReadTail(
+                owningAgent, conversationId, jobId, relativePath, "stdout.log", 0);
+            Assert.Equal(("", true, 12L),
+                (noTail.Text, noTail.Truncated, noTail.Bytes));
+            Assert.Throws<ArgumentOutOfRangeException>(() => ExecJobStore.ReadTail(
+                owningAgent, conversationId, jobId, relativePath, "stdout.log",
+                ExecJobStore.TailBytes + 1));
             Assert.Equal("other-output", ExecJobStore.ReadTail(
                 otherAgent, conversationId, jobId, relativePath, "stdout.log").Text);
             File.Delete(owningPath);

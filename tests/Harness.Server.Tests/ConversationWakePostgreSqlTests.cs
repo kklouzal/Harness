@@ -117,11 +117,15 @@ public sealed class ConversationWakePostgreSqlTests
         var conversationId = Guid.NewGuid();
         var runId = Guid.NewGuid();
         var jobId = Guid.NewGuid();
+        var executionId = Guid.NewGuid();
         using var wakeSignal = new ConversationWakeSignal();
         try
         {
             await InsertRunningToolAsync(
-                connectionString, owner.Id, agentId, conversationId, runId, Guid.NewGuid());
+                connectionString, owner.Id, agentId, conversationId, runId, executionId);
+            await InsertCompletedExecJobAsync(
+                connectionString, owner.Id, agentId, conversationId, runId,
+                jobId, steerOnComplete: true);
             var store = new ConversationWakeStore(configuration, wakeSignal);
             var completedAt = DateTime.UtcNow.AddSeconds(-5);
             await using (var connection = new NpgsqlConnection(connectionString))
@@ -161,6 +165,80 @@ public sealed class ConversationWakePostgreSqlTests
             Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
             Assert.Equal("observed", reader.GetString(0));
             Assert.Equal(runId, reader.GetGuid(1));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ExecCompletionDefaultsToSafeProviderBoundaryInsteadOfNativeSteering()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"wake-boundary-{Guid.NewGuid():N}", "Wake Boundary User");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var agentId = Guid.NewGuid();
+        var conversationId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        using var wakeSignal = new ConversationWakeSignal();
+        try
+        {
+            await InsertRunningToolAsync(
+                connectionString, owner.Id, agentId, conversationId, runId, Guid.NewGuid());
+            await InsertCompletedExecJobAsync(
+                connectionString, owner.Id, agentId, conversationId, runId,
+                jobId, steerOnComplete: false);
+            var store = new ConversationWakeStore(configuration, wakeSignal);
+            var completedAt = DateTime.UtcNow.AddMinutes(-1);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var transaction = await connection.BeginTransactionAsync(
+                    TestContext.Current.CancellationToken);
+                await store.EnqueueExecCompletionAsync(
+                    connection, transaction, jobId, owner.Id, conversationId,
+                    "printf boundary", "succeeded", completedAt, 0, null, 8, 0,
+                    TestContext.Current.CancellationToken);
+                await transaction.CommitAsync(TestContext.Current.CancellationToken);
+            }
+
+            Assert.Null(await store.PeekDueAsync(
+                completedAt.AddSeconds(2), TestContext.Current.CancellationToken));
+
+            var delivery = await store.TryDeliverAtProviderBoundaryAsync(
+                await ClaimAsync(connectionString, runId),
+                completedAt.AddSeconds(2), TestContext.Current.CancellationToken);
+            Assert.NotNull(delivery);
+            Assert.Equal(1, delivery!.Count);
+            Assert.Contains(jobId.ToString(), delivery.Content,
+                StringComparison.OrdinalIgnoreCase);
+            Assert.Null(await store.TryDeliverAtProviderBoundaryAsync(
+                await ClaimAsync(connectionString, runId),
+                completedAt.AddSeconds(2), TestContext.Current.CancellationToken));
+
+            await using var verify = new NpgsqlConnection(connectionString);
+            await verify.OpenAsync(TestContext.Current.CancellationToken);
+            await using var command = new NpgsqlCommand("""
+                SELECT wake.delivery_kind, wake.delivered_run_id,
+                       message.role, message.content
+                FROM conversation_wakes wake
+                INNER JOIN messages message
+                  ON message.run_id=@run_id AND message.run_sequence=0
+                WHERE wake.source_id=@job_id;
+                """, verify);
+            command.Parameters.AddWithValue("run_id", runId);
+            command.Parameters.AddWithValue("job_id", jobId);
+            await using var reader = await command.ExecuteReaderAsync(
+                TestContext.Current.CancellationToken);
+            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+            Assert.Equal("boundary", reader.GetString(0));
+            Assert.Equal(runId, reader.GetGuid(1));
+            Assert.Equal("user", reader.GetString(2));
+            Assert.Contains("Harness event delivered between provider calls", reader.GetString(3),
+                StringComparison.Ordinal);
         }
         finally
         {
@@ -333,6 +411,9 @@ public sealed class ConversationWakePostgreSqlTests
         {
             await InsertRunningToolAsync(
                 connectionString, owner.Id, agentId, conversationId, runId, Guid.NewGuid());
+            await InsertCompletedExecJobAsync(
+                connectionString, owner.Id, agentId, conversationId, runId,
+                jobId, steerOnComplete: true);
             var store = new ConversationWakeStore(configuration, wakeSignal);
             var completedAt = DateTime.UtcNow.AddMinutes(-1);
             await using (var connection = new NpgsqlConnection(connectionString))
@@ -447,6 +528,49 @@ public sealed class ConversationWakePostgreSqlTests
         command.Parameters.AddWithValue("run_id", runId);
         command.Parameters.AddWithValue("message_id", Guid.NewGuid());
         command.Parameters.AddWithValue("execution_id", executionId);
+        await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+    }
+
+    private static async Task InsertCompletedExecJobAsync(
+        string connectionString,
+        Guid ownerUserId,
+        Guid agentId,
+        Guid conversationId,
+        Guid runId,
+        Guid jobId,
+        bool steerOnComplete)
+    {
+        var executionId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await using var command = new NpgsqlCommand("""
+            WITH lifecycle AS (SELECT clock_timestamp() AS value)
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id,
+                sequence, run_sequence, provider_call_id, command, status,
+                stdout, stderr, exit_code, requested_at, started_at, completed_at)
+            SELECT @execution_id, @owner_user_id, @agent_id, @conversation_id,
+                   @run_id, 2, 2, 'background-call', 'printf complete',
+                   'succeeded', '', '', 0, value, value, value
+            FROM lifecycle;
+
+            INSERT INTO exec_jobs (
+                id, owner_user_id, agent_id, conversation_id,
+                originating_run_id, tool_execution_id, command,
+                steer_on_complete, status, started_at, completed_at, exit_code)
+            VALUES (
+                @job_id, @owner_user_id, @agent_id, @conversation_id,
+                @run_id, @execution_id, 'printf complete',
+                @steer_on_complete, 'succeeded', clock_timestamp(),
+                clock_timestamp(), 0);
+            """, connection);
+        command.Parameters.AddWithValue("execution_id", executionId);
+        command.Parameters.AddWithValue("job_id", jobId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("run_id", runId);
+        command.Parameters.AddWithValue("steer_on_complete", steerOnComplete);
         await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
     }
 

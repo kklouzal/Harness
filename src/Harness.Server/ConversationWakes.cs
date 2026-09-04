@@ -27,6 +27,10 @@ internal sealed record ConversationWakeQueuedRun(
     Guid OwnerUserId,
     Guid ConversationId);
 
+internal sealed record ConversationWakeBoundaryDelivery(
+    string Content,
+    int Count);
+
 internal sealed class ConversationWakeStore(
     IConfiguration configuration,
     ConversationWakeSignal wakeSignal)
@@ -220,6 +224,12 @@ internal sealed class ConversationWakeStore(
                   AND (active.id IS NULL
                        OR wake.channel_origin_event_id
                           IS NOT DISTINCT FROM active.channel_origin_event_id)
+                  AND (active.id IS NULL OR wake.kind <> 'exec_job' OR EXISTS (
+                      SELECT 1 FROM exec_jobs job
+                      WHERE job.id=wake.source_id
+                        AND job.owner_user_id=wake.owner_user_id
+                        AND job.conversation_id=wake.conversation_id
+                        AND job.steer_on_complete))
                 GROUP BY wake.conversation_id, wake.channel_origin_event_id
                 ORDER BY MIN(wake.wake_at), wake.conversation_id
                 LIMIT 1
@@ -248,6 +258,12 @@ internal sealed class ConversationWakeStore(
                AND active.owner_user_id=wake.owner_user_id
             LEFT JOIN tool_executions timer_source
                 ON wake.kind='timer' AND timer_source.id=wake.source_id
+            WHERE active.id IS NULL OR wake.kind <> 'exec_job' OR EXISTS (
+                SELECT 1 FROM exec_jobs job
+                WHERE job.id=wake.source_id
+                  AND job.owner_user_id=wake.owner_user_id
+                  AND job.conversation_id=wake.conversation_id
+                  AND job.steer_on_complete)
             ORDER BY wake.wake_at, wake.created_at, wake.id
             LIMIT @limit;
             """;
@@ -494,6 +510,94 @@ internal sealed class ConversationWakeStore(
         return new(runId, ownerUserId, conversationId);
     }
 
+    internal async Task<ConversationWakeBoundaryDelivery?> TryDeliverAtProviderBoundaryAsync(
+        RunWorker.RunClaim claim,
+        DateTime utcNow,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var wakes = new List<ConversationWakeRecord>();
+        await using (var due = new NpgsqlCommand("""
+            SELECT wake.id, wake.kind, wake.content, wake.wake_at,
+                   wake.channel_origin_event_id, timer_source.run_id
+            FROM conversation_wakes wake
+            LEFT JOIN tool_executions timer_source
+              ON wake.kind='timer' AND timer_source.id=wake.source_id
+            WHERE wake.owner_user_id=@owner_user_id
+              AND wake.conversation_id=@conversation_id
+              AND wake.delivered_at IS NULL AND wake.wake_at <= @now
+              AND wake.channel_origin_event_id IS NOT DISTINCT FROM (
+                  SELECT channel_origin_event_id FROM runs WHERE id=@run_id)
+              AND (wake.kind <> 'timer' OR timer_source.run_id IS DISTINCT FROM @run_id)
+            ORDER BY wake.wake_at, wake.created_at, wake.id
+            FOR UPDATE OF wake
+            LIMIT @limit;
+            """, connection, transaction))
+        {
+            AddRunIdentity(due, claim);
+            due.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
+            due.Parameters.AddWithValue("limit", MaximumBatchSize);
+            await using var reader = await due.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                wakes.Add(new(
+                    reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+                    reader.GetDateTime(3),
+                    reader.IsDBNull(4) ? null : reader.GetGuid(4),
+                    reader.IsDBNull(5) ? null : reader.GetGuid(5)));
+            }
+        }
+        if (wakes.Count == 0)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return null;
+        }
+
+        var content = BatchContent(wakes);
+        var addition = BoundaryAddition(content);
+        await using (var append = new NpgsqlCommand("""
+            UPDATE messages message
+            SET content=message.content || @addition
+            FROM runs run
+            WHERE message.run_id=@run_id AND message.role='user'
+              AND run.id=@run_id AND run.owner_user_id=@owner_user_id
+              AND run.conversation_id=@conversation_id AND run.status='running'
+              AND octet_length(message.content)
+                  <= @maximum_message_bytes - octet_length(@addition);
+            """, connection, transaction))
+        {
+            AddRunIdentity(append, claim);
+            append.Parameters.AddWithValue("addition", addition);
+            append.Parameters.AddWithValue("maximum_message_bytes", MaximumMessageBytes);
+            if (await append.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return null;
+            }
+        }
+
+        await using var deliver = new NpgsqlCommand("""
+            UPDATE conversation_wakes
+            SET delivered_at=clock_timestamp(), delivery_kind='boundary',
+                delivered_run_id=@run_id
+            WHERE id=ANY(@wake_ids) AND delivered_at IS NULL
+              AND EXISTS (
+                  SELECT 1 FROM runs
+                  WHERE id=@run_id AND owner_user_id=@owner_user_id
+                    AND conversation_id=@conversation_id AND status='running');
+            """, connection, transaction);
+        AddRunIdentity(deliver, claim);
+        deliver.Parameters.AddWithValue("wake_ids", wakes.Select(wake => wake.Id).ToArray());
+        if (await deliver.ExecuteNonQueryAsync(cancellationToken) != wakes.Count)
+            throw new InvalidOperationException(
+                "Conversation wakes could not be delivered at the active provider boundary.");
+
+        await transaction.CommitAsync(cancellationToken);
+        return new(content, wakes.Count);
+    }
+
     internal async Task<TimeSpan> NextWakeDelayAsync(
         DateTime utcNow,
         TimeSpan maximumDelay,
@@ -533,6 +637,9 @@ internal sealed class ConversationWakeStore(
 
     private static string SteeredAddition(string content) =>
         "\n\n[Harness event delivered during this turn]\n" + content;
+
+    private static string BoundaryAddition(string content) =>
+        "\n\n[Harness event delivered between provider calls]\n" + content;
 
     private static string ExecCompletionContent(
         Guid jobId,

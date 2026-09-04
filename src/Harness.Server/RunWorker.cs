@@ -748,6 +748,24 @@ internal sealed class RunWorker(
                 messages.Add(ToolResultMessage(
                     parsedCall.Call.ProviderCallId, result.Content));
             }
+
+            // Native steering owns wake delivery for steering-capable providers. Keeping
+            // boundary delivery on the non-steering lane avoids racing an accepted offer
+            // with the durable boundary claim.
+            if (conversationWakeStore is not null
+                && (providerCapabilities & ProviderCapabilities.RunSteering) == 0)
+            {
+                var boundary = await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(
+                    claim,
+                    (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime,
+                    cancellationToken);
+                if (boundary is not null)
+                {
+                    messages.Add(HarnessMessage.User(boundary.Content));
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
+                }
+            }
         }
     }
 
@@ -1122,12 +1140,14 @@ internal sealed class RunWorker(
                 out var command,
                 out var background,
                 out var parallel,
+                out var steerOnComplete,
                 out var timeoutSeconds,
                 out var error)
                 ? new ParsedToolCall(
                     call, command!, null, null, null, null, null,
                     Background: background, Parallel: parallel,
-                    TimeoutSeconds: timeoutSeconds)
+                    TimeoutSeconds: timeoutSeconds,
+                    SteerOnComplete: steerOnComplete)
                 : Malformed(error);
         }
         if (call.Name == ExecInteractiveTool.Name)
@@ -1155,7 +1175,8 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(
                     call, null, null, null, null, null, null,
                     ExecStatusJobId: arguments!.JobId,
-                    ExecStatusWaitSeconds: arguments.WaitSeconds)
+                    ExecStatusWaitSeconds: arguments.WaitSeconds,
+                    ExecStatusTailBytes: arguments.TailBytes)
                 : Malformed(error);
         }
         if (call.Name == ExecHistoryTool.Name)
@@ -1322,6 +1343,7 @@ internal sealed class RunWorker(
                     call.ExecutionId,
                     call.Command,
                     call.TimeoutSeconds,
+                    call.SteerOnComplete,
                     context.ExecJobStore,
                     context.RuntimeSettingsAccessor,
                     cancellationToken);
@@ -1329,7 +1351,8 @@ internal sealed class RunWorker(
                 {
                     status = "queued",
                     background = true,
-                    job_id = jobId
+                    job_id = jobId,
+                    steer_on_complete = call.SteerOnComplete
                 });
                 context.ExecJobStore.NotifyQueued(
                     context.Claim.OwnerUserId, context.Claim.ConversationId);
@@ -1462,18 +1485,19 @@ internal sealed class RunWorker(
             {
                 if (context.ExecJobStore is null)
                     throw new InvalidOperationException("Background exec storage is unavailable.");
-                var payload = await context.ExecJobStore.GetProviderPayloadAsync(
+                var read = await context.ExecJobStore.GetProviderPayloadReadAsync(
                     context.Claim.OwnerUserId,
                     context.Claim.ConversationId,
                     statusJobId,
                     cancellationToken,
-                    TimeSpan.FromSeconds(call.ExecStatusWaitSeconds));
-                if (context.ConversationWakeStore is not null)
+                    TimeSpan.FromSeconds(call.ExecStatusWaitSeconds),
+                    call.ExecStatusTailBytes);
+                if (read.ObservedTerminal && context.ConversationWakeStore is not null)
                 {
                     await context.ConversationWakeStore.SuppressExecCompletionAsync(
                         statusJobId, context.Claim.Id, cancellationToken);
                 }
-                content = JsonSerializer.Serialize(payload);
+                content = JsonSerializer.Serialize(read.Payload);
                 status = "succeeded";
                 error = null;
             }
@@ -1916,7 +1940,6 @@ internal sealed class RunWorker(
             var status = await context.CronJobStore.DeleteAsync(
                 context.Claim.OwnerUserId,
                 jobId,
-                now,
                 cancellationToken,
                 arguments.ExpectedRevision,
                 context.AgentId);
@@ -2828,7 +2851,8 @@ internal sealed class RunWorker(
 
     private static async Task<Guid> PersistBackgroundExecQueuedAsync(
         string connectionString, RunClaim claim, Guid agentId, Guid executionId,
-        string commandText, int? requestedTimeoutSeconds, ExecJobStore store,
+        string commandText, int? requestedTimeoutSeconds, bool steerOnComplete,
+        ExecJobStore store,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(connectionString);
@@ -2846,12 +2870,14 @@ internal sealed class RunWorker(
         };
         var jobId = await store.EnqueueAsync(
             claim, agentId, executionId, commandText, timeoutPolicy, timeoutSeconds,
+            steerOnComplete,
             connection, transaction, cancellationToken);
         var providerContent = JsonSerializer.Serialize(new
         {
             status = "queued",
             background = true,
-            job_id = jobId
+            job_id = jobId,
+            steer_on_complete = steerOnComplete
         });
         await using var complete = new NpgsqlCommand("""
             UPDATE tool_executions
@@ -3344,8 +3370,10 @@ internal sealed class RunWorker(
         bool Background = false,
         bool Parallel = false,
         int? TimeoutSeconds = null,
+        bool SteerOnComplete = false,
         Guid? ExecStatusJobId = null,
         int ExecStatusWaitSeconds = 0,
+        int ExecStatusTailBytes = ExecJobStore.TailBytes,
         Guid? ExecCancelJobId = null,
         FileTools.CreateFileArguments? CreateFile = null,
         ExecHistoryTool.Arguments? ExecHistory = null,

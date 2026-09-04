@@ -319,7 +319,7 @@ export function CronJobsView({
       await refreshJobs()
       setSelectedJobId(null)
       setFormMode('closed')
-      setNotice('Scheduled job deleted. Remaining jobs were evenly restaggered.')
+      setNotice('Scheduled job and its execution history deleted.')
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Scheduled job could not be deleted.')
     } finally {

@@ -168,7 +168,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        $"Replace one exact old_text occurrence in a UTF-8 workspace file up to {MaxMutationFileBytes} bytes. A stale expected_sha256 is safe only when old_text remains unique.",
+        $"Replace one exact old_text in a UTF-8 file up to {MaxMutationFileBytes} bytes. Stale hashes require uniqueness unless strict.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -197,6 +197,12 @@ internal static class FileTools
                     minLength = 64,
                     maxLength = 64,
                     pattern = "^[0-9a-f]{64}$"
+                },
+                require_sha256_match = new
+                {
+                    type = "boolean",
+                    @default = false,
+                    description = "Fail when expected_sha256 is stale."
                 }
             },
             required = new[] { "path", "old_text", "new_text", "expected_sha256" },
@@ -304,7 +310,7 @@ internal static class FileTools
         using (document)
         {
             var allowed = new HashSet<string>(StringComparer.Ordinal)
-                { "path", "old_text", "new_text", "expected_sha256" };
+                { "path", "old_text", "new_text", "expected_sha256", "require_sha256_match" };
             if (!ValidateProperties(document.RootElement, EditName, allowed, out error)) return false;
             if (!TryRequiredString(document.RootElement, EditName, "path", MaxPathLength, allowEmpty: false,
                     out var path, out error)
@@ -323,7 +329,13 @@ internal static class FileTools
                 return false;
             }
 
-            arguments = new EditFileArguments(path!, oldText!, newText!, expectedHash);
+            if (!TryOptionalBool(
+                    document.RootElement, EditName, "require_sha256_match", false,
+                    out var requireSha256Match, out error))
+                return false;
+
+            arguments = new EditFileArguments(
+                path!, oldText!, newText!, expectedHash, requireSha256Match);
             return true;
         }
     }
@@ -662,9 +674,16 @@ internal static class FileTools
 
             if (arguments.StartLine > metadata.TotalLines)
             {
+                var emptyFileDefaultRange = metadata.TotalLines == 0
+                    && arguments.StartLine == 1
+                    && arguments.EndLine is null;
                 return new ReadFileResult(
-                    "success", "ok", arguments.Path, "", arguments.StartLine, arguments.EndLine,
+                    "success", emptyFileDefaultRange ? "ok" : "range_out_of_bounds",
+                    arguments.Path, "", arguments.StartLine, arguments.EndLine,
                     null, null, false, null, metadata, null,
+                    Warning: emptyFileDefaultRange
+                        ? null
+                        : $"Requested start_line {arguments.StartLine} exceeds the file's {metadata.TotalLines} lines.",
                     RequestedStartByte: null,
                     ReturnedStartByte: checked((int)metadata.SizeBytes),
                     ReturnedEndByte: checked((int)metadata.SizeBytes));
@@ -713,15 +732,20 @@ internal static class FileTools
             var content = StrictUtf8.GetString(bytes, 0, contentBytes);
             var nextLine = returnedEnd < metadata.TotalLines ? returnedEnd + 1 : (int?)null;
             var contentTruncated = completedLines < requestedLineCount;
+            var rangeClamped = arguments.EndLine is int explicitEnd
+                && explicitEnd > metadata.TotalLines;
             var endByte = startByte + contentBytes;
             return new ReadFileResult(
-                "success", contentTruncated ? "truncated" : "ok", arguments.Path, content,
+                "success", contentTruncated ? "truncated" : rangeClamped ? "range_clamped" : "ok",
+                arguments.Path, content,
                 arguments.StartLine, arguments.EndLine,
                 arguments.StartLine, returnedEnd,
                 nextLine is not null, nextLine, metadata, null, contentTruncated,
                 contentTruncated
                     ? $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8; continue at line {nextLine}."
-                    : null,
+                    : rangeClamped
+                        ? $"Requested end_line {arguments.EndLine} exceeds the file's {metadata.TotalLines} lines; returned through line {returnedEnd}."
+                        : null,
                 null, startByte, endByte, contentTruncated ? endByte : null);
         }
         catch (FileSizeLimitException exception)
@@ -788,7 +812,17 @@ internal static class FileTools
 
             var currentHash = Sha256(currentBytes);
             var exactRevision = currentHash == arguments.ExpectedSha256;
-            var strategy = exactRevision ? "exact_revision" : "unique_relocation";
+            var strategy = exactRevision
+                ? "exact_revision"
+                : arguments.RequireSha256Match ? "strict_revision" : "unique_relocation";
+            if (!exactRevision && arguments.RequireSha256Match)
+            {
+                return new EditFileResult(
+                    "conflict", "stale_sha", arguments.Path, arguments.ExpectedSha256,
+                    currentHash, null, strategy, false,
+                    currentBytes.Length, currentBytes.Length,
+                    "expected_sha256 does not match the current file; strict revision matching prevented the edit.");
+            }
             var occurrences = CountOccurrences(currentText, arguments.OldText);
             if (occurrences != 1)
             {
@@ -2017,7 +2051,12 @@ internal static class FileTools
         int StartLine,
         int? EndLine,
         int? StartByte = null);
-    internal sealed record EditFileArguments(string Path, string OldText, string NewText, string ExpectedSha256);
+    internal sealed record EditFileArguments(
+        string Path,
+        string OldText,
+        string NewText,
+        string ExpectedSha256,
+        bool RequireSha256Match = false);
     internal sealed record CreateFileArguments(string Path, string Content, string? ExpectedSha256 = null);
     internal sealed record ListFileArguments(
         string Path,

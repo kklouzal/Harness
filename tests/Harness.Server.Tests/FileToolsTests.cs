@@ -34,6 +34,7 @@ public sealed class FileToolsTests : IDisposable
     [InlineData("{\"path\":\"x\",\"old_text\":\"\",\"new_text\":\"y\",\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}")]
     [InlineData("{\"path\":\"x\",\"old_text\":\"x\",\"new_text\":\"y\",\"expected_sha256\":\"ABCDEF\"}")]
     [InlineData("{\"path\":\"x\",\"old_text\":\"x\",\"new_text\":\"y\",\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"extra\":1}")]
+    [InlineData("{\"path\":\"x\",\"old_text\":\"x\",\"new_text\":\"y\",\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"require_sha256_match\":1}")]
     public void EditArgumentsAreStrict(string json)
     {
         Assert.False(FileTools.TryParseEditArguments(json, out var arguments, out var error));
@@ -63,6 +64,21 @@ public sealed class FileToolsTests : IDisposable
             out var arguments, out var error));
         Assert.Null(error);
         Assert.Equal(new FileTools.CreateFileArguments("empty.txt", "", hash), arguments);
+    }
+
+    [Fact]
+    public void EditArgumentsSupportOptionalStrictRevisionMatching()
+    {
+        var hash = new string('a', 64);
+        Assert.True(FileTools.TryParseEditArguments(
+            $"{{\"path\":\"x\",\"old_text\":\"a\",\"new_text\":\"b\",\"expected_sha256\":\"{hash}\",\"require_sha256_match\":true}}",
+            out var arguments, out var error), error);
+        Assert.True(arguments!.RequireSha256Match);
+
+        Assert.True(FileTools.TryParseEditArguments(
+            $"{{\"path\":\"x\",\"old_text\":\"a\",\"new_text\":\"b\",\"expected_sha256\":\"{hash}\"}}",
+            out arguments, out error), error);
+        Assert.False(arguments!.RequireSha256Match);
     }
 
     [Fact]
@@ -357,6 +373,29 @@ public sealed class FileToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadReportsClampedAndOutOfBoundsLineRangesWithoutWarningForEmptyDefault()
+    {
+        await File.WriteAllTextAsync(Path("short.txt"), "one\ntwo\n", new UTF8Encoding(false));
+        await File.WriteAllTextAsync(Path("empty.txt"), "", new UTF8Encoding(false));
+
+        var clamped = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("short.txt", 2, 20), _workspace);
+        var beyond = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("short.txt", 20, null), _workspace);
+        var empty = await FileTools.ReadAsync(
+            new FileTools.ReadFileArguments("empty.txt", 1, null), _workspace);
+
+        Assert.Equal(("success", "range_clamped", "two\n", (int?)2),
+            (clamped.Outcome, clamped.Code, clamped.Content, clamped.ReturnedEndLine));
+        Assert.Contains("exceeds", clamped.Warning, StringComparison.Ordinal);
+        Assert.Equal(("success", "range_out_of_bounds", ""),
+            (beyond.Outcome, beyond.Code, beyond.Content));
+        Assert.Contains("exceeds", beyond.Warning, StringComparison.Ordinal);
+        Assert.Equal(("success", "ok", "", (string?)null),
+            (empty.Outcome, empty.Code, empty.Content, empty.Warning));
+    }
+
+    [Fact]
     public async Task ReadBoundsAtCompleteLinesAndReturnsMaximumUtf8PrefixForOversizedLine()
     {
         var line = new string('é', 30_000) + "\n";
@@ -595,6 +634,22 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(Sha(currentBefore), result.CurrentSha256);
         Assert.Equal(Sha(actual), result.NewSha256);
         Assert.Equal("unrelated\nchanged here\n", Encoding.UTF8.GetString(actual));
+    }
+
+    [Fact]
+    public async Task EditCanRequireTheExactExpectedRevision()
+    {
+        await File.WriteAllTextAsync(Path("strict.txt"), "unique target", new UTF8Encoding(false));
+        var before = await File.ReadAllBytesAsync(Path("strict.txt"));
+        var result = await FileTools.EditAsync(
+            new FileTools.EditFileArguments(
+                "strict.txt", "target", "changed",
+                Sha(Encoding.UTF8.GetBytes("stale")), RequireSha256Match: true),
+            _workspace);
+
+        Assert.Equal(("conflict", "stale_sha", "strict_revision", false, Sha(before)),
+            (result.Outcome, result.Code, result.Strategy, result.Changed, result.CurrentSha256));
+        Assert.Equal(before, await File.ReadAllBytesAsync(Path("strict.txt")));
     }
 
     [Fact]

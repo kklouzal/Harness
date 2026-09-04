@@ -5,9 +5,9 @@ namespace Harness.Server.Tests;
 public sealed class CronToolsTests
 {
     [Fact]
-    public void EditDefinitionDistinguishesGlobalFirstRunStaggerFromExactCadence()
+    public void EditDefinitionStatesFirstRunAndExactCadence()
     {
-        Assert.Contains("anywhere in the next UTC day independently of cadence",
+        Assert.Contains("schedules the first run one interval from now",
             CronTools.EditToolDefinition.Description, StringComparison.Ordinal);
         Assert.Contains("advance by exactly interval_seconds",
             CronTools.EditToolDefinition.Description, StringComparison.Ordinal);

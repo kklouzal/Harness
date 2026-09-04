@@ -2011,7 +2011,7 @@ public sealed class RunWorkerPostgreSqlTests
             var calls = new object[]
             {
                 ExecCall(0, "background_unlimited", "sleep 30", background: true,
-                    timeoutSeconds: -1),
+                    timeoutSeconds: -1, steerOnComplete: true),
                 ExecCall(1, "background_override", "sleep 30", background: true,
                     timeoutSeconds: 7)
             };
@@ -2054,7 +2054,7 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 await connection.OpenAsync();
                 await using var command = new NpgsqlCommand("""
-                    SELECT timeout_policy, timeout_seconds, status
+                    SELECT timeout_policy, timeout_seconds, status, steer_on_complete
                     FROM exec_jobs ORDER BY timeout_seconds;
                     """, connection);
                 await using var reader = await command.ExecuteReaderAsync();
@@ -2062,16 +2062,26 @@ public sealed class RunWorkerPostgreSqlTests
                 Assert.Equal("unlimited", reader.GetString(0));
                 Assert.Equal(-1, reader.GetInt32(1));
                 Assert.Equal("cancelled", reader.GetString(2));
+                Assert.True(reader.GetBoolean(3));
                 Assert.True(await reader.ReadAsync());
                 Assert.Equal("override", reader.GetString(0));
                 Assert.Equal(7, reader.GetInt32(1));
                 Assert.Equal("queued", reader.GetString(2));
+                Assert.False(reader.GetBoolean(3));
                 Assert.False(await reader.ReadAsync());
             }
 
             var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
             Assert.Equal(new[] { "succeeded", "succeeded", "succeeded" },
                 executions.Select(execution => execution.Status));
+            using (var steerableReceipt = JsonDocument.Parse(
+                       executions[0].ProviderResultContent!))
+                Assert.True(steerableReceipt.RootElement
+                    .GetProperty("steer_on_complete").GetBoolean());
+            using (var deferredReceipt = JsonDocument.Parse(
+                       executions[1].ProviderResultContent!))
+                Assert.False(deferredReceipt.RootElement
+                    .GetProperty("steer_on_complete").GetBoolean());
             using var cancellationPayload = JsonDocument.Parse(executions[2].ProviderResultContent!);
             Assert.Equal("cancelled", cancellationPayload.RootElement.GetProperty("status").GetString());
             Assert.Equal(JsonValueKind.Null,
@@ -5199,7 +5209,7 @@ public sealed class RunWorkerPostgreSqlTests
 
     private static object ExecCall(
         int index, string id, string command, bool background = false, bool parallel = false,
-        int? timeoutSeconds = null) => new
+        int? timeoutSeconds = null, bool? steerOnComplete = null) => new
         {
             index,
             id,
@@ -5207,7 +5217,16 @@ public sealed class RunWorkerPostgreSqlTests
             function = new
             {
                 name = ExecTool.Name,
-                arguments = timeoutSeconds is null
+                arguments = steerOnComplete is not null
+                ? JsonSerializer.Serialize(new
+                {
+                    command,
+                    background,
+                    parallel,
+                    timeout_seconds = timeoutSeconds,
+                    steer_on_complete = steerOnComplete.Value
+                })
+                : timeoutSeconds is null
                 ? JsonSerializer.Serialize(new { command, background, parallel })
                 : JsonSerializer.Serialize(new
                 {

@@ -54,6 +54,12 @@ internal static class ExecTool
                     @default = false,
                     description = "Run this foreground command concurrently with sibling exec calls in the same assistant tool-call batch that also set parallel=true."
                 },
+                steer_on_complete = new
+                {
+                    type = "boolean",
+                    @default = false,
+                    description = "Background only; opt into immediate completion steering."
+                },
                 timeout_seconds = new
                 {
                     anyOf = new object[]
@@ -78,12 +84,14 @@ internal static class ExecTool
         out string? command,
         out bool background,
         out bool parallel,
+        out bool steerOnComplete,
         out int? timeoutSeconds,
         out string? error)
     {
         command = null;
         background = false;
         parallel = false;
+        steerOnComplete = false;
         timeoutSeconds = null;
         error = null;
         try
@@ -104,12 +112,18 @@ internal static class ExecTool
             var seenCommand = false;
             var seenBackground = false;
             var seenParallel = false;
+            var seenSteerOnComplete = false;
             var seenTimeout = false;
             foreach (var property in root.EnumerateObject())
             {
-                if (property.Name is "background" or "parallel")
+                if (property.Name is "background" or "parallel" or "steer_on_complete")
                 {
-                    var duplicate = property.Name == "background" ? seenBackground : seenParallel;
+                    var duplicate = property.Name switch
+                    {
+                        "background" => seenBackground,
+                        "parallel" => seenParallel,
+                        _ => seenSteerOnComplete
+                    };
                     if (duplicate)
                     {
                         command = null;
@@ -117,7 +131,8 @@ internal static class ExecTool
                         return false;
                     }
                     if (property.Name == "background") seenBackground = true;
-                    else seenParallel = true;
+                    else if (property.Name == "parallel") seenParallel = true;
+                    else seenSteerOnComplete = true;
                     if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                     {
                         command = null;
@@ -125,7 +140,8 @@ internal static class ExecTool
                         return false;
                     }
                     if (property.Name == "background") background = property.Value.GetBoolean();
-                    else parallel = property.Value.GetBoolean();
+                    else if (property.Name == "parallel") parallel = property.Value.GetBoolean();
+                    else steerOnComplete = property.Value.GetBoolean();
                     continue;
                 }
 
@@ -195,6 +211,13 @@ internal static class ExecTool
                 return false;
             }
 
+            if (steerOnComplete && !background)
+            {
+                command = null;
+                error = "Exec argument 'steer_on_complete' is valid only when 'background' is true.";
+                return false;
+            }
+
             if (timeoutSeconds is int positiveTimeout && positiveTimeout != -1)
             {
                 var valid = background
@@ -224,18 +247,32 @@ internal static class ExecTool
         out string? command,
         out bool background,
         out bool parallel,
+        out int? timeoutSeconds,
         out string? error) =>
-        TryParseArguments(argumentsJson, out command, out background, out parallel, out _, out error);
+        TryParseArguments(
+            argumentsJson, out command, out background, out parallel,
+            out _, out timeoutSeconds, out error);
+
+    internal static bool TryParseArguments(
+        string argumentsJson,
+        out string? command,
+        out bool background,
+        out bool parallel,
+        out string? error) =>
+        TryParseArguments(
+            argumentsJson, out command, out background, out parallel,
+            out _, out _, out error);
 
     internal static bool TryParseArguments(
         string argumentsJson,
         out string? command,
         out bool background,
         out string? error) =>
-        TryParseArguments(argumentsJson, out command, out background, out _, out _, out error);
+        TryParseArguments(
+            argumentsJson, out command, out background, out _, out _, out _, out error);
 
     internal static bool TryParseArguments(string argumentsJson, out string? command, out string? error) =>
-        TryParseArguments(argumentsJson, out command, out _, out _, out _, out error);
+        TryParseArguments(argumentsJson, out command, out _, out _, out _, out _, out error);
 
     internal static async Task<ExecResult> ExecuteAsync(
         string command,

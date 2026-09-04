@@ -1056,7 +1056,6 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CronJobStore cronJobStore,
         CronJobWakeSignal cronJobWakeSignal,
-        TimeProvider timeProvider,
         CancellationToken cancellationToken)
     {
         const string lockBindingsSql = "SELECT id FROM channel_bindings WHERE agent_id = @agent_id AND owner_user_id = @owner_user_id ORDER BY id FOR UPDATE";
@@ -1111,9 +1110,6 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
-        await cronJobStore.RebalanceLockedAsync(
-            connection, transaction, timeProvider.GetUtcNow().UtcDateTime,
-            cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         cronJobWakeSignal.Signal();
         return Results.NoContent();
