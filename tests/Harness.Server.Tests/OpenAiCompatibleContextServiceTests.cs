@@ -251,6 +251,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             FileTools.ReadName,
             FileTools.EditName,
             FileTools.CreateName,
+            AttachFileTool.Name,
+            TextToSpeechTool.Name,
             MemoryTools.SearchName,
             MemoryTools.GetName,
             MemoryTools.EditName,

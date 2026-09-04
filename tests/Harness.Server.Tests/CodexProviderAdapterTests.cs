@@ -102,6 +102,7 @@ public sealed class CodexProviderAdapterTests
         Assert.Equal(
             [ExecTool.Name, PlaywrightPageTool.Name, ExecInteractiveTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
              FileTools.ListName, FileTools.SearchName, FileTools.ReadName, FileTools.EditName, FileTools.CreateName,
+             AttachFileTool.Name, TextToSpeechTool.Name,
              MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.EditName,
              CronTools.ListName, CronTools.EditName, YieldUntilTool.Name, AskUserTool.Name],
             tools.Select(tool => tool.Name));

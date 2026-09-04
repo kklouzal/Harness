@@ -86,15 +86,18 @@ public sealed class AttachmentMediaTests
         Assert.DoesNotContain("text:\n", projection, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void ManagedCopyDeletionAcceptsConfiguredRootSymlink()
+    [Theory]
+    [InlineData("inbox")]
+    [InlineData("outbox")]
+    public void ManagedCopyDeletionAcceptsConfiguredRootSymlink(string managedDirectory)
     {
         var testRoot = Path.Combine(Path.GetTempPath(), "harness-attachment-links", Guid.NewGuid().ToString("N"));
         var realRoot = Path.Combine(testRoot, "real-root");
         var linkedRoot = Path.Combine(testRoot, "linked-root");
         var agentId = Guid.NewGuid();
         var attachmentId = Guid.NewGuid();
-        var relativePath = Path.Combine("inbox", attachmentId.ToString("D"), "notes.txt");
+        var relativePath = Path.Combine(
+            managedDirectory, attachmentId.ToString("D"), "notes.txt");
         var destination = Path.Combine(realRoot, agentId.ToString("D"), relativePath);
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         File.WriteAllText(destination, "temporary attachment");
@@ -110,6 +113,17 @@ public sealed class AttachmentMediaTests
         {
             Directory.Delete(testRoot, recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData("notes.txt", true)]
+    [InlineData("../notes.txt", false)]
+    [InlineData("folder/notes.txt", false)]
+    [InlineData("C:\\fakepath\\notes.txt", false)]
+    public void AttachmentFileNamesRejectPathComponents(string input, bool expected)
+    {
+        Assert.Equal(expected, AttachmentEndpoints.TryFileName(input, out var result));
+        if (expected) Assert.Equal(input, result);
     }
 
     [Fact]

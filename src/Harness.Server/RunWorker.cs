@@ -17,6 +17,7 @@ internal sealed class RunWorker(
     RunSteeringCoordinator steeringCoordinator,
     ConversationWakeStore conversationWakeStore,
     ConversationWakeSignal conversationWakeSignal,
+    AssistantAttachmentService assistantAttachments,
     DatabaseInitializationReadiness readiness,
     MemoryStore memoryStore,
     MemoryWikiStore memoryWikiStore,
@@ -158,7 +159,8 @@ internal sealed class RunWorker(
                     timeProvider,
                     activityTracker,
                     steering,
-                    conversationWakeStore);
+                    conversationWakeStore,
+                    assistantAttachments);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -359,7 +361,8 @@ internal sealed class RunWorker(
         TimeProvider? timeProvider = null,
         RunActivityTracker? activityTracker = null,
         IRunSteeringSource? steering = null,
-        ConversationWakeStore? conversationWakeStore = null)
+        ConversationWakeStore? conversationWakeStore = null,
+        AssistantAttachmentService? assistantAttachments = null)
     {
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -423,7 +426,8 @@ internal sealed class RunWorker(
                 timeProvider,
                 activityTracker,
                 steering,
-                conversationWakeStore);
+                conversationWakeStore,
+                assistantAttachments);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -700,7 +704,8 @@ internal sealed class RunWorker(
                 providerRegistry,
                 cronJobWakeSignal,
                 timeProvider ?? TimeProvider.System,
-                conversationWakeStore);
+                conversationWakeStore,
+                assistantAttachments);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -800,7 +805,8 @@ internal sealed class RunWorker(
         TimeProvider? timeProvider,
         RunActivityTracker? activityTracker,
         IRunSteeringSource? steering,
-        ConversationWakeStore? conversationWakeStore)
+        ConversationWakeStore? conversationWakeStore,
+        AssistantAttachmentService? assistantAttachments)
     {
         var continuationId = supportsNativeContinuation
             ? context.ProviderContinuationId
@@ -872,7 +878,8 @@ internal sealed class RunWorker(
             providerRegistry,
             cronJobWakeSignal,
             timeProvider ?? TimeProvider.System,
-            conversationWakeStore);
+            conversationWakeStore,
+            assistantAttachments);
         while (true)
         {
             int? maxCompletionTokens = null;
@@ -1246,6 +1253,24 @@ internal sealed class RunWorker(
                     CreateFile: arguments)
                 : Malformed(error);
         }
+        if (call.Name == AttachFileTool.Name)
+        {
+            return AttachFileTool.TryParseArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    Attachment: arguments)
+                : Malformed(error);
+        }
+        if (call.Name == TextToSpeechTool.Name)
+        {
+            return TextToSpeechTool.TryParseArguments(
+                call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(
+                    call, null, null, null, null, null, null,
+                    TextToSpeech: arguments)
+                : Malformed(error);
+        }
         if (call.Name == MemoryTools.SearchName)
         {
             return MemoryTools.TryParseSearchArguments(
@@ -1596,6 +1621,28 @@ internal sealed class RunWorker(
                 content = FileTools.ProviderContent(result);
                 status = result.Outcome is "success" ? "succeeded" : "execution_failed";
                 error = result.Outcome is "success" ? null : result.Error ?? result.Code;
+            }
+            else if (call.Attachment is not null)
+            {
+                if (context.AssistantAttachments is null)
+                    throw new InvalidOperationException(
+                        "Assistant attachment storage is unavailable for this run.");
+                content = await context.AssistantAttachments.AttachFileAsync(
+                    context.Claim, context.AgentId, call.ExecutionId,
+                    context.Workspace, call.Attachment, cancellationToken);
+                NotifyChanged();
+                return new(content, Success: true);
+            }
+            else if (call.TextToSpeech is not null)
+            {
+                if (context.AssistantAttachments is null)
+                    throw new InvalidOperationException(
+                        "Text-to-speech attachment storage is unavailable for this run.");
+                content = await context.AssistantAttachments.SynthesizeAsync(
+                    context.Claim, context.AgentId, call.ExecutionId,
+                    context.Workspace, call.TextToSpeech, cancellationToken);
+                NotifyChanged();
+                return new(content, Success: true);
             }
             else if (call.Search is not null)
             {
@@ -2252,13 +2299,18 @@ internal sealed class RunWorker(
               FROM runs WHERE id = @run_id AND owner_user_id = @owner_user_id
                 AND conversation_id = @conversation_id AND status = 'running';
               """;
+        var outputId = Guid.NewGuid();
         await using var command = new NpgsqlCommand(sql, connection, transaction);
-        command.Parameters.AddWithValue("id", Guid.NewGuid());
+        command.Parameters.AddWithValue("id", outputId);
         command.Parameters.AddWithValue("run_sequence", runSequence);
         command.Parameters.AddWithValue("content", content);
         AddActiveRunParameters(command, claim);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
             throw new InvalidOperationException("Provider run was no longer active while saving output.");
+        if (!reasoning)
+            await AttachPendingAssistantFilesAsync(
+                connection, transaction, claim, outputId, runSequence,
+                cancellationToken);
     }
 
     internal static int CalculateProviderStreamByteLimit(int maxCompletionTokens)
@@ -2750,6 +2802,9 @@ internal sealed class RunWorker(
             AddActiveRunParameters(insert, claim);
             if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Run was no longer active while saving its accepted provider turn.");
+            await AttachPendingAssistantFilesAsync(
+                connection, transaction, claim, assistantMessageId.Value,
+                assistantAt, cancellationToken);
         }
 
         for (var index = 0; index < calls.Count; index++)
@@ -3017,16 +3072,22 @@ internal sealed class RunWorker(
         if (!string.IsNullOrWhiteSpace(partialTurn.Content))
         {
             var content = partialTurn.Content;
-            await InsertPartialAsync(assistantSql, content, nextSequence++);
+            var assistantSequence = nextSequence++;
+            var assistantMessageId = await InsertPartialAsync(
+                assistantSql, content, assistantSequence);
+            await AttachPendingAssistantFilesAsync(
+                connection, transaction, claim, assistantMessageId,
+                assistantSequence, cancellationToken);
         }
 
         await transaction.CommitAsync(cancellationToken);
         return nextSequence;
 
-        async Task InsertPartialAsync(string sql, string content, int sequence)
+        async Task<Guid> InsertPartialAsync(string sql, string content, int sequence)
         {
+            var outputId = Guid.NewGuid();
             await using var command = new NpgsqlCommand(sql, connection, transaction);
-            command.Parameters.AddWithValue("id", Guid.NewGuid());
+            command.Parameters.AddWithValue("id", outputId);
             command.Parameters.AddWithValue("run_sequence", sequence);
             command.Parameters.AddWithValue("content", content);
             command.Parameters.AddWithValue("run_id", claim.Id);
@@ -3034,6 +3095,7 @@ internal sealed class RunWorker(
             command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Run was no longer active while saving partial provider output.");
+            return outputId;
         }
     }
 
@@ -3065,9 +3127,10 @@ internal sealed class RunWorker(
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var messageId = Guid.NewGuid();
         await using (var insert = new NpgsqlCommand(insertSql, connection, transaction))
         {
-            insert.Parameters.AddWithValue("message_id", Guid.NewGuid());
+            insert.Parameters.AddWithValue("message_id", messageId);
             insert.Parameters.AddWithValue("content", content);
             insert.Parameters.AddWithValue("run_sequence", runSequence);
             insert.Parameters.AddWithValue("run_id", claim.Id);
@@ -3080,6 +3143,10 @@ internal sealed class RunWorker(
             }
             _ = reader.GetGuid(0);
         }
+
+        await AttachPendingAssistantFilesAsync(
+            connection, transaction, claim, messageId, runSequence,
+            cancellationToken);
 
         await PersistPendingQuestionAsync(
             connection, transaction, claim, pendingQuestionExecutionId, cancellationToken);
@@ -3096,6 +3163,67 @@ internal sealed class RunWorker(
         }
 
         await transaction.CommitAsync(cancellationToken);
+    }
+
+    private static async Task AttachPendingAssistantFilesAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        RunClaim claim,
+        Guid messageId,
+        int assistantRunSequence,
+        CancellationToken cancellationToken)
+    {
+        var pending = new List<(Guid Id, long ByteLength)>();
+        await using (var select = new NpgsqlCommand("""
+            SELECT attachment.id, attachment.byte_length
+            FROM message_attachments attachment
+            INNER JOIN tool_executions tool
+              ON tool.id=attachment.source_tool_execution_id
+             AND tool.owner_user_id=attachment.owner_user_id
+             AND tool.conversation_id=attachment.conversation_id
+            WHERE tool.run_id=@run_id AND tool.owner_user_id=@owner_user_id
+              AND tool.conversation_id=@conversation_id
+              AND tool.status='succeeded'
+              AND tool.run_sequence < @assistant_run_sequence
+              AND attachment.message_id IS NULL
+            ORDER BY tool.run_sequence, attachment.created_at, attachment.id
+            FOR UPDATE OF attachment;
+            """, connection, transaction))
+        {
+            AddActiveRunParameters(select, claim);
+            select.Parameters.AddWithValue(
+                "assistant_run_sequence", assistantRunSequence);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                pending.Add((reader.GetGuid(0), reader.GetInt64(1)));
+        }
+        if (pending.Count == 0) return;
+        if (pending.Count > AttachmentLimits.MaxFilesPerTurn
+            || pending.Sum(item => item.ByteLength) > AttachmentLimits.MaxTurnBytes)
+            throw new InvalidOperationException(
+                "Pending assistant attachments exceeded the message delivery limit.");
+
+        await using var attach = new NpgsqlCommand("""
+            UPDATE message_attachments attachment
+            SET message_id=@message_id,
+                ordinal=ordered.ordinal - 1,
+                attached_at=clock_timestamp()
+            FROM unnest(@attachment_ids::uuid[]) WITH ORDINALITY ordered(id, ordinal)
+            WHERE attachment.id=ordered.id
+              AND attachment.owner_user_id=@owner_user_id
+              AND attachment.conversation_id=@conversation_id
+              AND attachment.message_id IS NULL
+              AND attachment.source_tool_execution_id IS NOT NULL;
+            """, connection, transaction);
+        attach.Parameters.AddWithValue("message_id", messageId);
+        attach.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
+        attach.Parameters.AddWithValue("conversation_id", claim.ConversationId);
+        attach.Parameters.AddWithValue(
+            "attachment_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid,
+            pending.Select(item => item.Id).ToArray());
+        if (await attach.ExecuteNonQueryAsync(cancellationToken) != pending.Count)
+            throw new InvalidOperationException(
+                "Pending assistant attachments changed while being associated.");
     }
 
     private static async Task PersistPendingQuestionAsync(
@@ -3436,7 +3564,9 @@ internal sealed class RunWorker(
         FileTools.SearchFileArguments? FileSearch = null,
         AskUserTool.Arguments? AskUser = null,
         YieldUntilTool.Arguments? YieldUntil = null,
-        PlaywrightPageTool.Arguments? Playwright = null);
+        PlaywrightPageTool.Arguments? Playwright = null,
+        AttachFileArguments? Attachment = null,
+        TextToSpeechArguments? TextToSpeech = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
@@ -3462,5 +3592,6 @@ internal sealed class RunWorker(
         IProviderRegistryReader? ProviderRegistry,
         CronJobWakeSignal? CronJobWakeSignal,
         TimeProvider TimeProvider,
-        ConversationWakeStore? ConversationWakeStore);
+        ConversationWakeStore? ConversationWakeStore,
+        AssistantAttachmentService? AssistantAttachments);
 }

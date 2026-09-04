@@ -4901,6 +4901,8 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS source_channel_event_id uuid;
         ALTER TABLE message_attachments
             ADD COLUMN IF NOT EXISTS native_source_attachment_id text;
+        ALTER TABLE message_attachments
+            ADD COLUMN IF NOT EXISTS source_tool_execution_id uuid;
         DO $$ BEGIN
             ALTER TABLE message_attachments
                 ADD CONSTRAINT message_attachments_channel_source_fkey
@@ -4915,10 +4917,26 @@ internal sealed class DatabaseInitializer(
                  AND native_source_attachment_id IS NULL)
                 OR (native_source_attachment_id IS NOT NULL
                     AND char_length(native_source_attachment_id) BETWEEN 1 AND 500));
+        ALTER TABLE message_attachments
+            DROP CONSTRAINT IF EXISTS message_attachments_source_kind_check;
+        ALTER TABLE message_attachments
+            ADD CONSTRAINT message_attachments_source_kind_check CHECK (
+                source_tool_execution_id IS NULL
+                OR (source_channel_event_id IS NULL
+                    AND native_source_attachment_id IS NULL));
         CREATE UNIQUE INDEX IF NOT EXISTS message_attachments_channel_source_idx
             ON message_attachments (
                 owner_user_id, source_channel_event_id, native_source_attachment_id)
             WHERE source_channel_event_id IS NOT NULL;
+        DO $$ BEGIN
+            ALTER TABLE message_attachments
+                ADD CONSTRAINT message_attachments_tool_source_fkey
+                FOREIGN KEY (source_tool_execution_id)
+                REFERENCES tool_executions (id) ON DELETE SET NULL;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        CREATE UNIQUE INDEX IF NOT EXISTS message_attachments_tool_source_idx
+            ON message_attachments (source_tool_execution_id)
+            WHERE source_tool_execution_id IS NOT NULL;
 
         -- Receipts created before attachment-aware dreaming only certified the
         -- message body. Reprocess attached messages exactly once; receipts

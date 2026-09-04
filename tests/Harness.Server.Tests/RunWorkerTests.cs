@@ -739,6 +739,11 @@ public sealed class RunWorkerPostgreSqlTests
             var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
             var execRuntime = new RecordingExecRuntime(workspaceSettings);
             await File.WriteAllTextAsync(Path.Combine(workspace, "native.txt"), "native file\n");
+            await File.WriteAllBytesAsync(Path.Combine(workspace, "native.bin"), [1, 2, 3]);
+            var attachmentService = new AssistantAttachmentService(
+                PostgresTestSupport.Configuration(
+                    fixture.ConnectionString, "unused", "unused"),
+                new ProviderSpeechService(null!, null!));
             var callbackResults = new List<(string Id, HarnessToolResult Result)>();
             var executor = new DelegateTurnExecutor(async (_, request, cancellationToken) =>
             {
@@ -747,6 +752,7 @@ public sealed class RunWorkerPostgreSqlTests
                     {
                         "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                         "file_list", "file_search", "file_read", "file_edit", "file_create",
+                        "attach_file", "tts",
                         "memory_search", "memory_get", "memory_edit",
                         "cron_list", "cron_edit", "yield_until", "ask_user"
                     },
@@ -768,6 +774,8 @@ public sealed class RunWorkerPostgreSqlTests
                 await Invoke("native-read", FileTools.ReadName, new { path = "native.txt" });
                 await Invoke("native-browser", PlaywrightPageTool.Name,
                     new { action = "find", text = "native" });
+                await Invoke("native-attach", AttachFileTool.Name,
+                    new { path = "native.bin" });
                 await Invoke("native-invalid", ExecTool.Name, new { background = false });
                 await Invoke("native-unknown", "not_a_harness_tool", new { });
                 await Invoke("native-failed", ExecTool.Name, new { command = "exit 7" });
@@ -794,9 +802,10 @@ public sealed class RunWorkerPostgreSqlTests
                 claim,
                 providerTurnExecutor: executor,
                 providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
-                execRuntime: execRuntime);
+                execRuntime: execRuntime,
+                assistantAttachments: attachmentService);
 
-            Assert.Equal(8, callbackResults.Count);
+            Assert.Equal(9, callbackResults.Count);
             Assert.True(callbackResults[0].Result.Success);
             Assert.Contains("native-ok", callbackResults[0].Result.Content, StringComparison.Ordinal);
             Assert.True(callbackResults[1].Result.Success);
@@ -807,11 +816,14 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Contains("native file", callbackResults[3].Result.Content, StringComparison.Ordinal);
             Assert.True(callbackResults[4].Result.Success);
             Assert.Contains("browser-ok", callbackResults[4].Result.Content, StringComparison.Ordinal);
-            Assert.False(callbackResults[5].Result.Success);
-            Assert.Contains("command", callbackResults[5].Result.Content, StringComparison.OrdinalIgnoreCase);
+            Assert.True(callbackResults[5].Result.Success);
+            Assert.Contains("next_assistant_message", callbackResults[5].Result.Content,
+                StringComparison.Ordinal);
             Assert.False(callbackResults[6].Result.Success);
-            Assert.Contains("unknown tool", callbackResults[6].Result.Content, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("command", callbackResults[6].Result.Content, StringComparison.OrdinalIgnoreCase);
             Assert.False(callbackResults[7].Result.Success);
+            Assert.Contains("unknown tool", callbackResults[7].Result.Content, StringComparison.OrdinalIgnoreCase);
+            Assert.False(callbackResults[8].Result.Success);
             var browserCall = Assert.Single(execRuntime.PlaywrightCalls);
             Assert.Equal(fixture.AgentId, browserCall.AgentId);
             Assert.Equal(fixture.ConversationId, browserCall.ConversationId);
@@ -831,6 +843,12 @@ public sealed class RunWorkerPostgreSqlTests
                 FROM runs WHERE id = @run_id;
                 SELECT run_sequence, content
                 FROM messages WHERE run_id = @run_id AND role = 'assistant';
+                SELECT attachment.content, message.run_sequence
+                FROM message_attachments attachment
+                INNER JOIN messages message ON message.id=attachment.message_id
+                INNER JOIN tool_executions tool
+                  ON tool.id=attachment.source_tool_execution_id
+                WHERE tool.run_id=@run_id;
                 """, connection);
             command.Parameters.AddWithValue("run_id", fixture.RunId);
             await using var reader = await command.ExecuteReaderAsync();
@@ -849,16 +867,17 @@ public sealed class RunWorkerPostgreSqlTests
                     reader.GetBoolean(12), reader.GetBoolean(13)));
             }
 
-            Assert.Equal(8, rows.Count);
+            Assert.Equal(9, rows.Count);
             Assert.Equal(rows.Count, rows.Select(row => row.Group).Distinct().Count());
             Assert.Equal(
                 new[]
                 {
                     "native-exec", "native-list", "native-search", "native-read",
-                    "native-browser", "native-invalid", "native-unknown", "native-failed"
+                    "native-browser", "native-attach", "native-invalid",
+                    "native-unknown", "native-failed"
                 },
                 rows.Select(row => row.Id));
-            Assert.Equal(Enumerable.Range(1, 8), rows.Select(row => row.RunSequence));
+            Assert.Equal(Enumerable.Range(1, 9), rows.Select(row => row.RunSequence));
             Assert.Equal("succeeded", rows[0].Status);
             Assert.Equal("printf native-ok", rows[0].Command);
             Assert.Equal("native-ok", rows[0].Stdout);
@@ -871,14 +890,16 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(FileTools.ReadName, rows[3].Command);
             Assert.Equal("succeeded", rows[4].Status);
             Assert.Equal("playwright find", rows[4].Command);
-            Assert.Equal("malformed_arguments", rows[5].Status);
-            Assert.Null(rows[5].Command);
-            Assert.NotNull(rows[5].Error);
+            Assert.Equal("succeeded", rows[5].Status);
+            Assert.Equal(AttachFileTool.Name, rows[5].Command);
             Assert.Equal("malformed_arguments", rows[6].Status);
             Assert.Null(rows[6].Command);
             Assert.NotNull(rows[6].Error);
-            Assert.Equal("failed", rows[7].Status);
-            Assert.Equal(7, rows[7].ExitCode);
+            Assert.Equal("malformed_arguments", rows[7].Status);
+            Assert.Null(rows[7].Command);
+            Assert.NotNull(rows[7].Error);
+            Assert.Equal("failed", rows[8].Status);
+            Assert.Equal(7, rows[8].ExitCode);
             Assert.All(rows, row => Assert.True(row.Completed));
             Assert.All(rows.Where(row => row.Status != "malformed_arguments"),
                 row => Assert.True(row.Started));
@@ -892,8 +913,13 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal("turn-native-tools", reader.GetString(2));
             Assert.True(await reader.NextResultAsync());
             Assert.True(await reader.ReadAsync());
-            Assert.Equal(9, reader.GetInt32(0));
+            Assert.Equal(10, reader.GetInt32(0));
             Assert.Equal("Native tools completed.", reader.GetString(1));
+            Assert.True(await reader.NextResultAsync());
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(new byte[] { 1, 2, 3 }, reader.GetFieldValue<byte[]>(0));
+            Assert.Equal(10, reader.GetInt32(1));
+            Assert.False(await reader.ReadAsync());
         }
         finally
         {
@@ -1483,6 +1509,7 @@ public sealed class RunWorkerPostgreSqlTests
             {
                 "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
+                "attach_file", "tts",
                 "memory_search", "memory_get", "memory_edit", "cron_list", "cron_edit",
                 "yield_until", "ask_user"
             }, tools
@@ -4419,6 +4446,229 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AttachFileSnapshotsNextAssistantMessageAndFlowsThroughChannelOutbox()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspaceSettings = Workspace(fixture);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var sourceBytes = new byte[] { 82, 73, 70, 70, 1, 2, 3, 4 };
+            await File.WriteAllBytesAsync(
+                Path.Combine(workspace, "welcome.wav"), sourceBytes);
+            var configuration = PostgresTestSupport.Configuration(
+                fixture.ConnectionString, "unused", "unused");
+            var attachmentService = new AssistantAttachmentService(
+                configuration, new ProviderSpeechService(null!, null!));
+
+            var accountId = Guid.NewGuid();
+            var eventId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO channel_accounts (
+                        id, owner_user_id, name, type, configuration,
+                        authentication_state, authentication_display_name, enabled)
+                    VALUES (@account, @owner, 'Attachment route', 'cloak', '{}'::jsonb,
+                            'authenticated', 'test-bot', TRUE);
+                    INSERT INTO channel_inbound_events (
+                        id, owner_user_id, account_id, event_key, kind,
+                        conversation_kind, native_scope_id, native_conversation_id,
+                        native_user_id, native_message_id, native_group_id, content,
+                        occurred_at, status, disposition, conversation_id, run_id)
+                    VALUES (@event, @owner, @account, @event_key, 'message',
+                            'group', 'server', 'room', 'user', 'message', 'group',
+                            'send a file', clock_timestamp(), 'admitted', 'admitted',
+                            @conversation, @run);
+                    UPDATE runs SET channel_origin_event_id=@event WHERE id=@run;
+                    """, connection);
+                command.Parameters.AddWithValue("account", accountId);
+                command.Parameters.AddWithValue("event", eventId);
+                command.Parameters.AddWithValue("event_key", $"message:{eventId:N}");
+                command.Parameters.AddWithValue("owner", fixture.UserId);
+                command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                command.Parameters.AddWithValue("run", fixture.RunId);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var calls = new[]
+            {
+                new
+                {
+                    index = 0,
+                    id = "attach-welcome",
+                    type = "function",
+                    function = new
+                    {
+                        name = AttachFileTool.Name,
+                        arguments = "{\"path\":\"welcome.wav\"}"
+                    }
+                }
+            };
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
+                ++providerCalls == 1
+                    ? Sse(HttpStatusCode.OK, ToolCallsStream(calls))
+                    : Sse(HttpStatusCode.OK, TextStream("Here is the welcome clip.")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings, client, claim,
+                providerContextService: CreateProviderContextService(),
+                assistantAttachments: attachmentService);
+
+            await File.WriteAllBytesAsync(
+                Path.Combine(workspace, "welcome.wav"), [9, 9, 9]);
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT attachment.original_file_name, attachment.kind,
+                           attachment.media_type, attachment.content,
+                           attachment.workspace_relative_path,
+                           message.content, message.run_sequence,
+                           tool.status, tool.exit_code, tool.provider_result_content
+                    FROM message_attachments attachment
+                    INNER JOIN tool_executions tool
+                      ON tool.id=attachment.source_tool_execution_id
+                    INNER JOIN messages message ON message.id=attachment.message_id
+                    WHERE tool.run_id=@run;
+                    """, connection);
+                command.Parameters.AddWithValue("run", fixture.RunId);
+                await using var reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("welcome.wav", reader.GetString(0));
+                Assert.Equal("audio", reader.GetString(1));
+                Assert.Equal("audio/wav", reader.GetString(2));
+                Assert.Equal(sourceBytes, reader.GetFieldValue<byte[]>(3));
+                var managedPath = reader.GetString(4);
+                Assert.StartsWith("outbox/", managedPath, StringComparison.Ordinal);
+                Assert.Equal("Here is the welcome clip.", reader.GetString(5));
+                Assert.True(reader.GetInt32(6) > 1);
+                Assert.Equal("succeeded", reader.GetString(7));
+                Assert.Equal(0, reader.GetInt32(8));
+                using var result = JsonDocument.Parse(reader.GetString(9));
+                Assert.Equal("next_assistant_message",
+                    result.RootElement.GetProperty("delivery").GetString());
+                Assert.Equal(sourceBytes,
+                    await File.ReadAllBytesAsync(Path.Combine(workspace, managedPath)));
+                Assert.False(await reader.ReadAsync());
+            }
+
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var release = new NpgsqlCommand(
+                    "UPDATE channel_outbox SET presentation_pending=FALSE WHERE source_run_id=@run",
+                    connection);
+                release.Parameters.AddWithValue("run", fixture.RunId);
+                Assert.Equal(1, await release.ExecuteNonQueryAsync());
+            }
+            var outbox = new ChannelOutboxStore(
+                configuration,
+                new ChannelTransportWakeSignal(),
+                new ChannelTypingWakeSignal(),
+                new ChannelActivityWakeSignal(),
+                null!,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<ChannelOutboxStore>.Instance);
+            var delivery = await outbox.ClaimAsync(CancellationToken.None);
+            Assert.NotNull(delivery);
+            Assert.Equal("Here is the welcome clip.", delivery!.Delivery.Content);
+            var outbound = Assert.Single(delivery.Delivery.Attachments!);
+            Assert.Equal("welcome.wav", outbound.FileName);
+            Assert.Equal("audio/wav", outbound.MediaType);
+            await using var outboundStream = await outbound.OpenReadAsync(CancellationToken.None);
+            await using var outboundBytes = new MemoryStream();
+            await outboundStream.CopyToAsync(outboundBytes);
+            Assert.Equal(sourceBytes, outboundBytes.ToArray());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task TextToSpeechUsesOwnerDefaultAndAttachesBoundedAudio()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var audioBytes = new byte[] { 79, 103, 103, 83, 7, 8, 9 };
+            var ttsCapability = new StubTextToSpeechProvider(audioBytes, "audio/ogg");
+            var ttsProvider = new ProviderConfig(
+                Guid.NewGuid(), fixture.UserId, "Test speech", ttsCapability.Descriptor.Type,
+                new Uri("https://speech.invalid/"), "speech-model",
+                TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: "{}");
+            var speech = new ProviderSpeechService(
+                new StaticTextToSpeechRegistry(fixture.UserId, ttsProvider),
+                new ProviderAdapterCatalog([ttsCapability]));
+            var attachmentService = new AssistantAttachmentService(
+                PostgresTestSupport.Configuration(
+                    fixture.ConnectionString, "unused", "unused"),
+                speech);
+            var calls = new[]
+            {
+                new
+                {
+                    index = 0,
+                    id = "speak-welcome",
+                    type = "function",
+                    function = new
+                    {
+                        name = TextToSpeechTool.Name,
+                        arguments = "{\"text\":\"Welcome to Harness.\"}"
+                    }
+                }
+            };
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
+                ++providerCalls == 1
+                    ? Sse(HttpStatusCode.OK, ToolCallsStream(calls))
+                    : Sse(HttpStatusCode.OK, TextStream("Welcome!")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService(),
+                assistantAttachments: attachmentService);
+
+            var request = Assert.Single(ttsCapability.Requests);
+            Assert.Equal("Welcome to Harness.", request.Text);
+            Assert.Null(request.Voice);
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT attachment.original_file_name, attachment.kind,
+                       attachment.media_type, attachment.content, message.content
+                FROM message_attachments attachment
+                INNER JOIN tool_executions tool
+                  ON tool.id=attachment.source_tool_execution_id
+                INNER JOIN messages message ON message.id=attachment.message_id
+                WHERE tool.run_id=@run;
+                """, connection);
+            command.Parameters.AddWithValue("run", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("speech.ogg", reader.GetString(0));
+            Assert.Equal("audio", reader.GetString(1));
+            Assert.Equal("audio/ogg", reader.GetString(2));
+            Assert.Equal(audioBytes, reader.GetFieldValue<byte[]>(3));
+            Assert.Equal("Welcome!", reader.GetString(4));
+            Assert.False(await reader.ReadAsync());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderFailurePersistsFailureWithoutAssistantMessage()
     {
         var fixture = await CreateFixture();
@@ -5001,7 +5251,8 @@ public sealed class RunWorkerPostgreSqlTests
         IProviderRegistryReader? providerRegistry = null,
         CronJobWakeSignal? cronJobWakeSignal = null,
         TimeProvider? timeProvider = null,
-        ConversationWakeStore? conversationWakeStore = null)
+        ConversationWakeStore? conversationWakeStore = null,
+        AssistantAttachmentService? assistantAttachments = null)
     {
         ProviderPluginDescriptor? descriptor = null;
         if (providerTurnExecutor is null)
@@ -5039,7 +5290,8 @@ public sealed class RunWorkerPostgreSqlTests
             runtimeSettingsAccessor, providerDisplayName, nativeContinuation,
             execRuntime, null, runtimeContextStatusService, providerRuntimeSystemMessage,
             cronJobStore, providerRegistry, cronJobWakeSignal, timeProvider,
-            conversationWakeStore: conversationWakeStore);
+            conversationWakeStore: conversationWakeStore,
+            assistantAttachments: assistantAttachments);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
@@ -5376,6 +5628,51 @@ public sealed class RunWorkerPostgreSqlTests
             connection);
         command.Parameters.AddWithValue("run_id", runId);
         return (string?)await command.ExecuteScalarAsync();
+    }
+
+    private sealed class StaticTextToSpeechRegistry(
+        Guid ownerUserId,
+        ProviderConfig provider) : IProviderRegistryReader
+    {
+        public Task<ProviderConfig?> GetAsync(
+            Guid owner, Guid providerId, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(null);
+
+        public Task<ProviderConfig?> GetDefaultChatAsync(
+            Guid owner, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(null);
+
+        public Task<ProviderConfig?> GetDefaultCompactionAsync(
+            Guid owner, CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(null);
+
+        public Task<ProviderConfig?> GetDefaultTextToSpeechAsync(
+            Guid owner, CancellationToken cancellationToken) =>
+            Task.FromResult(owner == ownerUserId ? provider : null);
+    }
+
+    private sealed class StubTextToSpeechProvider(
+        byte[] audio,
+        string mediaType) : IProviderPlugin, IProviderTextToSpeechCapability
+    {
+        internal List<ProviderTextToSpeechRequest> Requests { get; } = [];
+
+        public ProviderPluginDescriptor Descriptor { get; } = new(
+            "test-text-to-speech",
+            "Test text-to-speech",
+            ProviderCapabilities.TextToSpeech,
+            []);
+
+        public async Task<ProviderSpeechAudio> SynthesizeAsync(
+            ProviderConfig provider,
+            ProviderTextToSpeechRequest request,
+            Stream destination,
+            CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            await destination.WriteAsync(audio, cancellationToken);
+            return new(mediaType);
+        }
     }
 
     private sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : HttpMessageHandler

@@ -75,6 +75,7 @@ builder.Services.AddSingleton<IProviderPlugin, OpenAiTextToSpeechProviderAdapter
 builder.Services.AddSingleton(sp => new ProviderAdapterCatalog(sp.GetServices<IProviderPlugin>()));
 builder.Services.AddSingleton<ProviderPluginDescriptorCatalog>();
 builder.Services.AddSingleton<ProviderSpeechService>();
+builder.Services.AddSingleton<AssistantAttachmentService>();
 builder.Services.AddSingleton(sp => new ChannelAdapterCatalog(sp.GetServices<IChannelPlugin>()));
 builder.Services.AddSingleton<ChannelPluginDescriptorCatalog>();
 builder.Services.AddSingleton<ChannelIngressRouteResolver>();

@@ -113,7 +113,8 @@ internal static class AttachmentEndpoints
             SELECT id, original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'), workspace_relative_path, created_at
             FROM message_attachments
-            WHERE owner_user_id=@owner AND conversation_id=@conversation AND message_id IS NULL
+            WHERE owner_user_id=@owner AND conversation_id=@conversation
+              AND message_id IS NULL AND source_tool_execution_id IS NULL
             ORDER BY created_at, id;
             """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -186,7 +187,7 @@ internal static class AttachmentEndpoints
             SELECT count(*), COALESCE(sum(byte_length), 0)
             FROM message_attachments
             WHERE owner_user_id=@owner AND conversation_id=@conversation
-              AND message_id IS NULL;
+              AND message_id IS NULL AND source_tool_execution_id IS NULL;
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
@@ -246,7 +247,7 @@ internal static class AttachmentEndpoints
             SELECT agent_id, workspace_relative_path
             FROM message_attachments
             WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner
-              AND message_id IS NULL
+              AND message_id IS NULL AND source_tool_execution_id IS NULL
             FOR UPDATE;
             """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -273,7 +274,7 @@ internal static class AttachmentEndpoints
         await using (var delete = new NpgsqlCommand("""
             DELETE FROM message_attachments
             WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner
-              AND message_id IS NULL;
+              AND message_id IS NULL AND source_tool_execution_id IS NULL;
             """, connection, transaction))
         {
             delete.Parameters.AddWithValue("id", attachmentId);
@@ -344,7 +345,8 @@ internal static class AttachmentEndpoints
     internal static bool TryFileName(string input, out string result)
     {
         result = Path.GetFileName(input).Trim();
-        if (result.Length is < 1 or > 255 || result is "." or ".."
+        if (input.Contains('/') || input.Contains('\\')
+            || result.Length is < 1 or > 255 || result is "." or ".."
             || System.Text.Encoding.UTF8.GetByteCount(result) > 240
             || result.Any(char.IsControl)) return false;
         result = string.Concat(result.Select(character =>
@@ -372,14 +374,14 @@ internal static class AttachmentWorkspace
                 workspaces.RootPath, agentId.ToString("D")));
             var destination = Path.GetFullPath(Path.Combine(workspace, relativePath));
             var directory = Path.GetDirectoryName(destination);
-            var inbox = directory is null ? null : Path.GetDirectoryName(directory);
+            var managedRoot = directory is null ? null : Path.GetDirectoryName(directory);
             if (directory is null
-                || inbox is null
+                || managedRoot is null
                 || !destination.StartsWith(
                     workspace + Path.DirectorySeparatorChar, StringComparison.Ordinal)
                 || !string.Equals(Path.GetFileName(directory), attachmentId.ToString("D"),
                     StringComparison.Ordinal)
-                || !string.Equals(Path.GetFileName(inbox), "inbox", StringComparison.Ordinal))
+                || Path.GetFileName(managedRoot) is not ("inbox" or "outbox"))
                 return false;
             return WorkspaceFileSystem.TryDeleteFileAndEmptyParent(relativePath, workspace);
         }

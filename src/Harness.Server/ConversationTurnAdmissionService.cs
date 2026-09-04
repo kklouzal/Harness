@@ -184,6 +184,7 @@ internal sealed class ConversationTurnAdmissionService(
                 WHERE owner_user_id=@owner_user_id
                   AND conversation_id=@conversation_id
                   AND message_id IS NULL
+                  AND source_tool_execution_id IS NULL
                   AND id = ANY(@attachment_ids)
                 FOR UPDATE;
                 """;
@@ -234,7 +235,8 @@ internal sealed class ConversationTurnAdmissionService(
                 WHERE attachment.id=ordered.id
                   AND attachment.owner_user_id=@owner_user_id
                   AND attachment.conversation_id=@conversation_id
-                  AND attachment.message_id IS NULL;
+                  AND attachment.message_id IS NULL
+                  AND attachment.source_tool_execution_id IS NULL;
                 """;
             await using var attach = new NpgsqlCommand(attachSql, connection, transaction);
             attach.Parameters.AddWithValue("message_id", messageId);
