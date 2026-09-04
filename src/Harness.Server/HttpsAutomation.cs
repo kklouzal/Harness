@@ -634,7 +634,8 @@ internal sealed class KubernetesHttpsAutomation(
 
     private HttpClient CreateClient()
     {
-        var trustedCa = X509Certificate2.CreateFromPemFile(settings.CaCertificatePath);
+        var trustedCa = X509Certificate2.CreateFromPem(
+            File.ReadAllText(settings.CaCertificatePath));
         var handler = new SocketsHttpHandler();
         handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
         {
