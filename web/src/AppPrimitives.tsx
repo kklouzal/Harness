@@ -209,12 +209,14 @@ export function UserQuestionCard({
   tool,
   interaction,
   onAnswer,
+  onDismiss,
   contextLabel,
   timestamp,
 }: {
   tool: ToolExecution & { question: NonNullable<ToolExecution['question']> }
   interaction: QuestionInteractionState
   onAnswer?: ((executionId: string, content: string) => boolean) | undefined
+  onDismiss?: ((executionId: string) => void) | undefined
   contextLabel?: string | null | undefined
   timestamp?: string | undefined
 }) {
@@ -291,9 +293,12 @@ export function UserQuestionCard({
           )}
         </fieldset>
         {state === 'active' && (
-          <button className="ask-user-submit" disabled={!answer} type="submit">
-            Submit response
-          </button>
+          <div className="ask-user-actions">
+            <button className="ask-user-submit" disabled={!answer} type="submit">
+              Submit response
+            </button>
+            {onDismiss && <button className="secondary-button" onClick={() => onDismiss(tool.id)} type="button">Dismiss</button>}
+          </div>
         )}
       </form>
     </article>

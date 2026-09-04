@@ -1,0 +1,108 @@
+using System.Text.Json;
+using Microsoft.Extensions.Configuration;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class UserNotificationsTests
+{
+    [Fact]
+    public void WebPushConfigurationIsOptionalButNeverPartiallyEnabled()
+    {
+        var disabled = WebPushSettings.FromConfiguration(new ConfigurationBuilder().Build());
+        Assert.False(disabled.Enabled);
+        Assert.False(WebPushSettings.FromConfiguration(new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["WebPush:PublicKey"] = " ",
+                ["WebPush:PrivateKey"] = "",
+                ["WebPush:Subject"] = "\t"
+            }).Build()).Enabled);
+
+        var partial = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["WebPush:PublicKey"] = Key(65) }).Build();
+        Assert.Throws<InvalidOperationException>(() =>
+            WebPushSettings.FromConfiguration(partial));
+
+        var enabled = WebPushSettings.FromConfiguration(new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["WebPush:PublicKey"] = Key(65),
+                ["WebPush:PrivateKey"] = Key(32),
+                ["WebPush:Subject"] = "https://harness.example.test"
+            }).Build());
+        Assert.True(enabled.Enabled);
+        Assert.Equal(65, WebPushSettings.DecodeBase64Url(enabled.PublicKey!)!.Length);
+    }
+
+    [Fact]
+    public void PushSubscriptionsAcceptOnlyKnownHttpsServicesAndExactKeyMaterial()
+    {
+        Assert.True(UserNotificationEndpoints.TryValidateSubscription(new(
+            "https://fcm.googleapis.com/fcm/send/example", Key(65), Key(16)),
+            out var endpoint, out var error), error);
+        Assert.Equal("fcm.googleapis.com", endpoint!.Host);
+
+        Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
+            "http://fcm.googleapis.com/fcm/send/example", Key(65), Key(16)),
+            out _, out _));
+        Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
+            "https://127.0.0.1/push", Key(65), Key(16)), out _, out _));
+        Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
+            "https://fcm.googleapis.com:8443/push", Key(65), Key(16)), out _, out _));
+        Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
+            "https://fcm.googleapis.com/fcm/send/example", Key(64), Key(16)),
+            out _, out _));
+        Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
+            "https://fcm.googleapis.com/fcm/send/example", $" {Key(65)}", Key(16)),
+            out _, out _));
+        Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
+            "https://fcm.googleapis.com/fcm/send/example", null!, Key(16)),
+            out _, out _));
+    }
+
+    [Fact]
+    public async Task OwnerBroadcasterScopesEventsAndAttentionSignals()
+    {
+        using var broadcaster = new UserNotificationBroadcaster();
+        var ownerA = Guid.NewGuid();
+        var ownerB = Guid.NewGuid();
+        using var a = broadcaster.Subscribe(ownerA);
+        using var b = broadcaster.Subscribe(ownerB);
+        Assert.NotNull(a);
+        Assert.NotNull(b);
+
+        broadcaster.NotifyAttentionChanged(ownerA);
+        var item = await a!.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.True(item.AttentionChanged);
+        Assert.False(b!.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public void ClientNotificationJsonOmitsServerOwnershipAndPushPayloadIsBounded()
+    {
+        var owner = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var agent = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var question = Guid.NewGuid();
+        var notification = new UserNotification(
+            12, owner, "needs_input_reminder", conversation, agent, run, question,
+            new string('c', 200), new string('a', 100), DateTime.UtcNow);
+
+        var clientJson = JsonSerializer.Serialize(notification,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.DoesNotContain(owner.ToString(), clientJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("ownerUserId", clientJson, StringComparison.Ordinal);
+
+        var pushJson = JsonSerializer.Serialize(notification.PushPayload(),
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.DoesNotContain(owner.ToString(), pushJson, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(conversation.ToString(), pushJson, StringComparison.OrdinalIgnoreCase);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(pushJson) < 4_096);
+    }
+
+    private static string Key(int bytes) => Convert.ToBase64String(
+            Enumerable.Range(0, bytes).Select(value => (byte)value).ToArray())
+        .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+}

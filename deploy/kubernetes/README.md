@@ -1,6 +1,6 @@
 # Kubernetes deployment
 
-These manifests deploy source commit `d0248cdb7b92595c68e95ba7fabef9a3979d1b07` as one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. They intentionally do not deploy PostgreSQL, ingress, TLS, DNS, or secret values.
+These manifests deploy source commit `d0248cdb7b92595c68e95ba7fabef9a3979d1b07` as one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. The default kustomization intentionally does not deploy PostgreSQL, DNS, TLS certificates, or secret values. `ingress.yaml` is an operator-applied HTTPS route and is intentionally excluded until its DNS record and trusted certificate Secret exist.
 
 ## Assumptions
 
@@ -14,6 +14,7 @@ These manifests deploy source commit `d0248cdb7b92595c68e95ba7fabef9a3979d1b07` 
 - Cloak's official Bot SDK is pinned in the server image and runs under the bundled Node runtime. `/var/lib/harness/channels` is a dedicated persistent mount owned by UID/GID `1654` with mode `0700`; it contains write-only bot tokens and SDK E2EE identity/conversation keys. The execution sidecar does not mount it. Treat `/srv/harness/channels` as credential-bearing backup material, allow server egress to the hosted or configured self-hosted Cloak WebSocket endpoint, and keep the server Deployment at one replica until cross-instance account leases are implemented.
 - `172.16.8.18` remains free in the Cilium LB pool immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
 - The web image's NGINX config resolves the Compose hostname `server:8080`; the internal Service intentionally keeps that name. `publishNotReadyAddresses` lets NGINX start before the database readiness check succeeds.
+- Web Push is optional and disabled when the `harness-web-push` Secret is absent. Native browser notifications require a secure origin; the retained plain-HTTP LoadBalancer remains useful for health/recovery but does not satisfy that browser requirement.
 - The interactive server container mounts `/tmp` from its own `1Gi` memory-backed `emptyDir`. The execution sidecar separately mounts two `1Gi` memory-backed `emptyDir` volumes at `/tmp` and `/dev/shm`; the init container makes all three sticky and world-writable, while Kubernetes may also apply the setgid bit for Pod `fsGroup` inheritance. The server retains its `2Gi` memory limit and the execution sidecar has a `3Gi` limit, preserving command headroom because memory-backed volume use counts against the writing container. These volumes survive a restart of their respective container within the same Pod, but Kubernetes removes them when the Pod is removed or replaced. Agent commands cannot access the server's `/tmp`; execution `/tmp` is volatile and shared by commands in that sidecar, so `TMPDIR` and `TMUX_TMPDIR` remain the private, persistent `<workspace>/.tmp` defaults (`<workspace>` is documentation notation, not an exported variable). Native exec output beyond each 65,536-byte inline stream preview is preserved beneath that workspace PVC. The static NGINX web container has no command-execution surface or interactive tooling, so it does not carry the added tools or a separate `/tmp` mount.
 
 ## Provider authentication API
@@ -91,6 +92,66 @@ kubectl -n harness create secret generic harness-identity \
   --dry-run=client -o yaml | kubectl apply -f -
 unset HARNESS_IDENTITY_KEY HARNESS_DISPLAY_NAME
 ```
+
+Generate a stable VAPID key pair if closed-page browser notifications are
+required. This pipeline sends the private scalar directly to the Kubernetes API
+without writing it to disk or placing it in a command argument. Back up the
+resulting Secret through the cluster's approved secret-backup path; replacing
+the key pair invalidates existing browser subscriptions.
+
+```bash
+node -e '
+  const { generateKeyPairSync } = require("node:crypto");
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const pub = publicKey.export({ format: "jwk" });
+  const priv = privateKey.export({ format: "jwk" });
+  const rawPublic = Buffer.concat([
+    Buffer.from([4]), Buffer.from(pub.x, "base64url"), Buffer.from(pub.y, "base64url")]);
+  process.stdout.write(JSON.stringify({
+    publicKey: rawPublic.toString("base64url"), privateKey: priv.d }));
+' | jq '{
+  apiVersion: "v1", kind: "Secret",
+  metadata: { name: "harness-web-push", namespace: "harness" },
+  type: "Opaque",
+  stringData: {
+    "public-key": .publicKey,
+    "private-key": .privateKey,
+    "subject": "https://harness.kklouzal.com"
+  }
+}' | kubectl apply -f -
+```
+
+## HTTPS and browser notifications
+
+Web Push and service-worker notifications are ready in the application, but the
+browser will expose them only on a secure origin. Before applying the optional
+Ingress:
+
+1. Create the internal DNS `A` record `harness.kklouzal.com` pointing to the
+   ingress-nginx LoadBalancer at `172.16.8.17`.
+2. Issue a server certificate trusted by client browsers with
+   `harness.kklouzal.com` in its SAN, and store it without committing key
+   material:
+
+   ```bash
+   kubectl -n harness create secret tls harness-tls \
+     --cert=/secure/path/harness-fullchain.pem \
+     --key=/secure/path/harness.key \
+     --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+3. Apply and verify the route:
+
+   ```bash
+   kubectl apply -f deploy/kubernetes/ingress.yaml
+   kubectl -n harness get ingress harness
+   curl --fail https://harness.kklouzal.com/api/health/ready
+   ```
+
+The ingress keeps proxy buffering disabled and its read timeout above Harness's
+15-second SSE heartbeat. Users grant notification permission explicitly in
+**Settings → Desktop notifications**. The server sends one notification-only
+reminder 900 seconds after an unanswered `ask_user`; it never wakes the LLM.
 
 ## Build, distribute, and deploy
 

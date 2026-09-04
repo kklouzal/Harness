@@ -955,6 +955,7 @@ internal static class FeatureEndpoints
         CreateAgentRequest request,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
+        UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
         var name = request.Name?.Trim();
@@ -998,8 +999,11 @@ internal static class FeatureEndpoints
             return Results.NotFound();
         }
 
-        return Results.Ok(new AgentResponse(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3)));
+        var response = new AgentResponse(
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3));
+        await reader.DisposeAsync();
+        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
+        return Results.Ok(response);
     }
 
     private static async Task<IResult> ListConversationsAsync(
@@ -1056,6 +1060,7 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CronJobStore cronJobStore,
         CronJobWakeSignal cronJobWakeSignal,
+        UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
         const string lockBindingsSql = "SELECT id FROM channel_bindings WHERE agent_id = @agent_id AND owner_user_id = @owner_user_id ORDER BY id FOR UPDATE";
@@ -1112,6 +1117,7 @@ internal static class FeatureEndpoints
         }
         await transaction.CommitAsync(cancellationToken);
         cronJobWakeSignal.Signal();
+        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.NoContent();
     }
 
@@ -1358,6 +1364,7 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
+        UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
         var title = request.Title?.Trim();
@@ -1393,6 +1400,7 @@ internal static class FeatureEndpoints
             reader.IsDBNull(7) ? null : reader.GetString(7));
         await reader.DisposeAsync();
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.Ok(response);
     }
 
@@ -1401,6 +1409,7 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
+        UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
         const string boundSql = """
@@ -1459,6 +1468,7 @@ internal static class FeatureEndpoints
         }
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.NoContent();
     }
 
@@ -1468,6 +1478,7 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
+        UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > MaxMessageLength)
@@ -1521,6 +1532,10 @@ internal static class FeatureEndpoints
             }
         }
 
+        _ = await PendingUserQuestionStore.ClearAsync(
+            connection, transaction, currentIdentity.User.Id, conversationId,
+            null, cancellationToken);
+
         MessageResponse response;
         await using (var insertCommand = new NpgsqlCommand(insertSql, connection, transaction))
         {
@@ -1542,6 +1557,7 @@ internal static class FeatureEndpoints
 
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.Json(response, statusCode: StatusCodes.Status201Created);
     }
 

@@ -1,0 +1,412 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class UserNotificationsPostgreSqlTests
+{
+    [PostgreSqlFact]
+    public async Task PostingStandaloneUserMessageAlsoClearsPendingQuestion()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"notification-message-{Guid.NewGuid():N}",
+            "Notification Message User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var executionId = await InsertPendingQuestionAsync(
+                connectionString, owner.Id, conversation);
+
+            using var response = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/messages",
+                new { content = "Record this answer without starting a run." },
+                TestContext.Current.CancellationToken);
+            Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+            Assert.Null(await ReadPendingId(connectionString, conversation.Id));
+            Assert.False(await ExistsAsync(connectionString, """
+                SELECT EXISTS (SELECT 1 FROM user_notification_events
+                               WHERE question_execution_id=@id);
+                """, executionId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task DueQuestionProducesExactlyOneNotificationWithoutAProviderRun()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"notification-reminder-{Guid.NewGuid():N}",
+            "Notification Reminder User");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            ConversationResponse conversation;
+            await using (var factory = new DatabaseApplicationFactory(connectionString, owner))
+            using (var client = factory.CreateClient())
+                conversation = await PostgresTestSupport.CreateConversation(client);
+
+            var executionId = await InsertPendingQuestionAsync(
+                connectionString, owner.Id, conversation);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var due = new NpgsqlCommand("""
+                    UPDATE pending_user_questions
+                    SET reminder_due_at=clock_timestamp() - interval '1 second'
+                    WHERE tool_execution_id=@execution;
+                    """, connection);
+                due.Parameters.AddWithValue("execution", executionId);
+                Assert.Equal(1, await due.ExecuteNonQueryAsync(
+                    TestContext.Current.CancellationToken));
+            }
+
+            var readiness = new DatabaseInitializationReadiness();
+            readiness.MarkReady();
+            using var broadcaster = new UserNotificationBroadcaster();
+            using var subscription = broadcaster.Subscribe(owner.Id);
+            Assert.NotNull(subscription);
+            using var worker = new UserNotificationWorker(
+                configuration, readiness, broadcaster,
+                WebPushSettings.FromConfiguration(configuration),
+                NullLogger<UserNotificationWorker>.Instance);
+            await worker.StartAsync(TestContext.Current.CancellationToken);
+            try
+            {
+                var notification = (await subscription!.Reader.ReadAsync(
+                    TestContext.Current.CancellationToken).AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(5))).Notification;
+                Assert.NotNull(notification);
+                Assert.Equal("needs_input_reminder", notification.Kind);
+                Assert.Equal(executionId, notification.QuestionExecutionId);
+                await Task.Delay(1_200, TestContext.Current.CancellationToken);
+            }
+            finally
+            {
+                await worker.StopAsync(TestContext.Current.CancellationToken);
+            }
+
+            await using var verify = new NpgsqlConnection(connectionString);
+            await verify.OpenAsync(TestContext.Current.CancellationToken);
+            await using var command = new NpgsqlCommand("""
+                SELECT q.reminded_at IS NOT NULL,
+                       (SELECT count(*) FROM user_notification_events event
+                        WHERE event.question_execution_id=q.tool_execution_id
+                          AND event.kind='needs_input_reminder'),
+                       (SELECT count(*) FROM runs run
+                        WHERE run.conversation_id=q.conversation_id)
+                FROM pending_user_questions q
+                WHERE q.tool_execution_id=@execution;
+                """, verify);
+            command.Parameters.AddWithValue("execution", executionId);
+            await using var reader = await command.ExecuteReaderAsync(
+                TestContext.Current.CancellationToken);
+            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+            Assert.True(reader.GetBoolean(0));
+            Assert.Equal(1L, reader.GetInt64(1));
+            Assert.Equal(1L, reader.GetInt64(2));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task NotificationStateAndDismissalAreOwnerScoped()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"notification-owner-{Guid.NewGuid():N}", "Notification Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"notification-other-{Guid.NewGuid():N}", "Notification Other"));
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var ownerClient = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(ownerClient);
+            var executionId = await InsertPendingQuestionAsync(
+                connectionString, owner.Id, conversation);
+
+            using (var state = await ownerClient.GetAsync(
+                       "/api/notifications/state", TestContext.Current.CancellationToken))
+            {
+                state.EnsureSuccessStatusCode();
+                using var body = await JsonDocument.ParseAsync(
+                    await state.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken),
+                    cancellationToken: TestContext.Current.CancellationToken);
+                var question = Assert.Single(body.RootElement.GetProperty("pendingQuestions")
+                    .EnumerateArray());
+                Assert.Equal(executionId, question.GetProperty("executionId").GetGuid());
+                Assert.Equal(conversation.Id, question.GetProperty("conversationId").GetGuid());
+            }
+            using (var state = await otherClient.GetAsync(
+                       "/api/notifications/state", TestContext.Current.CancellationToken))
+            {
+                state.EnsureSuccessStatusCode();
+                using var body = await JsonDocument.ParseAsync(
+                    await state.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken),
+                    cancellationToken: TestContext.Current.CancellationToken);
+                Assert.Empty(body.RootElement.GetProperty("pendingQuestions").EnumerateArray());
+            }
+
+            var path = $"/api/conversations/{conversation.Id}/pending-question/{executionId}";
+            using (var denied = await otherClient.DeleteAsync(
+                       path, TestContext.Current.CancellationToken))
+                Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+            using (var dismissed = await ownerClient.DeleteAsync(
+                       path, TestContext.Current.CancellationToken))
+                Assert.Equal(HttpStatusCode.NoContent, dismissed.StatusCode);
+            Assert.Null(await ReadPendingId(connectionString, conversation.Id));
+
+            using var configuration = await ownerClient.GetAsync(
+                "/api/push/configuration", TestContext.Current.CancellationToken);
+            configuration.EnsureSuccessStatusCode();
+            using var configurationJson = await JsonDocument.ParseAsync(
+                await configuration.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken),
+                cancellationToken: TestContext.Current.CancellationToken);
+            Assert.False(configurationJson.RootElement.GetProperty("available").GetBoolean());
+            Assert.Equal(900,
+                configurationJson.RootElement.GetProperty("reminderSeconds").GetInt32());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task AdmittingUserTurnClearsPendingQuestionAndItsQueuedNotifications()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"notification-admission-{Guid.NewGuid():N}",
+            "Notification Admission User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var runId = Guid.NewGuid();
+            var executionId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var insert = new NpgsqlCommand("""
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                    VALUES (@run, @owner, @conversation, 'succeeded');
+                    INSERT INTO tool_executions (
+                        id, owner_user_id, agent_id, conversation_id, run_id,
+                        sequence, run_sequence, provider_call_id, provider_turn_id,
+                        provider_tool_name, provider_arguments_json,
+                        provider_result_content, command, status, exit_code, completed_at)
+                    VALUES (
+                        @execution, @owner, @agent, @conversation, @run,
+                        1, 1, 'pending-question', @turn,
+                        'ask_user', '{"prompt":"Continue?","choices":[{"label":"Yes"},{"label":"No"}]}',
+                        '{"status":"awaiting_user"}', 'ask_user', 'succeeded', 0,
+                        clock_timestamp());
+                    INSERT INTO pending_user_questions (
+                        conversation_id, owner_user_id, run_id, tool_execution_id)
+                    VALUES (@conversation, @owner, @run, @execution);
+                    INSERT INTO user_notification_events (
+                        owner_user_id, conversation_id, run_id,
+                        question_execution_id, kind)
+                    VALUES (@owner, @conversation, @run, @execution, 'needs_input');
+                    """, connection);
+                insert.Parameters.AddWithValue("run", runId);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                insert.Parameters.AddWithValue("agent", conversation.AgentId);
+                insert.Parameters.AddWithValue("conversation", conversation.Id);
+                insert.Parameters.AddWithValue("execution", executionId);
+                insert.Parameters.AddWithValue("turn", Guid.NewGuid());
+                await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            }
+
+            using var response = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/turns",
+                new { content = "Yes", requestId = $"answer-{Guid.NewGuid():N}" },
+                TestContext.Current.CancellationToken);
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+
+            await using var verify = new NpgsqlConnection(connectionString);
+            await verify.OpenAsync(TestContext.Current.CancellationToken);
+            await using var command = new NpgsqlCommand("""
+                SELECT
+                  EXISTS (SELECT 1 FROM pending_user_questions
+                          WHERE tool_execution_id=@execution),
+                  EXISTS (SELECT 1 FROM user_notification_events
+                          WHERE question_execution_id=@execution);
+                """, verify);
+            command.Parameters.AddWithValue("execution", executionId);
+            await using var reader = await command.ExecuteReaderAsync(
+                TestContext.Current.CancellationToken);
+            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+            Assert.False(reader.GetBoolean(0));
+            Assert.False(reader.GetBoolean(1));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task HistoricalQuestionBackfillRunsOnceAndNeverResurrectsDismissal()
+    {
+        var baseConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"harness_notifications_{Guid.NewGuid():N}";
+        await using (var connection = new NpgsqlConnection(baseConnectionString))
+        {
+            await connection.OpenAsync(TestContext.Current.CancellationToken);
+            await using var create = new NpgsqlCommand($"CREATE SCHEMA \"{schema}\";", connection);
+            await create.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+        }
+
+        try
+        {
+            var connectionString = new NpgsqlConnectionStringBuilder(baseConnectionString)
+            {
+                SearchPath = $"{schema},public"
+            }.ConnectionString;
+            var configuration = PostgresTestSupport.Configuration(
+                connectionString, $"notification-{Guid.NewGuid():N}", "Notification User");
+            var owner = await DatabaseInitializer.InitializeAsync(
+                configuration, TestContext.Current.CancellationToken);
+            var agentId = Guid.NewGuid();
+            var conversationId = Guid.NewGuid();
+            var runId = Guid.NewGuid();
+            var executionId = Guid.NewGuid();
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var insert = new NpgsqlCommand("""
+                    INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                    VALUES (@agent, @owner, 'Worker', 'Policy');
+                    INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                    VALUES (@conversation, @owner, @agent, 'Question');
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                    VALUES (@run, @owner, @conversation, 'succeeded');
+                    INSERT INTO tool_executions (
+                        id, owner_user_id, agent_id, conversation_id, run_id,
+                        sequence, run_sequence, provider_call_id, provider_turn_id,
+                        provider_tool_name, provider_arguments_json,
+                        provider_result_content, command, status, exit_code, completed_at)
+                    VALUES (
+                        @execution, @owner, @agent, @conversation, @run,
+                        1, 1, 'historical-question', @turn,
+                        'ask_user', '{"prompt":"Continue?","choices":[{"label":"Yes"},{"label":"No"}]}',
+                        '{"status":"awaiting_user"}', 'ask_user', 'succeeded', 0,
+                        clock_timestamp());
+                    DELETE FROM harness_schema_migrations
+                    WHERE name='2026-09-04-pending-user-question-backfill';
+                    """, connection);
+                insert.Parameters.AddWithValue("agent", agentId);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                insert.Parameters.AddWithValue("conversation", conversationId);
+                insert.Parameters.AddWithValue("run", runId);
+                insert.Parameters.AddWithValue("execution", executionId);
+                insert.Parameters.AddWithValue("turn", Guid.NewGuid());
+                await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            }
+
+            _ = await DatabaseInitializer.InitializeAsync(
+                configuration, TestContext.Current.CancellationToken);
+            Assert.Equal(executionId, await ReadPendingId(connectionString, conversationId));
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var dismiss = new NpgsqlCommand(
+                    "DELETE FROM pending_user_questions WHERE conversation_id=@conversation",
+                    connection);
+                dismiss.Parameters.AddWithValue("conversation", conversationId);
+                Assert.Equal(1, await dismiss.ExecuteNonQueryAsync(
+                    TestContext.Current.CancellationToken));
+            }
+
+            _ = await DatabaseInitializer.InitializeAsync(
+                configuration, TestContext.Current.CancellationToken);
+            Assert.Null(await ReadPendingId(connectionString, conversationId));
+        }
+        finally
+        {
+            await using var connection = new NpgsqlConnection(baseConnectionString);
+            await connection.OpenAsync(TestContext.Current.CancellationToken);
+            await using var drop = new NpgsqlCommand(
+                $"DROP SCHEMA \"{schema}\" CASCADE;", connection);
+            await drop.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+        }
+    }
+
+    private static async Task<Guid?> ReadPendingId(
+        string connectionString, Guid conversationId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT tool_execution_id FROM pending_user_questions WHERE conversation_id=@conversation",
+            connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return (Guid?)await command.ExecuteScalarAsync(TestContext.Current.CancellationToken);
+    }
+
+    private static async Task<Guid> InsertPendingQuestionAsync(
+        string connectionString, Guid ownerId, ConversationResponse conversation)
+    {
+        var runId = Guid.NewGuid();
+        var executionId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await using var insert = new NpgsqlCommand("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, status)
+            VALUES (@run, @owner, @conversation, 'succeeded');
+            INSERT INTO tool_executions (
+                id, owner_user_id, agent_id, conversation_id, run_id,
+                sequence, run_sequence, provider_call_id, provider_turn_id,
+                provider_tool_name, provider_arguments_json,
+                provider_result_content, command, status, exit_code, completed_at)
+            VALUES (
+                @execution, @owner, @agent, @conversation, @run,
+                1, 1, 'pending-question', @turn,
+                'ask_user', '{"prompt":"Continue?","choices":[{"label":"Yes"},{"label":"No"}]}',
+                '{"status":"awaiting_user"}', 'ask_user', 'succeeded', 0,
+                clock_timestamp());
+            INSERT INTO pending_user_questions (
+                conversation_id, owner_user_id, run_id, tool_execution_id)
+            VALUES (@conversation, @owner, @run, @execution);
+            """, connection);
+        insert.Parameters.AddWithValue("run", runId);
+        insert.Parameters.AddWithValue("owner", ownerId);
+        insert.Parameters.AddWithValue("agent", conversation.AgentId);
+        insert.Parameters.AddWithValue("conversation", conversation.Id);
+        insert.Parameters.AddWithValue("execution", executionId);
+        insert.Parameters.AddWithValue("turn", Guid.NewGuid());
+        await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+        return executionId;
+    }
+
+    private static async Task<bool> ExistsAsync(
+        string connectionString, string sql, Guid id)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", id);
+        return (bool)(await command.ExecuteScalarAsync(
+            TestContext.Current.CancellationToken))!;
+    }
+}

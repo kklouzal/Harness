@@ -97,6 +97,12 @@ h3 { margin: 0; color: #c7d5d1; font-size: 0.78rem; letter-spacing: 0.08em; text
 }
 .primary-navigation button:hover, .icon-button:hover { color: var(--color-text); background: var(--color-surface-hover); }
 .primary-navigation button[aria-current="page"] { border-color: #46cdb3; color: #06110f; background: var(--color-accent); }
+.nav-attention-count { display: inline-grid; min-width: 1.15rem; height: 1.15rem; margin-left: 0.35rem; place-items: center; padding: 0 0.25rem; border-radius: 999px; color: #201400; background: #fbbf24; font-size: 0.65rem; }
+.primary-navigation button[aria-current="page"] .nav-attention-count { color: #fff7d6; background: #854d0e; }
+.notification-toasts { display: grid; position: fixed; top: 3.75rem; right: 1rem; z-index: 30; width: min(23rem, calc(100vw - 2rem)); gap: 0.5rem; }
+.notification-toasts button { display: grid; gap: 0.2rem; padding: 0.75rem 0.85rem; border: 1px solid #4d988b; border-radius: 0.55rem; color: var(--color-text); text-align: left; background: #102722; box-shadow: 0 0.8rem 2.5rem rgba(0, 0, 0, 0.45); }
+.notification-toasts button:hover { border-color: #5eead4; background: #153c34; }
+.notification-toasts span { color: var(--color-muted-strong); font-size: 0.75rem; }
 
 .system-status { position: relative; min-width: 0; margin-left: auto; }
 .system-status > summary {
@@ -263,6 +269,8 @@ h3 { margin: 0; color: #c7d5d1; font-size: 0.78rem; letter-spacing: 0.08em; text
 .workspace-row small { margin-top: 0.15rem; color: var(--color-muted); font-size: 0.68rem; }
 .row-arrow { color: #58706a; font-size: 1rem; }
 .workspace-row[aria-current="true"] .row-arrow { color: var(--color-accent-soft); }
+.workspace-row.conversation-needs-input { grid-template-columns: minmax(0, 1fr) auto; box-shadow: inset 3px 0 #fbbf24; }
+.needs-input-label { padding: 0.15rem 0.35rem; border-radius: 999px; color: #fde68a; background: #422006; font-size: 0.62rem; font-weight: 800; white-space: nowrap; }
 
 .wiki-search { padding: var(--space-3); border-bottom: 1px solid var(--color-border); }
 .wiki-maintenance { display: grid; gap: 0.25rem; padding: var(--space-3); border-bottom: 1px solid var(--color-border); background: var(--color-surface); }
@@ -471,6 +479,13 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .storage-metrics dd { margin: 0.25rem 0 0; overflow-wrap: anywhere; color: var(--color-text); font-size: 0.8rem; font-weight: 700; }
 .storage-policy-note { padding-top: var(--space-3); border-top: 1px solid var(--color-border); }
 .settings-success { padding: 0.55rem; border: 1px solid #397f72; border-radius: var(--radius-control); color: var(--color-success); background: #10251f; }
+.desktop-notification-settings { display: grid; gap: 0.8rem; }
+.desktop-notification-settings p { margin: 0.35rem 0 0; line-height: 1.45; }
+.desktop-notification-settings fieldset { display: grid; gap: 0.45rem; margin: 0; padding: 0.7rem; border: 1px solid var(--color-border); border-radius: var(--radius-control); }
+.desktop-notification-settings legend { color: var(--color-muted-strong); font-size: 0.72rem; }
+.desktop-notification-settings label { display: flex; align-items: flex-start; gap: 0.5rem; font-size: 0.78rem; }
+.desktop-notification-settings input { flex: none; }
+.desktop-notification-settings > button { justify-self: start; }
 .provider-auth-card { border-color: var(--color-border-strong); }
 .provider-auth-card .surface-header { align-items: center; }
 .provider-auth-card .secondary-button, .provider-auth-login-flow .secondary-button { min-height: 2.15rem; padding: 0.35rem 0.55rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); font-size: 0.7rem; font-weight: 750; }
@@ -573,6 +588,7 @@ form button:disabled, .run-button:disabled, .danger-button:disabled { cursor: no
 .ask-user-custom textarea { min-height: 3.5rem; max-height: 10rem; margin: 0; resize: vertical; }
 .ask-user-submit { justify-self: start; min-width: 9rem; background: #0f766e; border-color: #2dd4bf; color: #ecfeff; }
 .ask-user-submit:hover:not(:disabled) { background: #0d9488; }
+.ask-user-actions { display: flex; align-items: center; gap: 0.5rem; }
 .ask-user-card fieldset:disabled .ask-user-choice { cursor: default; opacity: 0.68; }
 .ask-user-card fieldset:disabled .ask-user-choice:hover { border-color: #326d63; background: #0d211d; }
 .messages article.ask-user-queued { border-color: #635b3b; background: #211f16; box-shadow: inset 0.22rem 0 #eadc9d; }

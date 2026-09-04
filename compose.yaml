@@ -17,6 +17,9 @@ services:
       ASPNETCORE_URLS: http://+:8080
       TrustedLan__IdentityKey: ${HARNESS_TRUSTED_LAN_IDENTITY_KEY:-local-user}
       TrustedLan__DisplayName: ${HARNESS_TRUSTED_LAN_DISPLAY_NAME:-Local User}
+      WebPush__PublicKey: ${HARNESS_WEB_PUSH_PUBLIC_KEY:-}
+      WebPush__PrivateKey: ${HARNESS_WEB_PUSH_PRIVATE_KEY:-}
+      WebPush__Subject: ${HARNESS_WEB_PUSH_SUBJECT:-}
       ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=harness;Username=harness;Password=harness;Timeout=3
       RunWorker__MaxConcurrency: ${HARNESS_RUN_WORKER_MAX_CONCURRENCY:-4}
       LlamaCpp__BaseUrl: ${HARNESS_LLAMACPP_BASE_URL:-http://host.docker.internal:8081/}

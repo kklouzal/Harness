@@ -57,19 +57,15 @@ test('only the latest successful tool may project an ask_user question', () => {
   assert.deepEqual([...projectedQuestionExecutionIds([asked], [run({ status: 'running' })])], [])
 })
 
-test('only the latest succeeded run can have an active question', () => {
-  assert.equal(activeQuestionExecutionId([tool()], [run()]), 'tool-a')
-  assert.equal(activeQuestionExecutionId([tool()], [run({ status: 'running' })]), null)
+test('durable pending state keeps a question active across later runs', () => {
+  assert.equal(activeQuestionExecutionId([tool()], 'tool-a'), 'tool-a')
+  assert.equal(activeQuestionExecutionId([tool()], null), null)
+  assert.equal(activeQuestionExecutionId([tool({ status: 'running' })], 'tool-a'), null)
   assert.equal(activeQuestionExecutionId([
     tool(),
     tool({ id: 'tool-b', runId: 'run-b', question: null }),
-  ], [
-    run(),
-    run({ id: 'run-b', status: 'running', createdAt: '2026-01-01T00:01:00Z' }),
-  ]), null)
-  assert.equal(activeQuestionExecutionId([tool()], [run()], [{
-    role: 'user', runId: null, createdAt: '2026-01-01T00:00:04Z',
-  }]), null)
+  ], 'tool-a'), 'tool-a')
+  assert.equal(activeQuestionExecutionId([tool()], 'missing'), null)
 })
 
 test('question answers are readable ordinary user messages', () => {

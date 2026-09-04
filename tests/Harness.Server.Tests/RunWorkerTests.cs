@@ -3092,6 +3092,10 @@ public sealed class RunWorkerPostgreSqlTests
                 "Reply with one number.\n" +
                 "You may instead reply with a custom response.",
                 state.Messages[^1]);
+            Assert.NotNull(
+                await ReadPendingQuestionId(fixture.ConnectionString, fixture.ConversationId));
+            Assert.Equal("needs_input", await ReadRunNotificationKind(
+                fixture.ConnectionString, fixture.RunId));
         }
         finally
         {
@@ -3286,6 +3290,10 @@ public sealed class RunWorkerPostgreSqlTests
                 "2. Stable\n\n" +
                 "Reply with one number.",
                 state.Messages[^1]);
+            Assert.NotNull(
+                await ReadPendingQuestionId(fixture.ConnectionString, fixture.ConversationId));
+            Assert.Equal("needs_input", await ReadRunNotificationKind(
+                fixture.ConnectionString, fixture.RunId));
         }
         finally
         {
@@ -5344,6 +5352,30 @@ public sealed class RunWorkerPostgreSqlTests
                 reader.IsDBNull(10) ? null : reader.GetString(10)));
         }
         return rows.ToArray();
+    }
+
+    private static async Task<Guid?> ReadPendingQuestionId(
+        string connectionString, Guid conversationId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT tool_execution_id FROM pending_user_questions WHERE conversation_id=@conversation",
+            connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return (Guid?)await command.ExecuteScalarAsync();
+    }
+
+    private static async Task<string?> ReadRunNotificationKind(
+        string connectionString, Guid runId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT kind FROM user_notification_events WHERE run_id=@run_id",
+            connection);
+        command.Parameters.AddWithValue("run_id", runId);
+        return (string?)await command.ExecuteScalarAsync();
     }
 
     private sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : HttpMessageHandler

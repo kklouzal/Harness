@@ -26,7 +26,8 @@ internal sealed class ConversationTurnAdmissionService(
     IConfiguration configuration,
     ProviderPluginDescriptorCatalog providerPlugins,
     RunWorkerWakeSignal runWorkerWakeSignal,
-    AssistantDeltaBroadcaster deltaBroadcaster)
+    AssistantDeltaBroadcaster deltaBroadcaster,
+    UserNotificationBroadcaster? notificationBroadcaster = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -67,6 +68,7 @@ internal sealed class ConversationTurnAdmissionService(
             await transaction.CommitAsync(cancellationToken);
             runWorkerWakeSignal.Signal();
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+            notificationBroadcaster?.NotifyAttentionChanged(ownerUserId);
         }
         return outcome;
     }
@@ -203,6 +205,8 @@ internal sealed class ConversationTurnAdmissionService(
 
         var runId = Guid.NewGuid();
         var messageId = Guid.NewGuid();
+        _ = await PendingUserQuestionStore.ClearAsync(
+            connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         await using (var run = new NpgsqlCommand(runSql, connection, transaction))
         {
             run.Parameters.AddWithValue("id", runId);

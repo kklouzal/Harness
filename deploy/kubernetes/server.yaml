@@ -107,6 +107,24 @@ spec:
                 secretKeyRef:
                   name: harness-identity
                   key: display-name
+            - name: WebPush__PublicKey
+              valueFrom:
+                secretKeyRef:
+                  name: harness-web-push
+                  key: public-key
+                  optional: true
+            - name: WebPush__PrivateKey
+              valueFrom:
+                secretKeyRef:
+                  name: harness-web-push
+                  key: private-key
+                  optional: true
+            - name: WebPush__Subject
+              valueFrom:
+                secretKeyRef:
+                  name: harness-web-push
+                  key: subject
+                  optional: true
             - name: POSTGRES_HOST
               valueFrom:
                 secretKeyRef:

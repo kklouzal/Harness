@@ -25,28 +25,11 @@ export function projectedQuestionExecutionIds(
 
 export function activeQuestionExecutionId(
   tools: readonly ToolExecution[],
-  runs: readonly Run[],
-  messages: readonly Pick<Message, 'role' | 'runId' | 'createdAt'>[] = [],
+  pendingExecutionId: string | null,
 ): string | null {
-  const latestRun = runs.reduce<Run | null>((latest, run) => {
-    if (!latest) return run
-    const createdDifference = Date.parse(run.createdAt) - Date.parse(latest.createdAt)
-    return createdDifference > 0 || createdDifference === 0 && run.id.localeCompare(latest.id) > 0
-      ? run
-      : latest
-  }, null)
-  if (!latestRun || latestRun.status !== 'succeeded') return null
-
-  const lastTool = tools.reduce<ToolExecution | null>((latest, tool) => {
-    if (tool.runId !== latestRun.id || tool.status !== 'succeeded') return latest
-    return !latest || isLaterTool(tool, latest) ? tool : latest
-  }, null)
-  if (lastTool === null || lastTool.question === null) return null
-  const runCreatedAt = Date.parse(latestRun.createdAt)
-  const hasLaterStandaloneAnswer = messages.some((message) =>
-    message.role === 'user' && message.runId !== latestRun.id &&
-    Date.parse(message.createdAt) > runCreatedAt)
-  return hasLaterStandaloneAnswer ? null : lastTool.id
+  if (pendingExecutionId === null) return null
+  const tool = tools.find((candidate) => candidate.id === pendingExecutionId)
+  return tool?.status === 'succeeded' && tool.question !== null ? tool.id : null
 }
 
 export function questionTerminalMessageIds(

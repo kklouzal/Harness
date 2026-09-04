@@ -41,7 +41,15 @@ public sealed class DatabaseInitializerPostgreSqlTests
                       AND conname='memory_maintenance_runs_conversation_scope_fkey'),
                   to_regclass('runs_channel_failure_projection_idx') IS NOT NULL,
                   to_regclass('channel_outbox_presentation_work_idx') IS NOT NULL,
-                  to_regclass('channel_outbox_sending_lease_idx') IS NOT NULL;
+                  to_regclass('channel_outbox_sending_lease_idx') IS NOT NULL,
+                  to_regclass('pending_user_questions') IS NOT NULL,
+                  to_regclass('user_notification_events') IS NOT NULL,
+                  to_regclass('web_push_subscriptions') IS NOT NULL,
+                  EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid='user_notification_events'::regclass
+                      AND conname='user_notification_events_question_execution_fkey'),
+                  EXISTS (SELECT 1 FROM harness_schema_migrations
+                    WHERE name='2026-09-04-pending-user-question-backfill');
                 """, verifyConnection);
             verify.Parameters.AddWithValue("owner", owner.Id);
             await using var reader = await verify.ExecuteReaderAsync();
@@ -54,6 +62,11 @@ public sealed class DatabaseInitializerPostgreSqlTests
             Assert.True(reader.GetBoolean(5));
             Assert.True(reader.GetBoolean(6));
             Assert.True(reader.GetBoolean(7));
+            Assert.True(reader.GetBoolean(8));
+            Assert.True(reader.GetBoolean(9));
+            Assert.True(reader.GetBoolean(10));
+            Assert.True(reader.GetBoolean(11));
+            Assert.True(reader.GetBoolean(12));
         }
         finally
         {

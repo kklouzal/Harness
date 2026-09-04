@@ -5001,6 +5001,201 @@ internal sealed class DatabaseInitializer(
             byte_length, sha256, content OR DELETE ON message_attachments
         FOR EACH ROW EXECUTE FUNCTION harness_enqueue_attachment_memory_index();
 
+        -- Questions are interaction state, not merely a projection of the newest run.
+        -- Keeping one durable row per conversation prevents internal wake/event runs from
+        -- silently superseding an unanswered ask_user call.
+        CREATE UNIQUE INDEX IF NOT EXISTS tool_executions_question_scope_idx
+            ON tool_executions (id, owner_user_id, conversation_id, run_id);
+        CREATE TABLE IF NOT EXISTS pending_user_questions (
+            conversation_id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            run_id uuid NOT NULL,
+            tool_execution_id uuid NOT NULL UNIQUE,
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            reminder_due_at timestamp with time zone NOT NULL
+                DEFAULT (clock_timestamp() + interval '900 seconds'),
+            reminded_at timestamp with time zone,
+            FOREIGN KEY (conversation_id, owner_user_id)
+                REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            FOREIGN KEY (tool_execution_id, owner_user_id, conversation_id, run_id)
+                REFERENCES tool_executions (id, owner_user_id, conversation_id, run_id)
+                ON DELETE CASCADE,
+            CHECK (reminded_at IS NULL OR reminded_at >= created_at)
+        );
+        CREATE INDEX IF NOT EXISTS pending_user_questions_reminder_idx
+            ON pending_user_questions (reminder_due_at, conversation_id)
+            WHERE reminded_at IS NULL;
+
+        CREATE TABLE IF NOT EXISTS harness_schema_migrations (
+            name text PRIMARY KEY CHECK (
+                name=btrim(name) AND char_length(name) BETWEEN 1 AND 200),
+            applied_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
+        );
+
+        -- Conservatively recover the latest unanswered historical question. Internal
+        -- wake and cron turns do not count as human answers. The migration marker is
+        -- essential: a dismissed question must never be resurrected on a later restart.
+        WITH first_application AS (
+            INSERT INTO harness_schema_migrations (name)
+            VALUES ('2026-09-04-pending-user-question-backfill')
+            ON CONFLICT (name) DO NOTHING
+            RETURNING name
+        )
+        INSERT INTO pending_user_questions (
+            conversation_id, owner_user_id, run_id, tool_execution_id,
+            created_at, reminder_due_at, reminded_at)
+        SELECT DISTINCT ON (candidate.conversation_id)
+               candidate.conversation_id, candidate.owner_user_id, candidate.run_id,
+               candidate.tool_execution_id, candidate.created_at,
+               candidate.created_at + interval '900 seconds',
+               CASE WHEN candidate.created_at + interval '900 seconds' <= clock_timestamp()
+                    THEN candidate.created_at + interval '900 seconds' ELSE NULL END
+        FROM (
+            SELECT te.conversation_id, te.owner_user_id, te.run_id,
+                   te.id AS tool_execution_id,
+                   COALESCE(te.completed_at, te.requested_at) AS created_at,
+                   r.created_at AS run_created_at
+            FROM tool_executions te
+            JOIN runs r ON r.id=te.run_id AND r.owner_user_id=te.owner_user_id
+            CROSS JOIN first_application
+            WHERE te.provider_tool_name='ask_user'
+              AND te.status='succeeded' AND r.status='succeeded'
+        ) candidate
+        WHERE NOT EXISTS (
+            SELECT 1 FROM runs later
+            WHERE later.owner_user_id=candidate.owner_user_id
+              AND later.conversation_id=candidate.conversation_id
+              AND (later.created_at, later.id) > (candidate.run_created_at, candidate.run_id)
+              AND NOT EXISTS (SELECT 1 FROM conversation_wakes wake
+                              WHERE wake.delivered_run_id=later.id)
+              AND NOT EXISTS (SELECT 1 FROM cron_job_runs cron
+                              WHERE cron.run_id=later.id))
+          AND NOT EXISTS (
+              SELECT 1 FROM messages later_message
+              WHERE later_message.owner_user_id=candidate.owner_user_id
+                AND later_message.conversation_id=candidate.conversation_id
+                AND later_message.role='user' AND later_message.run_id IS NULL
+                AND later_message.created_at > candidate.created_at)
+        ORDER BY candidate.conversation_id, candidate.created_at DESC,
+                 candidate.tool_execution_id DESC
+        ON CONFLICT (conversation_id) DO NOTHING;
+
+        CREATE TABLE IF NOT EXISTS user_notification_events (
+            id bigserial PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            conversation_id uuid NOT NULL,
+            run_id uuid,
+            question_execution_id uuid,
+            kind text NOT NULL CHECK (kind IN (
+                'needs_input', 'needs_input_reminder', 'turn_completed',
+                'turn_failed', 'turn_cancelled')),
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            published_at timestamp with time zone,
+            FOREIGN KEY (conversation_id, owner_user_id)
+                REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            CONSTRAINT user_notification_events_question_execution_fkey
+            FOREIGN KEY (question_execution_id, owner_user_id, conversation_id, run_id)
+                REFERENCES tool_executions (id, owner_user_id, conversation_id, run_id)
+                ON DELETE CASCADE,
+            CHECK ((kind IN ('needs_input', 'needs_input_reminder')) =
+                   (question_execution_id IS NOT NULL))
+        );
+        DO $$ BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid='user_notification_events'::regclass
+                  AND conname='user_notification_events_question_execution_fkey'
+            ) THEN
+                ALTER TABLE user_notification_events
+                    ADD CONSTRAINT user_notification_events_question_execution_fkey
+                    FOREIGN KEY (
+                        question_execution_id, owner_user_id, conversation_id, run_id)
+                    REFERENCES tool_executions (
+                        id, owner_user_id, conversation_id, run_id)
+                    ON DELETE CASCADE;
+            END IF;
+        END $$;
+        CREATE UNIQUE INDEX IF NOT EXISTS user_notification_events_run_kind_idx
+            ON user_notification_events (run_id, kind) WHERE run_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS user_notification_events_publish_idx
+            ON user_notification_events (created_at, id) WHERE published_at IS NULL;
+        CREATE INDEX IF NOT EXISTS user_notification_events_owner_idx
+            ON user_notification_events (owner_user_id, id DESC);
+
+        CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            endpoint text NOT NULL CHECK (
+                endpoint=btrim(endpoint) AND char_length(endpoint) BETWEEN 1 AND 4096),
+            p256dh text NOT NULL CHECK (
+                p256dh=btrim(p256dh) AND char_length(p256dh) BETWEEN 80 AND 200),
+            auth text NOT NULL CHECK (
+                auth=btrim(auth) AND char_length(auth) BETWEEN 16 AND 100),
+            notify_needs_input boolean NOT NULL DEFAULT TRUE,
+            notify_turn_completed boolean NOT NULL DEFAULT TRUE,
+            notify_turn_failed boolean NOT NULL DEFAULT TRUE,
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            UNIQUE (owner_user_id, endpoint),
+            UNIQUE (id, owner_user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS web_push_deliveries (
+            event_id bigint NOT NULL REFERENCES user_notification_events (id) ON DELETE CASCADE,
+            subscription_id uuid NOT NULL,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 5),
+            next_attempt_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            delivered_at timestamp with time zone,
+            abandoned_at timestamp with time zone,
+            last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 500),
+            PRIMARY KEY (event_id, subscription_id),
+            FOREIGN KEY (subscription_id, owner_user_id)
+                REFERENCES web_push_subscriptions (id, owner_user_id) ON DELETE CASCADE,
+            CHECK (NOT (delivered_at IS NOT NULL AND abandoned_at IS NOT NULL))
+        );
+        CREATE INDEX IF NOT EXISTS web_push_deliveries_pending_idx
+            ON web_push_deliveries (next_attempt_at, event_id, subscription_id)
+            WHERE delivered_at IS NULL AND abandoned_at IS NULL;
+
+        CREATE OR REPLACE FUNCTION harness_enqueue_run_notification()
+        RETURNS trigger LANGUAGE plpgsql AS $function$
+        DECLARE question_id uuid;
+        DECLARE notification_kind text;
+        BEGIN
+            IF OLD.status = NEW.status OR NEW.status NOT IN
+                ('succeeded', 'failed', 'cancelled') THEN
+                RETURN NEW;
+            END IF;
+            IF NEW.status='succeeded' THEN
+                SELECT tool_execution_id INTO question_id
+                FROM pending_user_questions
+                WHERE run_id=NEW.id AND owner_user_id=NEW.owner_user_id;
+                notification_kind := CASE WHEN question_id IS NULL
+                    THEN 'turn_completed' ELSE 'needs_input' END;
+            ELSIF NEW.status='failed' THEN
+                notification_kind := 'turn_failed';
+            ELSE
+                notification_kind := 'turn_cancelled';
+            END IF;
+            INSERT INTO user_notification_events (
+                owner_user_id, conversation_id, run_id,
+                question_execution_id, kind)
+            VALUES (NEW.owner_user_id, NEW.conversation_id, NEW.id,
+                    question_id, notification_kind)
+            ON CONFLICT (run_id, kind) WHERE run_id IS NOT NULL DO NOTHING;
+            RETURN NEW;
+        END
+        $function$;
+        DROP TRIGGER IF EXISTS runs_enqueue_user_notification ON runs;
+        CREATE TRIGGER runs_enqueue_user_notification
+        AFTER UPDATE OF status ON runs
+        FOR EACH ROW EXECUTE FUNCTION harness_enqueue_run_notification();
+
         INSERT INTO users (id, trusted_lan_identity_key, display_name)
         VALUES (@id, @identity_key, @display_name)
         ON CONFLICT (trusted_lan_identity_key) DO UPDATE

@@ -120,6 +120,9 @@ builder.Services.AddSingleton<ConversationCompactionMaintenance>();
 builder.Services.AddSingleton<RuntimeContextStatusService>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
+builder.Services.AddSingleton<UserNotificationBroadcaster>();
+builder.Services.AddSingleton(sp => WebPushSettings.FromConfiguration(
+    sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());
 builder.Services.AddSingleton<RunWorkerWakeSignal>();
 builder.Services.AddSingleton<ConversationTurnAdmissionService>();
@@ -133,6 +136,7 @@ builder.Services.AddSingleton<CronJobStore>();
 builder.Services.AddHostedService<RunWorker>();
 builder.Services.AddHostedService<ConversationWakeWorker>();
 builder.Services.AddHostedService<CronJobWorker>();
+builder.Services.AddHostedService<UserNotificationWorker>();
 builder.Services.AddSingleton<ExecJobWakeSignal>();
 builder.Services.AddSingleton<ExecJobCancellationCoordinator>();
 builder.Services.AddSingleton<ExecJobStore>();
@@ -340,6 +344,7 @@ app.MapMemoryWiki();
 app.MapStorageGovernance();
 app.MapProviderAuthentication();
 app.MapChannelManagement();
+app.MapUserNotifications();
 
 await app.RunAsync();
 

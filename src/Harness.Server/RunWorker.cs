@@ -626,7 +626,8 @@ internal sealed class RunWorker(
                         connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
                 }
                 await PersistSuccessAsync(
-                    connectionString, claim, runSequence, turn.AssistantContent, cancellationToken);
+                    connectionString, claim, runSequence, turn.AssistantContent,
+                    null, cancellationToken);
                 return;
             }
 
@@ -742,7 +743,9 @@ internal sealed class RunWorker(
                 {
                     await PersistSuccessAsync(
                         connectionString, claim, runSequence,
-                        result.TerminalContent, cancellationToken);
+                        result.TerminalContent,
+                        result.Question is null ? null : parsedCall.ExecutionId,
+                        cancellationToken);
                     return;
                 }
                 messages.Add(ToolResultMessage(
@@ -850,6 +853,7 @@ internal sealed class RunWorker(
         var toolSequence = 0;
         var runSequence = 1;
         string? pendingTerminalContent = null;
+        Guid? pendingQuestionExecutionId = null;
         var toolContext = new ToolExecutionContext(
             connectionString,
             claim,
@@ -948,6 +952,9 @@ internal sealed class RunWorker(
                     if (toolResult.TerminalContent is not null)
                     {
                         pendingTerminalContent = toolResult.TerminalContent;
+                        pendingQuestionExecutionId = toolResult.Question is null
+                            ? null
+                            : parsedCall.ExecutionId;
                     }
                     activityTracker?.ProviderProgress(claim.Id);
                     return new HarnessToolResult(
@@ -1117,6 +1124,7 @@ internal sealed class RunWorker(
                 terminalAssistantContent,
                 pendingTerminalContent is null ? result.OrderedOutput : null,
                 continuationFingerprint, systemPrompt,
+                pendingQuestionExecutionId,
                 cancellationToken);
             return;
         }
@@ -2109,6 +2117,7 @@ internal sealed class RunWorker(
         IReadOnlyList<HarnessOutputItem>? orderedOutput,
         string? continuationFingerprint,
         string expectedSystemPrompt,
+        Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(connectionString);
@@ -2201,6 +2210,9 @@ internal sealed class RunWorker(
                 connection, transaction, claim, runSequence, assistantContent,
                 reasoning: false, cancellationToken);
         }
+
+        await PersistPendingQuestionAsync(
+            connection, transaction, claim, pendingQuestionExecutionId, cancellationToken);
 
         await using (var command = new NpgsqlCommand("""
             UPDATE runs SET status = 'succeeded',
@@ -3030,6 +3042,7 @@ internal sealed class RunWorker(
         RunClaim claim,
         int runSequence,
         string content,
+        Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken)
     {
         const string insertSql = """
@@ -3068,6 +3081,9 @@ internal sealed class RunWorker(
             _ = reader.GetGuid(0);
         }
 
+        await PersistPendingQuestionAsync(
+            connection, transaction, claim, pendingQuestionExecutionId, cancellationToken);
+
         await using (var complete = new NpgsqlCommand(completeSql, connection, transaction))
         {
             complete.Parameters.AddWithValue("run_id", claim.Id);
@@ -3080,6 +3096,39 @@ internal sealed class RunWorker(
         }
 
         await transaction.CommitAsync(cancellationToken);
+    }
+
+    private static async Task PersistPendingQuestionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        RunClaim claim,
+        Guid? executionId,
+        CancellationToken cancellationToken)
+    {
+        if (executionId is null) return;
+        const string sql = """
+            INSERT INTO pending_user_questions (
+                conversation_id, owner_user_id, run_id, tool_execution_id)
+            SELECT conversation_id, owner_user_id, run_id, id
+            FROM tool_executions
+            WHERE id=@execution_id AND run_id=@run_id
+              AND owner_user_id=@owner_user_id
+              AND conversation_id=@conversation_id
+              AND provider_tool_name='ask_user' AND status='succeeded'
+            ON CONFLICT (conversation_id) DO UPDATE
+            SET owner_user_id=EXCLUDED.owner_user_id,
+                run_id=EXCLUDED.run_id,
+                tool_execution_id=EXCLUDED.tool_execution_id,
+                created_at=clock_timestamp(),
+                reminder_due_at=clock_timestamp() + interval '900 seconds',
+                reminded_at=NULL;
+            """;
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        AddActiveRunParameters(command, claim);
+        command.Parameters.AddWithValue("execution_id", executionId.Value);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException(
+                "The completed ask_user call could not be made pending.");
     }
 
     private static async Task PersistUsageAsync(

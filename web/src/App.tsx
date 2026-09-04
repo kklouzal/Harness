@@ -88,6 +88,23 @@ import { messageUsageLabel } from './messageUsage.ts'
 import { conciseTerminalRunStatus } from './runStatus.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import {
+  defaultPushPreferences,
+  disablePush,
+  enablePush,
+  inspectPushState,
+  isHarnessNotification,
+  isNotificationState,
+  notificationText,
+  readPushPreferences,
+  updatePushPreferences,
+  writePushPreferences,
+  type HarnessNotification,
+  type PendingUserQuestion,
+  type PushConfiguration,
+  type PushPreferences,
+  type PushUiState,
+} from './notifications.ts'
+import {
   isProviderProgress,
   providerMetricsLabel,
   providerProgressLabel,
@@ -235,6 +252,12 @@ const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 type SteerRunResponse = { disposition: 'steered' | 'restart' }
 
 export function App() {
+  const initialNotificationRouteRef = useRef<{ agentId: string; conversationId: string } | null>((() => {
+    const query = new URLSearchParams(window.location.search)
+    const agentId = query.get('agent')
+    const conversationId = query.get('conversation')
+    return agentId && conversationId ? { agentId, conversationId } : null
+  })())
   const [composerRecovery] = useState(() => {
     try {
       return { failed: false, session: recoverComposerSession(sessionStorage) }
@@ -273,6 +296,15 @@ export function App() {
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
+  const [pendingQuestions, setPendingQuestions] = useState<PendingUserQuestion[]>([])
+  const [toasts, setToasts] = useState<HarnessNotification[]>([])
+  const [pushConfiguration, setPushConfiguration] = useState<PushConfiguration | null>(null)
+  const [pushPreferences, setPushPreferences] = useState<PushPreferences>(() => {
+    try { return readPushPreferences(localStorage) } catch { return defaultPushPreferences }
+  })
+  const [pushState, setPushState] = useState<PushUiState>('checking')
+  const [pushBusy, setPushBusy] = useState(false)
+  const [pushStatus, setPushStatus] = useState<string | null>(null)
   const [storageStatus, setStorageStatus] = useState<StorageGovernanceStatus | null>(null)
   const [storageLoading, setStorageLoading] = useState(false)
   const [storageError, setStorageError] = useState<string | null>(null)
@@ -419,6 +451,7 @@ export function App() {
   const conversationLifecycleRef = useRef(0)
   const selectedConversationIdRef = useRef(selectedConversationId)
   const selectedAgentIdRef = useRef(selectedAgentId)
+  const agentsRef = useRef(agents)
   const explicitNavigationGenerationRef = useRef(0)
   const conversationSelectionVersionRef = useRef(0)
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -525,9 +558,11 @@ export function App() {
     () => projectedQuestionExecutionIds(toolExecutions, runs),
     [runs, toolExecutions],
   )
+  const pendingQuestionExecutionId = pendingQuestions.find((question) =>
+    question.conversationId === selectedConversationId)?.executionId ?? null
   const latestQuestionExecutionId = useMemo(
-    () => activeQuestionExecutionId(toolExecutions, runs, messages),
-    [messages, runs, toolExecutions],
+    () => activeQuestionExecutionId(toolExecutions, pendingQuestionExecutionId),
+    [pendingQuestionExecutionId, toolExecutions],
   )
   const queuedQuestionIds = useMemo(() => new Set(queuedTurns.flatMap((turn) =>
     turn.answerToQuestionId ? [turn.answerToQuestionId] : [])), [queuedTurns])
@@ -654,6 +689,7 @@ export function App() {
     selectedStatusProviderIdRef.current = selectedStatusProviderId
     selectedConversationIdRef.current = selectedConversationId
     selectedAgentIdRef.current = selectedAgentId
+    agentsRef.current = agents
     chatScrollKeyRef.current = `${selectedConversationId ?? 'none'}:${conversationReload}`
     composerSessionRef.current = composerSession
   })
@@ -1034,7 +1070,8 @@ export function App() {
     api<Agent[]>('/api/agents', { signal: controller.signal })
       .then((items) => {
         setAgents(items)
-        const firstAgent = items[0]
+        const requestedAgent = initialNotificationRouteRef.current?.agentId
+        const firstAgent = items.find((agent) => agent.id === requestedAgent) ?? items[0]
         if (firstAgent) setSelectedAgentId(firstAgent.id)
       })
       .catch((reason: Error) => !controller.signal.aborted &&
@@ -1050,6 +1087,83 @@ export function App() {
       })
 
     return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    let stopped = false
+    api<PushConfiguration>('/api/push/configuration')
+      .then(async (configuration) => {
+        if (stopped) return
+        setPushConfiguration(configuration)
+        try {
+          const state = await inspectPushState(configuration, pushPreferences)
+          if (!stopped) setPushState(state)
+        } catch {
+          if (!stopped) setPushState('error')
+        }
+      })
+      .catch(() => {
+        if (!stopped) setPushState('unavailable')
+      })
+    return () => { stopped = true }
+  }, [])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    api<unknown>('/api/notifications/state', { signal: controller.signal })
+      .then((state) => {
+        if (isNotificationState(state)) setPendingQuestions(state.pendingQuestions)
+      })
+      .catch(() => undefined)
+    const consumeAttention = (event: Event) => {
+      try {
+        const parsed: unknown = JSON.parse((event as MessageEvent).data)
+        if (isNotificationState(parsed)) setPendingQuestions(parsed.pendingQuestions)
+      } catch { /* A reconnect will replace malformed state. */ }
+    }
+    const consumeNotification = (event: Event) => {
+      try {
+        const parsed: unknown = JSON.parse((event as MessageEvent).data)
+        if (!isHarnessNotification(parsed)) return
+        setToasts((current) => current.some((item) => item.id === parsed.id)
+          ? current
+          : [...current.slice(-3), parsed])
+        window.setTimeout(() => setToasts((current) =>
+          current.filter((item) => item.id !== parsed.id)),
+        parsed.kind.startsWith('needs_input') ? 15_000 : 8_000)
+      } catch { /* Ignore an invalid transient event. */ }
+    }
+    const stop = openReconnectingEventSource(
+      () => new EventSource('/api/notifications/events'),
+      (events) => {
+        events.addEventListener('attention-state', consumeAttention)
+        events.addEventListener('notification', consumeNotification)
+      },
+      () => undefined,
+      () => undefined,
+    )
+    return () => {
+      controller.abort()
+      stop()
+    }
+  }, [])
+
+  useEffect(() => {
+    document.title = pendingQuestions.length > 0
+      ? `(${pendingQuestions.length}) Harness`
+      : 'Harness'
+    return () => { document.title = 'Harness' }
+  }, [pendingQuestions.length])
+
+  useEffect(() => {
+    const receive = (event: MessageEvent) => {
+      const value = event.data as { type?: unknown; conversationId?: unknown; agentId?: unknown }
+      if (value?.type !== 'harness-open-conversation' ||
+          typeof value.conversationId !== 'string' || typeof value.agentId !== 'string') return
+      openChannelConversation(value.agentId, value.conversationId)
+    }
+    navigator.serviceWorker?.addEventListener('message', receive)
+    return () => navigator.serviceWorker?.removeEventListener('message', receive)
   }, [])
 
   useEffect(() => {
@@ -1262,7 +1376,15 @@ export function App() {
           conversationListGenerationRef.current,
         )
         if (matchingPendingLoad) pendingUnsentNavigationRef.current = null
-        if (target) setSelectedConversationId(target.conversationId)
+        const initialRoute = initialNotificationRouteRef.current
+        const initialTarget = initialRoute?.agentId === selectedAgentId
+          ? items.find((conversation) => conversation.id === initialRoute.conversationId)
+          : null
+        if (initialTarget) {
+          initialNotificationRouteRef.current = null
+          window.history.replaceState(null, '', window.location.pathname)
+          setSelectedConversationId(initialTarget.id)
+        } else if (target) setSelectedConversationId(target.conversationId)
         else if (!matchingPendingLoad) {
           const firstConversation = items[0]
           if (firstConversation) setSelectedConversationId(firstConversation.id)
@@ -2358,6 +2480,71 @@ export function App() {
     setSelectedConversationId(conversationId)
   }
 
+  async function dismissQuestion(executionId: string) {
+    if (!selectedConversationId) return
+    const conversationId = selectedConversationId
+    try {
+      await api(`/api/conversations/${conversationId}/pending-question/${executionId}`, {
+        method: 'DELETE',
+      })
+      setPendingQuestions((current) => current.filter((question) =>
+        question.executionId !== executionId))
+    } catch (error) {
+      setChannelError('mutation', error instanceof Error ? error.message : 'Could not dismiss the question.',
+        { conversationId })
+    }
+  }
+
+  async function enableDesktopNotifications() {
+    if (!pushConfiguration || pushBusy) return
+    setPushBusy(true)
+    setPushStatus(null)
+    try {
+      await enablePush(pushConfiguration, pushPreferences)
+      setPushState('enabled')
+      setPushStatus('Desktop notifications enabled for this browser.')
+    } catch (error) {
+      setPushState('Notification' in window && Notification.permission === 'denied'
+        ? 'denied' : 'error')
+      setPushStatus(error instanceof Error ? error.message : 'Desktop notifications could not be enabled.')
+    } finally {
+      setPushBusy(false)
+    }
+  }
+
+  async function disableDesktopNotifications() {
+    if (pushBusy) return
+    setPushBusy(true)
+    setPushStatus(null)
+    try {
+      await disablePush()
+      setPushState('disabled')
+      setPushStatus('Desktop notifications disabled for this browser.')
+    } catch (error) {
+      setPushState('error')
+      setPushStatus(error instanceof Error ? error.message : 'Desktop notifications could not be disabled.')
+    } finally {
+      setPushBusy(false)
+    }
+  }
+
+  async function saveDesktopNotificationPreferences(next: PushPreferences) {
+    setPushPreferences(next)
+    try { writePushPreferences(localStorage, next) } catch { /* Settings still apply this session. */ }
+    if (pushState !== 'enabled') return
+    setPushBusy(true)
+    setPushStatus(null)
+    try {
+      await updatePushPreferences(next)
+      setPushStatus('Notification preferences saved.')
+    } catch (error) {
+      setPushState('error')
+      setPushStatus(error instanceof Error ? error.message : 'Notification preferences could not be saved.')
+    } finally {
+      setPushBusy(false)
+    }
+  }
+
   async function loadRuntimeSettings() {
     setSettingsLoading(true)
     setSettingsError(null)
@@ -2777,7 +2964,7 @@ export function App() {
   }
 
   function openChannelConversation(agentId: string, conversationId: string) {
-    if (!agents.some((agent) => agent.id === agentId)) return
+    if (!agentsRef.current.some((agent) => agent.id === agentId)) return
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = {
       generation: ++unsentNavigationGenerationRef.current,
@@ -2879,6 +3066,8 @@ export function App() {
               type="button"
             >
               {workspaceViews[viewId].label}
+              {viewId === 'chat' && pendingQuestions.length > 0 &&
+                <span className="nav-attention-count" aria-label={`${pendingQuestions.length} conversations need input`}>{pendingQuestions.length}</span>}
             </button>
           ))}
         </nav>
@@ -2906,6 +3095,18 @@ export function App() {
           </dl>
         </details>
       </header>
+
+      {toasts.length > 0 && <aside aria-label="Notifications" className="notification-toasts">
+        {toasts.map((notification) => {
+          const copy = notificationText(notification)
+          return <button key={notification.id} onClick={() => {
+            openChannelConversation(notification.agentId, notification.conversationId)
+            setToasts((current) => current.filter((item) => item.id !== notification.id))
+          }} type="button">
+            <strong>{copy.title}</strong><span>{copy.body}</span>
+          </button>
+        })}
+      </aside>}
 
       <div className="error-list">
         {bootstrapError && <p className="error" role="alert">{bootstrapError}</p>}
@@ -3207,6 +3408,27 @@ export function App() {
                 <div><strong>Voice providers</strong><p>Speech-to-text and text-to-speech defaults are independent and provider-neutral. Voice channels can consume them without coupling channel adapters to a specific inference server.</p></div>
                 <div className="form-actions"><button disabled={!providers.some((provider) => provider.isDefaultSpeechToText) || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(), 'DELETE', 'clear-speech-to-text', 'Speech-to-text default cleared.')} type="button">Clear STT default</button><button disabled={!providers.some((provider) => provider.isDefaultTextToSpeech) || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(), 'DELETE', 'clear-text-to-speech', 'Text-to-speech default cleared.')} type="button">Clear TTS default</button></div>
               </section>
+              <section aria-labelledby="desktop-notifications-title">
+                <WorkspaceHeader eyebrow="Attention" meta="No provider call is made by reminders." title="Desktop notifications" titleId="desktop-notifications-title" />
+                <div className={`${workspaceClasses.surface} desktop-notification-settings`}>
+                  <div>
+                    <strong>{pushState === 'enabled' ? 'Enabled in this browser' : 'Optional browser notifications'}</strong>
+                    <p>Harness always shows in-app attention badges and toasts. Web Push can also notify you when this page is closed; unanswered questions receive one reminder after 15 minutes.</p>
+                    {pushState === 'unavailable' && <p className="muted">Closed-browser notifications require the configured HTTPS Harness address and a browser with Web Push support.</p>}
+                    {pushState === 'denied' && <p className="error">Notifications are blocked in this browser’s site permissions.</p>}
+                    {pushStatus && <p className={pushState === 'error' ? 'error' : 'settings-success'} role="status">{pushStatus}</p>}
+                  </div>
+                  <fieldset disabled={pushBusy || pushState === 'unavailable' || pushState === 'denied'}>
+                    <legend>Notify me when</legend>
+                    <label><input checked={pushPreferences.notifyNeedsInput} onChange={(event) => void saveDesktopNotificationPreferences({ ...pushPreferences, notifyNeedsInput: event.target.checked })} type="checkbox" /> An agent needs input, including the one-time reminder</label>
+                    <label><input checked={pushPreferences.notifyTurnCompleted} onChange={(event) => void saveDesktopNotificationPreferences({ ...pushPreferences, notifyTurnCompleted: event.target.checked })} type="checkbox" /> A turn completes</label>
+                    <label><input checked={pushPreferences.notifyTurnFailed} onChange={(event) => void saveDesktopNotificationPreferences({ ...pushPreferences, notifyTurnFailed: event.target.checked })} type="checkbox" /> A turn fails or is cancelled</label>
+                  </fieldset>
+                  {pushState === 'enabled'
+                    ? <button disabled={pushBusy} onClick={() => void disableDesktopNotifications()} type="button">{pushBusy ? 'Saving…' : 'Disable desktop notifications'}</button>
+                    : <button disabled={pushBusy || pushState === 'checking' || pushState === 'unavailable' || pushState === 'denied'} onClick={() => void enableDesktopNotifications()} type="button">{pushBusy ? 'Enabling…' : 'Enable desktop notifications'}</button>}
+                </div>
+              </section>
               <section aria-labelledby="completion-headroom-title">
                 <WorkspaceHeader eyebrow="Generation capacity" meta="Reserved in the context window for each new assistant response." title="Context headroom" titleId="completion-headroom-title" />
                 <form className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} onSubmit={saveRuntimeSettings}>
@@ -3422,12 +3644,15 @@ export function App() {
                 {conversations.map((conversation) => (
                   <button
                     aria-current={conversation.id === selectedConversationId ? 'true' : undefined}
-                    className={workspaceClasses.row}
+                    className={`${workspaceClasses.row}${pendingQuestions.some((question) =>
+                      question.conversationId === conversation.id) ? ' conversation-needs-input' : ''}`}
                     key={conversation.id}
                     onClick={() => selectConversation(conversation.id)}
                     type="button"
                   >
                     <strong>{conversation.title}</strong>
+                    {pendingQuestions.some((question) => question.conversationId === conversation.id) &&
+                      <span className="needs-input-label">Needs input</span>}
                   </button>
                 ))}
               </div>
@@ -3598,6 +3823,7 @@ export function App() {
                         ? 'active'
                         : queuedQuestionIds.has(questionTool.id) ? 'queued' : 'closed'}
                       onAnswer={answerQuestion}
+                      onDismiss={(executionId) => void dismissQuestion(executionId)}
                       timestamp={message.createdAt}
                       tool={questionTool}
                     />
