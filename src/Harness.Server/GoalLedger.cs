@@ -174,12 +174,23 @@ internal static class GoalLedgerContract
             }
             """).RootElement.Clone());
 
-    internal static GoalLedger Parse(string json)
+    internal static GoalLedger Parse(string json) => Parse(json, GoalLedgerSettings.MaxLedgerBytes);
+
+    internal static GoalLedger ParseStored(string json)
+    {
+        // jsonb adds formatting whitespace on read. Bound that representation
+        // separately, then enforce the original compact storage contract.
+        var ledger = Parse(json, GoalLedgerSettings.MaxProviderResponseBytes);
+        _ = Serialize(ledger);
+        return ledger;
+    }
+
+    private static GoalLedger Parse(string json, int maximumBytes)
     {
         if (string.IsNullOrWhiteSpace(json))
             throw new ProviderProtocolException(
                 "Goal-ledger provider returned empty output.");
-        if (Encoding.UTF8.GetByteCount(json) > GoalLedgerSettings.MaxLedgerBytes)
+        if (Encoding.UTF8.GetByteCount(json) > maximumBytes)
             throw new ProviderProtocolException("Goal-ledger provider output exceeded its size limit.");
         try
         {

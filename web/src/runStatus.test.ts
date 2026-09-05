@@ -1,6 +1,26 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { conciseTerminalRunStatus } from './runStatus.ts'
+import { conciseTerminalRunStatus, reconcileRuns } from './runStatus.ts'
+
+test('delayed REST responses never regress newer live run lifecycle observations', () => {
+  const base = { id: 'run', createdAt: '2026-09-05T00:00:00Z' }
+  for (const status of ['running', 'succeeded', 'failed', 'cancelled'] as const) {
+    const current = { ...base, status }
+    assert.deepEqual(reconcileRuns([current], [{ ...base, status: 'queued' }]), [current])
+    if (status !== 'running') {
+      assert.deepEqual(reconcileRuns([current], [{ ...base, status: 'running' }]), [current])
+    }
+  }
+})
+
+test('run reconciliation advances state and retains stable chronological ordering', () => {
+  const old = { id: 'old', createdAt: '2026-09-04T00:00:00Z', status: 'running' as const }
+  const next = { id: 'next', createdAt: '2026-09-05T00:00:00Z', status: 'queued' as const }
+  const completed = { ...old, status: 'succeeded' as const, totalTokens: 42 }
+  assert.deepEqual(reconcileRuns([next, old], [completed]), [completed, next])
+  assert.deepEqual(reconcileRuns([completed], [{ ...completed, totalTokens: 43 }]),
+    [{ ...completed, totalTokens: 43 }])
+})
 
 test('concise run status preserves failures and cancellations without verbose timestamps or usage', () => {
   assert.equal(conciseTerminalRunStatus('failed', 'Provider disconnected.'), 'Run failed: Provider disconnected.')

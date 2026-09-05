@@ -8,6 +8,88 @@ namespace Harness.Server.Tests;
 public sealed class ExecInteractiveToolTests
 {
     [Fact]
+    public async Task RetiredSessionJoinsModelReadAndAllowsAlreadyResolvedReadersToFinish()
+    {
+        var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-u");
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add("import sys; sys.stdin.buffer.read(5)");
+        Assert.True(helper.Start());
+        await using var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
+        session.Start();
+        var pendingRead = session.ReadForModelAsync(30, TestContext.Current.CancellationToken);
+
+        await session.DisposeAsync();
+        var pendingResult = await pendingRead;
+        var finalRead = await session.ReadAsync(0, 0, TestContext.Current.CancellationToken);
+        var finalModelRead = await session.ReadForModelAsync(0, TestContext.Current.CancellationToken);
+        var finalClose = await session.CloseAndReadForModelAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal("terminated", pendingResult.Status);
+        Assert.Equal("terminated", finalRead.Status);
+        Assert.Equal("terminated", finalModelRead.Status);
+        Assert.Equal("terminated", finalClose.Status);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClosingManagerJoinsAndRetiresAnInFlightSessionStart(bool closeAll)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var agentId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+        await using var manager = new InteractiveSessionManager((_, _, _, _) =>
+        {
+            entered.TrySetResult();
+            release.Task.WaitAsync(TestContext.Current.CancellationToken).GetAwaiter().GetResult();
+            var info = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            info.ArgumentList.Add("-u");
+            info.ArgumentList.Add("-c");
+            info.ArgumentList.Add("import sys; sys.stdin.buffer.read(5)");
+            return info;
+        });
+        var start = Task.Run(() => manager.ExecuteAsync(
+            agentId, runId, Path.GetTempPath(),
+            new ExecInteractiveTool.Arguments("start", "helper", null, null, null, false, 0, null, null),
+            1, TestContext.Current.CancellationToken));
+        await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        var close = closeAll ? manager.CloseAllAsync() : manager.CloseRunAsync(agentId, runId);
+        try
+        {
+            Assert.False(close.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        var result = await start.WaitAsync(TestContext.Current.CancellationToken);
+        await close.WaitAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal("execution_failed", result.Status);
+        Assert.Contains("closed", result.Error, StringComparison.Ordinal);
+        Assert.Empty(manager.List(agentId, runId));
+    }
+
+    [Fact]
     public void DefinitionAdvertisesOneStrictActionBasedToolWithBoundedResources()
     {
         var schema = ExecInteractiveTool.ToolDefinition.InputSchema;

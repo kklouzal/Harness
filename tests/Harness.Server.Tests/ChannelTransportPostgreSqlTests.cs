@@ -11,6 +11,124 @@ namespace Harness.Server.Tests;
 public sealed class ChannelTransportPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task EditedSourceRejectsStaleCompletionAndRetryResults()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-stale-results-{Guid.NewGuid():N}", "Channel stale results"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { }));
+            foreach (var operation in new[] { "finish", "response", "retry" })
+            {
+                await inbox.ReceiveAsync(account, Envelope(operation, "allowed", "original"),
+                    CancellationToken.None);
+                var stale = Require(await inbox.ClaimAsync(CancellationToken.None));
+                await mutations.ReceiveAsync(account, new(
+                    $"edit:{operation}", "edit", operation, "server", "channel", "revised"),
+                    CancellationToken.None);
+                if (operation == "finish")
+                    Assert.False(await inbox.FinishAsync(stale, "failed", "old_failure",
+                        "obsolete error", CancellationToken.None));
+                else if (operation == "response")
+                    Assert.False(await inbox.FinishWithResponseAsync(stale, "failed",
+                        "old_failure", "obsolete response", CancellationToken.None));
+                else
+                    await inbox.RequeueAsync(stale, TimeSpan.FromHours(1), "old_retry",
+                        CancellationToken.None);
+                var current = Require(await inbox.ClaimAsync(CancellationToken.None));
+                Assert.Equal(stale.Id, current.Id);
+                Assert.Equal("revised", current.Content);
+                Assert.Equal(stale.TurnRevision + 1, current.TurnRevision);
+                Assert.False(await inbox.FinishAsync(stale, "failed", "late_failure", null,
+                    CancellationToken.None));
+                Assert.False(await inbox.FinishWithResponseAsync(stale, "failed",
+                    "late_failure", "late response", CancellationToken.None));
+                await inbox.RequeueAsync(stale, TimeSpan.Zero, "late_retry", CancellationToken.None);
+                Assert.Equal("processing", await ScalarAsync<string>(connectionString,
+                    "SELECT status FROM channel_inbound_events WHERE id=@id", current.Id));
+                Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                    "SELECT count(*)::integer FROM channel_outbox WHERE source_event_id=@id", current.Id));
+                Assert.True(await inbox.FinishAsync(current, "ignored", "test_complete", null,
+                    CancellationToken.None));
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task AttachmentFailureAfterNativeEditRetriesTheRevisedMessage()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-edit-download-{Guid.NewGuid():N}", "Channel edit download"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id, AttachmentPlugin.Type);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+            var account = new ChannelAccountContext(accountId, owner.Id, AttachmentPlugin.Type,
+                JsonSerializer.SerializeToElement(new { }));
+            var plugin = new AttachmentPlugin([]);
+            var ingress = new ChannelAttachmentIngressService(
+                factory.Services.GetRequiredService<IConfiguration>(), factory.Services,
+                new ChannelAdapterCatalog([plugin]));
+            var worker = CreateInboxWorker(factory, inbox, ingress);
+            Exception[] failures = [
+                new ChannelAttachmentUnavailableException("download failed", retryable: false),
+                new ChannelAttachmentUnavailableException("download retry", retryable: true),
+                new ChannelAttachmentLimitException("too large"),
+                new ChannelProtocolException("invalid download")];
+            for (var index = 0; index < failures.Length; index++)
+            {
+                var nativeId = $"download-{index}";
+                var failure = failures[index];
+                plugin.BeforeDownload = async token =>
+                {
+                    // Deterministic interleaving at the awaited native download.
+                    await mutations.ReceiveAsync(account, new(
+                        $"edit:{nativeId}", "edit", nativeId, "server", "channel",
+                        "continue without that file", []), token);
+                    throw failure;
+                };
+                await inbox.ReceiveAsync(account, Envelope(nativeId, "allowed", "inspect file") with
+                {
+                    Attachments = [new("file", "file.txt", "file", "text/plain", null,
+                        new("server", "channel", null))]
+                }, CancellationToken.None);
+                var stale = Require(await inbox.ClaimAsync(CancellationToken.None));
+                await worker.ProcessAsync(stale, CancellationToken.None);
+                Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                    "SELECT count(*)::integer FROM channel_outbox WHERE source_event_id=@id", stale.Id));
+                var current = Require(await inbox.ClaimAsync(CancellationToken.None));
+                Assert.Equal(stale.Id, current.Id);
+                Assert.Empty(current.Attachments);
+                await worker.ProcessAsync(current, CancellationToken.None);
+                var runId = await ScalarAsync<Guid>(connectionString,
+                    "SELECT run_id FROM channel_inbound_events WHERE id=@id", current.Id);
+                Assert.Equal("continue without that file", await ScalarAsync<string>(connectionString,
+                    "SELECT content FROM messages WHERE run_id=@id AND role='user'", runId));
+                await CompleteRunAsync(connectionString, runId, owner.Id, conversation.Id, "done");
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task NativeMutationsConvergeAcrossQueueAndRunningRunAndProjectOutboundFiles()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -85,7 +203,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 CancellationToken.None);
             var fifoFirst = Require(await inbox.ClaimAsync(CancellationToken.None));
             Assert.Equal("fifo-first", fifoFirst.NativeMessageId);
-            await inbox.RequeueAsync(fifoFirst.Id, TimeSpan.FromMinutes(1),
+            await inbox.RequeueAsync(fifoFirst, TimeSpan.FromMinutes(1),
                 "waiting_for_active_run", CancellationToken.None);
             Assert.Null(await inbox.ClaimAsync(CancellationToken.None));
             await ExecuteAsync(connectionString, """
@@ -93,13 +211,13 @@ public sealed class ChannelTransportPostgreSqlTests
                 SET available_at=clock_timestamp()
                 WHERE id=@id;
                 """, fifoFirst.Id, owner.Id);
-            Assert.Equal(fifoFirst.Id,
-                Require(await inbox.ClaimAsync(CancellationToken.None)).Id);
-            await inbox.FinishAsync(fifoFirst.Id, "ignored", "test_complete", null,
+            var reclaimedFirst = Require(await inbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal(fifoFirst.Id, reclaimedFirst.Id);
+            await inbox.FinishAsync(reclaimedFirst, "ignored", "test_complete", null,
                 CancellationToken.None);
             var fifoSecond = Require(await inbox.ClaimAsync(CancellationToken.None));
             Assert.Equal("fifo-second", fifoSecond.NativeMessageId);
-            await inbox.FinishAsync(fifoSecond.Id, "ignored", "test_complete", null,
+            await inbox.FinishAsync(fifoSecond, "ignored", "test_complete", null,
                 CancellationToken.None);
 
             await inbox.ReceiveAsync(account, Envelope("queued", "allowed", "queued original"),
@@ -2589,12 +2707,13 @@ public sealed class ChannelTransportPostgreSqlTests
 
     private static ChannelInboxWorker CreateInboxWorker(
         DatabaseApplicationFactory factory,
-        ChannelInboxStore inbox) => new(
+        ChannelInboxStore inbox,
+        ChannelAttachmentIngressService? attachmentIngress = null) => new(
         inbox,
         factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
         factory.Services.GetRequiredService<IChannelConversationControl>(),
         factory.Services.GetRequiredService<ChannelCommandService>(),
-        factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
+        attachmentIngress ?? factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
         factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
         factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
         factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
@@ -2613,6 +2732,7 @@ public sealed class ChannelTransportPostgreSqlTests
         internal const string Type = "attachment-test";
         internal byte[] Bytes { get; set; } = bytes;
         internal int DownloadCount { get; private set; }
+        internal Func<CancellationToken, Task>? BeforeDownload { get; set; }
 
         public ChannelPluginDescriptor Descriptor { get; } = new(
             Type, "Attachment test",
@@ -2628,6 +2748,7 @@ public sealed class ChannelTransportPostgreSqlTests
             CancellationToken cancellationToken)
         {
             DownloadCount++;
+            if (BeforeDownload is not null) await BeforeDownload(cancellationToken);
             await destination.WriteAsync(Bytes, cancellationToken);
         }
     }

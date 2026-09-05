@@ -572,8 +572,6 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                    OR r.provider_name IS NULL
                    OR r.provider_type IS NULL
                    OR r.provider_model IS NULL
-                   OR (r.provider_configuration = '{}'::jsonb
-                       AND r.provider_base_url IS NOT NULL)
                    OR r.provider_request_timeout_seconds IS NULL);
 
             UPDATE conversation_compactions cc
@@ -593,9 +591,26 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                    OR cc.provider_name IS NULL
                    OR cc.provider_type IS NULL
                    OR cc.provider_model IS NULL
-                   OR (cc.provider_configuration = '{}'::jsonb
-                       AND cc.provider_base_url IS NOT NULL)
                    OR cc.provider_request_timeout_seconds IS NULL);
+
+            -- Pre-plugin snapshots only carried a transport URL. Reconstruct their
+            -- configuration from that snapshot, never from today's provider/default:
+            -- the original registry entry may have changed or been deleted.
+            UPDATE runs
+            SET provider_configuration = CASE
+                WHEN provider_base_url IS NULL THEN '{}'::jsonb
+                ELSE jsonb_build_object('baseUrl', provider_base_url)
+                END
+            WHERE provider_configuration IS NULL
+               OR (provider_configuration = '{}'::jsonb AND provider_base_url IS NOT NULL);
+
+            UPDATE conversation_compactions
+            SET provider_configuration = CASE
+                WHEN provider_base_url IS NULL THEN '{}'::jsonb
+                ELSE jsonb_build_object('baseUrl', provider_base_url)
+                END
+            WHERE provider_configuration IS NULL
+               OR (provider_configuration = '{}'::jsonb AND provider_base_url IS NOT NULL);
 
             CREATE TRIGGER conversation_compactions_success_immutable
                 BEFORE UPDATE OR DELETE ON conversation_compactions

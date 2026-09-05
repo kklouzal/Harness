@@ -158,8 +158,8 @@ internal sealed class ChannelInboxStore(
             reader.GetInt32(22), reader.GetInt32(23));
     }
 
-    internal async Task FinishAsync(
-        Guid id,
+    internal async Task<bool> FinishAsync(
+        ChannelInboundReceipt receipt,
         string status,
         string disposition,
         string? error,
@@ -167,22 +167,29 @@ internal sealed class ChannelInboxStore(
     {
         const string sql = """
             UPDATE channel_inbound_events
-            SET status = @status, disposition = @disposition, error = @error,
+            SET status = CASE WHEN turn_revision=@revision THEN @status ELSE 'received' END,
+                disposition = CASE WHEN turn_revision=@revision THEN @disposition ELSE 'source_changed' END,
+                error = CASE WHEN turn_revision=@revision THEN @error ELSE NULL END,
+                available_at = CASE WHEN turn_revision=@revision THEN available_at ELSE clock_timestamp() END,
                 lease_until = NULL, updated_at = clock_timestamp()
-            WHERE id = @id AND status = 'processing';
+            WHERE id=@id AND owner_user_id=@owner AND status='processing'
+              AND attempt_count=@attempt
+            RETURNING status=@status;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("id", id);
+        AddReceiptParameters(command, receipt);
         command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("disposition", disposition);
         AddNullableText(command, "error", error is null ? null : Bound(error, 1_000));
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        var applied = await command.ExecuteScalarAsync(cancellationToken);
+        if (applied is not null) wakeSignal.Signal();
+        return applied is true;
     }
 
-    internal async Task FinishWithResponseAsync(
-        Guid id,
+    internal async Task<bool> FinishWithResponseAsync(
+        ChannelInboundReceipt receipt,
         string status,
         string disposition,
         string content,
@@ -191,13 +198,17 @@ internal sealed class ChannelInboxStore(
         const string sql = """
             WITH finished AS (
                 UPDATE channel_inbound_events
-                SET status = @status, disposition = @disposition, error = NULL,
+                SET status = CASE WHEN turn_revision=@revision THEN @status ELSE 'received' END,
+                    disposition = CASE WHEN turn_revision=@revision THEN @disposition ELSE 'source_changed' END,
+                    error = NULL,
+                    available_at = CASE WHEN turn_revision=@revision THEN available_at ELSE clock_timestamp() END,
                     lease_until = NULL, updated_at = clock_timestamp()
-                WHERE id = @id AND status = 'processing'
+                WHERE id=@id AND owner_user_id=@owner AND status='processing'
+                  AND attempt_count=@attempt
                 RETURNING id, owner_user_id, account_id, conversation_kind,
                           native_scope_id, native_conversation_id, native_thread_id,
-                          native_user_id, native_group_id
-            )
+                          native_user_id, native_group_id, status
+            ), response AS (
             INSERT INTO channel_outbox (
                 id, owner_user_id, account_id, source_event_id, conversation_kind,
                 native_scope_id, native_conversation_id, native_thread_id,
@@ -208,39 +219,54 @@ internal sealed class ChannelInboxStore(
                    CASE WHEN conversation_kind='direct' THEN native_user_id ELSE NULL END,
                    native_group_id, @content, true
             FROM finished
-            ON CONFLICT DO NOTHING;
+            WHERE status=@status
+            ON CONFLICT DO NOTHING
+            RETURNING id
+            )
+            SELECT status=@status FROM finished;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("id", id);
+        AddReceiptParameters(command, receipt);
         command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("disposition", disposition);
         command.Parameters.AddWithValue("content", content);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
+        var applied = await command.ExecuteScalarAsync(cancellationToken);
+        if (applied is not null) wakeSignal.Signal();
+        return applied is true;
     }
 
     internal async Task RequeueAsync(
-        Guid id,
+        ChannelInboundReceipt receipt,
         TimeSpan delay,
         string disposition,
         CancellationToken cancellationToken)
     {
         const string sql = """
             UPDATE channel_inbound_events
-            SET status = 'received', disposition = @disposition,
-                available_at = clock_timestamp() + @delay,
+            SET status = 'received',
+                disposition = CASE WHEN turn_revision=@revision THEN @disposition ELSE 'source_changed' END,
+                available_at = clock_timestamp() + CASE WHEN turn_revision=@revision THEN @delay ELSE interval '0' END,
                 lease_until = NULL, updated_at = clock_timestamp()
-            WHERE id = @id AND status = 'processing';
+            WHERE id=@id AND owner_user_id=@owner AND status='processing'
+              AND attempt_count=@attempt;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("id", id);
+        AddReceiptParameters(command, receipt);
         command.Parameters.AddWithValue("disposition", disposition);
         command.Parameters.AddWithValue("delay", delay);
-        await command.ExecuteNonQueryAsync(cancellationToken);
-        wakeSignal.Signal();
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
+    }
+
+    private static void AddReceiptParameters(NpgsqlCommand command, ChannelInboundReceipt receipt)
+    {
+        command.Parameters.AddWithValue("id", receipt.Id);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        command.Parameters.AddWithValue("attempt", receipt.AttemptCount);
+        command.Parameters.AddWithValue("revision", receipt.TurnRevision);
     }
 
     internal string ConnectionString => _connectionString;
@@ -302,7 +328,7 @@ internal sealed class ChannelInboxWorker(
                         receipt.Id);
                     try
                     {
-                        await store.RequeueAsync(receipt.Id, TimeSpan.FromSeconds(2),
+                        await store.RequeueAsync(receipt, TimeSpan.FromSeconds(2),
                             "storage_retry", stoppingToken);
                     }
                     catch (Exception requeueException) when (
@@ -318,7 +344,7 @@ internal sealed class ChannelInboxWorker(
                 {
                     logger.LogWarning(exception,
                         "Channel inbound event {EventId} failed", receipt.Id);
-                    await store.FinishAsync(receipt.Id, "failed", "processing_error",
+                    await store.FinishAsync(receipt, "failed", "processing_error",
                         exception.Message, stoppingToken);
                 }
             }
@@ -333,13 +359,13 @@ internal sealed class ChannelInboxWorker(
         var prepared = await subconversationRouter.EnsureAsync(receipt, cancellationToken);
         if (prepared.Status == ChannelRoutePreparationStatus.DeniedOrNotFound)
         {
-            await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
+            await store.FinishAsync(receipt, "ignored", "not_authorized",
                 null, cancellationToken);
             return;
         }
         if (prepared.Status == ChannelRoutePreparationStatus.ProviderUnavailable)
         {
-            await store.FinishWithResponseAsync(receipt.Id, "failed",
+            await store.FinishWithResponseAsync(receipt, "failed",
                 "provider_unavailable",
                 "Harness could not create this sub-conversation because the binding's chat provider is unavailable.",
                 cancellationToken);
@@ -355,30 +381,30 @@ internal sealed class ChannelInboxWorker(
             {
                 case ChannelConversationRotationStatus.Started:
                 case ChannelConversationRotationStatus.Replayed:
-                    await store.FinishWithResponseAsync(receipt.Id, "admitted",
+                    await store.FinishWithResponseAsync(receipt, "admitted",
                         "conversation_rotated", "Started a fresh Harness conversation.",
                         cancellationToken);
                     return;
                 case ChannelConversationRotationStatus.Busy:
-                    await store.FinishWithResponseAsync(receipt.Id, "failed",
+                    await store.FinishWithResponseAsync(receipt, "failed",
                         "conversation_busy",
                         "The current Harness conversation is still running. Try /new again when it finishes.",
                         cancellationToken);
                     return;
                 case ChannelConversationRotationStatus.ProviderUnavailable:
-                    await store.FinishWithResponseAsync(receipt.Id, "failed",
+                    await store.FinishWithResponseAsync(receipt, "failed",
                         "provider_unavailable",
                         "A fresh Harness conversation could not be started because its agent has no available chat provider.",
                         cancellationToken);
                     return;
                 case ChannelConversationRotationStatus.SubconversationRequired:
-                    await store.FinishWithResponseAsync(receipt.Id, "failed",
+                    await store.FinishWithResponseAsync(receipt, "failed",
                         "invalid_subconversation",
                         "Start a fresh conversation from inside an individual sub-conversation.",
                         cancellationToken);
                     return;
                 case ChannelConversationRotationStatus.DeniedOrNotFound:
-                    await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
+                    await store.FinishAsync(receipt, "ignored", "not_authorized",
                         null, cancellationToken);
                     return;
                 default:
@@ -392,11 +418,11 @@ internal sealed class ChannelInboxWorker(
             var outcome = await commandService.ExecuteAsync(receipt, cancellationToken);
             if (!outcome.Authorized)
             {
-                await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
+                await store.FinishAsync(receipt, "ignored", "not_authorized",
                     null, cancellationToken);
                 return;
             }
-            await store.FinishWithResponseAsync(receipt.Id, "admitted",
+            await store.FinishWithResponseAsync(receipt, "admitted",
                 outcome.Disposition, outcome.Response!, cancellationToken);
             return;
         }
@@ -412,13 +438,12 @@ internal sealed class ChannelInboxWorker(
         {
             if (exception.Retryable && receipt.AttemptCount < 5)
             {
-                await store.RequeueAsync(receipt.Id,
+                await store.RequeueAsync(receipt,
                     TimeSpan.FromSeconds(1 << receipt.AttemptCount),
                     "attachment_retry", cancellationToken);
                 return;
             }
-            await DiscardAttachmentsAsync(receipt, cancellationToken);
-            await store.FinishWithResponseAsync(receipt.Id, "failed",
+            await FailWithResponseAsync(receipt,
                 "attachment_unavailable",
                 "Harness could not securely download one or more attached files.",
                 cancellationToken);
@@ -426,8 +451,7 @@ internal sealed class ChannelInboxWorker(
         }
         catch (ChannelAttachmentLimitException)
         {
-            await DiscardAttachmentsAsync(receipt, cancellationToken);
-            await store.FinishWithResponseAsync(receipt.Id, "failed",
+            await FailWithResponseAsync(receipt,
                 "attachment_limit",
                 "Harness accepts at most 8 attached files, 10 MiB per file, and 25 MiB total.",
                 cancellationToken);
@@ -435,8 +459,7 @@ internal sealed class ChannelInboxWorker(
         }
         catch (ChannelProtocolException)
         {
-            await DiscardAttachmentsAsync(receipt, cancellationToken);
-            await store.FinishWithResponseAsync(receipt.Id, "failed",
+            await FailWithResponseAsync(receipt,
                 "attachment_unavailable",
                 "Harness could not securely download one or more attached files.",
                 cancellationToken);
@@ -446,8 +469,7 @@ internal sealed class ChannelInboxWorker(
             exception is UnsupportedChannelTypeException
                 or UnsupportedChannelCapabilityException)
         {
-            await DiscardAttachmentsAsync(receipt, cancellationToken);
-            await store.FinishWithResponseAsync(receipt.Id, "failed",
+            await FailWithResponseAsync(receipt,
                 "provider_unavailable",
                 "Harness could not accept the attached files because their channel adapter is unavailable.",
                 cancellationToken);
@@ -465,29 +487,27 @@ internal sealed class ChannelInboxWorker(
                     receipt.OwnerUserId, admission.ConversationId!.Value);
                 break;
             case ConversationTurnAdmissionStatus.Busy:
-                await store.RequeueAsync(receipt.Id, TimeSpan.FromSeconds(1),
+                await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
                     "waiting_for_active_run", cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.WakePending:
-                await store.RequeueAsync(receipt.Id, TimeSpan.FromSeconds(1),
+                await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
                     "waiting_for_conversation_wake", cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.NotFound:
-                await DiscardAttachmentsAsync(receipt, cancellationToken);
-                await store.FinishAsync(receipt.Id, "ignored", "not_authorized",
-                    null, cancellationToken);
+                if (await store.FinishAsync(receipt, "ignored", "not_authorized",
+                        null, cancellationToken))
+                    await DiscardAttachmentsAsync(receipt, cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.ProviderDisabled:
             case ConversationTurnAdmissionStatus.ProviderUnsupported:
-                await DiscardAttachmentsAsync(receipt, cancellationToken);
-                await store.FinishWithResponseAsync(receipt.Id, "failed",
+                await FailWithResponseAsync(receipt,
                     "provider_unavailable",
                     "Harness could not accept that message because the bound agent has no available chat provider.",
                     cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.AttachmentConflict:
-                await DiscardAttachmentsAsync(receipt, cancellationToken);
-                await store.FinishWithResponseAsync(receipt.Id, "failed",
+                await FailWithResponseAsync(receipt,
                     "attachment_route_changed",
                     "Harness could not attach those files because the bound conversation changed while they were downloading.",
                     cancellationToken);
@@ -638,6 +658,20 @@ internal sealed class ChannelInboxWorker(
         }
         await transaction.CommitAsync(cancellationToken);
         return outcome;
+    }
+
+    private async Task FailWithResponseAsync(
+        ChannelInboundReceipt receipt,
+        string disposition,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        // Finish atomically checks the claim and source revision. A native edit
+        // observed during download must retry its new content, not inherit this
+        // receipt's failure or lose its staged attachments.
+        if (await store.FinishWithResponseAsync(
+                receipt, "failed", disposition, content, cancellationToken))
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
     }
 
     private async Task DiscardAttachmentsAsync(

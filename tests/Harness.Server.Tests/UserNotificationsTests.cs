@@ -113,6 +113,80 @@ public sealed class UserNotificationsTests
         foreach (var subscription in accepted.Skip(1)) subscription!.Dispose();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DroppedAttentionInvalidationRefreshesOnNextOrdinaryNotification(bool needsInput)
+    {
+        using var broadcaster = new UserNotificationBroadcaster();
+        var owner = Guid.NewGuid();
+        using var subscription = broadcaster.Subscribe(owner)!;
+        var notification = new UserNotification(
+            1, owner, "turn_complete", Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            null, "Conversation", "Agent", DateTime.UtcNow);
+
+        // Repeat after consuming the dirty bit: a drop during a snapshot read
+        // must require another refresh, not get cleared by the earlier refresh.
+        for (var pass = 0; pass < 2; pass++)
+        {
+            for (var invalidation = 0; invalidation < 2; invalidation++)
+            {
+                if (needsInput)
+                    broadcaster.Publish(owner, notification with { Kind = "needs_input" });
+                else
+                    broadcaster.NotifyAttentionChanged(owner);
+            }
+            for (var index = 0; index < 64; index++)
+                broadcaster.Publish(owner, notification);
+
+            Assert.True(subscription.Reader.TryRead(out var item));
+            Assert.False(item!.InvalidatesAttention);
+            Assert.True(subscription.ShouldRefreshAttention(item));
+            while (subscription.Reader.TryRead(out item))
+                Assert.False(subscription.ShouldRefreshAttention(item));
+        }
+    }
+
+    [Fact]
+    public void OrdinaryNotificationOverflowDoesNotRequireAttentionQuery()
+    {
+        using var broadcaster = new UserNotificationBroadcaster();
+        var owner = Guid.NewGuid();
+        using var subscription = broadcaster.Subscribe(owner)!;
+        var notification = new UserNotification(
+            1, owner, "turn_complete", Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            null, "Conversation", "Agent", DateTime.UtcNow);
+        for (var index = 0; index < 128; index++)
+            broadcaster.Publish(owner, notification);
+
+        var count = 0;
+        while (subscription.Reader.TryRead(out var item))
+        {
+            Assert.False(subscription.ShouldRefreshAttention(item));
+            count++;
+        }
+        Assert.Equal(64, count);
+        Assert.False(subscription.ConsumeDroppedAttention());
+    }
+
+    [Fact]
+    public void HeartbeatCanRecoverDroppedAttentionAfterQueueIsDrained()
+    {
+        using var broadcaster = new UserNotificationBroadcaster();
+        var owner = Guid.NewGuid();
+        using var subscription = broadcaster.Subscribe(owner)!;
+        var notification = new UserNotification(
+            1, owner, "turn_complete", Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            null, "Conversation", "Agent", DateTime.UtcNow);
+        broadcaster.NotifyAttentionChanged(owner);
+        for (var index = 0; index < 64; index++)
+            broadcaster.Publish(owner, notification);
+        while (subscription.Reader.TryRead(out _)) { }
+
+        Assert.True(subscription.ConsumeDroppedAttention());
+        Assert.False(subscription.ConsumeDroppedAttention());
+    }
+
     [Fact]
     public void ClientNotificationJsonOmitsServerOwnershipAndPushPayloadIsBounded()
     {

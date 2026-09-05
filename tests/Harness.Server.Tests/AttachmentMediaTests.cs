@@ -87,6 +87,33 @@ public sealed class AttachmentMediaTests
     }
 
     [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    public void SemanticTextBudgetTruncatesOnlyAtUnicodeScalarBoundaries(int remainingBytes)
+    {
+        var first = new string('a', AttachmentIndexProjection.MaxTextBytesPerAttachment - remainingBytes);
+        var second = new string('b', AttachmentIndexProjection.MaxTextBytesPerAttachment);
+        var projection = AttachmentIndexProjection.Build("Reference files.",
+        [
+            new("first.txt", "file", "text/plain", first.Length, new string('a', 64),
+                System.Text.Encoding.UTF8.GetBytes(first), false),
+            new("second.txt", "file", "text/plain", second.Length, new string('b', 64),
+                System.Text.Encoding.UTF8.GetBytes(second), false),
+            new("third.txt", "file", "text/plain", 5, new string('c', 64),
+                System.Text.Encoding.UTF8.GetBytes("😀z"), false)
+        ]);
+
+        var expected = remainingBytes >= 4 ? "😀" : "";
+        expected += remainingBytes == 5 ? "z" : AttachmentIndexProjection.TruncationMarker;
+        Assert.EndsWith("  text:\n" + expected, projection, StringComparison.Ordinal);
+        Assert.True(new System.Text.UTF8Encoding(false, true).GetByteCount(projection)
+            <= AttachmentIndexProjection.MaxProjectionBytes);
+    }
+
+    [Theory]
     [InlineData("inbox")]
     [InlineData("outbox")]
     public void ManagedCopyDeletionAcceptsConfiguredRootSymlink(string managedDirectory)

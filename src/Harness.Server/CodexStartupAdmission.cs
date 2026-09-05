@@ -33,11 +33,13 @@ internal sealed record CodexVersionProbeResult(int ExitCode, string StandardOutp
 internal sealed class CodexVersionProbe : ICodexVersionProbe
 {
     private const int MaxOutputBytes = 4_096;
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
 
     public async Task<CodexVersionProbeResult> ProbeAsync(
         string executablePath,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var startInfo = new ProcessStartInfo
         {
             FileName = executablePath,
@@ -60,10 +62,51 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe
             throw new CodexStartupAdmissionException("Codex executable is missing or cannot be started.", exception);
         }
 
-        var stdoutTask = ReadBoundedAsync(process.StandardOutput, cancellationToken);
-        var stderrTask = ReadBoundedAsync(process.StandardError, cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
-        return new(process.ExitCode, await stdoutTask, await stderrTask);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        lifetime.CancelAfter(ProbeTimeout);
+        var stdoutTask = ReadBoundedAsync(process.StandardOutput, lifetime.Token);
+        var stderrTask = ReadBoundedAsync(process.StandardError, lifetime.Token);
+        var exitTask = process.WaitForExitAsync(lifetime.Token);
+        Task[] tasks = [stdoutTask, stderrTask, exitTask];
+        try
+        {
+            // Observe either pipe failure immediately, before a writer can block on
+            // the pipe that is no longer being drained.
+            var pending = tasks.ToList();
+            while (pending.Count != 0)
+            {
+                var completed = await Task.WhenAny(pending);
+                await completed;
+                pending.Remove(completed);
+            }
+            return new(process.ExitCode, await stdoutTask, await stderrTask);
+        }
+        catch (Exception failure)
+        {
+            await lifetime.CancelAsync();
+            try
+            {
+                try
+                {
+                    if (!process.HasExited) process.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException) when (process.HasExited) { }
+                await process.WaitForExitAsync(CancellationToken.None);
+            }
+            catch (Exception cleanupFailure)
+            {
+                throw new AggregateException("Codex version probe failed and its process could not be stopped.",
+                    failure, cleanupFailure);
+            }
+            finally
+            {
+                try { await Task.WhenAll(tasks); }
+                catch { /* All reader/exit failures are observed; preserve the original failure. */ }
+            }
+            if (failure is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                throw new CodexStartupAdmissionException("Codex version probe exceeded its 10-second timeout.", failure);
+            throw;
+        }
     }
 
     private static async Task<string> ReadBoundedAsync(StreamReader reader, CancellationToken cancellationToken)

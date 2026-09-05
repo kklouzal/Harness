@@ -26,13 +26,7 @@ internal sealed class RunCancellationCoordinator : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
-            if (!_entries.TryGetValue(runId, out var entry))
-            {
-                entry = new Entry();
-                _entries.Add(runId, entry);
-            }
-
-            entry.Source.Cancel();
+            if (_entries.TryGetValue(runId, out var entry)) entry.Source.Cancel();
         }
     }
 

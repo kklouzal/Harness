@@ -527,7 +527,8 @@ internal sealed class MemoryMaintenanceCoordinator(
             if (Encoding.UTF8.GetByteCount(source) > MaxSourceUtf8Bytes) return false;
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(
-                    provider, Prompt(systemPrompt, source), cancellationToken));
+                    provider, Prompt(systemPrompt, source),
+                    new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
             return promptTokens <= promptLimit;
         }
         if (candidates.Count == 0) return 0;
@@ -575,7 +576,8 @@ internal sealed class MemoryMaintenanceCoordinator(
             if (Encoding.UTF8.GetByteCount(source) > MaxSourceUtf8Bytes) return false;
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(
-                    provider, Prompt(systemPrompt, source), cancellationToken));
+                    provider, Prompt(systemPrompt, source),
+                    new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
             return promptTokens <= promptLimit;
         }
         var low = 1;
@@ -613,7 +615,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         var emptyPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await metrics.CountPlainPromptTokensAsync(provider,
                 Prompt(systemPrompt, SerializeDreamSource([], DreamStage(systemPrompt))),
-                cancellationToken));
+                new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
         var usablePayloadTokens = contextMaximum
             - MaxDreamCompletionTokens - emptyPromptTokens;
         if (usablePayloadTokens < 1)
@@ -650,7 +652,8 @@ internal sealed class MemoryMaintenanceCoordinator(
             if (Encoding.UTF8.GetByteCount(source) > MaxSourceUtf8Bytes) return false;
             var tokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(
-                    provider, Prompt(ConsolidationSystemPrompt, source), cancellationToken));
+                    provider, Prompt(ConsolidationSystemPrompt, source),
+                    new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
             return tokens <= promptLimit;
         }
         var count = candidates.Count;
@@ -689,7 +692,8 @@ internal sealed class MemoryMaintenanceCoordinator(
                 "Memory maintenance provider context capability was unavailable.");
         var emptyTokens = ProviderResultContract.ValidatePromptTokenCount(
             await metrics.CountPlainPromptTokensAsync(
-                provider, Prompt(systemPrompt, emptySource), cancellationToken));
+                provider, Prompt(systemPrompt, emptySource),
+                new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
         var usable = contextMaximum - MaxConsolidationCompletionTokens - emptyTokens;
         if (usable < 1)
             throw new ProviderContextUnavailableException(
@@ -741,7 +745,8 @@ internal sealed class MemoryMaintenanceCoordinator(
             if (Encoding.UTF8.GetByteCount(source) > MaxSourceUtf8Bytes) return false;
             var tokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(provider,
-                    Prompt(ConsolidationChunkSystemPrompt, source), cancellationToken));
+                    Prompt(ConsolidationChunkSystemPrompt, source),
+                    new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
             return tokens <= promptLimit;
         }
         if (await Fits(runeEnds.Count)) return remaining;

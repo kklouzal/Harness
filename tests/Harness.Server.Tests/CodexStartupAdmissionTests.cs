@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Xunit;
 
@@ -117,6 +118,107 @@ public sealed class CodexStartupAdmissionTests : IDisposable
         Assert.Equal(["app-server", "--stdio"], options.Arguments);
         Assert.Equal(_home, options.Environment!["CODEX_HOME"]);
         Assert.Equal("/work", options.WorkingDirectory);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VersionProbeStopsAndJoinsProcessWhenEitherOutputPipeExceedsLimit(bool stderr)
+    {
+        var executable = Path.Combine(_home, "codex-version-probe-continuous");
+        await WriteExecutableAsync(executable,
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"$0.pid\"\n"
+            + "while :; do printf '012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789'; done"
+            + (stderr ? " >&2\n" : "\n"));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            var error = await Assert.ThrowsAsync<CodexStartupAdmissionException>(() =>
+                new CodexVersionProbe().ProbeAsync(executable, deadline.Token));
+
+            Assert.Contains("exceeded", error.Message, StringComparison.Ordinal);
+            AssertProcessExited(executable);
+        }
+        finally { StopProbeIfRunning(executable); }
+    }
+
+    [Fact]
+    public async Task VersionProbeDeadlineStopsAndJoinsProcess()
+    {
+        var executable = Path.Combine(_home, "codex-version-probe-timeout");
+        await WriteExecutableAsync(executable,
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"$0.pid\"\nexec /bin/sleep 60\n");
+        using var safetyDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        try
+        {
+            var error = await Assert.ThrowsAsync<CodexStartupAdmissionException>(() =>
+                new CodexVersionProbe().ProbeAsync(executable, safetyDeadline.Token));
+
+            Assert.Contains("10-second timeout", error.Message, StringComparison.Ordinal);
+            Assert.IsAssignableFrom<OperationCanceledException>(error.InnerException);
+            Assert.False(safetyDeadline.IsCancellationRequested);
+            AssertProcessExited(executable);
+        }
+        finally { StopProbeIfRunning(executable); }
+    }
+
+    [Fact]
+    public async Task VersionProbeCallerCancellationStopsAndJoinsProcess()
+    {
+        var executable = Path.Combine(_home, "codex-version-probe-cancel");
+        await WriteExecutableAsync(executable,
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"$0.pid\"\nwhile :; do :; done\n");
+        using var cancellation = new CancellationTokenSource();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var probe = new CodexVersionProbe().ProbeAsync(executable, cancellation.Token);
+        try
+        {
+            while (!File.Exists(executable + ".pid"))
+                await Task.Delay(10, deadline.Token);
+            await cancellation.CancelAsync();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probe);
+            AssertProcessExited(executable);
+        }
+        finally
+        {
+            await cancellation.CancelAsync();
+            StopProbeIfRunning(executable);
+            try { await probe; }
+            catch { /* The expected failure has already been asserted; join before fixture cleanup. */ }
+        }
+    }
+
+    private static async Task WriteExecutableAsync(string path, string contents)
+    {
+        await File.WriteAllTextAsync(path, contents);
+        if (OperatingSystem.IsLinux())
+            File.SetUnixFileMode(path,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    private static void AssertProcessExited(string executable)
+    {
+        var pid = int.Parse(File.ReadAllText(executable + ".pid"));
+        Process process;
+        try { process = Process.GetProcessById(pid); }
+        catch (ArgumentException) { return; }
+        using (process) Assert.True(process.HasExited, "Version probe left its process running.");
+    }
+
+    private static void StopProbeIfRunning(string executable)
+    {
+        if (!File.Exists(executable + ".pid")) return;
+        var pid = int.Parse(File.ReadAllText(executable + ".pid"));
+        Process process;
+        try { process = Process.GetProcessById(pid); }
+        catch (ArgumentException) { return; }
+        using (process)
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            process.WaitForExit();
+        }
     }
 
     public void Dispose() => Directory.Delete(_home, recursive: true);

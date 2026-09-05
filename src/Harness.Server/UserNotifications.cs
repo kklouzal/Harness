@@ -107,15 +107,9 @@ internal sealed class UserNotificationBroadcaster : IDisposable
                 _owners.Add(ownerUserId, owner = []);
             if (owner.Count >= MaxSubscribersPerOwner) return null;
             var id = Guid.NewGuid();
-            var channel = Channel.CreateBounded<Event>(new BoundedChannelOptions(64)
-            {
-                SingleReader = true,
-                SingleWriter = false,
-                FullMode = BoundedChannelFullMode.DropOldest,
-                AllowSynchronousContinuations = false
-            });
-            owner.Add(id, channel);
-            return new Subscription(this, ownerUserId, id, channel.Reader);
+            var subscription = new Subscription(this, ownerUserId, id);
+            owner.Add(id, subscription.Channel);
+            return subscription;
         }
     }
 
@@ -161,16 +155,50 @@ internal sealed class UserNotificationBroadcaster : IDisposable
         foreach (var channel in channels) channel.Writer.TryComplete();
     }
 
-    internal sealed record Event(UserNotification? Notification, bool AttentionChanged);
-
-    internal sealed class Subscription(
-        UserNotificationBroadcaster owner,
-        Guid ownerUserId,
-        Guid id,
-        ChannelReader<Event> reader) : IDisposable
+    internal sealed record Event(UserNotification? Notification, bool AttentionChanged)
     {
-        internal ChannelReader<Event> Reader { get; } = reader;
-        public void Dispose() => owner.Unsubscribe(ownerUserId, id);
+        internal bool InvalidatesAttention => AttentionChanged || Notification?.Kind == "needs_input";
+    }
+
+    internal sealed class Subscription : IDisposable
+    {
+        private readonly UserNotificationBroadcaster _owner;
+        private readonly Guid _ownerUserId;
+        private readonly Guid _id;
+        private int _droppedAttention;
+
+        internal Subscription(UserNotificationBroadcaster owner, Guid ownerUserId, Guid id)
+        {
+            _owner = owner;
+            _ownerUserId = ownerUserId;
+            _id = id;
+            Channel = System.Threading.Channels.Channel.CreateBounded<Event>(new BoundedChannelOptions(64)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.DropOldest,
+                AllowSynchronousContinuations = false
+            }, dropped =>
+            {
+                if (dropped.InvalidatesAttention)
+                    Interlocked.Exchange(ref _droppedAttention, 1);
+            });
+        }
+
+        internal Channel<Event> Channel { get; }
+        internal ChannelReader<Event> Reader => Channel.Reader;
+
+        internal bool ShouldRefreshAttention(Event item)
+        {
+            // Consume before loading the snapshot. A concurrent dropped invalidation
+            // stays dirty for the next read instead of being cleared after the query.
+            var droppedAttention = ConsumeDroppedAttention();
+            return droppedAttention || item.InvalidatesAttention;
+        }
+
+        internal bool ConsumeDroppedAttention() => Interlocked.Exchange(ref _droppedAttention, 0) != 0;
+
+        public void Dispose() => _owner.Unsubscribe(_ownerUserId, _id);
     }
 }
 
@@ -339,7 +367,7 @@ internal static class UserNotificationEndpoints
                     if (item.Notification is not null)
                         await WriteEventAsync(context.Response, "notification",
                             item.Notification, cancellationToken);
-                    if (item.AttentionChanged || item.Notification?.Kind == "needs_input")
+                    if (subscription.ShouldRefreshAttention(item))
                         await WriteAttentionAsync(context.Response, await ReadPendingQuestionsAsync(
                             configuration.GetConnectionString("Postgres"), currentIdentity.User.Id,
                             cancellationToken), cancellationToken);
@@ -348,6 +376,12 @@ internal static class UserNotificationEndpoints
                 if (heartbeat.IsCompleted)
                 {
                     if (!await heartbeat) break;
+                    // A drop callback can finish after the reader has drained the
+                    // queue. Recover that invalidation even if no more events arrive.
+                    if (subscription.ConsumeDroppedAttention())
+                        await WriteAttentionAsync(context.Response, await ReadPendingQuestionsAsync(
+                            configuration.GetConnectionString("Postgres"), currentIdentity.User.Id,
+                            cancellationToken), cancellationToken);
                     await context.Response.WriteAsync(": keepalive\n\n", cancellationToken);
                     await context.Response.BodyWriter.FlushAsync(cancellationToken);
                     heartbeat = heartbeatTimer.WaitForNextTickAsync(cancellationToken).AsTask();

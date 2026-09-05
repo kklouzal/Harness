@@ -195,6 +195,18 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                 provider, messages, cancellationToken),
         $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
 
+    public async Task<int> CountPlainPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages,
+        HarnessTextCompletionOptions options,
+        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => IsVllm
+            ? contextService.CountPlainVllmPromptTokensAsync(
+                provider, messages, cancellationToken, options.DisableThinking)
+            : contextService.CountPlainPromptTokensAsync(
+                provider, messages, cancellationToken, options.DisableThinking),
+        $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
+
     public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
@@ -224,7 +236,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             () => chatTransport.CompleteNonStreamingAsync(
             provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
             maxResponseBytes, cancellationToken, CacheOptionsFor(promptCaching),
-            disableThinking: IsVllm && options.DisableThinking,
+            disableThinking: options.DisableThinking,
             jsonSchema: options.JsonSchema),
             $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
     }

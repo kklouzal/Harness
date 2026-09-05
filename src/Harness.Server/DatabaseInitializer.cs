@@ -1132,12 +1132,10 @@ internal sealed class DatabaseInitializer(
                     request_id IS NULL OR (
                         request_id = btrim(request_id) AND char_length(request_id) BETWEEN 1 AND 200));
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_provider_fkey') THEN
-                ALTER TABLE runs ADD CONSTRAINT runs_provider_fkey
-                    FOREIGN KEY (provider_id, owner_user_id) REFERENCES providers (id, owner_user_id);
-            END IF;
         END
         $migration$;
+        -- Run provider IDs identify immutable execution snapshots, not live registry entries.
+        ALTER TABLE runs DROP CONSTRAINT IF EXISTS runs_provider_fkey;
         DO $migration$
         DECLARE
             actual record;
@@ -2861,9 +2859,6 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT conversation_goal_ledger_updates_source_fkey
                 FOREIGN KEY (source_message_id, owner_user_id, conversation_id)
                 REFERENCES messages (id, owner_user_id, conversation_id) ON DELETE CASCADE,
-            CONSTRAINT conversation_goal_ledger_updates_provider_fkey
-                FOREIGN KEY (provider_id, owner_user_id)
-                REFERENCES providers (id, owner_user_id),
             CONSTRAINT conversation_goal_ledger_updates_provider_snapshot_check CHECK (
                 (provider_id IS NULL AND provider_name IS NULL AND provider_type IS NULL
                  AND provider_base_url IS NULL AND provider_model IS NULL
@@ -2887,6 +2882,11 @@ internal sealed class DatabaseInitializer(
                  AND total_tokens = prompt_tokens + completion_tokens)),
             UNIQUE (conversation_id, revision)
         );
+
+        ALTER TABLE conversation_goal_ledger_updates
+            ADD COLUMN IF NOT EXISTS source_content_sha256 bytea;
+        ALTER TABLE conversation_goal_ledger_updates
+            DROP CONSTRAINT IF EXISTS conversation_goal_ledger_updates_provider_fkey;
 
         CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_current_idx
             ON conversation_goal_ledger_updates
@@ -2991,14 +2991,9 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_usage_unit text
             NOT NULL DEFAULT 'tokens'
             CHECK (context_usage_unit IN ('tokens', 'utf8_bytes'));
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'conversation_compactions'::regclass AND conname = 'conversation_compactions_provider_fkey') THEN
-                ALTER TABLE conversation_compactions ADD CONSTRAINT conversation_compactions_provider_fkey
-                    FOREIGN KEY (provider_id, owner_user_id) REFERENCES providers (id, owner_user_id);
-            END IF;
-        END
-        $migration$;
+        -- Historical snapshots survive removal of their live provider configuration.
+        ALTER TABLE conversation_compactions
+            DROP CONSTRAINT IF EXISTS conversation_compactions_provider_fkey;
         DO $migration$
         DECLARE
             actual record;

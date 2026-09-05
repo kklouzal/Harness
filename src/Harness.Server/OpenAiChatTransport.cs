@@ -166,6 +166,7 @@ internal static class OpenAiNonStreamingCompletionParser
 
         var choice = choices[0];
         if (!TryGetUnique(choice, "index", out var index)
+            || index.ValueKind != JsonValueKind.Number
             || !index.TryGetInt32(out var choiceIndex)
             || choiceIndex != 0
             || !TryGetUnique(choice, "finish_reason", out var finishReason)

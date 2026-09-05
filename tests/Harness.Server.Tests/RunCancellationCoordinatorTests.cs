@@ -17,14 +17,15 @@ public sealed class RunCancellationCoordinatorTests
     }
 
     [Fact]
-    public void CancelBeforeRegistrationIsObservedAndCompletionRemovesTombstone()
+    public void UnregisteredAndLateCancellationDoNotRetainEntries()
     {
         using var coordinator = new RunCancellationCoordinator();
         var runId = Guid.NewGuid();
         coordinator.Cancel(runId);
-        Assert.Equal(1, coordinator.EntryCount);
+        Assert.Equal(0, coordinator.EntryCount);
         using (var registration = coordinator.Register(runId, CancellationToken.None))
-            Assert.True(registration.Token.IsCancellationRequested);
+            Assert.False(registration.Token.IsCancellationRequested);
+        coordinator.Cancel(runId);
         Assert.Equal(0, coordinator.EntryCount);
     }
 

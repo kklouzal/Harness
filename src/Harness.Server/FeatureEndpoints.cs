@@ -42,7 +42,8 @@ internal static class FeatureEndpoints
         app.MapGet("/api/providers", ListProvidersAsync);
         app.MapPost("/api/providers", CreateProviderAsync);
         app.MapPut("/api/providers/{providerId:guid}", UpdateProviderAsync);
-        app.MapDelete("/api/providers/{providerId:guid}", DeleteProviderAsync);
+        app.MapGet("/api/providers/{providerId:guid}/deletion-preview", ProviderDeletion.PreviewAsync);
+        app.MapDelete("/api/providers/{providerId:guid}", ProviderDeletion.DeleteAsync);
         app.MapPut("/api/providers/reorder", ReorderProvidersAsync);
         app.MapPut("/api/providers/default-chat/{providerId:guid}", SetDefaultChatProviderAsync);
         app.MapPut("/api/providers/default-goal-ledger/{providerId:guid}", SetDefaultGoalLedgerProviderAsync);
@@ -245,47 +246,6 @@ internal static class FeatureEndpoints
             """;
         await using var command = ProviderCommand(updateSql, connection, transaction, providerId, currentIdentity.User.Id, input);
         await command.ExecuteNonQueryAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return Results.NoContent();
-    }
-
-    private static async Task<IResult> DeleteProviderAsync(Guid providerId, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
-    {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
-        const string stateSql = """
-            SELECT p.display_order,
-                   EXISTS (SELECT 1 FROM provider_defaults d WHERE d.owner_user_id=@owner AND (d.default_chat_provider_id=p.id OR d.default_goal_ledger_provider_id=p.id OR d.default_compaction_provider_id=p.id OR d.default_memory_curator_provider_id=p.id OR d.default_embedding_provider_id=p.id OR d.default_speech_to_text_provider_id=p.id OR d.default_text_to_speech_provider_id=p.id))
-                    OR EXISTS (SELECT 1 FROM conversations c WHERE c.owner_user_id=@owner AND c.provider_id=p.id)
-                    OR EXISTS (SELECT 1 FROM runs r WHERE r.owner_user_id=@owner AND r.provider_id=p.id)
-                    OR EXISTS (SELECT 1 FROM conversation_compactions cc WHERE cc.owner_user_id=@owner AND cc.provider_id=p.id)
-                    OR EXISTS (SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.owner_user_id=@owner AND gl.provider_id=p.id)
-            FROM providers p WHERE p.id=@id AND p.owner_user_id=@owner;
-            """;
-        int oldOrder;
-        await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
-        {
-            state.Parameters.AddWithValue("id", providerId);
-            state.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-            await using var reader = await state.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-            oldOrder = reader.GetInt32(0);
-            if (reader.GetBoolean(1)) return Results.Conflict(new { error = "Provider is referenced and cannot be deleted." });
-        }
-        await using (var command = new NpgsqlCommand("DELETE FROM providers WHERE id=@id AND owner_user_id=@owner", connection, transaction))
-        {
-            command.Parameters.AddWithValue("id", providerId);
-            command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-            await command.ExecuteNonQueryAsync(cancellationToken);
-        }
-        await using (var compact = new NpgsqlCommand("UPDATE providers SET display_order=display_order-1 WHERE owner_user_id=@owner AND display_order>@old_order", connection, transaction))
-        {
-            compact.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-            compact.Parameters.AddWithValue("old_order", oldOrder);
-            await compact.ExecuteNonQueryAsync(cancellationToken);
-        }
         await transaction.CommitAsync(cancellationToken);
         return Results.NoContent();
     }
@@ -1940,8 +1900,8 @@ internal static class FeatureEndpoints
         }
         await transaction.CommitAsync(cancellationToken);
 
-        // A non-null start time means claim won before cancellation. Cancel also records a
-        // short-lived tombstone so registration immediately observes a claim/register race.
+        // A non-null start time means claim won before cancellation. Signal an active
+        // registration; the worker rechecks durable cancellation after registering.
         if (mutation.StartedAt is not null) cancellationCoordinator.Cancel(runId);
         deltaBroadcaster.NotifyDurableStateChanged(
             response.OwnerUserId, response.ConversationId);

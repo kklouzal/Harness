@@ -1,6 +1,7 @@
 import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import {
   accountAuthenticationReady,
+  applyChannelAuthentication,
   createChannelRequestId,
   decodeChannelAuthentication,
   decodeChannelAccounts,
@@ -37,6 +38,7 @@ import {
   WorkspaceSurfaceHeader,
 } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
 
 type AgentOption = { id: string; name: string }
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>
@@ -216,17 +218,21 @@ export function ChannelSettings({
   const [accountDraft, setAccountDraft] = useState<AccountDraft>({ name: '', type: '', values: {} })
   const [credentialValues, setCredentialValues] = useState<Record<string, string | boolean>>({})
   const [voiceFollowTargetUserId, setVoiceFollowTargetUserId] = useState('')
-  const [editingBindingId, setEditingBindingId] = useState<string | null>(null)
+  const [bindingEditRevision, setBindingEditRevision] = useState<EditRevision | null>(null)
+  const editingBindingId = bindingEditRevision?.id ?? null
   const [pendingBindingId, setPendingBindingId] = useState<string | null>(null)
   const [showBindingForm, setShowBindingForm] = useState(false)
   const bindingReturnFocusRef = useRef<HTMLElement | null>(null)
+  const bindingEditorGenerationRef = useRef(0)
   const [bindingDraft, setBindingDraft] = useState<BindingDraft>(() =>
     emptyBinding(agents, providers, providerPlugins))
   const [providerCatalog, setProviderCatalog] = useState<ProviderModelCatalog | null>(null)
   const [providerCatalogLoading, setProviderCatalogLoading] = useState(false)
   const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null)
+  const loadGenerationRef = useRef(0)
 
   async function load(signal?: AbortSignal) {
+    const isCurrent = latestRequestGuard(loadGenerationRef, signal)
     setLoading(true)
     setError(null)
     try {
@@ -236,12 +242,18 @@ export function ChannelSettings({
         request<unknown>('/api/channel-accounts', init),
         request<unknown>('/api/channel-bindings', init),
       ])
-      if (signal?.aborted) return
+      if (!isCurrent()) return
       const nextPlugins = decodeChannelPlugins(pluginValue)
       const nextAccounts = decodeChannelAccounts(accountValue)
       const nextBindings = decodeChannelBindings(bindingValue)
       setPlugins(nextPlugins)
-      setAccounts(nextAccounts)
+      setAccounts((current) => {
+        const byId = new Map(current.map((account) => [account.id, account]))
+        return nextAccounts.map((account) => {
+          const existing = byId.get(account.id)
+          return existing && existing.revision > account.revision ? existing : account
+        })
+      })
       setBindings(nextBindings)
       setSelectedAccountId((current) => nextAccounts.some((account) => account.id === current)
         ? current
@@ -254,10 +266,10 @@ export function ChannelSettings({
         })
       }
     } catch (reason) {
-      if (!signal?.aborted)
+      if (isCurrent())
         setError(reason instanceof Error ? reason.message : 'Channels could not be loaded.')
     } finally {
-      if (!signal?.aborted) setLoading(false)
+      if (isCurrent()) setLoading(false)
     }
   }
 
@@ -329,11 +341,12 @@ export function ChannelSettings({
     && supportedKinds.length > 0)
 
   useEffect(() => {
+    bindingEditorGenerationRef.current += 1
     setCredentialValues(accountValues(selectedPlugin, {}, true))
     setRuntime(null)
     setVoiceSession(null)
     setShowBindingForm(false)
-    setEditingBindingId(null)
+    setBindingEditRevision(null)
     setBindingDraft(emptyBinding(agents, providers, providerPlugins))
   }, [selectedAccountId, selectedPlugin?.type])
 
@@ -452,17 +465,13 @@ export function ChannelSettings({
       { signal: controller.signal },
     )
       .then(decodeChannelAuthentication)
-      .then((authentication) => {
+      .then(async (authentication) => {
         if (controller.signal.aborted || authentication.accountId !== selectedAccountId) return
-        setAccounts((current) => current.map((account) => account.id === selectedAccountId
-          ? {
-              ...account,
-              authenticationState: authentication.state,
-              authenticationDisplayName: authentication.displayName,
-              enabled: authentication.enabled,
-              revision: authentication.revision,
-            }
-          : account))
+        if (authentication.revision > (selectedAccount?.revision ?? -1)) {
+          await load(controller.signal)
+          return
+        }
+        setAccounts((current) => current.map((account) => applyChannelAuthentication(account, authentication)))
       })
       .catch((reason) => {
         if (!controller.signal.aborted) setError(reason instanceof Error
@@ -474,6 +483,7 @@ export function ChannelSettings({
 
   async function mutate(action: () => Promise<void>, success: string) {
     if (mutation) return
+    loadGenerationRef.current += 1
     setMutation(true)
     setError(null)
     setNotice(null)
@@ -572,6 +582,7 @@ export function ChannelSettings({
   }
 
   function openNewBinding() {
+    bindingEditorGenerationRef.current += 1
     bindingReturnFocusRef.current = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null
@@ -579,7 +590,7 @@ export function ChannelSettings({
     const startsAsVoice = conversationKind === 'group' && supportsVoice
       && selectedPlugin != null
       && !pluginSupportsInboundKind(selectedPlugin, conversationKind)
-    setEditingBindingId(null)
+    setBindingEditRevision(null)
     setBindingDraft({
       ...emptyBinding(agents, providers, providerPlugins),
       conversationKind,
@@ -590,10 +601,11 @@ export function ChannelSettings({
   }
 
   function openEditBinding(binding: ChannelBinding) {
+    bindingEditorGenerationRef.current += 1
     bindingReturnFocusRef.current = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null
-    setEditingBindingId(binding.id)
+    setBindingEditRevision(captureEditRevision(binding))
     setBindingDraft({
       displayName: binding.displayName,
       conversationKind: binding.conversationKind,
@@ -616,10 +628,11 @@ export function ChannelSettings({
   }
 
   function closeBindingForm() {
+    bindingEditorGenerationRef.current += 1
     const returnFocus = bindingReturnFocusRef.current
     bindingReturnFocusRef.current = null
     setShowBindingForm(false)
-    setEditingBindingId(null)
+    setBindingEditRevision(null)
     window.requestAnimationFrame(() => {
       if (returnFocus?.isConnected) returnFocus.focus()
     })
@@ -672,7 +685,8 @@ export function ChannelSettings({
   function saveBinding(event: FormEvent) {
     event.preventDefault()
     if (!selectedAccount) return
-    const editing = bindings.find((binding) => binding.id === editingBindingId)
+    const editing = bindingEditRevision
+    const editorGeneration = bindingEditorGenerationRef.current
     let allowedUsers
     try {
       allowedUsers = parseAllowedUsers(bindingDraft.allowedUsers)
@@ -705,7 +719,7 @@ export function ChannelSettings({
       await request(editing
         ? `/api/channel-bindings/${encodeURIComponent(editing.id)}`
         : '/api/channel-bindings', jsonRequest(body, editing ? 'PUT' : 'POST'))
-      closeBindingForm()
+      if (editorGeneration === bindingEditorGenerationRef.current) closeBindingForm()
     }, editing ? 'Channel binding updated.' : 'Channel binding created.')
   }
 

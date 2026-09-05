@@ -610,13 +610,14 @@ internal sealed class CloakRuntimeHost(
 
     internal async Task<ChannelVoiceSession> PlayVoiceAsync(
         Guid accountId,
+        ChannelVoiceTarget target,
         string audioPath,
         CancellationToken cancellationToken)
     {
         var process = await ReadReadyProcessAsync(accountId, cancellationToken)
             ?? throw new ChannelAuthenticationUnavailableException(
                 "The Cloak account is not connected.");
-        return await process.PlayVoiceAsync(audioPath, cancellationToken);
+        return await process.PlayVoiceAsync(target, audioPath, cancellationToken);
     }
 
     private async Task<CloakBridgeProcess?> ReadReadyProcessAsync(

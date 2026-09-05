@@ -1042,12 +1042,92 @@ public sealed class CodexAppServerClientTests
         Assert.Equal(CodexLoginCompletionState.Succeeded, result.State);
     }
 
-    private static CodexAccountService CreateAccountService(ICodexAppServerProcessFactory factory)
+    [Fact]
+    public async Task ExpiringLoginSerializesLifetimeCleanupWithServiceDisposal()
+    {
+        var finishLogin = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, request, new
+            {
+                type = "chatgptDeviceCode",
+                loginId = "expiring-login",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
+            });
+            await finishLogin.Task;
+            await process.WriteServerMessageAsync(new
+            {
+                method = "account/login/completed",
+                @params = new { loginId = "expiring-login", success = false, error = "declined" }
+            });
+            await process.ServerLifetime;
+        });
+        using var clock = new ExpiringLoginTimeProvider();
+        var service = CreateAccountService(factory, clock);
+        try
+        {
+            _ = await service.StartDeviceCodeLoginAsync();
+            finishLogin.SetResult();
+            await clock.TimerDisposalStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Pause precisely inside lifetime cleanup. A disposal snapshot must not
+            // pass this boundary and miss the observer or cancel a disposed lifetime.
+            var gate = typeof(CodexAccountService).GetField("_loginAdmissionGate",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(service)!;
+            var entered = Monitor.TryEnter(gate);
+            if (entered) Monitor.Exit(gate);
+            Assert.False(entered);
+        }
+        finally
+        {
+            clock.ReleaseTimerDisposal.Set();
+            await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    private sealed class ExpiringLoginTimeProvider : TimeProvider, IDisposable
+    {
+        private readonly DateTimeOffset _now = DateTimeOffset.UtcNow;
+        private int _clockReads;
+        internal TaskCompletionSource TimerDisposalStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal ManualResetEventSlim ReleaseTimerDisposal { get; } = new();
+
+        public override DateTimeOffset GetUtcNow() =>
+            Interlocked.Increment(ref _clockReads) == 1 ? _now : _now.AddMinutes(16);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state,
+            TimeSpan dueTime, TimeSpan period) => new PausedTimer(this);
+
+        public void Dispose() => ReleaseTimerDisposal.Dispose();
+
+        private sealed class PausedTimer(ExpiringLoginTimeProvider owner) : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose()
+            {
+                owner.TimerDisposalStarted.TrySetResult();
+                if (!owner.ReleaseTimerDisposal.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Test did not release login timer disposal.");
+            }
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
+    }
+
+    private static CodexAccountService CreateAccountService(
+        ICodexAppServerProcessFactory factory, TimeProvider? timeProvider = null)
     {
         var client = new CodexAppServerClient(factory);
         return new(new CodexAppServerConnectionHost(client), new CodexSettings(
                 "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.149.0"),
-            TimeProvider.System);
+            timeProvider ?? TimeProvider.System);
     }
 
     private static FakeProcessFactory InitializedFactory(Func<FakeProcess, Task> afterInitialize) =>

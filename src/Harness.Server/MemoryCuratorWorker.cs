@@ -314,7 +314,8 @@ internal sealed class MemoryCuratorWorker(
                 "Memory curator provider context capability was unavailable.");
         var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await promptMetrics.CountPlainPromptTokensAsync(
-                provider, messages, cancellationToken));
+                provider, messages, new HarnessTextCompletionOptions(DisableThinking: true),
+                cancellationToken));
         if ((long)promptTokens + MaxCompletionTokens > contextMaximum)
             throw new ProviderContextUnavailableException(
                 "Memory curator prompt did not leave its required completion reserve.");

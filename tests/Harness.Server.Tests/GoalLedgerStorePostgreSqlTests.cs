@@ -7,6 +7,59 @@ namespace Harness.Server.Tests;
 public sealed class GoalLedgerStorePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task SourceEditsPreventStaleReuseAndInFlightCompletion()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"goal-edit-{Guid.NewGuid():N}", "Goal edit owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var (conversation, run) = await InsertRunningConversationAsync(
+                connectionString, owner.Id, "Original request");
+            var store = new GoalLedgerStore(configuration);
+            var ledger = new GoalLedger("Original request", [new("Original result", "active", [])]);
+            var first = await store.BeginAsync(owner.Id, conversation, run, false, null,
+                CancellationToken.None);
+            await store.CompleteAsync(first.AttemptId, owner.Id, conversation, ledger, null,
+                CancellationToken.None);
+
+            async Task EditAsync(Guid editedRun)
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    UPDATE messages SET content='Corrected request'
+                    WHERE run_id=@run AND owner_user_id=@owner AND role='user';
+                    """, connection);
+                command.Parameters.AddWithValue("run", editedRun);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync());
+            }
+
+            await EditAsync(run);
+            var nextRun = Guid.NewGuid();
+            await FinishAndStartNextAsync(connectionString, owner.Id, conversation,
+                run, nextRun, Guid.NewGuid(), "Acknowledged", "Continue");
+            var next = await store.BeginAsync(owner.Id, conversation, nextRun, false, null,
+                CancellationToken.None);
+            Assert.Null(next.PreviousLedger);
+            Assert.Contains(next.Events, item => item.Content == "Corrected request");
+            Assert.DoesNotContain(next.Events, item => item.Content == "Original request");
+
+            await EditAsync(nextRun);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => store.CompleteAsync(
+                next.AttemptId, owner.Id, conversation, ledger, null, CancellationToken.None));
+            await store.FailAsync(next.AttemptId, owner.Id, conversation,
+                "Source changed during observation", CancellationToken.None);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ObserverRequestTimeoutCoversMetadataDiscovery()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -205,8 +258,9 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 Assert.Equal("user", item.Role);
                 Assert.Equal("Start the work.", item.Content);
             });
-            var initialLedger = new GoalLedger("Start",
-                [new("Complete the work", "active", [])]);
+            var initialLedger = new GoalLedger(new string('f', 400),
+                Enumerable.Range(0, 8).Select(_ =>
+                    new GoalLedgerGoal(new string('g', 410), "active", [])).ToArray());
             await store.CompleteAsync(first.AttemptId, owner.Id, conversationId,
                 initialLedger, new HarnessTextUsage(10, 4, 14), CancellationToken.None);
 
@@ -222,7 +276,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
             Assert.Equal(2, second.Revision);
             Assert.Equal(initialLedger.Focus, second.PreviousLedger?.Focus);
             Assert.Equal(initialLedger.Goals[0].Outcome,
-                Assert.Single(second.PreviousLedger!.Goals).Outcome);
+                second.PreviousLedger!.Goals[0].Outcome);
             Assert.Equal(["assistant", "user"], second.Events.Select(item => item.Role));
             Assert.Equal("Work is halfway done.", second.Events[0].Content);
             Assert.Equal("Finish and polish it.", second.Events[1].Content);

@@ -25,9 +25,22 @@ public sealed class MemoryCuratorWorkerTests
             if (path.EndsWith("/v1/models", StringComparison.Ordinal))
                 return Json("{\"data\":[{\"id\":\"curator-model\",\"n_ctx\":32768,\"max_model_len\":32768}],\"models\":[{\"name\":\"curator-model\",\"capabilities\":[\"completion\"]}]}");
             if (path.EndsWith("/apply-template", StringComparison.Ordinal))
+            {
+                using var templateRequest = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                Assert.False(templateRequest.RootElement.GetProperty("chat_template_kwargs")
+                    .GetProperty("enable_thinking").GetBoolean());
                 return Json("{\"prompt\":\"rendered\"}");
+            }
             if (path.EndsWith("/tokenize", StringComparison.Ordinal))
+            {
+                if (providerType == ProviderTypes.Vllm)
+                {
+                    using var tokenizeRequest = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                    Assert.False(tokenizeRequest.RootElement.GetProperty("chat_template_kwargs")
+                        .GetProperty("enable_thinking").GetBoolean());
+                }
                 return Json("{\"count\":100,\"tokens\":[1]}");
+            }
             observedRequest = request;
             observedBody = await request.Content!.ReadAsStringAsync();
             return new HttpResponseMessage(HttpStatusCode.OK)
@@ -75,10 +88,8 @@ public sealed class MemoryCuratorWorkerTests
         Assert.Equal(["string", "null"], variants[0].GetProperty("properties")
             .GetProperty("existingPageId").GetProperty("type")
             .EnumerateArray().Select(value => value.GetString()));
-        Assert.Equal(providerType == ProviderTypes.Vllm,
-            payload.RootElement.TryGetProperty("chat_template_kwargs", out var template));
-        if (providerType == ProviderTypes.Vllm)
-            Assert.False(template.GetProperty("enable_thinking").GetBoolean());
+        Assert.False(payload.RootElement.GetProperty("chat_template_kwargs")
+            .GetProperty("enable_thinking").GetBoolean());
         var messages = payload.RootElement.GetProperty("messages");
         Assert.Equal(MemoryCuratorWorker.SystemPrompt, messages[0].GetProperty("content").GetString());
         Assert.Equal("{\"editRequests\":[]}", messages[1].GetProperty("content").GetString());

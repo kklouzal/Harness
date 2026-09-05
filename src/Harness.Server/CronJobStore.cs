@@ -505,6 +505,11 @@ internal sealed class CronJobStore(IConfiguration configuration)
                     WHERE terminal_run.id=j.one_shot_run_id
                       AND terminal_run.status IN ('succeeded','failed','cancelled'))
                    AND NOT EXISTS (
+                       SELECT 1 FROM cron_job_runs continuation
+                       INNER JOIN runs active_run ON active_run.id=continuation.run_id
+                       WHERE continuation.cron_job_id=j.id
+                         AND active_run.status IN ('queued','running'))
+                   AND NOT EXISTS (
                        SELECT 1 FROM exec_jobs execution
                        WHERE execution.conversation_id=j.conversation_id
                          AND execution.owner_user_id=j.owner_user_id
@@ -776,6 +781,11 @@ internal sealed class CronJobStore(IConfiguration configuration)
                 FROM cron_jobs j
                 INNER JOIN runs r ON r.id=j.one_shot_run_id
                 WHERE r.status IN ('succeeded','failed','cancelled')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM cron_job_runs continuation
+                      INNER JOIN runs active_run ON active_run.id=continuation.run_id
+                      WHERE continuation.cron_job_id=j.id
+                        AND active_run.status IN ('queued','running'))
                   AND NOT EXISTS (
                       SELECT 1 FROM exec_jobs execution
                       WHERE execution.conversation_id=j.conversation_id

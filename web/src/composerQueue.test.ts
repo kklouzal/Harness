@@ -24,10 +24,30 @@ const queued = (id: string, phase: QueuedTurn['phase'] = 'pending'): QueuedTurn 
 
 const terminalRun = { id: 'run-finished', status: 'succeeded' as const }
 
+test('a waiting turn resumes after its run completes even when another run is newer', () => {
+  const waiting: QueuedTurn[] = [{
+    ...queued('first', 'waiting-for-terminal'), retryAfterRunId: 'run-awaited',
+  }]
+  const awaited = { id: 'run-awaited', status: 'succeeded' as const }
+  const newer = { id: 'run-from-another-tab', status: 'succeeded' as const }
+  assert.equal(dispatchableHead(waiting, {
+    activeRun: false, latestRun: newer, runs: [awaited, newer],
+  })?.id, 'first')
+  assert.equal(dispatchableHead(waiting, {
+    activeRun: true, latestRun: { ...newer, status: 'running' },
+    runs: [awaited, { ...newer, status: 'running' }],
+  }), null)
+  // A bounded snapshot that omits the awaited run is not completion evidence.
+  assert.equal(dispatchableHead(waiting, {
+    activeRun: false, latestRun: newer, runs: [newer],
+  }), null)
+})
+
 test('queued turns append and dispatch strictly FIFO', () => {
   const queue = appendQueuedTurn(appendQueuedTurn([], queued('first')), queued('second'))
   assert.equal(dispatchableHead(queue, {
     activeRun: false,
+    runs: [terminalRun],
     latestRun: terminalRun,
   })?.id, 'first')
   assert.deepEqual(removeDispatchedHead(queue, 'second'), queue)
@@ -38,6 +58,7 @@ test('active run prevents premature dispatch', () => {
   const queue = [queued('first')]
   assert.equal(dispatchableHead(queue, {
     activeRun: true,
+    runs: [{ id: 'run-active', status: 'running' }],
     latestRun: { id: 'run-active', status: 'running' },
   }), null)
 })
@@ -47,6 +68,7 @@ test('an in-place queue edit holds its FIFO position until the edit is saved', (
   const queue = [editing, queued('second')]
   assert.equal(dispatchableHead(queue, {
     activeRun: false,
+    runs: [terminalRun],
     latestRun: terminalRun,
   }), null)
   const saved = updateQueuedTurn(queue, 'first', (turn) =>
@@ -54,6 +76,7 @@ test('an in-place queue edit holds its FIFO position until the edit is saved', (
   assert.deepEqual(saved.map((turn) => turn.id), ['first', 'second'])
   assert.equal(dispatchableHead(saved, {
     activeRun: false,
+    runs: [terminalRun],
     latestRun: terminalRun,
   })?.content, 'edited first')
 })
@@ -70,11 +93,13 @@ test('409 race waits while the raced run is active, then dispatches when that ru
   )
   assert.equal(dispatchableHead(waiting, {
     activeRun: true,
+    runs: [{ id: 'run-raced', status: 'running' }],
     latestRun: { id: 'run-raced', status: 'running' },
   }), null)
   for (const status of ['succeeded', 'failed', 'cancelled'] as const) {
     assert.equal(dispatchableHead(waiting, {
       activeRun: false,
+      runs: [{ id: 'run-raced', status }],
       latestRun: { id: 'run-raced', status },
     })?.id, 'first')
   }
@@ -88,20 +113,24 @@ test('a hidden internal wake conflict waits for a newer run to finish', () => {
   }]
   assert.equal(dispatchableHead(waiting, {
     activeRun: false,
+    runs: [{ id: 'run-before-wake', status: 'succeeded' }],
     latestRun: { id: 'run-before-wake', status: 'succeeded' },
   }), null)
   assert.equal(dispatchableHead(waiting, {
     activeRun: true,
+    runs: [{ id: 'hidden-wake', status: 'running' }],
     latestRun: { id: 'hidden-wake', status: 'running' },
   }), null)
   assert.equal(dispatchableHead(waiting, {
     activeRun: false,
+    runs: [{ id: 'hidden-wake', status: 'succeeded' }],
     latestRun: { id: 'hidden-wake', status: 'succeeded' },
   })?.id, 'first')
   assert.equal(dispatchableHead([{
     ...waiting[0], retryAfterRunId: null,
   }], {
     activeRun: false,
+    runs: [{ id: 'first-hidden-wake', status: 'failed' }],
     latestRun: { id: 'first-hidden-wake', status: 'failed' },
   })?.id, 'first')
 })
@@ -144,18 +173,22 @@ test('waiting head does not dispatch without the recorded raced run in a safe te
   }]
   assert.equal(dispatchableHead(waiting, {
     activeRun: false,
+    runs: [],
     latestRun: null,
   }), null)
   assert.equal(dispatchableHead(waiting, {
     activeRun: false,
+    runs: [{ id: 'run-raced', status: 'queued' }],
     latestRun: { id: 'run-raced', status: 'queued' },
   }), null)
   assert.equal(dispatchableHead(waiting, {
     activeRun: false,
+    runs: [{ id: 'run-unrelated', status: 'failed' }],
     latestRun: { id: 'run-unrelated', status: 'failed' },
   }), null)
   assert.equal(dispatchableHead([{ ...waiting[0], retryAfterRunId: null }], {
     activeRun: false,
+    runs: [terminalRun],
     latestRun: terminalRun,
   }), null)
 })
@@ -177,11 +210,13 @@ test('non-conflict failure blocks overtaking until explicit recovery', () => {
   const queue = [queued('first', 'failed'), queued('second')]
   assert.equal(dispatchableHead(queue, {
     activeRun: false,
+    runs: [terminalRun],
     latestRun: terminalRun,
   }), null)
   const recovered = updateQueuedTurn(queue, 'first', (turn) => ({ ...turn, phase: 'pending' }))
   assert.equal(dispatchableHead(recovered, {
     activeRun: false,
+    runs: [terminalRun],
     latestRun: terminalRun,
   })?.id, 'first')
 })
@@ -192,10 +227,12 @@ test('discard removes only the matching failed head and preserves later FIFO ord
   assert.deepEqual(discarded.map((turn) => turn.id), ['second', 'third'])
   assert.equal(dispatchableHead(discarded, {
     activeRun: false,
+    runs: [terminalRun],
     latestRun: terminalRun,
   })?.id, 'second')
   assert.equal(dispatchableHead(discarded, {
     activeRun: true,
+    runs: [{ id: 'run-active', status: 'running' }],
     latestRun: { id: 'run-active', status: 'running' },
   }), null)
 })
@@ -215,6 +252,7 @@ test('local discard removes waiting head and exposes the next turn for FIFO disp
   assert.deepEqual(remaining.map((turn) => turn.id), ['second', 'third'])
   assert.equal(dispatchableHead(remaining, {
     activeRun: false,
+    runs: [terminalRun],
     latestRun: terminalRun,
   })?.id, 'second')
 })
@@ -238,6 +276,7 @@ test('failed head remains retryable and locally discardable without overtaking',
   const retried = updateQueuedTurn(queue, 'first', (turn) => transitionQueuedTurn(turn, 'pending'))
   assert.equal(dispatchableHead(retried, {
     activeRun: false,
+    runs: [terminalRun],
     latestRun: terminalRun,
   })?.id, 'first')
   assert.deepEqual(removeLocalQueuedTurn(queue, 'first').map((turn) => turn.id), ['second'])

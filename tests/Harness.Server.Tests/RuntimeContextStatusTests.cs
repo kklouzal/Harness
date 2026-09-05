@@ -314,8 +314,9 @@ public sealed class RuntimeContextStatusTests
             HarnessMessage.User("current question")
         };
 
+        var metrics = new RecordingMetrics();
         var prepared = await RunWorker.PreparePromptAsync(
-            Provider(), messages, HarnessToolChoice.Auto, new RecordingMetrics(),
+            Provider(), messages, HarnessToolChoice.Auto, metrics,
             new StaticRuntimeSettingsAccessor(50), status, capability,
             CancellationToken.None,
             goalLedgerProjection: new GoalLedgerProjection(
@@ -323,6 +324,7 @@ public sealed class RuntimeContextStatusTests
                 3));
 
         Assert.Equal("current question", messages[^1].Content);
+        Assert.Equal(2, metrics.CountCalls);
         Assert.Equal(supportsSystemRole ? 1 : 0, prepared.Messages.Count(item =>
             item.Kind == HarnessMessageKind.RuntimeInstruction));
         Assert.Contains("[Harness goal ledger revision 3]", prepared.Messages[^1].Content,

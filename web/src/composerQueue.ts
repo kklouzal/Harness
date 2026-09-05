@@ -18,6 +18,7 @@ export type QueuedTurn = {
 type DispatchObservation = {
   activeRun: boolean
   latestRun: ObservedRun | null
+  runs: readonly ObservedRun[]
 }
 
 export function hasActiveRun(runs: ObservedRun[]): boolean {
@@ -108,8 +109,9 @@ export function dispatchableHead(
     return latest.status === 'succeeded' || latest.status === 'failed'
       || latest.status === 'cancelled' ? head : null
   }
-  if (!head.retryAfterRunId || latest.id !== head.retryAfterRunId) return null
-  return latest.status === 'succeeded' || latest.status === 'failed' || latest.status === 'cancelled'
+  const awaitedRun = observation.runs.find((run) => run.id === head.retryAfterRunId)
+  if (!awaitedRun) return null
+  return awaitedRun.status === 'succeeded' || awaitedRun.status === 'failed' || awaitedRun.status === 'cancelled'
     ? head
     : null
 }

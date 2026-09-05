@@ -7,6 +7,22 @@ namespace Harness.Server.Tests;
 public sealed class OpenAiChatStreamParserTests
 {
     [Fact]
+    public async Task AcceptsNullUsageOnChoiceChunksBeforeFinalUsageTotals()
+    {
+        var stream =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer\"},\"finish_reason\":null}],\"usage\":null}\n\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n"
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n"
+            + Done;
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new OneByteStream(Encoding.UTF8.GetBytes(stream)));
+
+        Assert.Equal("Answer", turn.Content);
+        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(7, 3, 10), turn.Usage);
+    }
+
+    [Fact]
     public async Task AssemblesTextAndPublishesExactDeltasAcrossUtf8ReadBoundaries()
     {
         var bytes = Encoding.UTF8.GetBytes(
@@ -174,6 +190,7 @@ public sealed class OpenAiChatStreamParserTests
 
     [Theory]
     [InlineData("data: nope\n\ndata: [DONE]\n\n", "invalid JSON")]
+    [InlineData("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n", "usage on a choice")]
     [InlineData("data: {\"choices\":[]}\n\ndata: [DONE]\n\n", "choices shape")]
     [InlineData("data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", "choice index")]
     [InlineData("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n", "without [DONE]")]
@@ -669,6 +686,61 @@ public sealed class OpenAiChatStreamParserTests
         Assert.IsNotAssignableFrom<OpenAiChatStreamParser.IProviderStreamFailure>(exception);
     }
 
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("false")]
+    [InlineData("1")]
+    [InlineData("\"text\"")]
+    public async Task NonObjectChunkRetainsPartialOutputAsProtocolFailure(string json)
+    {
+        foreach (var dialect in Enum.GetValues<OpenAiChatTelemetryDialect>())
+        {
+            var stream = Chunk("{\"content\":\"partial answer\",\"reasoning_content\":\"thinking\"}")
+                + "data: " + json + "\n\n";
+            var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+                OpenAiChatStreamParser.ParseAsync(
+                    new MemoryStream(Encoding.UTF8.GetBytes(stream)), telemetryDialect: dialect));
+
+            Assert.Equal("partial answer", exception.PartialTurn.Content);
+            Assert.Equal("thinking", exception.PartialTurn.ReasoningContent);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TransportReadFailureRetainsPartialOutputThroughAdapterBoundary(bool httpFailure)
+    {
+        Exception failure = httpFailure ? new HttpRequestException("disconnected") : new IOException("disconnected");
+        var prefix = Encoding.UTF8.GetBytes(
+            Chunk("{\"content\":\"partial answer\",\"reasoning_content\":\"thinking\"}"));
+
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamUnavailableException>(() =>
+            OpenAiCompatibleFailureBoundary.InvokeAsync(
+                () => OpenAiChatStreamParser.ParseAsync(new PrefixThenBlockingStream(prefix, failure)),
+                "provider unavailable", CancellationToken.None));
+
+        Assert.Same(failure, exception.InnerException);
+        var partial = Assert.IsAssignableFrom<IHarnessProviderStreamFailure>(exception).PartialTurn;
+        Assert.Equal("partial answer", partial.Content);
+        Assert.Equal("thinking", partial.ReasoningContent);
+        Assert.IsNotAssignableFrom<IHarnessProviderStreamCancellation>(exception);
+    }
+
+    [Fact]
+    public async Task CallbackIoFailureIsNotRelabeledAsTransportFailure()
+    {
+        var failure = new IOException("subscriber failed");
+        var exception = await Assert.ThrowsAsync<IOException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(Chunk("{\"content\":\"answer\"}"))),
+                (_, _) => ValueTask.FromException(failure)));
+
+        Assert.Same(failure, exception);
+        Assert.IsNotAssignableFrom<IHarnessProviderStreamFailure>(exception);
+    }
+
     private static Task<OpenAiChatStreamParser.ProviderTurn> Parse(string value) =>
         OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(value)));
 
@@ -751,7 +823,7 @@ public sealed class OpenAiChatStreamParserTests
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
-    private sealed class PrefixThenBlockingStream(byte[] prefix) : Stream
+    private sealed class PrefixThenBlockingStream(byte[] prefix, Exception? failure = null) : Stream
     {
         private bool _sent;
         public override bool CanRead => true;
@@ -768,6 +840,7 @@ public sealed class OpenAiChatStreamParserTests
                 prefix.CopyTo(buffer);
                 return prefix.Length;
             }
+            if (failure is not null) throw failure;
             await Task.Delay(Timeout.Infinite, cancellationToken);
             return 0;
         }

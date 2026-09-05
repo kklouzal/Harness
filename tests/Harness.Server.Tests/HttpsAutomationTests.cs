@@ -18,6 +18,77 @@ namespace Harness.Server.Tests;
 public sealed class HttpsAutomationTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConcurrentMutationsFinishInOrderWithoutBlockingStatusReads(bool disable)
+    {
+        var tokenPath = Path.GetTempFileName();
+        await File.WriteAllTextAsync(tokenPath, new string('t', 32));
+        using var api = new PausedKubernetesApi();
+        using var automation = Automation(tokenPath, api);
+        try
+        {
+            var first = automation.ConfigureAsync("first.example.test", TestContext.Current.CancellationToken);
+            await api.CertificateWritten.Task.WaitAsync(TestContext.Current.CancellationToken);
+            var second = disable
+                ? automation.DisableAsync(TestContext.Current.CancellationToken)
+                : automation.ConfigureAsync("second.example.test", TestContext.Current.CancellationToken);
+            try
+            {
+                var status = await automation.GetStatusAsync(TestContext.Current.CancellationToken);
+                Assert.Equal("first.example.test", status.Hostname);
+                Assert.False(second.IsCompleted);
+            }
+            finally
+            {
+                api.ReleaseCertificate.TrySetResult();
+                await Task.WhenAll(first, second);
+            }
+            await first;
+            var final = await second;
+            Assert.Equal(!disable, final.Configured);
+            Assert.Equal(disable ? null : "second.example.test", final.Hostname);
+            Assert.Equal(disable ? null : "second.example.test", api.IngressHostname);
+        }
+        finally
+        {
+            api.ReleaseCertificate.TrySetResult();
+            File.Delete(tokenPath);
+        }
+    }
+
+    [Fact]
+    public async Task CancelledWaiterAndFailedMutationReleaseConfigurationLane()
+    {
+        var tokenPath = Path.GetTempFileName();
+        await File.WriteAllTextAsync(tokenPath, new string('t', 32));
+        using var api = new PausedKubernetesApi();
+        using var automation = Automation(tokenPath, api);
+        try
+        {
+            var first = automation.ConfigureAsync("first.example.test", TestContext.Current.CancellationToken);
+            await api.CertificateWritten.Task.WaitAsync(TestContext.Current.CancellationToken);
+            using var cancellation = new CancellationTokenSource();
+            var cancelled = automation.DisableAsync(cancellation.Token);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+            api.ReleaseCertificate.TrySetResult();
+            await first;
+
+            api.FailNextMutation = true;
+            await Assert.ThrowsAsync<HttpsAutomationUnavailableException>(() =>
+                automation.DisableAsync(TestContext.Current.CancellationToken));
+            var final = await automation.DisableAsync(TestContext.Current.CancellationToken);
+            Assert.False(final.Configured);
+        }
+        finally
+        {
+            api.ReleaseCertificate.TrySetResult();
+            File.Delete(tokenPath);
+        }
+    }
+
+    [Theory]
     [InlineData("Harness.Example.Internal", "harness.example.internal")]
     [InlineData("harness.example.internal.", "harness.example.internal")]
     [InlineData("härness.example", "xn--hrness-bua.example")]
@@ -231,6 +302,58 @@ public sealed class HttpsAutomationTests
             "nginx",
             "172.16.8.17"),
         NullLogger<KubernetesHttpsAutomation>.Instance);
+
+    private static KubernetesHttpsAutomation Automation(string tokenPath, HttpMessageHandler handler) => new(
+        new HttpsAutomationSettings(true, new Uri("https://kubernetes.invalid/"), "harness",
+            tokenPath, "/ca.crt", "/public-ca.crt", "nginx", ""),
+        NullLogger<KubernetesHttpsAutomation>.Instance,
+        new HttpClient(handler, disposeHandler: false) { BaseAddress = new Uri("https://kubernetes.invalid/") });
+
+    private sealed class PausedKubernetesApi : HttpMessageHandler
+    {
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _resources = new();
+        private int _paused;
+        internal TaskCompletionSource CertificateWritten { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource ReleaseCertificate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool FailNextMutation { get; set; }
+        internal string? IngressHostname
+        {
+            get
+            {
+                var resource = _resources.FirstOrDefault(pair => pair.Key.EndsWith("/ingresses/harness", StringComparison.Ordinal)).Value;
+                if (resource is null) return null;
+                using var document = JsonDocument.Parse(resource);
+                return document.RootElement.GetProperty("spec").GetProperty("rules")[0].GetProperty("host").GetString();
+            }
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (request.Method != HttpMethod.Get && FailNextMutation)
+            {
+                FailNextMutation = false;
+                return new(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") };
+            }
+            if (request.Method == HttpMethod.Patch)
+            {
+                _resources[path] = await request.Content!.ReadAsStringAsync(cancellationToken);
+                if (path.EndsWith("/certificates/harness-tls", StringComparison.Ordinal)
+                    && Interlocked.Exchange(ref _paused, 1) == 0)
+                {
+                    CertificateWritten.TrySetResult();
+                    await ReleaseCertificate.Task.WaitAsync(cancellationToken);
+                }
+            }
+            else if (request.Method == HttpMethod.Delete)
+                _resources.TryRemove(path, out _);
+            if (request.Method == HttpMethod.Get)
+                return _resources.TryGetValue(path, out var resource)
+                    ? new(HttpStatusCode.OK) { Content = new StringContent(resource, Encoding.UTF8, "application/json") }
+                    : new(HttpStatusCode.NotFound);
+            return new(HttpStatusCode.OK) { Content = new StringContent("{}") };
+        }
+    }
 
     private static JsonDocument Json(object value) => JsonDocument.Parse(
         JsonSerializer.Serialize(value, new JsonSerializerOptions(JsonSerializerDefaults.Web)));

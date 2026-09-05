@@ -120,6 +120,10 @@ internal sealed class RunWorker(
             try
             {
                 using var cancellation = cancellationCoordinator.Register(claim.Id, stoppingToken);
+                // Registration catches subsequent signals; durable state catches a
+                // cancellation committed between claiming and registering this run.
+                await EnsureClaimExecutionEligibleAsync(
+                    _connectionString, claim.OwnerUserId, claim.Id, cancellation.Token);
                 var providerPlugin = providerAdapters.ResolvePlugin(claim.ProviderType);
                 var providerDescriptor = providerAdapters.GetDescriptor(claim.ProviderType);
                 providerDisplayName = providerDescriptor.DisplayName;
@@ -337,6 +341,32 @@ internal sealed class RunWorker(
                 TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11),
                 reader.GetBoolean(12))
             : null;
+    }
+
+    internal static async Task EnsureClaimExecutionEligibleAsync(
+        string connectionString,
+        Guid ownerUserId,
+        Guid runId,
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            SELECT EXISTS (
+                SELECT 1 FROM runs run
+                WHERE run.id=@run_id AND run.owner_user_id=@owner_user_id
+                  AND run.status='running'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM cron_job_runs scheduled
+                      WHERE scheduled.run_id=run.id
+                        AND scheduled.cancellation_requested_at IS NOT NULL));
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("run_id", runId);
+        if (await command.ExecuteScalarAsync(cancellationToken) is not true)
+            throw new OperationCanceledException(
+                "Run was cancelled before execution began.", cancellationToken);
     }
 
     internal static async Task ExecuteClaimedRunAsync(
@@ -2363,14 +2393,9 @@ internal sealed class RunWorker(
         if (metadata.Capability.ContextMaximum is not int contextMaximum)
             throw new ProviderContextUnavailableException(
                 "Provider context metadata was unavailable.");
-        var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-            await promptMetrics.CountPromptTokensAsync(
-                provider, messages, toolChoice, cancellationToken));
         var reservedHeadroom = (await (runtimeSettingsAccessor
                 ?? throw new InvalidOperationException("Runtime settings are unavailable."))
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
-        var maxCompletionTokens = CalculateCompletionAdmission(
-            contextMaximum, promptTokenCount, reservedHeadroom);
         if (goalLedgerProjection is not null)
         {
             if (!TransientPromptEnvelope.TryProject(
@@ -2378,17 +2403,13 @@ internal sealed class RunWorker(
                     out var ledgerProjected))
                 throw new ProviderContextUnavailableException(
                     "Goal-ledger projection exceeded the provider transcript limit.");
-            var ledgerPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
-                await promptMetrics.CountPromptTokensAsync(
-                    provider, ledgerProjected, toolChoice, cancellationToken));
-            if ((long)contextMaximum - ledgerPromptTokens - reservedHeadroom < 1)
-                throw new ProviderContextUnavailableException(
-                    "Goal-ledger projection does not leave the configured completion headroom.");
             messages = ledgerProjected;
-            promptTokenCount = ledgerPromptTokens;
-            maxCompletionTokens = CalculateCompletionAdmission(
-                contextMaximum, promptTokenCount, reservedHeadroom);
         }
+        var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
+            await promptMetrics.CountPromptTokensAsync(
+                provider, messages, toolChoice, cancellationToken));
+        var maxCompletionTokens = CalculateCompletionAdmission(
+            contextMaximum, promptTokenCount, reservedHeadroom);
         if (runtimeContextStatusService is not null
             && providerRuntimeSystemMessage is not null)
         {

@@ -43,7 +43,19 @@ internal static class OpenAiChatStreamParser
         {
             while (true)
             {
-                var read = await stream.ReadAsync(buffer, cancellationToken);
+                int read;
+                try
+                {
+                    read = await stream.ReadAsync(buffer, cancellationToken);
+                }
+                catch (Exception exception) when (exception is IOException or HttpRequestException)
+                {
+                    // Only transport reads belong to this boundary; subscriber failures
+                    // must retain their original identity instead of blaming the provider.
+                    throw new ProviderStreamUnavailableException(
+                        $"{providerLabel} stream disconnected before it completed.",
+                        Partial(content, reasoning), exception);
+                }
                 if (read == 0)
                 {
                     if (!state.SawDone && lineBytes.Count != 0)
@@ -230,6 +242,8 @@ internal static class OpenAiChatStreamParser
         using (document)
         {
             var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw Protocol(providerLabel, "returned an invalid streaming chunk shape.");
             ParseProviderMetrics(root, state, telemetryDialect, providerLabel);
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array
                 || choices.GetArrayLength() > 1)
@@ -244,7 +258,8 @@ internal static class OpenAiChatStreamParser
             if (state.SawFinish) throw Protocol(providerLabel, "returned a choice chunk after its finish reason.");
             if (choices[0].ValueKind != JsonValueKind.Object)
                 throw Protocol(providerLabel, "returned an invalid streaming choices shape.");
-            if (root.TryGetProperty("usage", out _))
+            if (root.TryGetProperty("usage", out var choiceUsage)
+                && choiceUsage.ValueKind != JsonValueKind.Null)
                 throw Protocol(providerLabel, "returned usage on a choice streaming chunk.");
             var choice = choices[0];
             if (!choice.TryGetProperty("index", out var choiceIndex) || choiceIndex.ValueKind != JsonValueKind.Number
@@ -711,6 +726,16 @@ internal static class OpenAiChatStreamParser
             CancellationToken cancellationToken) : OperationCanceledException(
             "The provider stream was cancelled before it completed.", innerException, cancellationToken),
         IProviderStreamFailure, IHarnessProviderStreamFailure, IHarnessProviderStreamCancellation
+    {
+        public PartialProviderTurn PartialTurn { get; } = partialTurn;
+        HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
+            new(PartialTurn.Content, PartialTurn.ReasoningContent);
+    }
+    internal sealed class ProviderStreamUnavailableException(
+        string message,
+        PartialProviderTurn partialTurn,
+        Exception innerException) : ProviderUnavailableException(message, innerException),
+        IProviderStreamFailure, IHarnessProviderStreamFailure
     {
         public PartialProviderTurn PartialTurn { get; } = partialTurn;
         HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>

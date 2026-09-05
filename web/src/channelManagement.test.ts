@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   accountAuthenticationReady,
+  applyChannelAuthentication,
   createChannelRequestId,
   decodeChannelAccounts,
   decodeChannelAuthentication,
@@ -16,6 +17,27 @@ import {
 } from './channelManagement.ts'
 
 const timestamp = '2026-08-30T12:00:00Z'
+
+test('late channel authentication cannot undo a newer account edit', () => {
+  const [account] = decodeChannelAccounts([{
+    id: 'account', name: 'Community bot', type: 'discord', configuration: {},
+    authenticationState: 'authenticated', authenticationDisplayName: 'Bot',
+    voiceFollowTargetUserId: null,
+    enabled: false, revision: 3, createdAt: timestamp, updatedAt: timestamp,
+    bindingCount: 0,
+  }])
+  const authentication = {
+    accountId: 'account', authenticated: true, state: 'authenticated' as const,
+    displayName: 'Old bot', enabled: true, revision: 2,
+  }
+  assert.equal(applyChannelAuthentication(account, authentication), account)
+  assert.equal(applyChannelAuthentication(account, { ...authentication, accountId: 'other', revision: 4 }), account)
+  assert.equal(applyChannelAuthentication(account, { ...authentication, revision: 4 }), account)
+  const refreshed = applyChannelAuthentication(account, { ...authentication, revision: 3 })
+  assert.equal(refreshed.enabled, true)
+  assert.equal(refreshed.revision, 3)
+  assert.equal(refreshed.name, account.name)
+})
 
 test('channel descriptors retain provider-neutral fields and capability discovery', () => {
   const [plugin] = decodeChannelPlugins([{

@@ -241,12 +241,13 @@ internal sealed class CodexAccountService(
                 {
                     publicLoginId = CreatePublicLoginId();
                 } while (!_loginSessions.TryAdd(publicLoginId, session));
+                // Disposal must see the observer together with its session.
+                // The observer may complete synchronously; this gate is reentrant.
+                session.ObserverTask = ObserveLoginSessionAsync(publicLoginId, session);
+                lifetime = null;
+                lease = null;
+                notifications = null;
             }
-
-            lifetime = null;
-            session.ObserverTask = ObserveLoginSessionAsync(publicLoginId, session);
-            lease = null;
-            notifications = null;
             return new(publicLoginId, response.VerificationUrl, response.UserCode, expiresAt);
         }
         catch
@@ -444,13 +445,16 @@ internal sealed class CodexAccountService(
             try { await Task.Delay(remaining, timeProvider, session.Lifetime.Token); }
             catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested) { }
         }
-        session.Lifetime.Cancel();
-        if (_loginSessions.TryRemove(new KeyValuePair<string, LoginSession>(publicLoginId, session)))
+        lock (_loginAdmissionGate)
         {
-            RememberExpiredLoginId(publicLoginId);
-            _retainedLoginSlots.Release();
+            session.Lifetime.Cancel();
+            if (_loginSessions.TryRemove(new KeyValuePair<string, LoginSession>(publicLoginId, session)))
+            {
+                RememberExpiredLoginId(publicLoginId);
+                _retainedLoginSlots.Release();
+            }
+            session.Lifetime.Dispose();
         }
-        session.Lifetime.Dispose();
         if (cleanupFailure is not null) ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
     }
 

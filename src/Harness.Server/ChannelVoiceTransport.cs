@@ -439,7 +439,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                     FileOptions.Asynchronous | FileOptions.SequentialScan))
                     await speech.SynthesizeAsync(item.OwnerUserId,
                         new(chunk), destination, cancellationToken);
-                await cloak.PlayVoiceAsync(item.AccountId, path, cancellationToken);
+                await cloak.PlayVoiceAsync(item.AccountId, item.Target, path, cancellationToken);
             }
             finally
             {

@@ -78,6 +78,19 @@ type ChannelAuthentication = {
   revision: number
 }
 
+export function applyChannelAuthentication(account: ChannelAccount, authentication: ChannelAuthentication): ChannelAccount {
+  // A newer authentication response is only a partial account snapshot. Reload
+  // the full account before advancing the revision used by configuration edits.
+  if (account.id !== authentication.accountId || account.revision !== authentication.revision) return account
+  return {
+    ...account,
+    authenticationState: authentication.state,
+    authenticationDisplayName: authentication.displayName,
+    enabled: authentication.enabled,
+    revision: authentication.revision,
+  }
+}
+
 export type ChannelRuntime = {
   accountId: string
   status: 'stopped' | 'starting' | 'ready' | 'reconnecting' | 'error'

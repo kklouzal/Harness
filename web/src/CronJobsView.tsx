@@ -35,6 +35,7 @@ import {
   WorkspaceSurfaceHeader,
 } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
 
 type ApiRequest = <T,>(path: string, init?: RequestInit) => Promise<T>
 type AgentSummary = { id: string; name: string }
@@ -85,6 +86,7 @@ export function CronJobsView({
 }: Props) {
   const [jobs, setJobs] = useState<CronJob[]>([])
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
+  const [editRevision, setEditRevision] = useState<EditRevision | null>(null)
   const [formMode, setFormMode] = useState<'closed' | 'create' | 'edit'>('closed')
   const [prompt, setPrompt] = useState('')
   const [selection, setSelection] = useState<ConversationProviderSelection | null>(null)
@@ -105,6 +107,8 @@ export function CronJobsView({
   const selectedJobIdRef = useRef<string | null>(null)
   const currentAgentIdRef = useRef<string | null>(agent?.id ?? null)
   const currentAgentGenerationRef = useRef(0)
+  const editorGenerationRef = useRef(0)
+  const loadGenerationRef = useRef(0)
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
   const eligibleProviders = useMemo(() => providers.filter((provider) => {
     const plugin = providerPlugins.find((item) => item.type === provider.type)
@@ -158,10 +162,14 @@ export function CronJobsView({
   }, [agent?.id])
 
   useEffect(() => {
+    loadGenerationRef.current += 1
     setJobs([])
+    editorGenerationRef.current += 1
+    setEditRevision(null)
     setSelectedJobId(null)
     setFormMode('closed')
     setSaving(false)
+    setLoading(false)
     setMutatingJobId(null)
     setLoadError(null)
     setError(null)
@@ -171,25 +179,27 @@ export function CronJobsView({
     const controller = new AbortController()
     let timer: number | null = null
     const refresh = async (announceLoading: boolean) => {
+      const isCurrent = latestRequestGuard(loadGenerationRef, controller.signal)
       if (announceLoading) setLoading(true)
       try {
         const loaded = await request<CronJob[]>(
           `/api/agents/${encodeURIComponent(agent.id)}/cron-jobs`, { signal: controller.signal })
-        if (controller.signal.aborted) return
+        if (!isCurrent()) return
         setJobs(loaded)
         setLoadError(null)
         if (selectedJobIdRef.current
             && !loaded.some((job) => job.id === selectedJobIdRef.current)) {
+          editorGenerationRef.current += 1
           setSelectedJobId(null)
           setFormMode('closed')
         }
       } catch (reason) {
-        if (!controller.signal.aborted) {
+        if (isCurrent()) {
           setLoadError(reason instanceof Error ? reason.message : 'Scheduled jobs could not be loaded.')
         }
       } finally {
         if (!controller.signal.aborted) {
-          setLoading(false)
+          if (isCurrent()) setLoading(false)
           timer = window.setTimeout(() => void refresh(false), 10_000)
         }
       }
@@ -235,6 +245,8 @@ export function CronJobsView({
   }, [formMode, request, selection?.providerId])
 
   function openCreate() {
+    editorGenerationRef.current += 1
+    setEditRevision(null)
     const provider = eligibleProviders.find((item) => item.isDefaultChat) ?? eligibleProviders[0]
     setSelectedJobId(null)
     setPrompt('')
@@ -250,6 +262,8 @@ export function CronJobsView({
   }
 
   function openEdit(job: CronJob) {
+    editorGenerationRef.current += 1
+    setEditRevision(captureEditRevision(job))
     setSelectedJobId(job.id)
     setPrompt(job.prompt)
     setCadence(durationParts(job.intervalSeconds))
@@ -291,20 +305,29 @@ export function CronJobsView({
   }
 
   async function refreshJobs(agentId: string, agentGeneration: number): Promise<boolean> {
+    if (!cronAgentRequestIsCurrent(
+      agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
+      return false
+    }
+    const isCurrent = latestRequestGuard(loadGenerationRef)
     const loaded = await request<CronJob[]>(
       `/api/agents/${encodeURIComponent(agentId)}/cron-jobs`)
     if (!cronAgentRequestIsCurrent(
       agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
       return false
     }
-    setJobs(loaded)
-    setLoadError(null)
+    if (isCurrent()) {
+      setJobs(loaded)
+      setLoadError(null)
+      setLoading(false)
+    }
     return true
   }
 
   async function save(event: FormEvent) {
     event.preventDefault()
     if (!agent || saving) return
+    if (formMode === 'edit' && !editRevision) return
     if (formError || !selection) {
       setError(formError ?? 'Select a provider and model.')
       const targetId = promptError
@@ -319,6 +342,7 @@ export function CronJobsView({
     }
     const agentId = agent.id
     const agentGeneration = currentAgentGenerationRef.current
+    const editorGeneration = editorGenerationRef.current
     const intervalSeconds = durationSeconds(cadence)!
     const maxRunDurationSeconds = durationSeconds(maximumDuration)!
     const body = {
@@ -330,20 +354,22 @@ export function CronJobsView({
       providerId: selection.providerId,
       model: selection.model,
       reasoningEffort: selection.reasoningEffort,
-      expectedRevision: formMode === 'edit' ? selectedJob?.revision ?? null : null,
+      expectedRevision: formMode === 'edit' ? editRevision!.revision : null,
     }
+    loadGenerationRef.current += 1
     setSaving(true)
     setError(null)
     setNotice(null)
     try {
-      const saved = formMode === 'edit' && selectedJob
-        ? await request<CronJob>(`/api/cron-jobs/${encodeURIComponent(selectedJob.id)}`, jsonRequest(body, 'PUT'))
+      const saved = formMode === 'edit'
+        ? await request<CronJob>(`/api/cron-jobs/${encodeURIComponent(editRevision!.id)}`, jsonRequest(body, 'PUT'))
         : await request<CronJob>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`, jsonRequest(body, 'POST'))
       if (!await refreshJobs(agentId, agentGeneration)) return
+      if (editorGeneration !== editorGenerationRef.current) return
       openEdit(saved)
       setNotice(formMode === 'edit' ? 'Scheduled job updated.' : 'Scheduled job created.')
     } catch (reason) {
-      if (cronAgentRequestIsCurrent(
+      if (editorGeneration === editorGenerationRef.current && cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
         setError(reason instanceof Error ? reason.message : 'Scheduled job could not be saved.')
       }
@@ -351,6 +377,7 @@ export function CronJobsView({
       if (cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
         setSaving(false)
+        setLoading(false)
       }
     }
   }
@@ -359,6 +386,7 @@ export function CronJobsView({
     if (mutatingJobId || !agent) return
     const agentId = agent.id
     const agentGeneration = currentAgentGenerationRef.current
+    loadGenerationRef.current += 1
     setMutatingJobId(job.id)
     setError(null)
     setNotice(null)
@@ -375,6 +403,7 @@ export function CronJobsView({
       if (cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
         setMutatingJobId(null)
+        setLoading(false)
       }
     }
   }
@@ -384,12 +413,16 @@ export function CronJobsView({
       `Delete this scheduled job and its execution history? This cannot be undone.`)) return
     const agentId = agent.id
     const agentGeneration = currentAgentGenerationRef.current
+    const editorGeneration = editorGenerationRef.current
+    loadGenerationRef.current += 1
     setMutatingJobId(job.id)
     setError(null)
     setNotice(null)
     try {
       await request(`/api/cron-jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' })
       if (!await refreshJobs(agentId, agentGeneration)) return
+      if (editorGeneration !== editorGenerationRef.current) return
+      editorGenerationRef.current += 1
       setSelectedJobId(null)
       setFormMode('closed')
       setNotice('Scheduled job and its execution history deleted.')
@@ -402,6 +435,7 @@ export function CronJobsView({
       if (cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
         setMutatingJobId(null)
+        setLoading(false)
       }
     }
   }

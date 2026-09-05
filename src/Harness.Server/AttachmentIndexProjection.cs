@@ -117,18 +117,15 @@ internal static class AttachmentIndexProjection
             return value;
         }
 
-        var low = 0;
-        var high = value.Length;
-        while (low < high)
+        var length = 0;
+        var bytes = 0;
+        foreach (var rune in value.EnumerateRunes())
         {
-            var middle = low + (high - low + 1) / 2;
-            if (StrictUtf8.GetByteCount(value.AsSpan(0, middle)) <= maximumBytes)
-                low = middle;
-            else
-                high = middle - 1;
+            if (rune.Utf8SequenceLength > maximumBytes - bytes) break;
+            bytes += rune.Utf8SequenceLength;
+            length += rune.Utf16SequenceLength;
         }
-        if (low > 0 && char.IsHighSurrogate(value[low - 1])) low--;
         truncated = true;
-        return value[..low];
+        return value[..length];
     }
 }

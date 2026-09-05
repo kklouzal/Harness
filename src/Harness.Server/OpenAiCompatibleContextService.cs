@@ -352,9 +352,10 @@ internal sealed class OpenAiCompatibleContextService
     internal Task<int> CountPlainVllmPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
-        CancellationToken cancellationToken) => CountVllmPromptTokensAsync(
+        CancellationToken cancellationToken,
+        bool disableThinking = false) => CountVllmPromptTokensAsync(
             provider,
-            () => SerializePlainVllmTokenizeRequest(provider.Model, messages),
+            () => SerializePlainVllmTokenizeRequest(provider.Model, messages, disableThinking),
             cancellationToken);
 
     private async Task<int> CountVllmPromptTokensAsync(
@@ -418,10 +419,11 @@ internal sealed class OpenAiCompatibleContextService
     internal async Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
-        CancellationToken cancellationToken) => await CountPlainPromptTokensAsync(
+        CancellationToken cancellationToken,
+        bool disableThinking = false) => await CountPlainPromptTokensAsync(
             new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
-            cancellationToken);
+            cancellationToken, disableThinking);
 
     private async Task<int> CountPromptTokensAsync(
         OpenAiCompatibleEndpoint provider,
@@ -465,18 +467,22 @@ internal sealed class OpenAiCompatibleContextService
     private async Task<int> CountPlainPromptTokensAsync(
         OpenAiCompatibleEndpoint provider,
         IReadOnlyList<HarnessMessage> messages,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool disableThinking = false)
     {
         try
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             templateTimeout.CancelAfter(MinimumTimeout(
                 CapabilityTimeout, provider.RequestTimeout));
-            var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
+            var payload = new Dictionary<string, object?>
             {
-                messages = OpenAiChatMessageTranslator.Translate(messages),
-                add_generation_prompt = true
-            });
+                ["messages"] = OpenAiChatMessageTranslator.Translate(messages),
+                ["add_generation_prompt"] = true
+            };
+            if (disableThinking)
+                payload["chat_template_kwargs"] = new { enable_thinking = false };
+            var requestBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
             using var applied = await SendJsonAsync(
                 provider,
                 HttpMethod.Post,
@@ -511,15 +517,19 @@ internal sealed class OpenAiCompatibleContextService
 
     private static byte[] SerializePlainVllmTokenizeRequest(
         string model,
-        IReadOnlyList<HarnessMessage> messages)
+        IReadOnlyList<HarnessMessage> messages,
+        bool disableThinking)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+        var payload = new Dictionary<string, object?>
         {
-            model,
-            messages = OpenAiChatMessageTranslator.Translate(messages),
-            add_generation_prompt = true,
-            add_special_tokens = false
-        });
+            ["model"] = model,
+            ["messages"] = OpenAiChatMessageTranslator.Translate(messages),
+            ["add_generation_prompt"] = true,
+            ["add_special_tokens"] = false
+        };
+        if (disableThinking)
+            payload["chat_template_kwargs"] = new { enable_thinking = false };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
         if (bytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
         {
             throw new ProviderContextUnavailableException(

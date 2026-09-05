@@ -1344,9 +1344,10 @@ internal sealed class CloakBridgeProcess(
         VoiceOperationAsync("voice_leave", null, cancellationToken);
 
     internal Task<ChannelVoiceSession> PlayVoiceAsync(
+        ChannelVoiceTarget target,
         string audioPath,
         CancellationToken cancellationToken) =>
-        VoiceOperationAsync("voice_play", null, cancellationToken, audioPath);
+        VoiceOperationAsync("voice_play", target, cancellationToken, audioPath);
 
     private async Task<ChannelVoiceSession> VoiceOperationAsync(
         string type,

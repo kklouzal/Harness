@@ -76,6 +76,7 @@ import {
   type ContextEstimateIdentity,
 } from './contextEstimate.ts'
 import { createdConversationNavigation } from './conversationCreation.ts'
+import { providerDeletionBlocker, providerDeletionConfirmation, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
 import { MessageBody } from './messageBody.ts'
 import { CronJobsView } from './CronJobsView.tsx'
 import { ChannelSettings } from './ChannelsView.tsx'
@@ -85,7 +86,7 @@ import {
   reconcileMemoryWikiSelection,
 } from './memoryWikiState.ts'
 import { messageUsageLabel } from './messageUsage.ts'
-import { conciseTerminalRunStatus } from './runStatus.ts'
+import { conciseTerminalRunStatus, reconcileRuns } from './runStatus.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import {
   defaultPushPreferences,
@@ -239,6 +240,7 @@ import {
   initialConversationLoad,
   isConversationState,
   isToolCallStart,
+  latestRequestGuard,
   reconcileToolCallStarts,
   retainToolCallStartsForRun,
   reconcileConversationResource,
@@ -362,7 +364,9 @@ export function App() {
   const [providers, setProviders] = useState<ProviderRecord[]>([])
   const [providerPlugins, setProviderPlugins] = useState<ProviderPluginDescriptor[]>([])
   const [providersLoading, setProvidersLoading] = useState(false)
+  const providerLoadGenerationRef = useRef(0)
   const [providerMutation, setProviderMutation] = useState<string | null>(null)
+  const providerDeletionPendingRef = useRef(false)
   const [providerError, setProviderError] = useState<string | null>(null)
   const [providerNotice, setProviderNotice] = useState<string | null>(null)
   const [providerFormMode, setProviderFormMode] = useState<'closed' | 'add' | 'edit'>('closed')
@@ -1093,19 +1097,22 @@ export function App() {
     signal?: AbortSignal,
     plugins: ProviderPluginDescriptor[] = providerPlugins,
   ) {
+    if (signal?.aborted) return
+    const isCurrent = latestRequestGuard(providerLoadGenerationRef, signal)
     setProvidersLoading(true)
     setProviderError(null)
     try {
       const loaded = decodeProviders(await api<unknown>(
         '/api/providers', signal ? { signal } : undefined), plugins)
+      if (!isCurrent()) return
       setProviders(loaded)
       setSelectedSettingsProviderId((current) => loaded.some((provider) => provider.id === current)
         ? current
         : null)
     } catch (error) {
-      if (!signal?.aborted) setProviderError(error instanceof Error ? error.message : 'Providers could not be loaded.')
+      if (isCurrent()) setProviderError(error instanceof Error ? error.message : 'Providers could not be loaded.')
     } finally {
-      if (!signal?.aborted) setProvidersLoading(false)
+      if (isCurrent()) setProvidersLoading(false)
     }
   }
 
@@ -1532,7 +1539,7 @@ export function App() {
       setReasoningMessages((current) => merge
         ? mergeOrdered(current, snapshot.reasoningMessages)
         : snapshot.reasoningMessages)
-      setRuns((current) => merge ? mergeOrdered(current, snapshot.runs) : snapshot.runs)
+      setRuns((current) => merge ? reconcileRuns(current, snapshot.runs) : snapshot.runs)
       setToolExecutions((current) => merge
         ? mergeOrdered(
             current.map((tool) => ({ ...tool, createdAt: tool.requestedAt })),
@@ -2288,6 +2295,7 @@ export function App() {
     const observation = {
       activeRun: Boolean(activeRun),
       latestRun,
+      runs,
     }
     const turn = dispatchableHead(queuedTurns, observation)
     if (!turn) return
@@ -2315,8 +2323,9 @@ export function App() {
         setPartialReasoning((current) => retainPartialAssistantForRun(current, created.run.id))
         setToolCallStarts((current) => retainToolCallStartsForRun(current, created.run.id))
         setProviderProgress((current) => current?.runId === created.run.id ? current : null)
-        setMessages((current) => mergeOrdered(current, [created.message]))
-        setRuns((current) => mergeOrdered(current, [created.run]))
+        setMessages((current) => current.some((message) => message.id === created.message.id)
+          ? current : mergeOrdered(current, [created.message]))
+        setRuns((current) => reconcileRuns(current, [created.run]))
         setChannelError('mutation', null)
       }
     }).catch((reason: unknown) => {
@@ -2328,7 +2337,7 @@ export function App() {
           const observedLatest = observedRuns.at(-1) ?? null
           const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)
           if (selectedConversationIdRef.current === conversationId) {
-            setRuns((current) => mergeOrdered(current, observedRuns))
+            setRuns((current) => reconcileRuns(current, observedRuns))
           }
           setQueuedTurnsByConversation((current) => ({
             ...current,
@@ -2394,7 +2403,7 @@ export function App() {
       if (!dispatchingConversationIdsRef.current.has(conversationId)) return
       dispatchingConversationIdsRef.current.delete(conversationId)
     })
-  }, [activeRun, latestRun, loadingMessages, queuedTurns, selectedConversationId])
+  }, [activeRun, latestRun, loadingMessages, queuedTurns, runs, selectedConversationId])
 
   function retryFailedQueuedTurn() {
     if (!selectedConversationId || !failedQueuedTurn) return
@@ -2555,7 +2564,7 @@ export function App() {
         try {
           const cancelled = await api<Run>(`/api/runs/${encodeURIComponent(runId)}`)
           if (selectedConversationIdRef.current === conversationId)
-            setRuns((current) => mergeOrdered(current, [cancelled]))
+            setRuns((current) => reconcileRuns(current, [cancelled]))
         } catch { /* The accepted restart and durable SSE snapshot remain authoritative. */ }
       }
       setChannelError('mutation', null)
@@ -2581,7 +2590,7 @@ export function App() {
       try {
         const observed = await api<Run>(`/api/runs/${encodeURIComponent(runId)}`)
         if (selectedConversationIdRef.current === conversationId)
-          setRuns((current) => mergeOrdered(current, [observed]))
+          setRuns((current) => reconcileRuns(current, [observed]))
       } catch { /* SSE or the normal refresh remains the fallback. */ }
     } finally {
       setSteeringQueuedTurnId((current) => current === turn.id ? null : current)
@@ -2968,9 +2977,45 @@ export function App() {
   }
 
   async function deleteProvider(provider: ProviderRecord) {
-    if (!window.confirm(`Permanently delete provider “${provider.name}”? Referenced providers and defaults cannot be deleted. This cannot be undone.`)) return
-    if (await mutateProvider(`/api/providers/${encodeURIComponent(provider.id)}`, 'DELETE', `delete:${provider.id}`, 'Provider deleted.')) {
-      closeProviderForm()
+    if (providerMutation !== null || providerDeletionPendingRef.current) return
+    providerDeletionPendingRef.current = true
+    setProviderMutation(`delete:${provider.id}`)
+    setProviderError(null)
+    setProviderNotice(null)
+    let removed = false
+    try {
+      const path = `/api/providers/${encodeURIComponent(provider.id)}`
+      const preview = await api<ProviderDeletionPreview>(`${path}/deletion-preview`)
+      if (selectedSettingsProviderIdRef.current !== provider.id) return
+      if (preview.providerId !== provider.id) throw new Error('Provider removal preview did not match the selected provider.')
+      const blocker = providerDeletionBlocker(preview)
+      if (blocker) {
+        setProviderError(blocker)
+        return
+      }
+      if (!window.confirm(providerDeletionConfirmation(preview))) return
+      await api<void>(providerDeletionPath(preview), { method: 'DELETE' })
+      removed = true
+      if (selectedSettingsProviderIdRef.current === provider.id) closeProviderForm()
+      await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
+      const agentId = selectedAgentIdRef.current
+      if (agentId) {
+        const updated = await api<Conversation[]>(`/api/agents/${encodeURIComponent(agentId)}/conversations`)
+        if (selectedAgentIdRef.current === agentId) {
+          const byId = new Map(updated.map((conversation) => [conversation.id, conversation]))
+          setConversations((current) => current.map((conversation) => conversation.providerId === provider.id
+            ? byId.get(conversation.id) ?? conversation
+            : conversation))
+          setContextEstimate(null)
+        }
+      }
+      setProviderNotice('Provider removed. Conversations and historical attribution were preserved.')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Provider removal failed.'
+      setProviderError(removed ? `Provider was removed, but refreshing the updated conversations failed: ${message}` : message)
+    } finally {
+      providerDeletionPendingRef.current = false
+      setProviderMutation(null)
     }
   }
 
@@ -3247,7 +3292,7 @@ export function App() {
         setPartialAssistant(null)
         setPartialReasoning(null)
         setToolCallStarts((current) => current.filter((item) => item.runId !== runId))
-        setRuns((current) => mergeOrdered(current, [cancelled]))
+        setRuns((current) => reconcileRuns(current, [cancelled]))
       }
     } catch (reason) {
       if (selectedConversationIdRef.current === conversationId) {
@@ -3693,8 +3738,8 @@ export function App() {
                       : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(provider.id), 'PUT', `default-text-to-speech:${provider.id}`, 'Default text-to-speech provider saved.')} type="button">Set TTS default</button>)}
                   </div>
                   <details className="provider-danger-zone">
-                    <summary><span><strong>Remove provider</strong><small>Only unreferenced providers can be removed.</small></span><span aria-hidden="true">›</span></summary>
-                    <div><p>Permanently remove <strong>{provider.name}</strong> from this workspace.</p><button aria-label={`Remove ${provider.name}`} className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove provider</button></div>
+                    <summary><span><strong>Remove provider</strong><small>Move conversations to the chat default; preserve history.</small></span><span aria-hidden="true">›</span></summary>
+                    <div><p>Review affected conversations before removing <strong>{provider.name}</strong>. Default roles must be reassigned first, and queued or running work must finish.</p><button aria-label={`Remove ${provider.name}`} className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">{providerMutation === `delete:${provider.id}` ? 'Checking removal…' : 'Review removal'}</button></div>
                   </details>
                 </article>
                 )
@@ -4137,7 +4182,7 @@ export function App() {
           {selectedConversation && goalLedger && <details className={`goal-ledger-inspector ${goalLedger.status}`}>
             <summary>
               <span><strong>Goal ledger</strong><small>{goalLedger.ledger?.focus ?? 'No successful ledger yet'}</small></span>
-              <span>{goalLedger.status === 'pending' ? 'observing…' : goalLedger.status === 'failed' ? 'last observation failed' : `revision ${goalLedger.revision}`}</span>
+              <span>{goalLedger.status === 'pending' ? 'observing…' : goalLedger.status === 'failed' ? 'last observation failed' : goalLedger.revision !== goalLedger.attemptRevision ? 'refresh needed' : `revision ${goalLedger.revision}`}</span>
             </summary>
             <div className="goal-ledger-inspector-body">
               <div className="goal-ledger-meta">
@@ -4146,6 +4191,7 @@ export function App() {
                 {goalLedger.providerName && <span>{goalLedger.providerName} · {goalLedger.providerModel}</span>}
               </div>
               {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedger.isolated ? 'This occurrence has no usable ledger.' : 'The last successful ledger remains unchanged.'}</p>}
+              {goalLedger.status === 'succeeded' && goalLedger.revision !== goalLedger.attemptRevision && <p role="status">The saved observation needs refresh. The next run will rebuild it from current conversation input.</p>}
               {goalLedger.ledger && <>
                 <p><strong>Current focus</strong>{goalLedger.ledger.focus}</p>
                 <ol>{goalLedger.ledger.goals.map((goal, index) => <li key={`${goal.outcome}-${index}`}>

@@ -72,6 +72,8 @@ internal sealed class GoalLedgerObserver(
                 provider.Type);
             var messages = CreatePrompt(
                 source.PreviousLedger, source.Events, source.EarlierEventsOmitted);
+            var options = new HarnessTextCompletionOptions(
+                DisableThinking: true, JsonSchema: GoalLedgerContract.JsonSchema);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(provider.RequestTimeout);
             HarnessTextCompletion result;
@@ -84,7 +86,7 @@ internal sealed class GoalLedgerObserver(
                         "Goal-ledger provider context metadata is unavailable.");
                 var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetrics.CountPlainPromptTokensAsync(
-                        provider, messages, timeout.Token));
+                        provider, messages, options, timeout.Token));
                 var maxCompletionTokens = Math.Min(
                     GoalLedgerSettings.MaxCompletionTokens, contextMaximum - promptTokens);
                 if (maxCompletionTokens < GoalLedgerSettings.MinimumCompletionTokens)
@@ -97,9 +99,7 @@ internal sealed class GoalLedgerObserver(
                     0,
                     GoalLedgerSettings.MaxProviderResponseBytes,
                     HarnessPromptCaching.PreferReuse,
-                    new HarnessTextCompletionOptions(
-                        DisableThinking: true,
-                        JsonSchema: GoalLedgerContract.JsonSchema),
+                    options,
                     timeout.Token);
             }
             catch (OperationCanceledException exception) when (

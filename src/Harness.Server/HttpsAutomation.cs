@@ -122,7 +122,15 @@ internal sealed class KubernetesHttpsAutomation(
     internal const int MaxApiResponseBytes = 4 * 1024 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly object _clientLock = new();
+    // This singleton owns the multi-resource configuration sequence in the
+    // supported single-server deployment. Status reads remain independent.
+    private readonly SemaphoreSlim _mutationGate = new(1, 1);
     private HttpClient? _client;
+
+    internal KubernetesHttpsAutomation(
+        HttpsAutomationSettings settings,
+        ILogger<KubernetesHttpsAutomation> logger,
+        HttpClient client) : this(settings, logger) => _client = client;
 
     public async Task<HttpsAutomationStatus> GetStatusAsync(
         CancellationToken cancellationToken = default)
@@ -159,6 +167,7 @@ internal sealed class KubernetesHttpsAutomation(
     {
         EnsureEnabled();
         var normalizedHostname = NormalizeHostname(hostname);
+        await _mutationGate.WaitAsync(cancellationToken);
         try
         {
             await ApplyAsync(
@@ -185,12 +194,17 @@ internal sealed class KubernetesHttpsAutomation(
                 "Automatic HTTPS was not fully reconciled. Refresh its status before retrying.",
                 exception);
         }
+        finally
+        {
+            _mutationGate.Release();
+        }
     }
 
     public async Task<HttpsAutomationStatus> DisableAsync(
         CancellationToken cancellationToken = default)
     {
         EnsureEnabled();
+        await _mutationGate.WaitAsync(cancellationToken);
         try
         {
             await DeleteAsync(IngressPath(HttpsAutomationSettings.IngressName), cancellationToken);
@@ -202,6 +216,10 @@ internal sealed class KubernetesHttpsAutomation(
             logger.LogWarning(exception, "Could not disable Harness HTTPS automation");
             throw new HttpsAutomationUnavailableException(
                 "Automatic HTTPS could not be disabled. Refresh its status before retrying.", exception);
+        }
+        finally
+        {
+            _mutationGate.Release();
         }
     }
 

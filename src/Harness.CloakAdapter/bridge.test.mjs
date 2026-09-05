@@ -85,6 +85,7 @@ import {
   validateActivityCommand,
   validateTypingCommand,
   validateVoiceCommand,
+  validateVoicePlaybackTarget,
   voiceSessionEnvelope,
   voiceFollowTargetPresent,
   VoicePlaybackInterlock,
@@ -1679,7 +1680,11 @@ test('voice control validates exact targets and exposes no media credentials', (
   }), /Unexpected/)
   assert.equal(validateVoiceCommand({
     type: 'voice_play', operationId: 'operation', audioPath: '/tmp/media/a.wav',
+    scopeId: 'server', conversationId: 'voice-channel',
   }).audioPath, '/tmp/media/a.wav')
+  assert.throws(() => validateVoiceCommand({
+    type: 'voice_play', operationId: 'operation', audioPath: '/tmp/media/a.wav',
+  }), /playback command/)
   const session = voiceSessionEnvelope({
     voiceConnection: () => ({
       serverId: 'server', channelId: 'voice-channel', groupId: 'group',
@@ -2447,6 +2452,17 @@ test('queued moderator-disconnect cleanup preserves a replacement voice session'
   assert.deepEqual(calls, ['detach'])
   await assert.rejects(() => releaseVoiceMediaAfterDisconnect({}, async () => {}),
     /Invalid Cloak voice disconnect handoff/)
+})
+
+test('voice playback rejects a room change before playback begins', () => {
+  const command = { scopeId: 'server', conversationId: 'source-room' }
+  assert.doesNotThrow(() => validateVoicePlaybackTarget(command,
+    { serverId: 'server', channelId: 'source-room' }))
+  for (const connection of [null,
+    { serverId: 'server', channelId: 'new-room' },
+    { serverId: 'other-server', channelId: 'source-room' }]) {
+    assert.throws(() => validateVoicePlaybackTarget(command, connection), /no longer connected/)
+  }
 })
 
 test('voice session changes stop and invalidate an active playback', () => {

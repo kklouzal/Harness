@@ -3,11 +3,12 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
 
-internal sealed class InteractiveSessionManager : IAsyncDisposable
+internal sealed class InteractiveSessionManager(
+    Func<string, string, int, int, ProcessStartInfo>? startInfoFactory = null) : IAsyncDisposable
 {
     private readonly object _gate = new();
     private readonly Dictionary<Guid, InteractiveSession> _sessions = [];
-    private readonly HashSet<(Guid AgentId, Guid RunId)> _startingRuns = [];
+    private readonly Dictionary<(Guid AgentId, Guid RunId), PendingStart> _startingRuns = [];
 
     internal async Task<InteractiveResult> ExecuteAsync(
         Guid agentId,
@@ -76,27 +77,33 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
     internal async Task<int> CloseRunAsync(Guid agentId, Guid runId)
     {
         InteractiveSession[] sessions;
+        Task startCompletion;
         lock (_gate)
         {
+            startCompletion = _startingRuns.TryGetValue((agentId, runId), out var start)
+                ? start.Close() : Task.CompletedTask;
             sessions = _sessions.Values
                 .Where(session => session.AgentId == agentId && session.RunId == runId)
                 .ToArray();
             foreach (var session in sessions)
                 _sessions.Remove(session.SessionId);
         }
-        await Task.WhenAll(sessions.Select(session => session.DisposeAsync().AsTask()));
+        await Task.WhenAll(sessions.Select(session => session.DisposeAsync().AsTask())
+            .Append(startCompletion));
         return sessions.Length;
     }
 
     internal async Task<int> CloseAllAsync()
     {
         InteractiveSession[] sessions;
+        Task[] starts;
         lock (_gate)
         {
+            starts = _startingRuns.Values.Select(start => start.Close()).ToArray();
             sessions = _sessions.Values.ToArray();
             _sessions.Clear();
         }
-        await Task.WhenAll(sessions.Select(session => session.DisposeAsync().AsTask()));
+        await Task.WhenAll(sessions.Select(session => session.DisposeAsync().AsTask()).Concat(starts));
         return sessions.Length;
     }
 
@@ -113,6 +120,7 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
         InteractiveSession[] retired;
         string? admissionError = null;
         var runKey = (agentId, runId);
+        PendingStart? start = null;
         lock (_gate)
         {
             retired = _sessions.Values.Where(session =>
@@ -122,7 +130,7 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
                 _sessions.Remove(retiredSession.SessionId);
             var active = _sessions.Values.Count(session =>
                 session.AgentId == agentId && session.RunId == runId && !session.IsStopping);
-            if (_startingRuns.Contains(runKey))
+            if (_startingRuns.ContainsKey(runKey))
                 admissionError = "Another interactive session is currently starting for this run.";
             else if (active >= activeSessionLimit)
                 admissionError = $"This run already has {active} active interactive sessions; " +
@@ -130,80 +138,93 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
             else if (_sessions.Count + _startingRuns.Count >= ExecInteractiveTool.MaxTotalSessions)
                 admissionError = "The interactive session capacity is currently in use; close a session and retry.";
             else
-                _startingRuns.Add(runKey);
+                _startingRuns.Add(runKey, start = new PendingStart());
         }
-        await Task.WhenAll(retired.Select(session => session.DisposeAsync().AsTask()));
-        if (admissionError is not null)
-            return Error(null, admissionError);
-        if (cancellationToken.IsCancellationRequested)
-        {
-            ReleaseStart(runKey);
-            cancellationToken.ThrowIfCancellationRequested();
-        }
-
-        var rows = arguments.Rows ?? ExecInteractiveTool.DefaultRows;
-        var columns = arguments.Columns ?? ExecInteractiveTool.DefaultColumns;
-        var sessionId = Guid.NewGuid();
-        InteractiveSession session;
-        Process? process = null;
         try
         {
-            var startInfo = ExecSandbox.BuildInteractiveStartInfo(
-                workspace, arguments.Command!, rows, columns);
-            ExecTool.ApplyEnvironment(startInfo, workspace);
-            startInfo.Environment["TERM"] = "xterm-256color";
-            process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-            if (!process.Start())
-            {
-                process.Dispose();
-                ReleaseStart(runKey);
-                return Error(null, "Interactive command could not be started.");
-            }
-            session = new InteractiveSession(
-                sessionId, agentId, runId, arguments.Command!, rows, columns, process);
-        }
-        catch (Exception exception)
-        {
+            await Task.WhenAll(retired.Select(session => session.DisposeAsync().AsTask()));
+            if (admissionError is not null)
+                return Error(null, admissionError);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var rows = arguments.Rows ?? ExecInteractiveTool.DefaultRows;
+            var columns = arguments.Columns ?? ExecInteractiveTool.DefaultColumns;
+            var sessionId = Guid.NewGuid();
+            InteractiveSession session;
+            Process? process = null;
             try
             {
-                if (process is not null && !process.HasExited)
-                    process.Kill(entireProcessTree: true);
+                var startInfo = (startInfoFactory ?? ExecSandbox.BuildInteractiveStartInfo)(
+                    workspace, arguments.Command!, rows, columns);
+                ExecTool.ApplyEnvironment(startInfo, workspace);
+                startInfo.Environment["TERM"] = "xterm-256color";
+                process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+                if (!process.Start())
+                {
+                    process.Dispose();
+                    return Error(null, "Interactive command could not be started.");
+                }
+                session = new InteractiveSession(
+                    sessionId, agentId, runId, arguments.Command!, rows, columns, process);
             }
-            catch
+            catch (Exception exception)
             {
-                // Process startup and exit may race.
+                try
+                {
+                    if (process is not null && !process.HasExited)
+                        process.Kill(entireProcessTree: true);
+                }
+                catch
+                {
+                    // Process startup and exit may race.
+                }
+                process?.Dispose();
+                return Error(null, Bound(exception.Message));
             }
-            process?.Dispose();
-            ReleaseStart(runKey);
-            return Error(null, Bound(exception.Message));
-        }
 
-        session.Start();
-        lock (_gate)
-        {
-            _startingRuns.Remove(runKey);
-            var active = _sessions.Values.Count(candidate =>
-                candidate.AgentId == agentId && candidate.RunId == runId && !candidate.IsStopping);
-            if (active >= activeSessionLimit
-                || _sessions.Count >= ExecInteractiveTool.MaxTotalSessions)
+            session.Start();
+            lock (_gate)
             {
-                admissionError = active >= activeSessionLimit
-                    ? $"This run already has {active} active interactive sessions; " +
-                      $"close one before starting another (limit {activeSessionLimit})."
-                    : "The interactive session capacity is currently in use; close a session and retry.";
+                var active = _sessions.Values.Count(candidate =>
+                    candidate.AgentId == agentId && candidate.RunId == runId && !candidate.IsStopping);
+                if (start!.Closing || cancellationToken.IsCancellationRequested)
+                    admissionError = "The run closed or cancelled while this interactive session was starting.";
+                else if (active >= activeSessionLimit
+                    || _sessions.Count >= ExecInteractiveTool.MaxTotalSessions)
+                {
+                    admissionError = active >= activeSessionLimit
+                        ? $"This run already has {active} active interactive sessions; " +
+                          $"close one before starting another (limit {activeSessionLimit})."
+                        : "The interactive session capacity is currently in use; close a session and retry.";
+                }
+                else
+                {
+                    _sessions.Add(sessionId, session);
+                    _startingRuns.Remove(runKey);
+                    start.Completion.TrySetResult();
+                }
             }
-            else
+            if (admissionError is not null)
             {
-                _sessions.Add(sessionId, session);
+                await session.DisposeAsync();
+                return Error(null, admissionError);
             }
-        }
-        if (admissionError is not null)
-        {
-            await session.DisposeAsync();
-            return Error(null, admissionError);
-        }
 
-        return await session.ReadForModelAsync(arguments.WaitSeconds, cancellationToken);
+            return await session.ReadForModelAsync(arguments.WaitSeconds, cancellationToken);
+        }
+        finally
+        {
+            if (start is not null)
+            {
+                lock (_gate)
+                {
+                    if (_startingRuns.TryGetValue(runKey, out var current)
+                        && ReferenceEquals(current, start))
+                        _startingRuns.Remove(runKey);
+                    start.Completion.TrySetResult();
+                }
+            }
+        }
     }
 
     private (InteractiveSession? Session, InteractiveResult? Error) ResolveSessionLocked(
@@ -239,10 +260,19 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
                 string.Join(", ", availableIds)));
     }
 
-    private void ReleaseStart((Guid AgentId, Guid RunId) runKey)
+    private sealed class PendingStart
     {
-        lock (_gate)
-            _startingRuns.Remove(runKey);
+        // Manager lock owns closing and registration. Completion joins any process
+        // cleanup when close wins before the new session becomes visible.
+        internal bool Closing { get; private set; }
+        internal TaskCompletionSource Completion { get; } = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal Task Close()
+        {
+            Closing = true;
+            return Completion.Task;
+        }
     }
 
     private static InteractiveResult Error(Guid? sessionId, string error) => new(
@@ -411,8 +441,11 @@ internal sealed class InteractiveSession : IAsyncDisposable
         await _operationGate.WaitAsync(cancellationToken);
         try
         {
-            await RequestTerminationAsync("terminated", null);
-            await EnsureTerminationStarted().WaitAsync(cancellationToken);
+            if (!IsTerminal)
+            {
+                await RequestTerminationAsync("terminated", null);
+                await EnsureTerminationStarted().WaitAsync(cancellationToken);
+            }
             var result = Snapshot(_modelOffset);
             _modelOffset = result.NextOffset;
             return result;
@@ -552,11 +585,27 @@ internal sealed class InteractiveSession : IAsyncDisposable
         await EnsureTerminationStarted();
         if (_expiry is not null)
             await _expiry;
-        _process.Dispose();
-        _output.Dispose();
-        _operationGate.Dispose();
-        _writeGate.Dispose();
-        _lifetimeCancellation.Dispose();
+        await _operationGate.WaitAsync();
+        try
+        {
+            await _writeGate.WaitAsync();
+            try
+            {
+                _process.Dispose();
+                _lifetimeCancellation.Dispose();
+            }
+            finally
+            {
+                _writeGate.Release();
+            }
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+        // Requests can retain a session reference after the manager removes it.
+        // Keep terminal output and managed-only gates usable for those final reads;
+        // their memory is reclaimed with the session, without racing active waiters.
     }
 
     private async Task MonitorAsync()

@@ -486,6 +486,10 @@ internal static class ConversationEvents
                 WHERE candidate.owner_user_id=@owner_user_id
                   AND candidate.conversation_id=@conversation_id
                   AND candidate.status='succeeded'
+                  AND candidate.source_content_sha256=(
+                      SELECT sha256(convert_to(content, 'UTF8')) FROM messages
+                      WHERE id=candidate.source_message_id AND owner_user_id=@owner_user_id
+                        AND conversation_id=@conversation_id)
                   AND ((NOT latest.isolated AND NOT candidate.isolated)
                        OR (latest.isolated AND candidate.run_id=latest.run_id))
                 ORDER BY candidate.revision DESC LIMIT 1
@@ -646,7 +650,7 @@ internal static class ConversationEvents
         {
             var ledger = reader.IsDBNull(14)
                 ? null
-                : GoalLedgerContract.Parse(reader.GetString(14));
+                : GoalLedgerContract.ParseStored(reader.GetString(14));
             goalLedger = new(
                 reader.GetGuid(0), reader.GetInt64(1), reader.GetString(2),
                 reader.GetBoolean(3), reader.GetGuid(4), reader.GetDateTime(5),

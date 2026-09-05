@@ -6,6 +6,25 @@ namespace Harness.Server.Tests;
 public sealed class GoalLedgerTests
 {
     [Fact]
+    public void StoredFormattingDoesNotConsumeTheCompactLedgerBudget()
+    {
+        var ledger = new GoalLedger(new string('f', 400),
+            Enumerable.Range(0, 8).Select(_ =>
+                new GoalLedgerGoal(new string('g', 410), "active", [])).ToArray());
+        var compact = GoalLedgerContract.Serialize(ledger);
+        var formatted = System.Text.Json.JsonSerializer.Serialize(
+            System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(compact),
+            new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(compact) <= 4096);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(formatted) > 4096);
+        Assert.Throws<ProviderProtocolException>(() => GoalLedgerContract.Parse(formatted));
+        Assert.Equal(compact, GoalLedgerContract.Serialize(GoalLedgerContract.ParseStored(formatted)));
+        Assert.Throws<ProviderProtocolException>(() => GoalLedgerContract.ParseStored(
+            formatted.Replace(new string('f', 400), new string('f', 500), StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public void ContractRoundTripsSparseDynamicStateAndRendersOnlyPresentDetails()
     {
         const string json = """

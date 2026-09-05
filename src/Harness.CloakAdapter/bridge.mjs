@@ -1508,13 +1508,19 @@ export function validateVoiceCommand(command) {
       throw new Error('Invalid Cloak voice target.')
   } else if (command.type === 'voice_play') {
     if (!validString(command.audioPath, 4_096)
-        || command.scopeId != null || command.conversationId != null)
+        || !validString(command.scopeId) || !validString(command.conversationId))
       throw new Error('Invalid Cloak voice playback command.')
   } else if (command.scopeId != null || command.conversationId != null
       || command.audioPath != null) {
     throw new Error('Unexpected Cloak voice target.')
   }
   return command
+}
+
+export function validateVoicePlaybackTarget(command, connection) {
+  if (!connection || connection.serverId !== command.scopeId
+      || connection.channelId !== command.conversationId)
+    throw new Error('Cloak voice playback target is no longer connected.')
 }
 
 export function voiceSessionEnvelope(activeClient) {
@@ -3732,6 +3738,10 @@ async function handleVoice(command) {
     } else if (command.type === 'voice_play') {
       if (!voiceMedia) throw new Error('Cloak voice media is not attached.')
       const audioPath = await validateVoiceAudioPath(command.audioPath)
+      // Synthesis and spool validation can outlive a manual move or auto-follow.
+      // Bind playback to its source room with no await before starting the player.
+      validateVoicePlaybackTarget(command, client.voiceConnection())
+      if (!voiceMedia) throw new Error('Cloak voice media is not attached.')
       const generation = voicePlaybackInterlock.begin()
       await voiceMedia.player.play(ffmpegResource(audioPath, {
         sampleRate: 48_000, channels: 1,

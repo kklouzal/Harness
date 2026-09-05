@@ -402,6 +402,13 @@ internal interface IProviderPromptMetricsCapability
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken);
+
+    Task<int> CountPlainPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages,
+        HarnessTextCompletionOptions options,
+        CancellationToken cancellationToken) =>
+        CountPlainPromptTokensAsync(provider, messages, cancellationToken);
 }
 
 internal interface IProviderTextCompletionCapability

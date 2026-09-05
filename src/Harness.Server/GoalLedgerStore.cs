@@ -19,7 +19,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         CancellationToken cancellationToken)
     {
         const string currentSourceSql = """
-            SELECT m.id, m.created_at
+            SELECT m.id, m.created_at, sha256(convert_to(m.content, 'UTF8'))
             FROM messages m
             INNER JOIN runs r
                 ON r.id=m.run_id AND r.owner_user_id=m.owner_user_id
@@ -31,11 +31,15 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             LIMIT 1;
             """;
         const string previousSql = """
-            SELECT revision, source_message_id, source_message_created_at, ledger::text
-            FROM conversation_goal_ledger_updates
-            WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
-              AND status='succeeded' AND NOT isolated
-            ORDER BY revision DESC LIMIT 1;
+            SELECT gl.revision, gl.source_message_id, gl.source_message_created_at, gl.ledger::text
+            FROM conversation_goal_ledger_updates gl
+            INNER JOIN messages source ON source.id=gl.source_message_id
+                AND source.owner_user_id=gl.owner_user_id
+                AND source.conversation_id=gl.conversation_id
+            WHERE gl.owner_user_id=@owner_user_id AND gl.conversation_id=@conversation_id
+              AND gl.status='succeeded' AND NOT gl.isolated
+              AND gl.source_content_sha256=sha256(convert_to(source.content, 'UTF8'))
+            ORDER BY gl.revision DESC LIMIT 1;
             """;
         const string revisionSql = """
             SELECT COALESCE(max(revision), 0) + 1
@@ -95,13 +99,13 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         const string insertSql = """
             INSERT INTO conversation_goal_ledger_updates (
                 id, owner_user_id, conversation_id, run_id, revision, status, isolated,
-                source_message_id, source_message_created_at,
+                source_message_id, source_message_created_at, source_content_sha256,
                 provider_id, provider_name, provider_type, provider_base_url, provider_model,
                 provider_request_timeout_seconds, provider_configuration,
                 prompt_version, schema_version, started_at)
             VALUES (
                 @id, @owner_user_id, @conversation_id, @run_id, @revision, 'pending', @isolated,
-                @source_message_id, @source_created_at,
+                @source_message_id, @source_created_at, @source_content_sha256,
                 @provider_id, @provider_name, @provider_type, @provider_base_url, @provider_model,
                 @provider_timeout, @provider_configuration::jsonb,
                 @prompt_version, @schema_version, clock_timestamp());
@@ -121,6 +125,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
 
         Guid sourceMessageId;
         DateTime sourceCreatedAt;
+        byte[] sourceContentSha256;
         await using (var currentSource = new NpgsqlCommand(
             currentSourceSql, connection, transaction))
         {
@@ -132,6 +137,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                     "Goal-ledger observation requires the active run's canonical user message.");
             sourceMessageId = reader.GetGuid(0);
             sourceCreatedAt = reader.GetDateTime(1);
+            sourceContentSha256 = reader.GetFieldValue<byte[]>(2);
         }
 
         GoalLedger? previousLedger = null;
@@ -146,7 +152,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             {
                 previousMessageId = reader.GetGuid(1);
                 previousCreatedAt = reader.GetDateTime(2);
-                previousLedger = GoalLedgerContract.Parse(reader.GetString(3));
+                previousLedger = GoalLedgerContract.ParseStored(reader.GetString(3));
             }
         }
 
@@ -201,6 +207,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             insert.Parameters.AddWithValue("isolated", isolated);
             insert.Parameters.AddWithValue("source_message_id", sourceMessageId);
             insert.Parameters.AddWithValue("source_created_at", sourceCreatedAt);
+            insert.Parameters.AddWithValue("source_content_sha256", sourceContentSha256);
             AddProviderSnapshot(insert, provider);
             insert.Parameters.AddWithValue("prompt_version", GoalLedgerObserver.PromptVersion);
             insert.Parameters.AddWithValue("schema_version", GoalLedgerObserver.SchemaVersion);
@@ -225,7 +232,11 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                 prompt_tokens=@prompt_tokens, completion_tokens=@completion_tokens,
                 total_tokens=@total_tokens, completed_at=clock_timestamp(), error=NULL
             WHERE id=@id AND owner_user_id=@owner_user_id
-              AND conversation_id=@conversation_id AND status='pending';
+              AND conversation_id=@conversation_id AND status='pending'
+              AND source_content_sha256=(
+                  SELECT sha256(convert_to(content, 'UTF8')) FROM messages
+                  WHERE id=source_message_id AND owner_user_id=@owner_user_id
+                    AND conversation_id=@conversation_id);
             """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -240,7 +251,8 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         command.Parameters.Add(new NpgsqlParameter<int?>("total_tokens", NpgsqlDbType.Integer)
         { TypedValue = usage?.TotalTokens });
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException("Goal-ledger attempt was no longer pending.");
+            throw new InvalidOperationException(
+                "Goal-ledger attempt or its conversation input changed before completion.");
     }
 
     internal async Task FailAsync(

@@ -232,11 +232,19 @@ public sealed class CronJobStorePostgreSqlTests
                 owner.Id, queued.ConversationId!.Value, provider.Type, null, now,
                 TestContext.Current.CancellationToken);
             Assert.NotNull(continuation);
+            Assert.False((await store.ProcessOneAsync(
+                now, TestContext.Current.CancellationToken)).Progressed);
+            Assert.Equal(TimeSpan.FromSeconds(30), await store.NextWakeDelayAsync(
+                now, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
             var continuationClaim = await RunWorker.ClaimAsync(
                 connectionString, TestContext.Current.CancellationToken);
             Assert.NotNull(continuationClaim);
             Assert.Equal(continuation!.RunId, continuationClaim!.Id);
             Assert.True(continuationClaim.Isolated);
+            Assert.False((await store.ProcessOneAsync(
+                now, TestContext.Current.CancellationToken)).Progressed);
+            Assert.Equal(TimeSpan.FromSeconds(30), await store.NextWakeDelayAsync(
+                now, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
             await SetRunTerminal(connectionString, continuation.RunId);
 
             Assert.True((await store.ProcessOneAsync(

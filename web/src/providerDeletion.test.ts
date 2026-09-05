@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { providerDeletionBlocker, providerDeletionConfirmation, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
+
+const preview = (overrides: Partial<ProviderDeletionPreview> = {}): ProviderDeletionPreview => ({
+  providerId: 'old', providerName: 'Old provider', conversationCount: 2, defaultRoles: [], activeWork: false,
+  replacementProviderId: 'default', replacementProviderName: 'Default provider', replacementModel: 'new-model', blocker: null,
+  ...overrides,
+})
+
+test('provider removal confirmation explains migration and preserved history', () => {
+  const result = providerDeletionConfirmation(preview())
+  assert.match(result, /2 conversations will move/)
+  assert.match(result, /Default provider/)
+  assert.match(result, /new-model/)
+  assert.match(result, /channel and scheduled-job/)
+  assert.match(result, /reasoning and continuation settings will be reset/)
+  assert.match(result, /historical provider\/model attribution will be preserved/)
+  assert.equal(providerDeletionBlocker(preview()), null)
+  assert.match(providerDeletionConfirmation(preview({ conversationCount: 1 })), /1 conversation will move/)
+})
+
+test('provider removal prevents defaults, active work, and missing replacement', () => {
+  assert.equal(providerDeletionBlocker(preview({ blocker: 'Server conflict' })), 'Server conflict')
+  assert.match(providerDeletionBlocker(preview({ defaultRoles: ['embeddings', 'chat'] }))!, /embeddings, chat/)
+  assert.match(providerDeletionBlocker(preview({ activeWork: true }))!, /queued or running/)
+  assert.match(providerDeletionBlocker(preview({ replacementProviderId: null }))!, /default chat/)
+  assert.match(providerDeletionBlocker(preview({ replacementModel: null }))!, /default chat/)
+})
+
+test('unreferenced providers can be removed without a replacement', () => {
+  const value = preview({ conversationCount: 0, replacementProviderId: null, replacementProviderName: null, replacementModel: null })
+  assert.equal(providerDeletionBlocker(value), null)
+  const result = providerDeletionConfirmation(value)
+  assert.match(result, /No conversations need to be moved/)
+  assert.doesNotMatch(result, /null/)
+})
+
+test('provider removal binds the confirmed count and replacement to the delete request', () => {
+  const value = preview({ replacementModel: 'models/new model?size=small&mode=chat' })
+  const url = new URL(providerDeletionPath(value), 'https://harness.example')
+  assert.equal(url.pathname, '/api/providers/old')
+  assert.equal(url.searchParams.get('expectedConversationCount'), '2')
+  assert.equal(url.searchParams.get('expectedReplacementProviderId'), 'default')
+  assert.equal(url.searchParams.get('expectedReplacementModel'), value.replacementModel)
+  assert.throws(() => providerDeletionPath(preview({ replacementProviderId: null })), /requires a replacement/)
+})
+
+test('zero-conversation removal still guards against conversations appearing after confirmation', () => {
+  assert.equal(providerDeletionPath(preview({ conversationCount: 0 })), '/api/providers/old?expectedConversationCount=0')
+})

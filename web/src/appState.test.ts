@@ -3,6 +3,8 @@ import test from 'node:test'
 import type { ToolExecution } from './appTypes.ts'
 import {
   acquireRequest,
+  captureEditRevision,
+  latestRequestGuard,
   adjacentConversationIdAfterDelete,
   applyToolCallStart,
   conversationDeletionConfirmationMatches,
@@ -25,6 +27,46 @@ import {
   transitionConversationDeletion,
   transitionConversationLoad,
 } from './appState.ts'
+
+test('latest-request guards reject stale success, errors and cleanup after mutation refresh', async () => {
+  const generation = { current: 0 }
+  const effects: string[] = []
+  let finishOld!: () => void
+  const delayed = new Promise<void>((resolve) => { finishOld = resolve })
+  const oldIsCurrent = latestRequestGuard(generation)
+  const oldRequest = delayed.then(() => {
+    if (oldIsCurrent()) effects.push('old snapshot')
+    throw new Error('old failure')
+  }).catch(() => {
+    if (oldIsCurrent()) effects.push('old error')
+  }).finally(() => {
+    if (oldIsCurrent()) effects.push('old cleanup')
+  })
+  generation.current += 1 // Mutation admission invalidates any earlier reads.
+  assert.equal(oldIsCurrent(), false)
+  const freshIsCurrent = latestRequestGuard(generation)
+  if (freshIsCurrent()) effects.push('fresh snapshot')
+  finishOld()
+  await oldRequest
+  assert.deepEqual(effects, ['fresh snapshot'])
+  const controller = new AbortController()
+  const abortedIsCurrent = latestRequestGuard(generation, controller.signal)
+  assert.equal(freshIsCurrent(), false)
+  assert.equal(abortedIsCurrent(), true)
+  controller.abort()
+  assert.equal(abortedIsCurrent(), false)
+})
+
+test('an editor retains its loaded revision when background lists refresh', () => {
+  const loaded = { id: 'resource', revision: 1, prompt: 'Original' }
+  const editing = captureEditRevision(loaded)
+  const refreshed = { ...loaded, revision: 2, prompt: 'Changed elsewhere' }
+  // Saving the original draft must conflict with the newer stored revision.
+  assert.notEqual(editing.revision, refreshed.revision)
+  loaded.revision = 3
+  assert.equal(editing.revision, 1)
+  assert.deepEqual(captureEditRevision(refreshed), { id: 'resource', revision: 2 })
+})
 
 test('conversation creation completion is accepted only for the still-selected agent', () => {
   assert.equal(selectionMatches('agent-a', 'agent-a'), true)

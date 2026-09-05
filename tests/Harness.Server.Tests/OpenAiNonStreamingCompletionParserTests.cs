@@ -41,6 +41,22 @@ public sealed class OpenAiNonStreamingCompletionParserTests
     };
 
     [Theory]
+    [InlineData("null")]
+    [InlineData("\"0\"")]
+    [InlineData("false")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    public void RejectsNonNumericChoiceIndexAsProtocolFailure(string index)
+    {
+        using var document = JsonDocument.Parse(
+            "{\"choices\":[{\"index\":" + index
+            + ",\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"answer\"}}]}");
+
+        Assert.Throws<ProviderProtocolException>(() =>
+            OpenAiNonStreamingCompletionParser.Parse(document.RootElement, "test provider"));
+    }
+
+    [Theory]
     [MemberData(nameof(InvalidEnvelopes))]
     public void RejectsMalformedOrSemanticallyInvalidProviderEnvelopes(string json)
     {

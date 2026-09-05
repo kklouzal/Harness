@@ -10,6 +10,18 @@ import type {
 } from './appTypes.ts'
 import { isProviderMetrics } from './providerTelemetry.ts'
 
+export type EditRevision = Readonly<{ id: string; revision: number }>
+
+// The revision belongs to the fields loaded into the editor, not its live list.
+export function captureEditRevision(resource: EditRevision): EditRevision {
+  return { id: resource.id, revision: resource.revision }
+}
+
+export function latestRequestGuard(generation: { current: number }, signal?: AbortSignal): () => boolean {
+  const started = ++generation.current
+  return () => !signal?.aborted && generation.current === started
+}
+
 export type ErrorChannel = 'bootstrap' | 'conversation' | 'mutation'
 export type ErrorScope = { agentId?: string; conversationId?: string }
 type ScopedError = { message: string; scope?: ErrorScope }
