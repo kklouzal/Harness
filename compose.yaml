@@ -8,6 +8,16 @@ services:
     depends_on:
       server:
         condition: service_started
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:rw,size=33554432,mode=0770,uid=101,gid=101
+      - /run:rw,size=1048576,mode=0770,uid=101,gid=101
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
 
   server:
     build:

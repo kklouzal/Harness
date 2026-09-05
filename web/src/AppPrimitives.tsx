@@ -397,7 +397,7 @@ export function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolC
 export function AttachmentInlineMedia({ attachment }: { attachment: Attachment }) {
   const [failed, setFailed] = useState(false)
   if (!attachment.previewable || failed) return null
-  const source = `/api/attachments/${attachment.id}/preview`
+  const source = `/api/attachments/${encodeURIComponent(attachment.id)}/preview`
   if (attachment.kind === 'image') {
     return <img
       alt={attachment.fileName}

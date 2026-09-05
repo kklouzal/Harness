@@ -37,6 +37,15 @@ export type CronJob = {
   lastRun: CronRun | null
 }
 
+export function cronAgentRequestIsCurrent(
+  requestAgentId: string,
+  requestGeneration: number,
+  currentAgentId: string | null,
+  currentGeneration: number,
+): boolean {
+  return requestAgentId === currentAgentId && requestGeneration === currentGeneration
+}
+
 export function durationParts(totalSeconds: number): DurationParts {
   const days = Math.floor(totalSeconds / 86_400)
   const remainder = totalSeconds - days * 86_400

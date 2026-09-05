@@ -44,11 +44,12 @@ export function execJobDetailRevision(job: ExecJob | null): string {
 }
 
 export function execJobDetailPath(conversationId: string, jobId: string): string {
-  return `/api/conversations/${conversationId}/exec-jobs/${jobId}`
+  return `/api/conversations/${encodeURIComponent(conversationId)}` +
+    `/exec-jobs/${encodeURIComponent(jobId)}`
 }
 
 export function execJobsPath(conversationId: string): string {
-  return `/api/conversations/${conversationId}/exec-jobs`
+  return `/api/conversations/${encodeURIComponent(conversationId)}/exec-jobs`
 }
 
 function execJobCancelPath(conversationId: string, jobId: string): string {

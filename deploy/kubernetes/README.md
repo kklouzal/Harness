@@ -12,7 +12,7 @@ These manifests deploy source commit `de42a0afa1820835fe3c03018d18ba0e3df914dc` 
 - Node `k8s-cp-01` has at least 10 GiB available beneath `/srv/harness/workspaces`, 1 GiB beneath `/srv/harness/codex`, and 1 GiB beneath `/srv/harness/channels`. The static hostPath PVs pin the server there and retain data after PVC deletion.
 - Codex CLI is pinned in the server image to `0.149.0`. `CODEX_HOME=/var/lib/harness/codex` is a dedicated persistent mount owned by UID/GID `1654` with mode `0700`; Codex writes file-backed credentials there (including `auth.json` mode `0600`). Agent commands run only in the separate execution sidecar, which does not mount the Codex PVC or receive server secrets. Each command additionally enters a fail-closed Landlock domain for its one agent workspace. Workspace file reads also reject symlinks atomically. The node kernel must expose Landlock (Linux 5.13 or newer; the deployed node is expected to be newer). Do not place Codex tokens in Kubernetes Secrets, environment variables, ConfigMaps, database rows, images, or logs. Startup verifies the exact executable version and home path but does not require an authenticated account.
 - Cloak's official Bot SDK is pinned in the server image and runs under the bundled Node runtime. `/var/lib/harness/channels` is a dedicated persistent mount owned by UID/GID `1654` with mode `0700`; it contains write-only bot tokens and SDK E2EE identity/conversation keys. The execution sidecar does not mount it. Treat `/srv/harness/channels` as credential-bearing backup material, allow server egress to the hosted or configured self-hosted Cloak WebSocket endpoint, and keep the server Deployment at one replica until cross-instance account leases are implemented.
-- `172.16.8.18` remains free in the Cilium LB pool immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
+- `172.16.8.18` is either free in the Cilium LB pool or already assigned only to the canonical `harness/harness-web-lan` Service immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
 - The web image's NGINX config resolves the Compose hostname `server:8080`; the internal Service intentionally keeps that name. `publishNotReadyAddresses` lets NGINX start before the database readiness check succeeds.
 - Web Push is optional and disabled when the `harness-web-push` Secret is absent. Native browser notifications require a secure origin; the retained plain-HTTP LoadBalancer remains useful for health/recovery but does not satisfy that browser requirement.
 - cert-manager and the `nginx` IngressClass must already exist. Only the server container receives a short-lived projected service-account token. Its namespaced Role can create Issuer, Certificate, and Ingress objects because Kubernetes cannot name-scope `create`; all reads, patches, and deletions are restricted to Harness's fixed resource names. The execution sidecar receives neither that token nor any Kubernetes API permission.
@@ -159,13 +159,34 @@ after an unanswered `ask_user`; it never wakes the LLM.
 
 Build `harness-server:de42a0a` and `harness-exec-runtime:de42a0a` from the repository root at commit `de42a0afa1820835fe3c03018d18ba0e3df914dc`; build `harness-web:de42a0a` from that same commit. Use the server Dockerfile's default `final` stage for the server and its `exec-runtime` target for the sidecar, and use `web/Dockerfile` for the web image. Save, copy, and import the images with `ctr -n k8s.io images import`; this cluster does not use a registry for local Harness images. Exact transfer commands depend on operator access and are intentionally not automated here.
 
-Before apply, recheck that the requested LAN IP is unused:
+Before apply, recheck that the requested LAN IP is free or belongs only to the
+canonical Harness Service. A different owner is a hard stop:
 
 ```bash
-kubectl get svc -A -o json \
-  | jq -e '.items[] | select((.spec.loadBalancerIP == "172.16.8.18") or any(.status.loadBalancer.ingress[]?; .ip == "172.16.8.18"))' \
-  && echo '172.16.8.18 is already allocated; stop and choose another IP' \
-  || echo '172.16.8.18 is currently free'
+(
+  if ! HARNESS_LAN_IP_CONFLICTS="$(
+    set -o pipefail
+    kubectl get svc -A -o json \
+      | jq -r '
+          .items[]
+          | select(
+              (.spec.loadBalancerIP == "172.16.8.18")
+              or any(.status.loadBalancer.ingress[]?; .ip == "172.16.8.18"))
+          | select(
+              (.metadata.namespace != "harness")
+              or (.metadata.name != "harness-web-lan"))
+          | "\(.metadata.namespace)/\(.metadata.name)"
+        '
+  )"; then
+    echo 'Could not verify ownership of 172.16.8.18; stop before applying.' >&2
+    exit 1
+  elif [ -n "$HARNESS_LAN_IP_CONFLICTS" ]; then
+    printf '172.16.8.18 is owned by a different Service; stop before applying:\n%s\n' \
+      "$HARNESS_LAN_IP_CONFLICTS" >&2
+    exit 1
+  fi
+  echo '172.16.8.18 is free or owned only by harness/harness-web-lan; continue.'
+)
 ```
 
 Create the host directories on `k8s-cp-01` as root (`install -d -m 0750 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/codex`, and `install -d -m 0700 /srv/harness/channels`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image. Keep the Codex and channel-state directories private and back them up as credential-bearing state. Then deploy and verify:

@@ -4,6 +4,7 @@ import {
   isHarnessNotification,
   isNotificationState,
   notificationText,
+  pushSubscriptionPath,
 } from './notifications.ts'
 
 const pending = {
@@ -28,4 +29,13 @@ test('notification events are bounded and produce concise user-facing copy', () 
   assert.deepEqual(notificationText(event), { title: 'Builder needs input', body: 'Deploy' })
   assert.equal(isHarnessNotification({ ...event, kind: 'unknown' }), false)
   assert.equal(isHarnessNotification({ ...event, id: -1 }), false)
+})
+
+test('stored subscription IDs remain one encoded URL segment', () => {
+  assert.equal(
+    pushSubscriptionPath('12345678-1234-1234-1234-123456789abc'),
+    '/api/push/subscriptions/12345678-1234-1234-1234-123456789abc',
+  )
+  assert.equal(pushSubscriptionPath('../../agents/agent-a?force=true'), null)
+  assert.equal(pushSubscriptionPath('\ud800'), null)
 })

@@ -4,6 +4,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   canCancelExecJob,
+  execJobDetailPath,
   execJobDetailRequestMatches,
   execJobDetailRevision,
   execJobsPath,
@@ -64,6 +65,9 @@ test('detail revision changes with durable output or lifecycle metadata', () => 
 
 test('REST helpers use conversation-scoped paths and POST cancellation', async () => {
   assert.equal(execJobsPath('conversation-a'), '/api/conversations/conversation-a/exec-jobs')
+  assert.equal(execJobsPath('../conversation/a'), '/api/conversations/..%2Fconversation%2Fa/exec-jobs')
+  assert.equal(execJobDetailPath('../conversation/a', '../job/a'),
+    '/api/conversations/..%2Fconversation%2Fa/exec-jobs/..%2Fjob%2Fa')
   let observed: [string, RequestInit] | null = null
   await requestExecJobCancellation(async (path, init) => {
     observed = [path, init]

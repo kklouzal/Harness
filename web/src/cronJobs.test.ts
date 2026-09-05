@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   CRON_MAXIMUM_DURATION_SECONDS,
   CRON_MAXIMUM_INTERVAL_SECONDS,
+  cronAgentRequestIsCurrent,
   cronJobIsActive,
   cronJobStatus,
   cronPromptPreview,
@@ -53,4 +54,11 @@ test('status exposes one pending occurrence and active state without hidden phas
   }
   assert.equal(cronJobStatus(cancelling), 'Cancelling')
   assert.equal(cronJobIsActive(cancelling), true)
+})
+
+test('cron request completions remain scoped to the agent that started them', () => {
+  assert.equal(cronAgentRequestIsCurrent('agent-a', 1, 'agent-a', 1), true)
+  assert.equal(cronAgentRequestIsCurrent('agent-a', 1, 'agent-b', 2), false)
+  assert.equal(cronAgentRequestIsCurrent('agent-a', 1, null, 2), false)
+  assert.equal(cronAgentRequestIsCurrent('agent-a', 1, 'agent-a', 3), false)
 })

@@ -82,6 +82,12 @@ test('queued question answers retain their question identity across reload', () 
 test('corrupt and unsupported records fail closed', () => {
   assert.deepEqual(decodeComposerSession('{'), { drafts: {}, queues: {}, conversations: {} })
   assert.deepEqual(decodeComposerSession('{"version":3,"drafts":{"c":"lost"}}'), { drafts: {}, queues: {}, conversations: {} })
+  assert.deepEqual(decodeComposerSession(JSON.stringify({
+    version: 2,
+    drafts: { '\ud800': 'invalid conversation key' },
+    queues: { valid: [{ id: '\ud800', content: 'invalid queue item key', phase: 'pending' }] },
+    conversations: {},
+  })), { drafts: {}, queues: {}, conversations: {} })
 })
 
 test('invalid entries and phases are ignored without discarding valid siblings', () => {

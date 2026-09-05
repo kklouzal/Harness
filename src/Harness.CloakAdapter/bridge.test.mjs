@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { Writable } from 'node:stream'
 import { ChannelType, CloakActionError, Op } from '@cloak-software/bot-sdk'
 import {
   attributeRejection,
@@ -20,8 +21,10 @@ import {
   consumeVoiceFrames,
   createBindingRuntime,
   createForumPollingRuntime,
+  createOutboundEmitter,
   createVoiceRuntime,
   attachmentMessageContent,
+  BoundedLineDecoder,
   fatalEnvelope,
   fetchForumRecoveryPosts,
   fetchQuestionCard,
@@ -63,10 +66,12 @@ import {
   restoreVoiceMediaAfterReconnect,
   resumeBindingAfterReconnect,
   reusableActivityMessage,
+  safeCorrelationId,
   sameActivityMessageIdentity,
   selectActivityHistoryMessage,
   selectDisconnectRecoveryMessages,
   selectThreadRecoveryMessages,
+  serializeOutboundLine,
   splitForSend,
   shouldStopAfterStartupFailure,
   terminalDisconnectEnvelope,
@@ -117,6 +122,54 @@ function fakeTimers() {
   }
   return { timers, setTimer, clearTimer, active, fire }
 }
+
+test('bridge input decoder bounds incomplete lines before buffering the next chunk', () => {
+  const decoder = new BoundedLineDecoder(5)
+  assert.deepEqual(decoder.push(Buffer.from('ab')), [])
+  assert.deepEqual(decoder.push(Buffer.from('c\r\ndef\n')), ['abc', 'def'])
+  assert.deepEqual(decoder.push(Buffer.from('tail')), [])
+  assert.deepEqual(decoder.finish(), ['tail'])
+  assert.deepEqual(decoder.finish(), [])
+
+  const boundary = new BoundedLineDecoder(3)
+  assert.deepEqual(boundary.push(Buffer.from('abc\r')), [])
+  assert.deepEqual(boundary.finish(), ['abc'])
+  assert.deepEqual(new BoundedLineDecoder(3).push(Buffer.from('abc\r\n')), ['abc'])
+  assert.throws(() => new BoundedLineDecoder(3).push(Buffer.from('abcd')),
+    /size limit/)
+  assert.throws(() => new BoundedLineDecoder(3).push(Buffer.from('abc\rX')),
+    /size limit/)
+  assert.throws(() => new BoundedLineDecoder(3).push(Buffer.from([0xff, 0x0a])),
+    /not valid UTF-8/)
+  const invalidEof = new BoundedLineDecoder(3)
+  assert.deepEqual(invalidEof.push(Buffer.from([0xff])), [])
+  assert.throws(() => invalidEof.finish(), /not valid UTF-8/)
+  assert.throws(() => new BoundedLineDecoder(0), /line limit/)
+
+  const tinyChunkCount = 1_000_000
+  const tinyChunks = new BoundedLineDecoder(tinyChunkCount)
+  const oneByte = Buffer.from('x')
+  for (let index = 0; index < tinyChunkCount; index++)
+    if (tinyChunks.push(oneByte).length !== 0) throw new Error('line completed early')
+  assert.equal(tinyChunks.retainedChunkCount, 1)
+  assert.deepEqual(tinyChunks.push(Buffer.from('\n')), ['x'.repeat(tinyChunkCount)])
+  assert.equal(tinyChunks.retainedChunkCount, 0)
+
+  const manyLines = new BoundedLineDecoder(10)
+  let delivered = 0
+  manyLines.push(Buffer.from('{}\n'.repeat(2_048)), (line) => {
+    if (line !== '{}') throw new Error('line changed during incremental delivery')
+    delivered++
+    return true
+  })
+  assert.equal(delivered, 2_048)
+
+  const consumerFailure = new BoundedLineDecoder(10)
+  assert.throws(() => consumerFailure.push(Buffer.from('one\ntwo\n'), () => {
+    throw new Error('consumer failed')
+  }), /consumer failed/)
+  assert.deepEqual(consumerFailure.push(Buffer.from('three\n')), ['three'])
+})
 
 test('Cloak attachment kinds use a conservative safe fallback', () => {
   assert.equal(cloakAttachmentKind('photo.webp'), 'image')
@@ -222,17 +275,29 @@ test('ready identity falls back to the bot id when Cloak omits its username', ()
     type: 'ready', botId: 'bot-id', displayName: 'bot-id',
   })
   assert.equal(readyEnvelope({ id: 'bot-id', username: 'Harness' }).displayName, 'Harness')
+  assert.throws(() => readyEnvelope({ id: 'x'.repeat(501), username: 'Harness' }),
+    /invalid ready identity/)
+  assert.throws(() => readyEnvelope({ id: 'bot-id', username: 'x'.repeat(501) }),
+    /invalid ready identity/)
+  assert.throws(() => readyEnvelope({ id: 'bot-id', username: 42 }),
+    /invalid ready identity/)
+  assert.throws(() => readyEnvelope({ id: ' bot-id', username: 'Harness' }),
+    /invalid ready identity/)
+  assert.throws(() => readyEnvelope({ id: 'bot-id', username: ' ' }),
+    /invalid ready identity/)
 })
 
 test('administrator grants satisfy every required effective permission', () => {
-  const permissions = permissionsEnvelope({
+  const rawPermissions = {
     serverId: 'server', administrator: true, view_text: false,
-    message_send: false, embed_link: false, send_in_thread: false, reaction_add: false,
+    message_send: false, embed_link: false, upload_file: false,
+    send_in_thread: false, reaction_add: false,
     message_read_history: false, commands: false,
     voice_connect: false,
     voice_listen: false,
     voice_speak: false,
-  })
+  }
+  const permissions = permissionsEnvelope(rawPermissions)
   assert.equal(permissions.viewText, true)
   assert.equal(permissions.messageSend, true)
   assert.equal(permissions.embedLink, true)
@@ -244,6 +309,74 @@ test('administrator grants satisfy every required effective permission', () => {
   assert.equal(permissions.voiceConnect, true)
   assert.equal(permissions.voiceListen, true)
   assert.equal(permissions.voiceSpeak, true)
+  assert.throws(() => permissionsEnvelope({ serverId: 'x'.repeat(501) }),
+    /invalid permissions server identity/)
+  assert.throws(() => permissionsEnvelope({ serverId: 42 }),
+    /invalid permissions server identity/)
+  assert.throws(() => permissionsEnvelope({ ...rawPermissions, serverId: ' server' }),
+    /invalid permissions server identity/)
+  assert.throws(() => permissionsEnvelope({ ...rawPermissions, administrator: 1 }),
+    /invalid permissions metadata/)
+})
+
+test('outbound serialization enforces the exact UTF-8 line boundary', () => {
+  const emptyBytes = Buffer.byteLength(JSON.stringify({ value: '' }), 'utf8')
+  const maximum = 8_388_608
+  const exact = serializeOutboundLine({ value: 'x'.repeat(maximum - emptyBytes) })
+  assert.equal(Buffer.byteLength(exact, 'utf8'), maximum + 1)
+  const pending = new Writable({
+    highWaterMark: maximum + 2,
+    write() { /* Deliberately retain the write to inspect aggregate backpressure. */ },
+  })
+  assert.equal(pending.write(exact), true)
+  assert.equal(pending.write('{}\n'), false)
+  pending.destroy()
+  assert.throws(() => serializeOutboundLine({
+    value: 'x'.repeat(maximum - emptyBytes + 1),
+  }), /output exceeded its size limit/)
+  const unicodeExact = serializeOutboundLine({ value: '😀' }, emptyBytes + 4)
+  assert.equal(Buffer.byteLength(unicodeExact, 'utf8'), emptyBytes + 5)
+  assert.throws(() => serializeOutboundLine({ value: '😀a' }, emptyBytes + 4),
+    /output exceeded its size limit/)
+})
+
+test('outbound overflow emits one bounded fatal line and quiesces once', () => {
+  const lines = []
+  let stops = 0
+  const emit = createOutboundEmitter((line) => lines.push(line), () => { stops++ }, 100)
+  assert.equal(emit({ value: 'x'.repeat(1_000) }), false)
+  assert.equal(emit({ type: 'error', error: 'must be suppressed' }), false)
+  assert.equal(lines.length, 1)
+  assert.equal(stops, 1)
+  assert.ok(Buffer.byteLength(lines[0], 'utf8') <= 100)
+  assert.deepEqual(JSON.parse(lines[0]), {
+    type: 'fatal', error: 'Cloak bridge output exceeded its size limit.',
+  })
+  assert.throws(() => createOutboundEmitter(() => {}, () => {}, 1), /output limit/)
+})
+
+test('outbound backpressure queues only its triggering line then quiesces', () => {
+  const lines = []
+  let stops = 0
+  const emit = createOutboundEmitter((line) => {
+    lines.push(line)
+    return false
+  }, () => { stops++ }, 100)
+  assert.equal(emit({ type: 'ready', botId: 'bot', displayName: 'Harness' }), false)
+  assert.equal(emit({ type: 'error', error: 'must be suppressed' }), false)
+  assert.equal(lines.length, 1)
+  assert.deepEqual(JSON.parse(lines[0]), {
+    type: 'ready', botId: 'bot', displayName: 'Harness',
+  })
+  assert.equal(stops, 1)
+})
+
+test('invalid correlation identifiers are never reflected in failure envelopes', () => {
+  assert.equal(safeCorrelationId('request-1'), 'request-1')
+  assert.equal(safeCorrelationId('x'.repeat(101)), null)
+  assert.equal(safeCorrelationId(' request-1'), null)
+  assert.equal(safeCorrelationId('request\n1'), null)
+  assert.equal(safeCorrelationId({ toString: () => 'request-1' }), null)
 })
 
 test('outbound commands enforce Cloak DM and server-channel topology', () => {
@@ -463,17 +596,28 @@ test('binding targets validate bounded provider-neutral topology without ambiguo
     })) }), /Invalid/)
 })
 
-test('binding visibility primes metadata but preserves an unknown permission verdict', async () => {
+test('binding visibility trusts a successful server-filtered metadata snapshot', async () => {
   let fetches = 0
   const target = { scopeId: 'server', conversationId: 'text', threadId: null,
     conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
   const observations = await inspectBindingScope({
-    fetchChannels: async () => { fetches++; return [] },
-    visibleChannelIds: () => [],
-  }, 'server', [target], () => false)
+    fetchChannels: async () => {
+      fetches++
+      return [{ id: 'text', type: ChannelType.TEXT }]
+    },
+  }, 'server', [target])
   assert.equal(fetches, 1)
   assert.deepEqual(observations, [{ scopeId: 'server', conversationId: 'text',
-    threadId: null, available: false, reason: 'visibility_unknown' }])
+    threadId: null, available: true, reason: null }])
+  await assert.rejects(() => inspectBindingScope({
+    fetchChannels: async () => [{ id: null, type: ChannelType.TEXT }],
+  }, 'server', [target]), /invalid channel metadata/)
+  await assert.rejects(() => inspectBindingScope({
+    fetchChannels: async () => [
+      { id: 'same-id', type: ChannelType.TEXT },
+      { id: 'sameid', type: ChannelType.VOICE },
+    ],
+  }, 'server', [target]), /duplicate channel metadata/)
 })
 
 test('pre-ready binding configuration stays inert and initial ready reconciles metadata only', async () => {
@@ -486,10 +630,8 @@ test('pre-ready binding configuration stays inert and initial ready reconciles m
   const activeClient = {
     fetchChannels: async () => {
       fetches++
-      runtime.permissionVerdict('server', 'stable-verdict')
       return [{ id: 'text', type: ChannelType.TEXT }]
     },
-    visibleChannelIds: () => ['text'],
     fetchMessages: async () => { historyReads++; return [] },
   }
   runtime = createBindingRuntime(activeClient, {
@@ -517,7 +659,7 @@ test('pre-ready binding configuration stays inert and initial ready reconciles m
   assert.equal(events.some((event) => event.type === 'disconnect_recovery'), false)
 })
 
-test('binding metadata priming uses a definitive verdict provoked by the same fetch', async () => {
+test('binding permission changes during a probe coalesce one fresh snapshot', async () => {
   let runtime
   let fetches = 0
   const events = []
@@ -526,10 +668,10 @@ test('binding metadata priming uses a definitive verdict provoked by the same fe
   const activeClient = {
     fetchChannels: async () => {
       fetches++
-      runtime.permissionVerdict('server', 'stable-verdict')
+      if (fetches === 1)
+        runtime.permissionVerdict('server', 'changed-verdict')
       return [{ id: 'text', type: ChannelType.TEXT }]
     },
-    visibleChannelIds: () => ['text'],
     fetchMessages: async () => [],
   }
   runtime = createBindingRuntime(activeClient, {
@@ -538,13 +680,13 @@ test('binding metadata priming uses a definitive verdict provoked by the same fe
   runtime.configure({ type: 'binding_targets', targets: [target] })
   runtime.initialReady()
   await runtime.settled()
-  assert.equal(fetches, 1)
+  assert.equal(fetches, 2)
   assert.deepEqual(events.map((event) => [
     event.observations[0].available, event.observations[0].reason,
   ]), [[true, null]])
 })
 
-test('binding visibility checks each scope once and reports exact unavailable prerequisites', async () => {
+test('binding visibility reports the authoritative filtered metadata snapshot', async () => {
   let fetches = 0
   const base = { scopeId: 'server', threadId: null, conversationKind: 'group',
     routingMode: 'single', channelMode: 'text' }
@@ -561,22 +703,20 @@ test('binding visibility checks each scope once and reports exact unavailable pr
       fetches++
       return [
         { id: 'visible', type: ChannelType.TEXT },
-        { id: 'hidden', type: ChannelType.TEXT },
         { id: 'wrong', type: ChannelType.VOICE },
         { id: 'parent', type: ChannelType.TEXT },
         { id: 'voice', type: ChannelType.VOICE },
       ]
     },
-    visibleChannelIds: () => ['visible', 'wrong', 'parent', 'voice'],
     fetchThreads: async () => ({ threads: [], hasMore: false }),
   }
   const observations = await inspectBindingScope(
-    activeClient, 'server', targets, () => true)
+    activeClient, 'server', targets)
   assert.equal(fetches, 1)
   assert.deepEqual(observations.map(({ conversationId, available, reason }) =>
     [conversationId, available, reason]), [
     ['visible', true, null],
-    ['hidden', false, 'view_permission_missing'],
+    ['hidden', false, 'conversation_unavailable'],
     ['gone', false, 'conversation_unavailable'],
     ['wrong', false, 'conversation_type_mismatch'],
     ['parent', false, 'subconversation_unavailable'],
@@ -594,14 +734,13 @@ test('binding visibility scans fixed threads once per shared parent', async () =
   ]
   const observations = await inspectBindingScope({
     fetchChannels: async () => [{ id: 'parent', type: ChannelType.TEXT }],
-    visibleChannelIds: () => ['parent'],
     fetchThreads: async () => {
       threadPages++
       return { threads: targets.map((target) => ({
         threadId: target.threadId, serverId: 'server', parentChannelId: 'parent',
       })), hasMore: false }
     },
-  }, 'server', targets, () => true)
+  }, 'server', targets)
   assert.equal(threadPages, 1)
   assert.deepEqual(observations.map(({ available, reason }) => [available, reason]), [
     [true, null], [true, null],
@@ -617,7 +756,6 @@ test('binding reconciliation shares one fair 100-page thread budget across scope
   }))
   const runtime = createBindingRuntime({
     fetchChannels: async () => [{ id: 'parent', type: ChannelType.TEXT }],
-    visibleChannelIds: () => ['parent'],
     fetchThreads: async (scopeId) => {
       const count = (pagesByScope.get(scopeId) ?? 0) + 1
       pagesByScope.set(scopeId, count)
@@ -642,7 +780,7 @@ test('binding reconciliation shares one fair 100-page thread budget across scope
   ]), [[false, 'visibility_unknown'], [false, 'visibility_unknown']])
 })
 
-test('binding reconciliation coalesces target configuration with a definitive verdict', async () => {
+test('binding reconciliation coalesces target configuration with a permission signal', async () => {
   let fetches = 0
   const events = []
   const errors = []
@@ -653,7 +791,6 @@ test('binding reconciliation coalesces target configuration with a definitive ve
       fetches++
       return [{ id: 'text', type: ChannelType.TEXT }]
     },
-    visibleChannelIds: () => ['text'],
     fetchMessages: async () => { throw new Error('cold-start history read') },
   }, { emitEvent: (event) => events.push(event), emitError: (error) => errors.push(error),
     now: () => Date.parse('2026-09-04T12:00:00Z') })
@@ -684,7 +821,6 @@ test('transient binding probe failures emit unknown then a definitive success', 
       if (fail) throw new Error('temporary failure')
       return [{ id: 'text', type: ChannelType.TEXT }]
     },
-    visibleChannelIds: () => ['text'],
     fetchMessages: async () => [],
   }, { emitEvent: (event) => events.push(event), emitError: (error) => errors.push(error) })
   runtime.configure({ type: 'binding_targets', targets: [target] })
@@ -717,7 +853,6 @@ test('binding visibility retries a stable permission verdict and clears its warn
       if (fail) throw new Error('temporary server-select failure')
       return [{ id: 'text', type: ChannelType.TEXT }]
     },
-    visibleChannelIds: () => ['text'],
     fetchMessages: async () => [],
   }, { emitEvent: (event) => events.push(event),
     setTimer: clock.setTimer, clearTimer: clock.clearTimer })
@@ -759,7 +894,6 @@ test('binding visibility retry waves are account-wide, bounded, and unaffected b
       fetches.set(scopeId, (fetches.get(scopeId) ?? 0) + 1)
       throw new Error('still unavailable')
     },
-    visibleChannelIds: () => [],
     fetchMessages: async () => [],
   }, { emitEvent: () => {}, setTimer: clock.setTimer, clearTimer: clock.clearTimer })
   runtime.configure({ type: 'binding_targets', targets })
@@ -798,7 +932,6 @@ test('binding missed-wakeup reconciliation does not arm a redundant retry', asyn
       await secondGate
       return [{ id: 'text', type: ChannelType.TEXT }]
     },
-    visibleChannelIds: () => ['text'],
     fetchMessages: async () => [],
   }, {
     emitEvent: (event) => {
@@ -839,7 +972,6 @@ test('binding topology and configuration changes suppress stale visibility resul
       return [{ id: 'parent', type: ChannelType.TEXT },
         { id: 'replacement', type: ChannelType.TEXT }]
     },
-    visibleChannelIds: () => ['parent', 'replacement'],
     fetchThreads: async () => {
       if (firstThreadRead) {
         firstThreadRead = false
@@ -872,7 +1004,6 @@ test('binding topology and configuration changes suppress stale visibility resul
       return [{ id: 'old', type: ChannelType.TEXT },
         { id: 'replacement', type: ChannelType.TEXT }]
     },
-    visibleChannelIds: () => ['old', 'replacement'],
     fetchMessages: async () => [],
   }, { emitEvent: (event) => replacementEvents.push(event) })
   replacing.configure({ type: 'binding_targets', targets: [{ ...fixed,
@@ -900,10 +1031,8 @@ test('binding reconnect discards an old metadata probe and performs one fresh pa
     fetchChannels: async () => {
       fetches++
       if (fetches === 1) await firstGate
-      else runtime.permissionVerdict('server', 'post-reconnect-verdict')
       return [{ id: 'text', type: ChannelType.TEXT }]
     },
-    visibleChannelIds: () => ['text'],
     fetchMessages: async () => [],
   }, { emitEvent: (event) => events.push(event) })
   runtime.configure({ type: 'binding_targets', targets: [target] })
@@ -933,7 +1062,6 @@ test('binding topology refresh is exact and coalesces only matching configured t
       fetches++
       return [{ id: 'parent', type: ChannelType.TEXT }]
     },
-    visibleChannelIds: () => ['parent'],
     fetchThreads: async () => ({ threads: threadPresent ? [{
       threadId: 'fixed', serverId: 'server', parentChannelId: 'parent',
     }] : [], hasMore: false }),
@@ -993,7 +1121,6 @@ test('topology and binding visibility share monotonic same-millisecond observati
     conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
   const runtime = createBindingRuntime({
     fetchChannels: async () => [{ id: 'text', type: ChannelType.TEXT }],
-    visibleChannelIds: () => ['text'],
     fetchMessages: async () => [],
   }, { now: () => at, emitEvent: (event) => events.push(event) })
   runtime.configure({ type: 'binding_targets', targets: [target] })
@@ -1093,7 +1220,7 @@ test('reconnect recovery stays cold until an in-process disconnect and emits its
   const target = { scopeId: null, conversationId: 'dm', threadId: null,
     conversationKind: 'direct', routingMode: 'single', channelMode: 'text' }
   const runtime = createBindingRuntime({
-    fetchChannels: async () => [], visibleChannelIds: () => [],
+    fetchChannels: async () => [],
     fetchMessages: async () => { historyReads++; return [] },
   }, { now: () => 2_000, emitEvent: (event) => events.push(event) })
   runtime.configure({ type: 'binding_targets', targets: [target] })
@@ -1125,7 +1252,6 @@ test('rapid reconnect flaps keep one in-flight read and one merged pending windo
     conversationKind: 'direct', routingMode: 'single', channelMode: 'text' }
   const runtime = createBindingRuntime({
     fetchChannels: async () => [],
-    visibleChannelIds: () => [],
     fetchMessages: async (_scope, _conversation, { after }) => {
       reads++
       afters.push(after.getTime())
@@ -1245,7 +1371,7 @@ test('stopping invalidates an in-flight recovery and clears pending work', async
   const target = { scopeId: null, conversationId: 'dm', threadId: null,
     conversationKind: 'direct', routingMode: 'single', channelMode: 'text' }
   const runtime = createBindingRuntime({
-    fetchChannels: async () => [], visibleChannelIds: () => [],
+    fetchChannels: async () => [],
     fetchMessages: async () => { reads++; await gate; return [] },
   }, { emitEvent: (event) => events.push(event) })
   runtime.configure({ type: 'binding_targets', targets: [target] })
@@ -1271,7 +1397,6 @@ test('disconnect recovery emits one strict incomplete result without a generic e
     conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
   const runtime = createBindingRuntime({
     fetchChannels: async () => [{ id: 'busy', type: ChannelType.TEXT }],
-    visibleChannelIds: () => ['busy'],
     fetchMessages: async (_scope, _conversation, { after }) => {
       reads++
       return Array.from({ length: 100 }, (_, index) => ({
@@ -1478,6 +1603,30 @@ test('forum activity recovery pages post metadata without an unbounded scan', as
   }, 'server', 'forum', 'wanted', 1), /bounded page limit/)
 })
 
+test('Cloak discovery rejects provider pages larger than the requested bound', async () => {
+  const threads = Array.from({ length: 51 }, (_, index) => ({
+    threadId: `thread-${index}`, serverId: 'server', parentChannelId: 'parent',
+  }))
+  const posts = Array.from({ length: 51 }, (_, index) => ({
+    postId: `post-${index}`, lastActiveAt: new Date(100 - index),
+  }))
+  await assert.rejects(() => findThread({
+    fetchThreads: async () => ({ threads, hasMore: false }),
+  }, 'server', 'parent', 'wanted'), /invalid thread page/)
+  await assert.rejects(() => inspectBindingScope({
+    fetchChannels: async () => [{ id: 'parent', type: ChannelType.TEXT }],
+    fetchThreads: async () => ({ threads, hasMore: false }),
+  }, 'server', [{ scopeId: 'server', conversationId: 'parent',
+    threadId: 'wanted', conversationKind: 'group', routingMode: 'single',
+    channelMode: 'text' }]), /invalid thread page/)
+  await assert.rejects(() => fetchForumRecoveryPosts({
+    fetchForumPosts: async () => ({ posts, hasMore: false }),
+  }, 'server', 'forum', 0), /invalid forum-post page/)
+  await assert.rejects(() => findForumPost({
+    fetchForumPosts: async () => ({ posts, hasMore: false }),
+  }, 'server', 'forum', 'wanted'), /invalid forum-post page/)
+})
+
 test('forum recovery compacts cursors outside the overlap without replaying old posts', () => {
   const target = {
     scanFloor: 100,
@@ -1562,6 +1711,18 @@ test('voice control validates exact targets and exposes no media credentials', (
       serverMuted: false, serverDeafened: false,
     }],
   }), /invalid voice participant/)
+  const flags = {
+    muted: false, deafened: false, serverMuted: false,
+    serverDeafened: false, reconnecting: false,
+  }
+  assert.throws(() => voiceSessionEnvelope({
+    voiceConnection: () => ({
+      serverId: 'server', channelId: 'voice-channel', joinedAt: new Date(),
+    }),
+    voiceRoster: () => Array.from({ length: 10_000 }, (_, index) => ({
+      userId: `${String(index).padStart(5, '0')}${'"'.repeat(495)}`, ...flags,
+    })),
+  }), /voice roster exceeds the Harness output limit/)
 })
 
 test('voice configuration carries one follow user and exact allowed speakers', () => {
@@ -2067,11 +2228,11 @@ test('voice receive segments PCM speech and writes a valid bounded WAV payload',
     data: new Int16Array(80).fill(sample), sampleRate: 8_000,
     channels: 1, samplesPerChannel: 80,
   })
-  assert.equal(segmenter.push(frame(0)), null)
-  assert.equal(segmenter.push(frame(1_000)), null)
-  assert.equal(segmenter.push(frame(1_000)), null)
-  assert.equal(segmenter.push(frame(0)), null)
-  const pcm = segmenter.push(frame(0))
+  assert.deepEqual([...segmenter.push(frame(0))], [])
+  assert.deepEqual([...segmenter.push(frame(1_000))], [])
+  assert.deepEqual([...segmenter.push(frame(1_000))], [])
+  assert.deepEqual([...segmenter.push(frame(0))], [])
+  const [pcm] = segmenter.push(frame(0))
   assert.ok(Buffer.isBuffer(pcm))
   assert.equal(pcm.length, 800)
   const wave = pcm16Wave(pcm, 8_000, 1)
@@ -2087,9 +2248,129 @@ test('voice receive segments PCM speech and writes a valid bounded WAV payload',
     sampleRate: 8_000, channels: 1, threshold: 100,
     minimumSpeechMs: 10, maximumUtteranceMs: 1_000,
   })
-  abandoned.push(frame(1_000))
+  assert.deepEqual([...abandoned.push(frame(1_000))], [])
   abandoned.discard()
   assert.equal(abandoned.finish(), null)
+
+  assert.throws(() => new PcmUtteranceSegmenter({
+    sampleRate: 8_000, channels: 1, preRollMs: 1_001,
+    maximumUtteranceMs: 1_000,
+  }), /exceed the media limit/)
+  assert.throws(() => new PcmUtteranceSegmenter({
+    sampleRate: 192_000, channels: 8, maximumUtteranceMs: 60_000,
+  }), /exceed the media limit/)
+  const oversizedFrame = new Int16Array(Math.floor((25 * 1024 * 1024 - 44) / 2) + 1)
+  assert.throws(() => [...segmenter.push({
+    data: oversizedFrame, sampleRate: 8_000, channels: 1,
+    samplesPerChannel: oversizedFrame.length,
+  })], /invalid PCM frame/)
+
+  const tinyFrames = new PcmUtteranceSegmenter({
+    sampleRate: 8_000, channels: 1, threshold: 100,
+    preRollMs: 0, minimumSpeechMs: 1, trailingSilenceMs: 1_000,
+    maximumUtteranceMs: 1_000,
+  })
+  const tinyFrame = {
+    data: new Int16Array([1_234]), sampleRate: 8_000,
+    channels: 1, samplesPerChannel: 1,
+  }
+  let tinyPcm = null
+  for (let index = 0; index < 7_999; index++)
+    assert.deepEqual([...tinyFrames.push(tinyFrame)], [])
+  assert.ok(tinyFrames.retainedChunkCount <= 16)
+  const tinyOutputs = [...tinyFrames.push(tinyFrame)]
+  tinyPcm = tinyOutputs[0]
+  assert.equal(tinyFrames.retainedChunkCount, 0)
+  const expectedTinyPcm = Buffer.alloc(16_000)
+  for (let offset = 0; offset < expectedTinyPcm.length; offset += 2)
+    expectedTinyPcm.writeInt16LE(1_234, offset)
+  assert.deepEqual(tinyPcm, expectedTinyPcm)
+
+  const crossing = new PcmUtteranceSegmenter({
+    sampleRate: 8_000, channels: 1, threshold: 100,
+    preRollMs: 0, minimumSpeechMs: 1, trailingSilenceMs: 100,
+    maximumUtteranceMs: 100,
+  })
+  const crossingData = new Int16Array(1_000)
+  crossingData.fill(1_000, 0, 800)
+  crossingData.fill(2_000, 800)
+  const crossed = [...crossing.push({
+    data: crossingData, sampleRate: 8_000, channels: 1,
+    samplesPerChannel: crossingData.length,
+  })]
+  assert.equal(crossed.length, 1)
+  assert.equal(crossed[0].length, 1_600)
+  assert.equal(crossed[0].readInt16LE(0), 1_000)
+  assert.equal(crossed[0].readInt16LE(crossed[0].length - 2), 1_000)
+  const crossingSuffix = crossing.finish()
+  assert.equal(crossingSuffix.length, 400)
+  assert.equal(crossingSuffix.readInt16LE(0), 2_000)
+  assert.equal(crossingSuffix.readInt16LE(crossingSuffix.length - 2), 2_000)
+
+  const preRolledSplit = new PcmUtteranceSegmenter({
+    sampleRate: 8_000, channels: 1, threshold: 100,
+    preRollMs: 5, minimumSpeechMs: 1, trailingSilenceMs: 10,
+    maximumUtteranceMs: 10,
+  })
+  const retainedSilence = new Int16Array(40)
+  assert.deepEqual([...preRolledSplit.push({
+    data: retainedSilence, sampleRate: 8_000, channels: 1,
+    samplesPerChannel: retainedSilence.length,
+  })], [])
+  const longSpeech = new Int16Array(200)
+  for (let index = 0; index < longSpeech.length; index++)
+    longSpeech[index] = 1_000 + index
+  const preRolledOutputs = [...preRolledSplit.push({
+    data: longSpeech, sampleRate: 8_000, channels: 1,
+    samplesPerChannel: longSpeech.length,
+  })]
+  assert.deepEqual(preRolledOutputs.map((output) => output.length), [160, 160, 160])
+  const preRolledPcm = Buffer.concat(preRolledOutputs)
+  const preRolledSamples = new Int16Array(
+    preRolledPcm.buffer, preRolledPcm.byteOffset, 240)
+  assert.deepEqual([...preRolledSamples], [
+    ...retainedSilence, ...longSpeech,
+  ])
+  assert.equal(preRolledSplit.finish(), null)
+
+  const shortContinuation = new PcmUtteranceSegmenter({
+    sampleRate: 8_000, channels: 1, threshold: 100,
+    preRollMs: 0, minimumSpeechMs: 5, trailingSilenceMs: 10,
+    maximumUtteranceMs: 10,
+  })
+  const continuedSpeech = new Int16Array(100)
+  for (let index = 0; index < continuedSpeech.length; index++)
+    continuedSpeech[index] = 2_000 + index
+  const continuedOutputs = [...shortContinuation.push({
+    data: continuedSpeech, sampleRate: 8_000, channels: 1,
+    samplesPerChannel: continuedSpeech.length,
+  })]
+  continuedOutputs.push(shortContinuation.finish())
+  assert.deepEqual(continuedOutputs.map((output) => output.length), [160, 40])
+  const continuedPcm = Buffer.concat(continuedOutputs)
+  assert.deepEqual([...new Int16Array(
+    continuedPcm.buffer, continuedPcm.byteOffset, continuedSpeech.length)],
+  [...continuedSpeech])
+
+  assert.throws(() => new PcmUtteranceSegmenter({
+    sampleRate: 8_000, channels: 1, preRollMs: 6,
+    minimumSpeechMs: 5, maximumUtteranceMs: 10,
+  }), /settings exceed the media limit/)
+
+  const silentSegmenters = Array.from({ length: 1_000 }, () =>
+    new PcmUtteranceSegmenter())
+  const silentFrame = {
+    data: new Int16Array(160), sampleRate: 16_000,
+    channels: 1, samplesPerChannel: 160,
+  }
+  for (const silent of silentSegmenters) {
+    for (let index = 0; index < 100; index++)
+      assert.deepEqual([...silent.push(silentFrame)], [])
+    assert.equal(silent.retainedCapacityBytes, 8_000)
+    assert.equal(silent.retainedChunkCount, 1)
+  }
+  assert.equal(silentSegmenters.reduce(
+    (total, silent) => total + silent.retainedCapacityBytes, 0), 8_000_000)
 })
 
 test('voice receive consumes already-live merged tracks and filters before PCM work', async () => {
@@ -3193,4 +3474,43 @@ test('a fatal startup closes even while the supervisor keeps its stdin pipe open
   const [code] = await once(child, 'exit')
   clearTimeout(timeout)
   assert.equal(code, 1)
+})
+
+test('a malformed early line prevents later commands in the same input write', async () => {
+  const child = spawn(process.execPath, ['bridge.mjs'], { cwd: import.meta.dirname,
+    stdio: ['pipe', 'pipe', 'pipe'] })
+  let stdout = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => { stdout += chunk })
+  child.stdin.end('not-json\n{"mode":"invalid"}\n')
+  const timeout = setTimeout(() => child.kill('SIGKILL'), 2_000)
+  const [code] = await once(child, 'close')
+  clearTimeout(timeout)
+  assert.equal(code, 1)
+  const envelopes = stdout.trim().split('\n').map((line) => JSON.parse(line))
+  assert.deepEqual(envelopes, [{
+    type: 'fatal', error: 'Cloak bridge received malformed JSON.',
+  }])
+})
+
+test('invalid UTF-8 input is fatal before JSON or later commands execute', async () => {
+  const payloads = [
+    Buffer.concat([Buffer.from([0xff, 0x0a]), Buffer.from('{"mode":"invalid"}\n')]),
+    Buffer.from([0xff]),
+  ]
+  for (const payload of payloads) {
+    const child = spawn(process.execPath, ['bridge.mjs'], { cwd: import.meta.dirname,
+      stdio: ['pipe', 'pipe', 'pipe'] })
+    let stdout = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    child.stdin.end(payload)
+    const timeout = setTimeout(() => child.kill('SIGKILL'), 2_000)
+    const [code] = await once(child, 'close')
+    clearTimeout(timeout)
+    assert.equal(code, 1)
+    assert.deepEqual(stdout.trim().split('\n').map((line) => JSON.parse(line)), [{
+      type: 'fatal', error: 'Cloak bridge input was not valid UTF-8.',
+    }])
+  }
 })

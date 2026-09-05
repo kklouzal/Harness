@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -58,10 +59,27 @@ struct harness_path_beneath_attr {
 };
 
 static volatile sig_atomic_t stop_requested = 0;
+static volatile sig_atomic_t stop_signal = 0;
+static pid_t cleanup_child = -1;
+static int cleanup_master = -1;
+
+static void terminate_session(pid_t session_id);
 
 static void fail(const char *operation)
 {
-    fprintf(stderr, "Harness execution sandbox failed: %s (errno %d).\n", operation, errno);
+    int error = errno;
+    if (cleanup_child > 0) {
+        pid_t child = cleanup_child;
+        int master = cleanup_master;
+        cleanup_child = -1;
+        cleanup_master = -1;
+        if (master >= 0)
+            close(master);
+        terminate_session(child);
+        int status;
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
+    }
+    fprintf(stderr, "Harness execution sandbox failed: %s (errno %d).\n", operation, error);
     exit(125);
 }
 
@@ -364,11 +382,15 @@ static ssize_t read_exact(int descriptor, unsigned char *buffer, size_t length)
 {
     size_t offset = 0;
     while (offset < length) {
+        if (stop_requested) {
+            errno = EINTR;
+            return -1;
+        }
         ssize_t count = read(descriptor, buffer + offset, length - offset);
         if (count == 0)
             return offset == 0 ? 0 : -1;
         if (count < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR && !stop_requested)
                 continue;
             return -1;
         }
@@ -381,9 +403,13 @@ static int write_all(int descriptor, const unsigned char *buffer, size_t length)
 {
     size_t offset = 0;
     while (offset < length) {
+        if (stop_requested) {
+            errno = EINTR;
+            return -1;
+        }
         ssize_t count = write(descriptor, buffer + offset, length - offset);
         if (count < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR && !stop_requested)
                 continue;
             return -1;
         }
@@ -398,8 +424,32 @@ static int write_all(int descriptor, const unsigned char *buffer, size_t length)
 
 static void request_stop(int signal_number)
 {
-    (void)signal_number;
+    if (stop_signal == 0)
+        stop_signal = signal_number;
     stop_requested = 1;
+}
+
+static void install_shutdown_handlers(void)
+{
+    struct sigaction action = { 0 };
+    action.sa_handler = request_stop;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL) != 0 ||
+        sigaction(SIGINT, &action, NULL) != 0 ||
+        sigaction(SIGHUP, &action, NULL) != 0)
+        fail("could not install interactive shutdown handlers");
+}
+
+static void restore_child_shutdown_signals(const sigset_t *previous_mask)
+{
+    struct sigaction action = { 0 };
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL) != 0 ||
+        sigaction(SIGINT, &action, NULL) != 0 ||
+        sigaction(SIGHUP, &action, NULL) != 0 ||
+        sigprocmask(SIG_SETMASK, previous_mask, NULL) != 0)
+        fail("could not restore child signal handling");
 }
 
 static int command_exit_code(int status)
@@ -415,13 +465,6 @@ static int command_exit_code(int status)
 
 static int relay_interactive(pid_t child, int master)
 {
-    struct sigaction action = { 0 };
-    action.sa_handler = request_stop;
-    sigemptyset(&action.sa_mask);
-    if (sigaction(SIGTERM, &action, NULL) != 0 ||
-        sigaction(SIGINT, &action, NULL) != 0 ||
-        sigaction(SIGHUP, &action, NULL) != 0)
-        fail("could not install interactive shutdown handlers");
     signal(SIGPIPE, SIG_IGN);
 
     int flags = fcntl(master, F_GETFL, 0);
@@ -509,8 +552,13 @@ static int relay_interactive(pid_t child, int master)
                 stop_requested = 1;
                 continue;
             }
-            if (header_count != (ssize_t)sizeof(header))
+            if (header_count != (ssize_t)sizeof(header)) {
+                if (stop_requested)
+                    continue;
                 fail("interactive control header was incomplete");
+            }
+            if (stop_requested)
+                continue;
             uint32_t network_length;
             memcpy(&network_length, header + 1, sizeof(network_length));
             uint32_t length = ntohl(network_length);
@@ -518,15 +566,29 @@ static int relay_interactive(pid_t child, int master)
             if (header[0] == CONTROL_INPUT) {
                 if (length == 0 || length > MAX_CONTROL_INPUT_BYTES)
                     fail("interactive input frame was invalid");
-                if (read_exact(STDIN_FILENO, pending_input, length) != (ssize_t)length)
+                ssize_t input_count = read_exact(STDIN_FILENO, pending_input, length);
+                if (input_count != (ssize_t)length) {
+                    if (stop_requested)
+                        continue;
                     fail("interactive input frame was incomplete");
+                }
+                if (stop_requested)
+                    continue;
                 pending_length = length;
                 pending_offset = 0;
             } else if (header[0] == CONTROL_RESIZE) {
                 unsigned char dimensions[4];
-                if (length != sizeof(dimensions) ||
-                    read_exact(STDIN_FILENO, dimensions, sizeof(dimensions)) != (ssize_t)sizeof(dimensions))
+                if (length != sizeof(dimensions))
                     fail("interactive resize frame was invalid");
+                ssize_t dimension_count = read_exact(
+                    STDIN_FILENO, dimensions, sizeof(dimensions));
+                if (dimension_count != (ssize_t)sizeof(dimensions)) {
+                    if (stop_requested)
+                        continue;
+                    fail("interactive resize frame was invalid");
+                }
+                if (stop_requested)
+                    continue;
                 uint16_t network_rows;
                 uint16_t network_columns;
                 memcpy(&network_rows, dimensions, sizeof(network_rows));
@@ -551,12 +613,16 @@ static int relay_interactive(pid_t child, int master)
     }
 
     close(master);
+    cleanup_master = -1;
     if (!child_exited) {
         while (waitpid(child, &child_status, 0) < 0) {
             if (errno != EINTR)
                 fail("could not reap interactive command");
         }
     }
+    cleanup_child = -1;
+    if (stop_signal > 0)
+        return 128 + stop_signal;
     return command_exit_code(child_status);
 }
 
@@ -571,15 +637,75 @@ static int run_interactive(const char *workspace, const char *rows_text,
     apply_landlock(workspace);
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
         fail("could not configure interactive descendant cleanup");
+    install_shutdown_handlers();
+
+    sigset_t shutdown_mask;
+    sigset_t previous_mask;
+    sigset_t execution_mask;
+    sigemptyset(&shutdown_mask);
+    sigaddset(&shutdown_mask, SIGTERM);
+    sigaddset(&shutdown_mask, SIGINT);
+    sigaddset(&shutdown_mask, SIGHUP);
+    if (sigprocmask(SIG_BLOCK, &shutdown_mask, &previous_mask) != 0)
+        fail("could not block interactive shutdown signals");
+    execution_mask = previous_mask;
+    sigdelset(&execution_mask, SIGTERM);
+    sigdelset(&execution_mask, SIGINT);
+    sigdelset(&execution_mask, SIGHUP);
+    if (stop_requested) {
+        close(master);
+        close(slave);
+        if (sigprocmask(SIG_SETMASK, &execution_mask, NULL) != 0)
+            fail("could not restore interactive shutdown signals");
+        return stop_signal > 0 ? 128 + stop_signal : 125;
+    }
+
+    int start_gate[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, start_gate) != 0)
+        fail("could not create interactive start gate");
     pid_t child = fork();
     if (child < 0)
         fail("could not fork interactive command");
     if (child == 0) {
+        close(start_gate[0]);
+        restore_child_shutdown_signals(&execution_mask);
+        unsigned char start = 0;
+        ssize_t received;
+        do {
+            received = read(start_gate[1], &start, sizeof(start));
+        } while (received < 0 && errno == EINTR);
+        close(start_gate[1]);
+        if (received != (ssize_t)sizeof(start) || start != 1) {
+            close(master);
+            close(slave);
+            _exit(125);
+        }
         configure_child_terminal(master, slave);
         exec_command(command_text);
     }
 
+    close(start_gate[1]);
     close(slave);
+    cleanup_child = child;
+    cleanup_master = master;
+    if (sigprocmask(SIG_SETMASK, &execution_mask, NULL) != 0)
+        fail("could not restore interactive shutdown signals");
+    if (!stop_requested) {
+        unsigned char start = 1;
+        ssize_t sent;
+        do {
+            sent = send(start_gate[0], &start, sizeof(start), MSG_NOSIGNAL);
+        } while (sent < 0 && errno == EINTR && !stop_requested);
+        if (sent != (ssize_t)sizeof(start) && !stop_requested) {
+            int gate_error = errno;
+            close(start_gate[0]);
+            if (gate_error == EPIPE || gate_error == ECONNRESET)
+                return relay_interactive(child, master);
+            errno = gate_error;
+            fail("could not release interactive command");
+        }
+    }
+    close(start_gate[0]);
     return relay_interactive(child, master);
 }
 

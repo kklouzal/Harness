@@ -119,6 +119,7 @@ internal sealed class KubernetesHttpsAutomation(
     HttpsAutomationSettings settings,
     ILogger<KubernetesHttpsAutomation> logger) : IHttpsAutomation, IDisposable
 {
+    internal const int MaxApiResponseBytes = 4 * 1024 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly object _clientLock = new();
     private HttpClient? _client;
@@ -561,8 +562,7 @@ internal sealed class KubernetesHttpsAutomation(
         using var response = await SendAsync(request, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound) return null;
         if (!response.IsSuccessStatusCode) await ThrowApiFailureAsync(response, cancellationToken);
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        return await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+        return await ReadApiDocumentAsync(response.Content, cancellationToken);
     }
 
     private async Task DeleteAsync(string path, CancellationToken cancellationToken)
@@ -603,13 +603,14 @@ internal sealed class KubernetesHttpsAutomation(
         var detail = string.Empty;
         try
         {
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
-            using var document = JsonDocument.Parse(body);
+            using var document = await ReadApiDocumentAsync(
+                response.Content, cancellationToken);
             if (TryGet(document.RootElement, out var message, "message")
                 && message.ValueKind == JsonValueKind.String)
                 detail = Bound(message.GetString(), 500) ?? string.Empty;
         }
-        catch (Exception exception) when (exception is JsonException or InvalidOperationException)
+        catch (Exception exception) when (
+            exception is JsonException or InvalidOperationException or IOException)
         {
             // Kubernetes status details are optional diagnostics.
         }
@@ -618,6 +619,33 @@ internal sealed class KubernetesHttpsAutomation(
             (detail.Length > 0 ? $": {detail}" : "."),
             null,
             response.StatusCode);
+    }
+
+    internal static async Task<JsonDocument> ReadApiDocumentAsync(
+        HttpContent content,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        if (content.Headers.ContentLength is long length
+            && length > MaxApiResponseBytes)
+            throw new InvalidDataException(
+                $"Kubernetes API response exceeded the {MaxApiResponseBytes}-byte limit.");
+
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken);
+        await using var bounded = new BoundedReadStream(
+            stream,
+            MaxApiResponseBytes,
+            static () => new InvalidDataException(
+                $"Kubernetes API response exceeded the {MaxApiResponseBytes}-byte limit."));
+        return await JsonDocument.ParseAsync(
+            bounded,
+            new JsonDocumentOptions
+            {
+                AllowTrailingCommas = false,
+                CommentHandling = JsonCommentHandling.Disallow,
+                MaxDepth = 64
+            },
+            cancellationToken);
     }
 
     private HttpClient Client
@@ -652,7 +680,11 @@ internal sealed class KubernetesHttpsAutomation(
         return new HttpClient(handler, disposeHandler: true)
         {
             BaseAddress = settings.ApiBaseUrl,
-            Timeout = Timeout.InfiniteTimeSpan
+            Timeout = Timeout.InfiniteTimeSpan,
+            // SendAsync intentionally uses ResponseContentRead so its 15-second token
+            // covers both headers and body. Bound that buffering before parsing, then keep
+            // the stream wrapper as defense against alternate/internal content sources.
+            MaxResponseContentBufferSize = MaxApiResponseBytes
         };
     }
 

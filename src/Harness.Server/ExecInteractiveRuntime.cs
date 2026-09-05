@@ -121,7 +121,7 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
             foreach (var retiredSession in retired)
                 _sessions.Remove(retiredSession.SessionId);
             var active = _sessions.Values.Count(session =>
-                session.AgentId == agentId && session.RunId == runId && !session.IsTerminal);
+                session.AgentId == agentId && session.RunId == runId && !session.IsStopping);
             if (_startingRuns.Contains(runKey))
                 admissionError = "Another interactive session is currently starting for this run.";
             else if (active >= activeSessionLimit)
@@ -183,7 +183,7 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
         {
             _startingRuns.Remove(runKey);
             var active = _sessions.Values.Count(candidate =>
-                candidate.AgentId == agentId && candidate.RunId == runId && !candidate.IsTerminal);
+                candidate.AgentId == agentId && candidate.RunId == runId && !candidate.IsStopping);
             if (active >= activeSessionLimit
                 || _sessions.Count >= ExecInteractiveTool.MaxTotalSessions)
             {
@@ -224,7 +224,7 @@ internal sealed class InteractiveSessionManager : IAsyncDisposable
             .Where(session => session.AgentId == agentId && session.RunId == runId)
             .OrderBy(session => session.StartedAt)
             .ToArray();
-        var active = sessions.Where(session => !session.IsTerminal).ToArray();
+        var active = sessions.Where(session => !session.IsStopping).ToArray();
         if (active.Length == 1) return (active[0], null);
         if (active.Length == 0 && sessions.Length == 1) return (sessions[0], null);
 
@@ -269,11 +269,16 @@ internal sealed class InteractiveSession : IAsyncDisposable
     private const byte InputOperation = 1;
     private const byte ResizeOperation = 2;
     private const byte TerminateOperation = 3;
+    private static readonly TimeSpan DefaultFrameWriteTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan DefaultTerminationGracePeriod = TimeSpan.FromSeconds(5);
     private readonly object _stateGate = new();
     private readonly SemaphoreSlim _operationGate = new(1, 1);
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly CancellationTokenSource _lifetimeCancellation = new();
     private readonly Process _process;
+    private readonly Stream _controlStream;
+    private readonly TimeSpan _frameWriteTimeout;
+    private readonly TimeSpan _terminationGracePeriod;
     private readonly MemoryStream _output = new(ExecInteractiveTool.MaxSessionOutputBytes);
     private TaskCompletionSource _changed = NewSignal();
     private readonly StringBuilder _diagnostics = new();
@@ -283,6 +288,8 @@ internal sealed class InteractiveSession : IAsyncDisposable
     private int _terminationFrameSent;
     private int _disposed;
     private string _status = "running";
+    private string? _terminationStatus;
+    private string? _terminationError;
     private int? _exitCode;
     private string? _error;
     private DateTime? _completedAt;
@@ -297,8 +304,15 @@ internal sealed class InteractiveSession : IAsyncDisposable
         string command,
         int rows,
         int columns,
-        Process process)
+        Process process,
+        Stream? controlStream = null,
+        TimeSpan? frameWriteTimeout = null,
+        TimeSpan? terminationGracePeriod = null)
     {
+        if (frameWriteTimeout is { } writeTimeout && writeTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(frameWriteTimeout));
+        if (terminationGracePeriod is { } gracePeriod && gracePeriod <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(terminationGracePeriod));
         SessionId = sessionId;
         AgentId = agentId;
         RunId = runId;
@@ -306,6 +320,9 @@ internal sealed class InteractiveSession : IAsyncDisposable
         _rows = rows;
         _columns = columns;
         _process = process;
+        _controlStream = controlStream ?? process.StandardInput.BaseStream;
+        _frameWriteTimeout = frameWriteTimeout ?? DefaultFrameWriteTimeout;
+        _terminationGracePeriod = terminationGracePeriod ?? DefaultTerminationGracePeriod;
         StartedAt = DateTime.UtcNow;
     }
 
@@ -317,6 +334,14 @@ internal sealed class InteractiveSession : IAsyncDisposable
     internal bool IsTerminal
     {
         get { lock (_stateGate) return _status != "running"; }
+    }
+    internal bool IsStopping
+    {
+        get
+        {
+            lock (_stateGate)
+                return _status != "running" || _terminationStatus is not null;
+        }
     }
 
     internal void Start()
@@ -332,12 +357,12 @@ internal sealed class InteractiveSession : IAsyncDisposable
         await _operationGate.WaitAsync(cancellationToken);
         try
         {
-            if (IsTerminal && (arguments.Input is not null
+            if (IsStopping && (arguments.Input is not null
                                || arguments.InputHex is not null
                                || arguments.Rows is not null
                                || arguments.Columns is not null))
                 return ErrorResult(_modelOffset,
-                    "Interactive session is already terminal and cannot accept input or resize operations.");
+                    "Interactive session is stopping or terminal and cannot accept input or resize operations.");
             if (arguments.Rows is not null || arguments.Columns is not null)
             {
                 var nextRows = arguments.Rows ?? CurrentRows();
@@ -351,9 +376,9 @@ internal sealed class InteractiveSession : IAsyncDisposable
             }
             if (arguments.Input is not null || arguments.InputHex is not null)
             {
-                if (IsTerminal)
+                if (IsStopping)
                     return ErrorResult(_modelOffset,
-                        "Interactive session is already terminal and cannot accept input.");
+                        "Interactive session is stopping or terminal and cannot accept input.");
                 byte[] input;
                 if (arguments.InputHex is not null)
                 {
@@ -547,20 +572,28 @@ internal sealed class InteractiveSession : IAsyncDisposable
             {
                 if (_status == "running")
                 {
-                    _exitCode = _process.ExitCode;
-                    if (_process.ExitCode == 0)
+                    if (_terminationStatus is not null)
                     {
-                        _status = "succeeded";
-                    }
-                    else if (_process.ExitCode == 125 && _diagnostics.Length > 0)
-                    {
-                        _status = "execution_failed";
-                        _exitCode = null;
-                        _error = Bound(_diagnostics.ToString().Trim());
+                        _status = _terminationStatus;
+                        _error = _terminationError;
                     }
                     else
                     {
-                        _status = "failed";
+                        _exitCode = _process.ExitCode;
+                        if (_process.ExitCode == 0)
+                        {
+                            _status = "succeeded";
+                        }
+                        else if (_process.ExitCode == 125 && _diagnostics.Length > 0)
+                        {
+                            _status = "execution_failed";
+                            _exitCode = null;
+                            _error = Bound(_diagnostics.ToString().Trim());
+                        }
+                        else
+                        {
+                            _status = "failed";
+                        }
                     }
                 }
                 _completedAt ??= DateTime.UtcNow;
@@ -575,8 +608,16 @@ internal sealed class InteractiveSession : IAsyncDisposable
             {
                 if (_status == "running")
                 {
-                    _status = "execution_failed";
-                    _error = Bound(exception.Message);
+                    if (_terminationStatus is not null)
+                    {
+                        _status = _terminationStatus;
+                        _error = _terminationError;
+                    }
+                    else
+                    {
+                        _status = "execution_failed";
+                        _error = Bound(exception.Message);
+                    }
                 }
                 _completedAt ??= DateTime.UtcNow;
                 _lifetimeCancellation.Cancel();
@@ -639,7 +680,7 @@ internal sealed class InteractiveSession : IAsyncDisposable
             await Task.Delay(
                 ExecInteractiveTool.MaxSessionLifetime,
                 _lifetimeCancellation.Token);
-            if (!IsTerminal)
+            if (!IsStopping)
             {
                 await RequestTerminationAsync(
                     "timed_out",
@@ -658,10 +699,10 @@ internal sealed class InteractiveSession : IAsyncDisposable
     {
         lock (_stateGate)
         {
-            if (_status == "running")
+            if (_status == "running" && _terminationStatus is null)
             {
-                _status = status;
-                _error = error;
+                _terminationStatus = status;
+                _terminationError = error;
                 PulseLocked();
             }
         }
@@ -670,6 +711,9 @@ internal sealed class InteractiveSession : IAsyncDisposable
             _ = EnsureTerminationStarted();
             return;
         }
+        // The fallback must run independently of the graceful frame. A full pipe can
+        // otherwise keep this method from ever reaching the process-kill deadline.
+        _ = EnsureTerminationStarted();
         try
         {
             await SendFrameAsync(
@@ -677,9 +721,8 @@ internal sealed class InteractiveSession : IAsyncDisposable
         }
         catch
         {
-            KillHelper();
+            RetireHelper();
         }
-        _ = EnsureTerminationStarted();
     }
 
     private Task EnsureTerminationStarted()
@@ -694,11 +737,11 @@ internal sealed class InteractiveSession : IAsyncDisposable
             return;
         try
         {
-            await _monitor.WaitAsync(TimeSpan.FromSeconds(5));
+            await _monitor.WaitAsync(_terminationGracePeriod);
         }
         catch (TimeoutException)
         {
-            KillHelper();
+            RetireHelper();
             try
             {
                 await _monitor.WaitAsync(TimeSpan.FromSeconds(2));
@@ -723,20 +766,113 @@ internal sealed class InteractiveSession : IAsyncDisposable
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken)
     {
-        var frame = new byte[5 + payload.Length];
-        frame[0] = operation;
-        BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(1), checked((uint)payload.Length));
-        payload.CopyTo(frame.AsMemory(5));
         await _writeGate.WaitAsync(cancellationToken);
         try
         {
-            await _process.StandardInput.BaseStream.WriteAsync(frame, cancellationToken);
-            await _process.StandardInput.BaseStream.FlushAsync(cancellationToken);
+            await WriteFrameAsync(
+                _controlStream,
+                operation,
+                payload,
+                cancellationToken,
+                _frameWriteTimeout,
+                RetireHelper);
+        }
+        catch
+        {
+            // A failed stream write has no reliable byte count. Retiring the helper is the
+            // only safe response because its next frame boundary may already be ambiguous.
+            RetireHelper();
+            throw;
         }
         finally
         {
             _writeGate.Release();
         }
+    }
+
+    internal static async Task WriteFrameAsync(
+        Stream destination,
+        byte operation,
+        ReadOnlyMemory<byte> payload)
+    {
+        await WriteFrameCoreAsync(destination, operation, payload);
+    }
+
+    internal static async Task WriteFrameAsync(
+        Stream destination,
+        byte operation,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken cancellationToken,
+        TimeSpan timeout,
+        Action abort)
+    {
+        ArgumentNullException.ThrowIfNull(abort);
+        if (timeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(timeout));
+
+        var write = WriteFrameCoreAsync(destination, operation, payload);
+        var cancelled = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellationRegistration = cancellationToken.Register(
+            static state => ((TaskCompletionSource)state!).TrySetResult(),
+            cancelled);
+        using var timeoutCancellation = new CancellationTokenSource();
+        var timedOut = Task.Delay(timeout, timeoutCancellation.Token);
+        var completed = await Task.WhenAny(write, cancelled.Task, timedOut);
+        if (completed == write)
+        {
+            await timeoutCancellation.CancelAsync();
+            await write;
+            return;
+        }
+        var interruptedByCancellation = completed == cancelled.Task;
+
+        // The frame may already be partial, so the stream is terminal. Abort its owner
+        // to unblock the uncancellable operation, then observe that operation before the
+        // serialized-writer gate can be released and another frame can be admitted.
+        try
+        {
+            abort();
+        }
+        catch
+        {
+            // The caller's retirement callback owns cleanup policy. Its failure must not
+            // hide the cancellation/timeout contract, and the write is still observed.
+        }
+        try
+        {
+            await write;
+        }
+        catch
+        {
+            // Retirement commonly turns the pending write into a broken-pipe failure.
+        }
+        await timeoutCancellation.CancelAsync();
+
+        if (interruptedByCancellation)
+            throw new OperationCanceledException(cancellationToken);
+        throw new TimeoutException("Interactive control-frame write timed out.");
+    }
+
+    private static async Task WriteFrameCoreAsync(
+        Stream destination,
+        byte operation,
+        ReadOnlyMemory<byte> payload)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        var frame = new byte[5 + payload.Length];
+        frame[0] = operation;
+        BinaryPrimitives.WriteUInt32BigEndian(
+            frame.AsSpan(1), checked((uint)payload.Length));
+        payload.CopyTo(frame.AsMemory(5));
+
+        // Once a frame owns the serialized writer, it must reach the pipe in full.
+        // Cancellation remains effective while waiting for that ownership, but using a
+        // caller token here could leave a length prefix or payload fragment behind and
+        // make every later frame undecodable. The owning send path retires the helper if
+        // either operation fails, so an indeterminate write is never followed by reuse.
+        await destination.WriteAsync(frame, CancellationToken.None);
+        await destination.FlushAsync(CancellationToken.None);
     }
 
     private InteractiveResult Snapshot(long offset)
@@ -821,6 +957,19 @@ internal sealed class InteractiveSession : IAsyncDisposable
         catch
         {
             // Process exit races with cleanup.
+        }
+    }
+
+    private void RetireHelper()
+    {
+        KillHelper();
+        try
+        {
+            _controlStream.Dispose();
+        }
+        catch
+        {
+            // Process exit and concurrent retirement may already own the stream.
         }
     }
 

@@ -324,6 +324,211 @@ public sealed class ExecInteractiveToolTests
     }
 
     [Fact]
+    public async Task AdmittedFrameWriteCannotBeTruncatedByCallerCancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        await using var destination = new CancelDuringWriteStream(cancellation);
+        var payload = Encoding.UTF8.GetBytes("second-frame-must-stay-aligned");
+
+        await InteractiveSession.WriteFrameAsync(destination, 1, payload);
+
+        Assert.True(cancellation.IsCancellationRequested);
+        var frame = destination.ToArray();
+        Assert.Equal(5 + payload.Length, frame.Length);
+        Assert.Equal(1, frame[0]);
+        Assert.Equal(payload.Length,
+            System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(frame.AsSpan(1, 4)));
+        Assert.Equal(payload, frame[5..]);
+        Assert.True(destination.Flushed);
+        Assert.All(destination.ObservedTokens, token => Assert.False(token.CanBeCanceled));
+    }
+
+    [Fact]
+    public async Task FailedAdmittedFrameWriteRetiresTheProtocolHelper()
+    {
+        var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = "python3",
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add("import time; time.sleep(30)");
+        Assert.True(helper.Start());
+
+        await using var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
+        session.Start();
+        helper.StandardInput.Close();
+
+        await Assert.ThrowsAnyAsync<ObjectDisposedException>(() => session.InteractAsync(
+            new ExecInteractiveTool.Arguments(
+                "interact", null, session.SessionId, "input", null, true,
+                0, null, null),
+            TestContext.Current.CancellationToken));
+        await helper.WaitForExitAsync(TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(helper.HasExited);
+    }
+
+    [Fact]
+    public async Task AdmittedFrameCancellationRetiresStreamAndObservesPendingWrite()
+    {
+        await using var destination = new BlockingWriteStream();
+        using var cancellation = new CancellationTokenSource();
+        var write = InteractiveSession.WriteFrameAsync(
+            destination,
+            1,
+            Encoding.UTF8.GetBytes("blocked"),
+            cancellation.Token,
+            TimeSpan.FromSeconds(30),
+            destination.Abort);
+
+        await destination.WriteStarted.WaitAsync(TestContext.Current.CancellationToken);
+        cancellation.Cancel();
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => write);
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.True(destination.Aborted);
+        Assert.True(destination.PendingWriteObservedAbort);
+        Assert.All(destination.ObservedTokens, token => Assert.False(token.CanBeCanceled));
+    }
+
+    [Fact]
+    public async Task AdmittedFrameTimeoutIsDistinctAndRetiresStream()
+    {
+        await using var destination = new BlockingWriteStream();
+        using var laterCancellation = new CancellationTokenSource();
+
+        var exception = await Assert.ThrowsAsync<TimeoutException>(() =>
+            InteractiveSession.WriteFrameAsync(
+                destination,
+                1,
+                Encoding.UTF8.GetBytes("blocked"),
+                laterCancellation.Token,
+                TimeSpan.FromMilliseconds(50),
+                () =>
+                {
+                    destination.Abort();
+                    laterCancellation.Cancel();
+                }));
+
+        Assert.Equal("Interactive control-frame write timed out.", exception.Message);
+        Assert.True(laterCancellation.IsCancellationRequested);
+        Assert.True(destination.Aborted);
+        Assert.True(destination.PendingWriteObservedAbort);
+    }
+
+    [Fact]
+    public async Task TerminationFallbackRunsWhileGracefulFrameIsBlocked()
+    {
+        var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = "python3",
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add("import time; time.sleep(30)");
+        Assert.True(helper.Start());
+
+        await using var destination = new BlockingWriteStream();
+        await using var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper,
+            destination,
+            frameWriteTimeout: TimeSpan.FromSeconds(30),
+            terminationGracePeriod: TimeSpan.FromMilliseconds(50));
+        session.Start();
+
+        var close = session.CloseAndReadForModelAsync(TestContext.Current.CancellationToken);
+        await destination.WriteStarted.WaitAsync(TestContext.Current.CancellationToken);
+        var result = await close.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("terminated", result.Status);
+        Assert.True(destination.Aborted);
+        Assert.True(destination.PendingWriteObservedAbort);
+        Assert.True(helper.HasExited);
+    }
+
+    [Fact]
+    public async Task ConcurrentTerminalReaderReceivesOutputDrainedAfterTerminationRequest()
+    {
+        var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = "python3",
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-u");
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add("""
+            import sys, time
+            while True:
+                header = sys.stdin.buffer.read(5)
+                if not header:
+                    break
+                size = int.from_bytes(header[1:5], "big")
+                sys.stdin.buffer.read(size)
+                if header[0] == 3:
+                    time.sleep(0.2)
+                    sys.stdout.buffer.write(b"late-")
+                    sys.stdout.buffer.flush()
+                    time.sleep(0.1)
+                    sys.stdout.buffer.write(b"tail")
+                    sys.stdout.buffer.flush()
+                    break
+            """);
+        Assert.True(helper.Start());
+
+        await using var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
+        session.Start();
+        var read = session.ReadAsync(0, 30, TestContext.Current.CancellationToken);
+        Assert.False(read.IsCompleted);
+
+        var close = session.CloseAndReadForModelAsync(TestContext.Current.CancellationToken);
+        var chunks = new List<InteractiveResult>
+        {
+            await read.WaitAsync(TimeSpan.FromSeconds(5))
+        };
+        var offset = chunks[0].NextOffset;
+        while (chunks[^1].Status == "running" || chunks[^1].HasMore)
+        {
+            var next = await session.ReadAsync(
+                offset, 30, TestContext.Current.CancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(offset, next.StartOffset);
+            Assert.True(next.NextOffset >= offset);
+            chunks.Add(next);
+            offset = next.NextOffset;
+        }
+        var closed = await close.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("late-tail", string.Concat(chunks.Select(chunk => chunk.Output)));
+        Assert.Equal("terminated", chunks[^1].Status);
+        Assert.Equal("terminated", closed.Status);
+        Assert.Equal(9, offset);
+    }
+
+    [Fact]
     public void RuntimeValidationReturnsNormalizedArgumentsInsteadOfRawInput()
     {
         var arguments = ExecRuntimeHost.ValidateInteractive(new InteractiveRuntimeRequest(
@@ -488,5 +693,93 @@ public sealed class ExecInteractiveToolTests
         Assert.Equal(expectedError, result.Error);
         Assert.Equal("output", result.Stdout);
         Assert.Empty(result.Stderr);
+    }
+
+    private sealed class CancelDuringWriteStream(CancellationTokenSource cancellation)
+        : MemoryStream
+    {
+        internal List<CancellationToken> ObservedTokens { get; } = [];
+        internal bool Flushed { get; private set; }
+
+        public override async ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            ObservedTokens.Add(cancellationToken);
+            var firstLength = buffer.Length / 2;
+            await base.WriteAsync(buffer[..firstLength], cancellationToken);
+            cancellation.Cancel();
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            await base.WriteAsync(buffer[firstLength..], cancellationToken);
+        }
+
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            ObservedTokens.Add(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            Flushed = true;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class BlockingWriteStream : Stream
+    {
+        private readonly TaskCompletionSource _writeStarted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _aborted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal Task WriteStarted => _writeStarted.Task;
+        internal bool Aborted { get; private set; }
+        internal bool PendingWriteObservedAbort { get; private set; }
+        internal List<CancellationToken> ObservedTokens { get; } = [];
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        internal void Abort() => Dispose();
+
+        public override ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            ObservedTokens.Add(cancellationToken);
+            _writeStarted.TrySetResult();
+            return new ValueTask(WaitForAbortAsync());
+        }
+
+        private async Task WaitForAbortAsync()
+        {
+            await _aborted.Task;
+            PendingWriteObservedAbort = true;
+            throw new IOException("The test stream was aborted.");
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Aborted = true;
+                _aborted.TrySetResult();
+            }
+            base.Dispose(disposing);
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) =>
+            throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) =>
+            throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) =>
+            throw new NotSupportedException();
     }
 }

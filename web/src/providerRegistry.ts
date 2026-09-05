@@ -181,19 +181,19 @@ export function providerStatusRequestIsCurrent(
 
 export function defaultMemoryCuratorProviderPath(providerId?: string): string {
   return providerId
-    ? `/api/providers/default-memory-curator/${providerId}`
+    ? `/api/providers/default-memory-curator/${encodeURIComponent(providerId)}`
     : '/api/providers/default-memory-curator'
 }
 
 export function defaultSpeechToTextProviderPath(providerId?: string): string {
   return providerId
-    ? `/api/providers/default-speech-to-text/${providerId}`
+    ? `/api/providers/default-speech-to-text/${encodeURIComponent(providerId)}`
     : '/api/providers/default-speech-to-text'
 }
 
 export function defaultTextToSpeechProviderPath(providerId?: string): string {
   return providerId
-    ? `/api/providers/default-text-to-speech/${providerId}`
+    ? `/api/providers/default-text-to-speech/${encodeURIComponent(providerId)}`
     : '/api/providers/default-text-to-speech'
 }
 

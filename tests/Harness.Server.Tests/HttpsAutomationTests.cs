@@ -199,6 +199,27 @@ public sealed class HttpsAutomationTests
         Assert.Equal(HttpStatusCode.Conflict, pendingCertificate.StatusCode);
     }
 
+    [Fact]
+    public async Task KubernetesApiDocumentsRejectDeclaredAndStreamingOverflow()
+    {
+        using var declared = new ByteArrayContent(
+            new byte[KubernetesHttpsAutomation.MaxApiResponseBytes + 1]);
+        var declaredFailure = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            KubernetesHttpsAutomation.ReadApiDocumentAsync(
+                declared, TestContext.Current.CancellationToken));
+        Assert.Contains("response exceeded", declaredFailure.Message,
+            StringComparison.Ordinal);
+
+        using var streaming = new StreamContent(new MemoryStream(
+            new byte[KubernetesHttpsAutomation.MaxApiResponseBytes + 1]));
+        streaming.Headers.ContentLength = null;
+        var streamingFailure = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            KubernetesHttpsAutomation.ReadApiDocumentAsync(
+                streaming, TestContext.Current.CancellationToken));
+        Assert.Contains("response exceeded", streamingFailure.Message,
+            StringComparison.Ordinal);
+    }
+
     private static KubernetesHttpsAutomation Automation() => new(
         new HttpsAutomationSettings(
             true,

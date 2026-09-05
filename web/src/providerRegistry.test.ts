@@ -233,6 +233,7 @@ test('provider decoding retains the memory-curator default flag', () => {
 
 test('memory-curator default actions use the provider registry API routes', () => {
   assert.equal(defaultMemoryCuratorProviderPath('provider-1'), '/api/providers/default-memory-curator/provider-1')
+  assert.equal(defaultMemoryCuratorProviderPath('../provider/1'), '/api/providers/default-memory-curator/..%2Fprovider%2F1')
   assert.equal(defaultMemoryCuratorProviderPath(), '/api/providers/default-memory-curator')
 })
 
@@ -240,6 +241,8 @@ test('speech default actions use the provider registry API routes', () => {
   assert.equal(defaultSpeechToTextProviderPath('provider-1'), '/api/providers/default-speech-to-text/provider-1')
   assert.equal(defaultSpeechToTextProviderPath(), '/api/providers/default-speech-to-text')
   assert.equal(defaultTextToSpeechProviderPath('provider-1'), '/api/providers/default-text-to-speech/provider-1')
+  assert.equal(defaultSpeechToTextProviderPath('../provider/1'), '/api/providers/default-speech-to-text/..%2Fprovider%2F1')
+  assert.equal(defaultTextToSpeechProviderPath('../provider/1'), '/api/providers/default-text-to-speech/..%2Fprovider%2F1')
   assert.equal(defaultTextToSpeechProviderPath(), '/api/providers/default-text-to-speech')
 })
 

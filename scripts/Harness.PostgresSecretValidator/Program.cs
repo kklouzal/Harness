@@ -9,14 +9,20 @@ if (args.Length != 4)
     return 64;
 }
 
-var connectionString = await Console.In.ReadToEndAsync();
+var input = await Console.In.ReadToEndAsync();
 try
 {
+    var separator = input.IndexOf('\0');
+    if (separator <= 0 || separator == input.Length - 1)
+        throw new InvalidOperationException("password metadata or connection string is missing");
+    var metadataPassword = input[..separator];
+    var connectionString = input[(separator + 1)..];
     var selectorKeys = ReadKeys(connectionString);
     RequireExactlyOne(selectorKeys, "Database", "DB");
     RequireExactlyOne(selectorKeys, "Host", "Server");
     RequireExactlyOne(selectorKeys, "Port");
     RequireExactlyOne(selectorKeys, "Username", "User ID", "UserId", "User Name", "UID");
+    RequireExactlyOne(selectorKeys, "Password");
 
     _ = new DbConnectionStringBuilder { ConnectionString = connectionString };
 
@@ -31,7 +37,8 @@ try
         || !int.TryParse(args[1], out var metadataPort)
         || metadataPort is < 1 or > 65535
         || builder.Port != metadataPort
-        || !string.Equals(builder.Username, args[2], StringComparison.Ordinal))
+        || !string.Equals(builder.Username, args[2], StringComparison.Ordinal)
+        || !string.Equals(builder.Password, metadataPassword, StringComparison.Ordinal))
     {
         throw new InvalidOperationException("connection string does not match Secret metadata fields");
     }

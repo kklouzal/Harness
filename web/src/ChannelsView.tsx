@@ -689,7 +689,7 @@ export function ChannelsView({
         <button disabled={mutation} type="submit">Create account</button>
       </form>}
       <div className={workspaceClasses.list} aria-busy={loading}>
-        {accounts.map((account) => <button aria-current={account.id === selectedAccountId ? 'true' : undefined} className={workspaceClasses.row} key={account.id} onClick={() => setSelectedAccountId(account.id)} type="button"><span><strong>{account.name}</strong><small>{account.type} · {account.authenticationState} · {account.enabled ? 'enabled' : 'disabled'} · {account.bindingCount} bound</small></span></button>)}
+        {accounts.map((account) => <button aria-current={account.id === selectedAccountId ? 'true' : undefined} className={workspaceClasses.row} disabled={mutation} key={account.id} onClick={() => setSelectedAccountId(account.id)} type="button"><span><strong>{account.name}</strong><small>{account.type} · {account.authenticationState} · {account.enabled ? 'enabled' : 'disabled'} · {account.bindingCount} bound</small></span></button>)}
       </div>
       {!loading && plugins.length === 0 && <div className="workspace-empty"><h3>No channel adapters installed</h3><p className="muted">Install the first adapter to create an authenticated channel account.</p></div>}
       {!loading && plugins.length > 0 && accounts.length === 0 && <div className="workspace-empty"><h3>No channel accounts</h3><p className="muted">Add an adapter account, authenticate it, then enable explicit conversations and users.</p></div>}

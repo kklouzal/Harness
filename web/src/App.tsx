@@ -366,6 +366,10 @@ export function App() {
   const [uploadingAttachments, setUploadingAttachments] = useState(false)
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const attachmentInputRef = useRef<HTMLInputElement>(null)
+  const attachmentUploadRef = useRef<{
+    conversationId: string
+    controller: AbortController
+  } | null>(null)
   const [reasoningMessages, setReasoningMessages] = useState<ReasoningMessage[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
@@ -835,7 +839,7 @@ export function App() {
     const controller = new AbortController()
     setWikiMaintenanceUnavailable(false)
     void api<MemoryMaintenanceStatus>(
-      `/api/agents/${selectedAgentId}/memory-wiki/maintenance`,
+      `/api/agents/${encodeURIComponent(selectedAgentId)}/memory-wiki/maintenance`,
       { signal: controller.signal },
     ).then((status) => {
       if (!controller.signal.aborted) setWikiMaintenance(status)
@@ -869,7 +873,7 @@ export function App() {
     const params = new URLSearchParams({ limit: '50' })
     if (wikiQuery) params.set('query', wikiQuery)
     void api<MemoryWikiPageSummary[]>(
-      `/api/agents/${agentId}/memory-wiki?${params.toString()}`,
+      `/api/agents/${encodeURIComponent(agentId)}/memory-wiki?${params.toString()}`,
       { signal: controller.signal },
     ).then((pages) => {
       if (controller.signal.aborted || wikiListGenerationRef.current !== generation) return
@@ -899,7 +903,7 @@ export function App() {
     setSelectedWikiPage(null)
     setWikiError(null)
     void api<MemoryWikiPage>(
-      `/api/agents/${selectedAgentId}/memory-wiki/pages/${selectedWikiPageId}`,
+      `/api/agents/${encodeURIComponent(selectedAgentId)}/memory-wiki/pages/${encodeURIComponent(selectedWikiPageId)}`,
       { signal: controller.signal },
     ).then((page) => {
       if (!controller.signal.aborted && wikiPageGenerationRef.current === generation) {
@@ -959,7 +963,7 @@ export function App() {
     conversationCatalogAbortRef.current = controller
     setConversationModelCatalogLoading(true)
     setConversationProviderError(null)
-    void api<unknown>(`/api/providers/${request.providerId}/models`, { signal: controller.signal })
+    void api<unknown>(`/api/providers/${encodeURIComponent(request.providerId)}/models`, { signal: controller.signal })
       .then((value) => {
         if (!providerSelectionRequestIsCurrent(
           request,
@@ -1198,7 +1202,7 @@ export function App() {
     setRegistryStatusLoading(true)
     setRegistryProviderStatus(null)
     setProviderError(null)
-    api<RegistryProviderStatus>(`/api/providers/${selectedStatusProviderId}/status`, { signal: controller.signal })
+    api<RegistryProviderStatus>(`/api/providers/${encodeURIComponent(selectedStatusProviderId)}/status`, { signal: controller.signal })
       .then((status) => {
         if (!providerStatusRequestIsCurrent(
           request,
@@ -1369,7 +1373,7 @@ export function App() {
     const controller = new AbortController()
     setLoadingConversations(true)
     setChannelError('conversation', null)
-    api<Conversation[]>(`/api/agents/${selectedAgentId}/conversations`, {
+    api<Conversation[]>(`/api/agents/${encodeURIComponent(selectedAgentId)}/conversations`, {
       signal: controller.signal,
     })
       .then((items) => {
@@ -1411,6 +1415,10 @@ export function App() {
 
   useEffect(() => {
     conversationReloadingRef.current = false
+    attachmentUploadRef.current?.controller.abort()
+    attachmentUploadRef.current = null
+    setUploadingAttachments(false)
+    if (attachmentInputRef.current) attachmentInputRef.current.value = ''
     setMessages([])
     setReasoningMessages([])
     setStagedAttachments([])
@@ -1574,7 +1582,7 @@ export function App() {
     }
 
     stopEvents = openReconnectingEventSource(
-      () => new EventSource(`/api/conversations/${conversationId}/events`),
+      () => new EventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
         events.addEventListener('assistant-delta', (event) =>
@@ -1607,25 +1615,25 @@ export function App() {
     const loadInitialState = async () => {
       try {
         const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments] = await Promise.all([
-          api<Message[]>(`/api/conversations/${conversationId}/messages`, {
+          api<Message[]>(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
             signal: controller.signal,
           }),
-          api<ReasoningMessage[]>(`/api/conversations/${conversationId}/reasoning-messages`, {
+          api<ReasoningMessage[]>(`/api/conversations/${encodeURIComponent(conversationId)}/reasoning-messages`, {
             signal: controller.signal,
           }),
-          api<Run[]>(`/api/conversations/${conversationId}/runs`, {
+          api<Run[]>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`, {
             signal: controller.signal,
           }),
-          api<ToolExecution[]>(`/api/conversations/${conversationId}/tool-executions`, {
+          api<ToolExecution[]>(`/api/conversations/${encodeURIComponent(conversationId)}/tool-executions`, {
             signal: controller.signal,
           }),
           api<ExecJob[]>(execJobsPath(conversationId), {
             signal: controller.signal,
           }),
-          api<ConversationCompaction[]>(`/api/conversations/${conversationId}/compactions`, {
+          api<ConversationCompaction[]>(`/api/conversations/${encodeURIComponent(conversationId)}/compactions`, {
             signal: controller.signal,
           }),
-          api<Attachment[]>(`/api/conversations/${conversationId}/attachments`, {
+          api<Attachment[]>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
             signal: controller.signal,
           }),
         ])
@@ -1757,7 +1765,7 @@ export function App() {
       setContextEstimateStatus('loading')
       setContextEstimateStatusIdentity(identity)
       api<ContextEstimate>(
-        `/api/conversations/${conversationId}/context-estimate`,
+        `/api/conversations/${encodeURIComponent(identity.conversationId)}/context-estimate`,
         { ...jsonRequest({ candidateMessage }), signal: controller.signal },
       ).then((estimate) => {
         const current = contextEstimateIdentityRef.current
@@ -1830,7 +1838,7 @@ export function App() {
     setChannelError('mutation', null)
     try {
       const created = await api<Conversation>(
-        `/api/agents/${agentId}/conversations`,
+        `/api/agents/${encodeURIComponent(agentId)}/conversations`,
         jsonRequest({ title: conversationTitle }),
       )
       if (created.agentId !== agentId)
@@ -1872,7 +1880,7 @@ export function App() {
     setChannelError('mutation', null)
     try {
       const updated = await api<Agent>(
-        `/api/agents/${agentId}`,
+        `/api/agents/${encodeURIComponent(agentId)}`,
         jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt }, 'PUT'),
       )
       setAgents((current) =>
@@ -1914,7 +1922,7 @@ export function App() {
     setChannelError('mutation', null)
     try {
       const updated = await api<Conversation>(
-        `/api/conversations/${conversationId}`,
+        `/api/conversations/${encodeURIComponent(conversationId)}`,
         jsonRequest({ title: editConversationTitle }, 'PUT'),
       )
       setConversations((current) => reconcileConversationResource(
@@ -1964,7 +1972,7 @@ export function App() {
     setDeletingAgentId(agentId)
     setChannelError('mutation', null)
     try {
-      await api<void>(`/api/agents/${agentId}`, { method: 'DELETE' })
+      await api<void>(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' })
       const conversationIds = knownConversationIdsForAgent(
         composerSessionRef.current,
         agentId,
@@ -2024,7 +2032,7 @@ export function App() {
     setDeletingConversationId(conversationId)
     setChannelError('mutation', null)
     try {
-      await api<void>(`/api/conversations/${conversationId}`, { method: 'DELETE' })
+      await api<void>(`/api/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE' })
       setComposerDrafts((current) => removeConversationsFromComposerSession(
         { ...composerSessionRef.current, drafts: current }, [conversationId],
       ).drafts)
@@ -2085,6 +2093,9 @@ export function App() {
       setAttachmentError('Files in one turn can total at most 25 MiB.')
       return
     }
+    attachmentUploadRef.current?.controller.abort()
+    const operation = { conversationId, controller: new AbortController() }
+    attachmentUploadRef.current = operation
     setUploadingAttachments(true)
     setAttachmentError(null)
     try {
@@ -2092,17 +2103,25 @@ export function App() {
         const form = new FormData()
         form.append('file', file, file.name)
         const uploaded = await api<Attachment>(
-          `/api/conversations/${conversationId}/attachments`,
-          { method: 'POST', body: form },
+          `/api/conversations/${encodeURIComponent(conversationId)}/attachments`,
+          { method: 'POST', body: form, signal: operation.controller.signal },
         )
-        if (selectedConversationIdRef.current === conversationId)
+        if (attachmentUploadRef.current === operation &&
+            selectedConversationIdRef.current === conversationId) {
           setStagedAttachments((current) => [...current, uploaded])
+        }
       }
     } catch (reason) {
-      setAttachmentError(reason instanceof Error ? reason.message : 'File upload failed.')
+      if (attachmentUploadRef.current === operation && !operation.controller.signal.aborted &&
+          selectedConversationIdRef.current === conversationId) {
+        setAttachmentError(reason instanceof Error ? reason.message : 'File upload failed.')
+      }
     } finally {
-      setUploadingAttachments(false)
-      if (attachmentInputRef.current) attachmentInputRef.current.value = ''
+      if (attachmentUploadRef.current === operation) {
+        attachmentUploadRef.current = null
+        setUploadingAttachments(false)
+        if (attachmentInputRef.current) attachmentInputRef.current.value = ''
+      }
     }
   }
 
@@ -2111,13 +2130,17 @@ export function App() {
     if (!conversationId) return
     try {
       await api<void>(
-        `/api/conversations/${conversationId}/attachments/${attachmentId}`,
+        `/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}`,
         { method: 'DELETE' },
       )
-      setStagedAttachments((current) => current.filter((item) => item.id !== attachmentId))
-      setAttachmentError(null)
+      if (selectedConversationIdRef.current === conversationId) {
+        setStagedAttachments((current) => current.filter((item) => item.id !== attachmentId))
+        setAttachmentError(null)
+      }
     } catch (reason) {
-      setAttachmentError(reason instanceof Error ? reason.message : 'Could not remove file.')
+      if (selectedConversationIdRef.current === conversationId) {
+        setAttachmentError(reason instanceof Error ? reason.message : 'Could not remove file.')
+      }
     }
   }
 
@@ -2199,7 +2222,7 @@ export function App() {
     }))
 
     void api<Turn>(
-      `/api/conversations/${conversationId}/turns`,
+      `/api/conversations/${encodeURIComponent(conversationId)}/turns`,
       jsonRequest(createTurnRequest(turn)),
     ).then((created) => {
       setQueuedTurnsByConversation((current) => ({
@@ -2223,7 +2246,7 @@ export function App() {
       if (conflict) {
         const wakePending = reason.code === 'conversation_wake_pending'
         const conflictedRunId = latestRun?.id ?? null
-        void api<Run[]>(`/api/conversations/${conversationId}/runs`).then((observedRuns) => {
+        void api<Run[]>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`).then((observedRuns) => {
           const observedLatest = observedRuns.at(-1) ?? null
           const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)
           if (selectedConversationIdRef.current === conversationId) {
@@ -2333,12 +2356,19 @@ export function App() {
       }
       return { ...current, [conversationId]: remaining }
     })
-    for (const attachmentId of discarded?.attachmentIds ?? []) {
-      void api<void>(
-        `/api/conversations/${conversationId}/attachments/${attachmentId}`,
+    const discardedAttachmentIds = discarded?.attachmentIds ?? []
+    if (discardedAttachmentIds.length > 0) void Promise.all(
+      discardedAttachmentIds.map((attachmentId) => api<void>(
+        `/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}`,
         { method: 'DELETE' },
-      ).catch(() => undefined)
-    }
+      )),
+    ).catch(() => {
+      if (selectedConversationIdRef.current === conversationId) {
+        setAttachmentError(
+          'The queued turn was removed, but one or more staged files could not be deleted. Reload the conversation to recover them.',
+        )
+      }
+    })
   }
 
   function beginQueuedTurnEdit(turn: QueuedTurn) {
@@ -2421,7 +2451,7 @@ export function App() {
     }))
     try {
       const result = await api<SteerRunResponse>(
-        `/api/runs/${runId}/steer`,
+        `/api/runs/${encodeURIComponent(runId)}/steer`,
         jsonRequest({ content: turn.content, requestId: turn.id }),
       )
       if (result.disposition === 'steered') {
@@ -2432,7 +2462,7 @@ export function App() {
         }))
         try {
           const refreshed = await api<Message[]>(
-            `/api/conversations/${conversationId}/messages`)
+            `/api/conversations/${encodeURIComponent(conversationId)}/messages`)
           if (selectedConversationIdRef.current === conversationId)
             setMessages((current) => mergeOrdered(current, refreshed))
         } catch { /* The durable SSE snapshot remains the fallback. */ }
@@ -2445,7 +2475,7 @@ export function App() {
           ),
         }))
         try {
-          const cancelled = await api<Run>(`/api/runs/${runId}`)
+          const cancelled = await api<Run>(`/api/runs/${encodeURIComponent(runId)}`)
           if (selectedConversationIdRef.current === conversationId)
             setRuns((current) => mergeOrdered(current, [cancelled]))
         } catch { /* The accepted restart and durable SSE snapshot remain authoritative. */ }
@@ -2471,7 +2501,7 @@ export function App() {
         ),
       }))
       try {
-        const observed = await api<Run>(`/api/runs/${runId}`)
+        const observed = await api<Run>(`/api/runs/${encodeURIComponent(runId)}`)
         if (selectedConversationIdRef.current === conversationId)
           setRuns((current) => mergeOrdered(current, [observed]))
       } catch { /* SSE or the normal refresh remains the fallback. */ }
@@ -2496,7 +2526,7 @@ export function App() {
     if (!selectedConversationId) return
     const conversationId = selectedConversationId
     try {
-      await api(`/api/conversations/${conversationId}/pending-question/${executionId}`, {
+      await api(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, {
         method: 'DELETE',
       })
       setPendingQuestions((current) => current.filter((question) =>
@@ -2764,7 +2794,7 @@ export function App() {
     setProviderNotice(null)
     try {
       if (editing) {
-        await api<void>(`/api/providers/${editing.id}`, jsonRequest(
+        await api<void>(`/api/providers/${encodeURIComponent(editing.id)}`, jsonRequest(
           providerRequest(providerForm, editing.displayOrder, providerPlugins), 'PUT',
         ))
       } else {
@@ -2809,7 +2839,7 @@ export function App() {
     setProviderError(null)
     setProviderNotice(null)
     try {
-      await api<void>(`/api/providers/${provider.id}`, jsonRequest(
+      await api<void>(`/api/providers/${encodeURIComponent(provider.id)}`, jsonRequest(
         { ...providerRequest(providerDraft(provider, providerPlugins), provider.displayOrder, providerPlugins), enabled: !provider.enabled },
         'PUT',
       ))
@@ -2824,7 +2854,7 @@ export function App() {
 
   async function deleteProvider(provider: ProviderRecord) {
     if (!window.confirm(`Permanently delete provider “${provider.name}”? Referenced providers and defaults cannot be deleted. This cannot be undone.`)) return
-    await mutateProvider(`/api/providers/${provider.id}`, 'DELETE', `delete:${provider.id}`, 'Provider deleted.')
+    await mutateProvider(`/api/providers/${encodeURIComponent(provider.id)}`, 'DELETE', `delete:${provider.id}`, 'Provider deleted.')
   }
 
   async function reorderProvider(providerId: string, direction: -1 | 1) {
@@ -2867,7 +2897,7 @@ export function App() {
     setConversationProviderError(null)
     try {
       const updated = await api<Conversation>(
-        `/api/conversations/${conversationId}/provider-selection`,
+        `/api/conversations/${encodeURIComponent(conversationId)}/provider-selection`,
         { ...jsonRequest(providerSelectionRequest(selection), 'PUT'), signal: controller.signal },
       )
       if (!providerSelectionRequestIsCurrent(
@@ -2915,7 +2945,7 @@ export function App() {
     setConversationProviderError(null)
     try {
       const catalog = decodeProviderModelCatalog(await api<unknown>(
-        `/api/providers/${providerId}/models`,
+        `/api/providers/${encodeURIComponent(providerId)}/models`,
         { signal: controller.signal },
       ))
       if (catalog.providerId !== providerId) {
@@ -2932,7 +2962,7 @@ export function App() {
           : 'Provider returned no selectable models.'))
       }
       const updated = await api<Conversation>(
-        `/api/conversations/${conversationId}/provider-selection`,
+        `/api/conversations/${encodeURIComponent(conversationId)}/provider-selection`,
         { ...jsonRequest(providerSelectionRequest(selection), 'PUT'), signal: controller.signal },
       )
       if (!providerSelectionRequestIsCurrent(
@@ -3069,7 +3099,7 @@ export function App() {
     setCancellingRunId(runId)
     setChannelError('mutation', null)
     try {
-      const cancelled = await api<Run>(`/api/runs/${runId}/cancel`, { method: 'POST' })
+      const cancelled = await api<Run>(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' })
       if (selectedConversationIdRef.current === conversationId) {
         setPartialAssistant(null)
         setPartialReasoning(null)
@@ -3456,10 +3486,10 @@ export function App() {
                     {hasHealth && <button disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
                     <button disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
                     <button disabled={providerMutation !== null} onClick={() => void toggleProvider(provider)} type="button">{provider.enabled ? 'Disable' : 'Enable'}</button>
-                    {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${provider.id}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
-                    {supportsCompaction && <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${provider.id}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>}
+                    {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${encodeURIComponent(provider.id)}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
+                    {supportsCompaction && <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${encodeURIComponent(provider.id)}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>}
                     {supportsMemoryCurator && <button disabled={!provider.enabled || provider.isDefaultMemoryCurator || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>}
-                    {supportsEmbeddings && <button disabled={!provider.enabled || (plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions') && provider.embeddingDimensions === null) || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${provider.id}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
+                    {supportsEmbeddings && <button disabled={!provider.enabled || (plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions') && provider.embeddingDimensions === null) || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${encodeURIComponent(provider.id)}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
                     {supportsSpeechToText && <button disabled={!provider.enabled || provider.isDefaultSpeechToText || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(provider.id), 'PUT', `default-speech-to-text:${provider.id}`, 'Default speech-to-text provider saved.')} type="button">Set STT default</button>}
                     {supportsTextToSpeech && <button disabled={!provider.enabled || provider.isDefaultTextToSpeech || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(provider.id), 'PUT', `default-text-to-speech:${provider.id}`, 'Default text-to-speech provider saved.')} type="button">Set TTS default</button>}
                     <button className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
@@ -3974,7 +4004,7 @@ export function App() {
                                 <a
                                   aria-label={`Download ${attachment.fileName}`}
                                   download={attachment.fileName}
-                                  href={`/api/attachments/${attachment.id}/content`}
+                                  href={`/api/attachments/${encodeURIComponent(attachment.id)}/content`}
                                 >
                                   Download
                                 </a>

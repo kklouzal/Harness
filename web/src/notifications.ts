@@ -48,6 +48,11 @@ export const defaultPushPreferences: PushPreferences = {
 
 const subscriptionIdKey = 'harness-push-subscription-id-v1'
 const preferencesKey = 'harness-push-preferences-v1'
+const canonicalUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export const pushSubscriptionPath = (id: string): string | null => canonicalUuid.test(id)
+  ? `/api/push/subscriptions/${encodeURIComponent(id)}`
+  : null
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -129,10 +134,13 @@ function subscriptionUsesKey(subscription: PushSubscription, value: string): boo
 async function removeSavedSubscription(subscription?: PushSubscription | null): Promise<void> {
   const id = localStorage.getItem(subscriptionIdKey)
   if (id) {
-    try {
-      await api(`/api/push/subscriptions/${id}`, { method: 'DELETE' })
-    } catch {
-      // Unsubscribing in the browser invalidates the endpoint even if server cleanup fails.
+    const path = pushSubscriptionPath(id)
+    if (path) {
+      try {
+        await api(path, { method: 'DELETE' })
+      } catch {
+        // Unsubscribing in the browser invalidates the endpoint even if server cleanup fails.
+      }
     }
   }
   if (subscription) await subscription.unsubscribe()
@@ -152,7 +160,8 @@ async function saveSubscription(
     auth: serialized.keys.auth,
     ...preferences,
   }))
-  if (!isId(result.id)) throw new Error('The server returned an invalid push subscription.')
+  if (!isId(result.id) || pushSubscriptionPath(result.id) === null)
+    throw new Error('The server returned an invalid push subscription.')
   localStorage.setItem(subscriptionIdKey, result.id)
   writePushPreferences(localStorage, preferences)
   return result.id

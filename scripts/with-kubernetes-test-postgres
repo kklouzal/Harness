@@ -98,6 +98,7 @@ for key in "${REQUIRED_KEYS[@]}"; do
     port) port="$decoded" ;;
     database) database="$decoded" ;;
     username) username="$decoded" ;;
+    password) password="$decoded" ;;
     connection-string) connection_string="$decoded" ;;
   esac
   unset decoded
@@ -105,19 +106,20 @@ done
 unset secret_json key
 
 [[ "$database" == "$REQUIRED_DATABASE" ]] || {
-  unset external_host port database username connection_string
+  unset external_host port database username password connection_string
   die "refusing test Secret whose database is not $REQUIRED_DATABASE"
 }
 
 # Npgsql is the authority for its connection-string grammar, including aliases,
-# quoted semicolons, and duplicate/conflicting selectors. Do not print input.
-if ! printf '%s' "$connection_string" | dotnet run \
+# quoted semicolons, and duplicate/conflicting selectors. Both secrets stay on
+# standard input; neither is exposed in a process argument or environment value.
+if ! printf '%s\0%s' "$password" "$connection_string" | dotnet run \
   --project "$VALIDATOR_PROJECT" -- \
   "$external_host" "$port" "$username" "$database"; then
-  unset external_host port database username connection_string
+  unset external_host port database username password connection_string
   die 'refusing connection string that failed Npgsql safety validation'
 fi
-unset external_host port database username
+unset external_host port database username password
 
 export HARNESS_TEST_POSTGRES="$connection_string"
 unset connection_string

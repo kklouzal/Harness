@@ -21,11 +21,12 @@ make_secret() {
   local port="${3:-5432}"
   local username="${4:-test_user}"
   local database="${5:-harness_test}"
+  local password="${6:-***}"
   jq -cn \
     --arg namespace "$TEST_NAMESPACE" --arg name "$TEST_SECRET" \
     --arg host "$(b64 "$host")" --arg port "$(b64 "$port")" \
     --arg database "$(b64 "$database")" --arg username "$(b64 "$username")" \
-    --arg password "$(b64 '***')" \
+    --arg password "$(b64 "$password")" \
     --arg connection "$(b64 "$connection_string")" \
     '{metadata:{namespace:$namespace,name:$name},data:{
       "external-host":$host,port:$port,database:$database,username:$username,
@@ -64,6 +65,7 @@ KUBECTL
   else
     [[ $status -ne 0 ]] || fail 'expected rejection'
     [[ "$output" != *'***'* ]] || fail 'secret leaked in rejection output'
+    [[ "$output" != *'different-password'* ]] || fail 'metadata password leaked in rejection output'
   fi
 }
 
@@ -74,10 +76,11 @@ alias_valid='Server=db.example.test;Port=5432;DB=harness_test;User ID=test_user;
 EXPECTED_CONNECTION="$alias_valid" run_case pass "$(make_secret "$alias_valid")"
 
 quoted_semicolon='Host=db.example.test;Port=5432;Database=harness_test;Username=test_user;Password="***;quoted"'
-EXPECTED_CONNECTION="$quoted_semicolon" run_case pass "$(make_secret "$quoted_semicolon")"
+EXPECTED_CONNECTION="$quoted_semicolon" run_case pass "$(make_secret "$quoted_semicolon" db.example.test 5432 test_user harness_test '***;quoted')"
 
 for rejected in \
   'Host=db.example.test;Port=5432;Username=test_user;Password=***' \
+  'Host=db.example.test;Port=5432;Database=harness_test;Username=test_user' \
   'Host=db.example.test;Port=5432;Database=harness_test;DB=harness_test;Username=test_user;Password=***' \
   'Host=db.example.test;Port=5432;Database=harness_test;DB=production;Username=test_user;Password=***' \
   'Host=db.example.test;Port=5432;Database=production;Database=harness_test;Username=test_user;Password=***' \
@@ -88,6 +91,7 @@ done
 EXPECTED_CONNECTION="$valid" run_case reject "$(make_secret "$valid" wrong.example.test)"
 EXPECTED_CONNECTION="$valid" run_case reject "$(make_secret "$valid" db.example.test 5433)"
 EXPECTED_CONNECTION="$valid" run_case reject "$(make_secret "$valid" db.example.test 5432 other_user)"
+EXPECTED_CONNECTION="$valid" run_case reject "$(make_secret "$valid" db.example.test 5432 test_user harness_test different-password)"
 
 missing_selector="$(make_secret "$valid" | jq 'del(.data.database)')"
 EXPECTED_CONNECTION="$valid" run_case reject "$missing_selector"

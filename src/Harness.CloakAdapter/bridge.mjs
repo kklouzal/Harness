@@ -1,8 +1,9 @@
-import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
+import { createWriteStream } from 'node:fs'
 import { lstat, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
+import { TextDecoder } from 'node:util'
 import {
   ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError,
   Op, VoiceMediaSession,
@@ -17,6 +18,8 @@ const MAX_INBOUND_CONTENT_CHARS = 20_000
 const MAX_CONTROL_ARGUMENT_CHARS = 500
 const MAX_VOICE_PARTICIPANTS = 10_000
 const MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024
+const MAX_VOICE_PCM_BYTES = MAX_VOICE_AUDIO_BYTES - 44
+const PCM_ACCUMULATION_CHUNK_BYTES = 64 * 1_024
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 const MAX_SEND_CHUNK_BYTES = 524_288
 const VOICE_RECEIVE_SAMPLE_RATE = 16_000
@@ -86,6 +89,12 @@ const recentSends = []
 const recentMessages = new Map()
 let topologySequence = 0
 let nativeObservedAt = 0
+let outputStream = null
+
+const OUTPUT_LIMIT_FATAL_LINE = `${JSON.stringify({
+  type: 'fatal', error: 'Cloak bridge output exceeded its size limit.',
+})}\n`
+const OUTPUT_LIMIT_FATAL_BYTES = Buffer.byteLength(OUTPUT_LIMIT_FATAL_LINE, 'utf8') - 1
 
 export class VoicePlaybackInterlock {
   #generation = 0
@@ -102,7 +111,53 @@ export class VoicePlaybackInterlock {
 
 const voicePlaybackInterlock = new VoicePlaybackInterlock()
 
-function emit(value) { process.stdout.write(`${JSON.stringify(value)}\n`) }
+export function serializeOutboundLine(value, maximum = MAX_LINE_BYTES) {
+  if (!Number.isSafeInteger(maximum) || maximum < 1)
+    throw new Error('Invalid Cloak bridge output limit.')
+  const serialized = JSON.stringify(value)
+  if (typeof serialized !== 'string')
+    throw new Error('Invalid Cloak bridge output envelope.')
+  if (Buffer.byteLength(serialized, 'utf8') > maximum)
+    throw new Error('Cloak bridge output exceeded its size limit.')
+  return `${serialized}\n`
+}
+
+export function createOutboundEmitter(write, stop, maximum = MAX_LINE_BYTES) {
+  if (typeof write !== 'function' || typeof stop !== 'function')
+    throw new Error('Invalid Cloak bridge output target.')
+  if (!Number.isSafeInteger(maximum) || maximum < OUTPUT_LIMIT_FATAL_BYTES)
+    throw new Error('Invalid Cloak bridge output limit.')
+  let failed = false
+  return (value) => {
+    if (failed) return false
+    let line
+    try { line = serializeOutboundLine(value, maximum) }
+    catch {
+      // Never send a partial or oversized record to the line-oriented supervisor.
+      // This constant is intrinsically bounded and the guard prevents shutdown
+      // diagnostics or process-level handlers from recursively emitting failures.
+      failed = true
+      try { write(OUTPUT_LIMIT_FATAL_LINE) } catch { /* stdout failed */ }
+      try { stop() } catch { /* process-level handlers own stop failures */ }
+      return false
+    }
+    try {
+      if (write(line) !== false) return true
+      // Writable backpressure means the complete triggering record is already
+      // queued. Do not append a misleading fatal record or admit more output.
+      failed = true
+      try { stop() } catch { /* process-level handlers own stop failures */ }
+      return false
+    } catch {
+      failed = true
+      try { stop() } catch { /* process-level handlers own stop failures */ }
+      return false
+    }
+  }
+}
+
+const emit = createOutboundEmitter(
+  (line) => (outputStream ?? process.stdout).write(line), () => { void shutdown(1) })
 
 function safeError(reason) {
   let message = reason instanceof Error ? reason.message : String(reason ?? 'Unknown Cloak error')
@@ -148,10 +203,15 @@ export function shouldStopAfterStartupFailure(mode, envelope) {
 }
 
 export function readyEnvelope(user) {
+  if (!user || typeof user !== 'object' || !trimStableString(user.id, 500)
+      || user.username != null && user.username !== ''
+        && !trimStableString(user.username, 500)) {
+    throw new Error('Cloak returned an invalid ready identity.')
+  }
   return {
     type: 'ready',
-    botId: user?.id,
-    displayName: validString(user?.username) ? user.username : user?.id,
+    botId: user.id,
+    displayName: validString(user.username) ? user.username : user.id,
   }
 }
 
@@ -170,6 +230,13 @@ export async function publishRuntimePresence(activeClient, mode) {
 }
 
 export function permissionsEnvelope(permissions) {
+  if (!permissions || typeof permissions !== 'object'
+      || !trimStableString(permissions.serverId, 500)) {
+    throw new Error('Cloak returned an invalid permissions server identity.')
+  }
+  if (['administrator', ...REQUIRED_PERMISSIONS]
+    .some((name) => typeof permissions[name] !== 'boolean'))
+    throw new Error('Cloak returned invalid permissions metadata.')
   const granted = (value) => permissions.administrator === true || value === true
   return {
     type: 'permissions',
@@ -190,6 +257,98 @@ export function permissionsEnvelope(permissions) {
 
 function validString(value, maximum = 500) {
   return typeof value === 'string' && value.length > 0 && value.length <= maximum
+}
+
+export function safeCorrelationId(value) {
+  return trimStableString(value, 100) && /^[A-Za-z0-9._:-]+$/.test(value)
+    ? value : null
+}
+
+class CloakInputEncodingError extends Error { }
+
+export class BoundedLineDecoder {
+  #buffer
+  #decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+  #length = 0
+  #maximum
+
+  constructor(maximum = MAX_LINE_BYTES) {
+    if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > MAX_LINE_BYTES)
+      throw new Error('Invalid Cloak bridge line limit.')
+    this.#maximum = maximum
+    this.#buffer = Buffer.allocUnsafe(Math.min(4_096, maximum + 1))
+  }
+
+  get retainedChunkCount() { return this.#length === 0 ? 0 : 1 }
+
+  #ensureCapacity(length) {
+    if (length <= this.#buffer.length) return
+    let capacity = this.#buffer.length
+    while (capacity < length)
+      capacity = Math.min(this.#maximum + 1, capacity * 2)
+    const replacement = Buffer.allocUnsafe(capacity)
+    this.#buffer.copy(replacement, 0, 0, this.#length)
+    this.#buffer = replacement
+  }
+
+  #decode(length) {
+    try { return this.#decoder.decode(this.#buffer.subarray(0, length)) }
+    catch (reason) {
+      this.discard()
+      throw new CloakInputEncodingError(
+        'Cloak bridge input was not valid UTF-8.', { cause: reason })
+    }
+  }
+
+  push(chunk, onLine = null) {
+    if (!(chunk instanceof Uint8Array))
+      throw new Error('Invalid Cloak bridge input chunk.')
+    if (onLine !== null && typeof onLine !== 'function')
+      throw new Error('Invalid Cloak bridge line consumer.')
+    const bytes = Buffer.isBuffer(chunk)
+      ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+    const lines = onLine === null ? [] : null
+    let start = 0
+    while (start < bytes.length) {
+      const newline = bytes.indexOf(0x0a, start)
+      const end = newline < 0 ? bytes.length : newline
+      const fragmentLength = end - start
+      const length = this.#length + fragmentLength
+      const lastByte = fragmentLength > 0
+        ? bytes[end - 1]
+        : this.#length > 0 ? this.#buffer[this.#length - 1] : undefined
+      const terminalCr = newline >= 0 && lastByte === 0x0d
+      const retainedLimit = this.#maximum + (lastByte === 0x0d ? 1 : 0)
+      if (terminalCr ? length - 1 > this.#maximum : length > retainedLimit) {
+        this.discard()
+        throw new Error('Cloak bridge input exceeded its size limit.')
+      }
+      this.#ensureCapacity(length)
+      if (fragmentLength > 0)
+        bytes.copy(this.#buffer, this.#length, start, end)
+      this.#length = length
+      if (newline < 0) break
+      const lineLength = this.#length - (terminalCr ? 1 : 0)
+      const line = this.#decode(lineLength)
+      this.discard()
+      start = newline + 1
+      if (onLine === null) lines.push(line)
+      else if (onLine(line) === false) return undefined
+    }
+    return lines
+  }
+
+  finish() {
+    if (this.#length === 0) return []
+    const lineLength = this.#length - (this.#buffer[this.#length - 1] === 0x0d ? 1 : 0)
+    const line = this.#decode(lineLength)
+    this.discard()
+    return [line]
+  }
+
+  discard() {
+    this.#length = 0
+  }
 }
 
 function trimStableString(value, maximum) {
@@ -643,7 +802,8 @@ async function inspectBindingThreads(activeClient, scopeId, targets, pageBudget)
       sort: 'activity', includeArchived: true, limit: 50,
       ...(state.before === undefined ? {} : { before: state.before }),
     })
-    if (!page || !Array.isArray(page.threads) || typeof page.hasMore !== 'boolean')
+    if (!page || !Array.isArray(page.threads) || page.threads.length > 50
+        || typeof page.hasMore !== 'boolean')
       throw new Error('Cloak returned an invalid thread page.')
     for (const thread of page.threads) {
       if (!validString(thread?.threadId)) continue
@@ -678,13 +838,12 @@ async function inspectBindingThreads(activeClient, scopeId, targets, pageBudget)
 }
 
 export async function inspectBindingScope(
-  activeClient, scopeId, targets, permissionVerdictObserved,
+  activeClient, scopeId, targets,
   threadPageBudget = { remaining: MAX_BINDING_THREAD_DISCOVERY_PAGES },
 ) {
   if (!activeClient || typeof activeClient.fetchChannels !== 'function'
-      || typeof activeClient.visibleChannelIds !== 'function'
-      || typeof permissionVerdictObserved !== 'function'
       || !validString(scopeId) || !Array.isArray(targets)
+      || targets.length > MAX_BINDING_TARGETS
       || !threadPageBudget || !Number.isSafeInteger(threadPageBudget.remaining)
       || threadPageBudget.remaining < 0
       || threadPageBudget.allowance != null
@@ -696,24 +855,22 @@ export async function inspectBindingScope(
     throw new Error('Invalid Cloak binding visibility probe.')
   }
   const channels = await activeClient.fetchChannels(scopeId)
-  if (!permissionVerdictObserved()) {
-    return targets.map((target) =>
-      bindingObservation(target, false, 'visibility_unknown'))
-  }
   if (!Array.isArray(channels))
     throw new Error('Cloak returned invalid channel metadata.')
-  const channelById = new Map(channels.map(
-    (channel) => [normalizedCloakId(channel?.id), channel]))
-  const visible = activeClient.visibleChannelIds(scopeId)
-  if (!Array.isArray(visible))
-    throw new Error('Cloak returned invalid channel visibility metadata.')
-  const visibleIds = new Set(visible.map(normalizedCloakId))
+  const channelById = new Map()
+  for (const channel of channels) {
+    if (!validString(channel?.id) || !Number.isSafeInteger(channel.type))
+      throw new Error('Cloak returned invalid channel metadata.')
+    const id = normalizedCloakId(channel.id)
+    if (channelById.has(id))
+      throw new Error('Cloak returned duplicate channel metadata.')
+    channelById.set(id, channel)
+  }
   const fixedThreadVisibility = await inspectBindingThreads(
     activeClient, scopeId, targets.filter((target) => {
       if (target.threadId === null) return false
       const channel = channelById.get(normalizedCloakId(target.conversationId))
       return channel !== undefined
-        && visibleIds.has(normalizedCloakId(target.conversationId))
         && channel.type === expectedChannelType(target)
     }), threadPageBudget)
   const observations = []
@@ -722,11 +879,6 @@ export async function inspectBindingScope(
     if (!channel) {
       observations.push(bindingObservation(
         target, false, 'conversation_unavailable'))
-      continue
-    }
-    if (!visibleIds.has(normalizedCloakId(target.conversationId))) {
-      observations.push(bindingObservation(
-        target, false, 'view_permission_missing'))
       continue
     }
     if (channel.type !== expectedChannelType(target)) {
@@ -874,7 +1026,6 @@ export function createBindingRuntime(activeClient, {
   const dirtyScopes = new Set()
   const unresolvedScopes = new Set()
   const probingScopes = new Set()
-  const permissionReadScopes = new Set()
   const scopeGenerations = new Map()
   let retryAttempt = 0
   let retryTimer = null
@@ -976,14 +1127,9 @@ export function createBindingRuntime(activeClient, {
               sharedExtra / (scopes.length - scopeIndex)),
           }
           probingScopes.add(normalizedScopeId)
-          permissionReadScopes.delete(normalizedScopeId)
           try {
             const observations = await inspectBindingScope(
-              activeClient, scopeId, scopeTargets,
-              () => {
-                permissionReadScopes.add(normalizedScopeId)
-                return permissionVerdicts.has(normalizedScopeId)
-              }, threadPageBudget)
+              activeClient, scopeId, scopeTargets, threadPageBudget)
             if (!stopped && connected && generation === visibilityGeneration
                 && scopeGeneration === (scopeGenerations.get(normalizedScopeId) ?? 0)
                 && observations.length > 0) {
@@ -1015,7 +1161,6 @@ export function createBindingRuntime(activeClient, {
             }
           } finally {
             probingScopes.delete(normalizedScopeId)
-            permissionReadScopes.delete(normalizedScopeId)
           }
           threadPagesRemaining = threadPageBudget.remaining
         }
@@ -1115,10 +1260,8 @@ export function createBindingRuntime(activeClient, {
       if (matchingScopes.length === 0) return false
       permissionVerdicts.set(normalized, verdictSignature)
       establishRetryEpoch()
-      if (!probingScopes.has(normalized) || permissionReadScopes.has(normalized)) {
-        scopeGenerations.set(normalized, (scopeGenerations.get(normalized) ?? 0) + 1)
-        queueReconcile(matchingScopes)
-      }
+      scopeGenerations.set(normalized, (scopeGenerations.get(normalized) ?? 0) + 1)
+      queueReconcile(matchingScopes)
       return true
     },
     refreshScope(scopeId, conversationId = null, threadId = null) {
@@ -1394,7 +1537,7 @@ export function voiceSessionEnvelope(activeClient) {
     participantIds.add(participant.userId)
   }
   const canListen = voiceMedia?.scope === 'room'
-  return {
+  const session = {
     status: 'connected',
     scopeId: connection.serverId,
     conversationId: connection.channelId,
@@ -1413,6 +1556,20 @@ export function voiceSessionEnvelope(activeClient) {
     canListen,
     canSpeak: voiceMedia !== null,
   }
+  try {
+    // Reserve the largest valid operation-id wrapper used by handleVoice so an
+    // oversized provider roster becomes a normal failed result, not a fatal
+    // line-protocol violation at the final emission boundary.
+    serializeOutboundLine({
+      type: 'voice_result', operationId: '\0'.repeat(100),
+      succeeded: true, session,
+    })
+  } catch (reason) {
+    if (reason?.message === 'Cloak bridge output exceeded its size limit.')
+      throw new Error('Cloak voice roster exceeds the Harness output limit.')
+    throw reason
+  }
+  return session
 }
 
 async function detachVoiceMedia() {
@@ -1528,6 +1685,177 @@ function frameIsSpeech(frame, threshold) {
   return Math.sqrt(squareSum / frame.data.length) >= threshold
 }
 
+// Copy active utterances into adaptive blocks: exact initial storage, geometric
+// growth to 64 KiB, then fixed-size blocks. The linear ingest copy bounds
+// long-utterance object count and replaces the equally large temporary map;
+// final WAV construction still needs one copy.
+class PcmByteAccumulator {
+  #chunks = []
+  #headOffset = 0
+  #tailLength = 0
+  #length = 0
+  #maximum
+
+  constructor(maximum = MAX_VOICE_PCM_BYTES) {
+    if (!Number.isSafeInteger(maximum) || maximum < 0 || maximum > MAX_VOICE_PCM_BYTES)
+      throw new Error('Invalid Cloak PCM accumulation limit.')
+    this.#maximum = maximum
+  }
+
+  get byteLength() { return this.#length }
+  get chunkCount() { return this.#chunks.length }
+  get allocatedBytes() {
+    return this.#chunks.reduce((total, chunk) => total + chunk.length, 0)
+  }
+
+  append(bytes) {
+    if (!(bytes instanceof Uint8Array)
+        || bytes.length > this.#maximum - this.#length)
+      throw new Error('Cloak PCM utterance exceeds the media limit.')
+    let offset = 0
+    while (offset < bytes.length) {
+      let tail = this.#chunks.at(-1)
+      if (!tail || this.#tailLength === tail.length) {
+        const previousCapacity = tail?.length ?? 0
+        const capacity = Math.min(
+          PCM_ACCUMULATION_CHUNK_BYTES, this.#maximum - this.#length, Math.max(
+          bytes.length - offset,
+          previousCapacity === 0 ? bytes.length - offset : previousCapacity * 2))
+        tail = Buffer.allocUnsafe(capacity)
+        this.#chunks.push(tail)
+        this.#tailLength = 0
+      }
+      const count = Math.min(bytes.length - offset, tail.length - this.#tailLength)
+      tail.set(bytes.subarray(offset, offset + count), this.#tailLength)
+      this.#tailLength += count
+      this.#length += count
+      offset += count
+    }
+  }
+
+  dropStart(length) {
+    if (!Number.isSafeInteger(length) || length < 0 || length > this.#length)
+      throw new Error('Invalid Cloak PCM prefix removal.')
+    this.#length -= length
+    while (length > 0) {
+      const firstLength = this.#chunks.length === 1
+        ? this.#tailLength : this.#chunks[0].length
+      const available = firstLength - this.#headOffset
+      if (length < available) {
+        this.#headOffset += length
+        return
+      }
+      length -= available
+      this.#chunks.shift()
+      this.#headOffset = 0
+      if (this.#chunks.length === 0) this.#tailLength = 0
+    }
+  }
+
+  toBuffer() {
+    const result = Buffer.allocUnsafe(this.#length)
+    let offset = 0
+    for (let index = 0; index < this.#chunks.length; index++) {
+      const chunk = this.#chunks[index]
+      const start = index === 0 ? this.#headOffset : 0
+      const end = index === this.#chunks.length - 1 ? this.#tailLength : chunk.length
+      chunk.copy(result, offset, start, end)
+      offset += end - start
+    }
+    return result
+  }
+}
+
+// Pre-roll has different access semantics from an active utterance: it retains
+// only a moving suffix. An adaptive circular buffer bounds both backing bytes
+// and object count without reserving the full per-speaker allowance up front.
+class PcmPreRollBuffer {
+  #buffer = Buffer.alloc(0)
+  #start = 0
+  #length = 0
+  #maximum
+
+  constructor(maximum) {
+    if (!Number.isSafeInteger(maximum) || maximum < 0
+        || maximum > MAX_VOICE_PCM_BYTES)
+      throw new Error('Invalid Cloak PCM pre-roll limit.')
+    this.#maximum = maximum
+  }
+
+  get byteLength() { return this.#length }
+  get chunkCount() { return this.#length === 0 ? 0 : 1 }
+  get allocatedBytes() { return this.#buffer.length }
+
+  #ensureCapacity(required) {
+    if (required <= this.#buffer.length) return
+    let capacity = Math.max(1, this.#buffer.length)
+    while (capacity < required)
+      capacity = Math.min(this.#maximum, capacity * 2)
+    const replacement = Buffer.allocUnsafe(capacity)
+    this.appendToBuffer(replacement)
+    this.#buffer = replacement
+    this.#start = 0
+  }
+
+  dropStart(length) {
+    if (!Number.isSafeInteger(length) || length < 0 || length > this.#length)
+      throw new Error('Invalid Cloak PCM prefix removal.')
+    if (length === this.#length) {
+      this.#start = 0
+      this.#length = 0
+      return
+    }
+    this.#start = (this.#start + length) % this.#buffer.length
+    this.#length -= length
+  }
+
+  retainForAppend(incomingLength, retainedMaximum = this.#maximum) {
+    if (!Number.isSafeInteger(incomingLength) || incomingLength < 0
+        || !Number.isSafeInteger(retainedMaximum) || retainedMaximum < 0)
+      throw new Error('Invalid Cloak PCM suffix retention.')
+    const excess = this.#length + incomingLength - retainedMaximum
+    if (excess > 0) this.dropStart(Math.min(excess, this.#length))
+  }
+
+  append(bytes) {
+    if (!(bytes instanceof Uint8Array) || this.#maximum === 0)
+      throw new Error('Invalid Cloak PCM pre-roll input.')
+    if (bytes.length >= this.#maximum) {
+      this.#ensureCapacity(this.#maximum)
+      this.#buffer.set(bytes.subarray(bytes.length - this.#maximum), 0)
+      this.#start = 0
+      this.#length = this.#maximum
+      return
+    }
+    this.retainForAppend(bytes.length)
+    this.#ensureCapacity(this.#length + bytes.length)
+    const end = (this.#start + this.#length) % this.#buffer.length
+    const first = Math.min(bytes.length, this.#buffer.length - end)
+    this.#buffer.set(bytes.subarray(0, first), end)
+    this.#buffer.set(bytes.subarray(first), 0)
+    this.#length += bytes.length
+  }
+
+  appendToBuffer(target) {
+    if (!(target instanceof Uint8Array) || target.length < this.#length)
+      throw new Error('Invalid Cloak PCM pre-roll destination.')
+    if (this.#length === 0) return
+    const first = Math.min(this.#length, this.#buffer.length - this.#start)
+    target.set(this.#buffer.subarray(this.#start, this.#start + first), 0)
+    target.set(this.#buffer.subarray(0, this.#length - first), first)
+  }
+
+  appendTo(accumulator) {
+    if (!(accumulator instanceof PcmByteAccumulator))
+      throw new Error('Invalid Cloak PCM accumulation destination.')
+    if (this.#length === 0) return
+    const first = Math.min(this.#length, this.#buffer.length - this.#start)
+    accumulator.append(this.#buffer.subarray(this.#start, this.#start + first))
+    if (first < this.#length)
+      accumulator.append(this.#buffer.subarray(0, this.#length - first))
+  }
+}
+
 export class PcmUtteranceSegmenter {
   constructor({
     sampleRate = VOICE_RECEIVE_SAMPLE_RATE,
@@ -1546,77 +1874,131 @@ export class PcmUtteranceSegmenter {
         || maximumUtteranceMs <= 0) {
       throw new Error('Invalid Cloak voice segmentation settings.')
     }
+    const preRollSamples = millisecondsToSamples(preRollMs, sampleRate)
+    const minimumSpeechSamples = millisecondsToSamples(minimumSpeechMs, sampleRate)
+    const trailingSilenceSamples = millisecondsToSamples(trailingSilenceMs, sampleRate)
+    const maximumUtteranceSamples = millisecondsToSamples(maximumUtteranceMs, sampleRate)
+    if (![preRollSamples, minimumSpeechSamples, trailingSilenceSamples,
+      maximumUtteranceSamples].every(Number.isSafeInteger)
+        || preRollSamples > maximumUtteranceSamples
+        || minimumSpeechSamples > maximumUtteranceSamples
+        || preRollSamples + minimumSpeechSamples > maximumUtteranceSamples
+        || trailingSilenceSamples > maximumUtteranceSamples
+        || maximumUtteranceSamples * channels * 2 > MAX_VOICE_PCM_BYTES) {
+      throw new Error('Cloak voice segmentation settings exceed the media limit.')
+    }
     this.sampleRate = sampleRate
     this.channels = channels
     this.threshold = threshold
-    this.preRollSamples = millisecondsToSamples(preRollMs, sampleRate)
-    this.minimumSpeechSamples = millisecondsToSamples(minimumSpeechMs, sampleRate)
-    this.trailingSilenceSamples = millisecondsToSamples(trailingSilenceMs, sampleRate)
-    this.maximumUtteranceSamples = millisecondsToSamples(maximumUtteranceMs, sampleRate)
-    this.preRoll = []
-    this.preRollLength = 0
+    this.preRollSamples = preRollSamples
+    this.minimumSpeechSamples = minimumSpeechSamples
+    this.trailingSilenceSamples = trailingSilenceSamples
+    this.maximumUtteranceSamples = maximumUtteranceSamples
+    this.bytesPerSample = channels * 2
+    this.maximumPreRollBytes = preRollSamples * this.bytesPerSample
+    this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes)
     this.active = null
+    this.continuingSpeech = false
   }
 
-  push(frame) {
+  get retainedChunkCount() {
+    return this.preRoll.chunkCount + (this.active?.pcm.chunkCount ?? 0)
+  }
+
+  get retainedCapacityBytes() {
+    return this.preRoll.allocatedBytes + (this.active?.pcm.allocatedBytes ?? 0)
+  }
+
+  *push(frame) {
     if (!(frame?.data instanceof Int16Array)
         || frame.sampleRate !== this.sampleRate || frame.channels !== this.channels
         || !Number.isSafeInteger(frame.samplesPerChannel)
         || frame.samplesPerChannel <= 0
-        || frame.data.length !== frame.samplesPerChannel * frame.channels) {
+        || frame.data.length !== frame.samplesPerChannel * frame.channels
+        || frame.data.byteLength > MAX_VOICE_PCM_BYTES) {
       throw new Error('Cloak voice delivered an invalid PCM frame.')
     }
-    const entry = {
-      // pcmFrameBytes already returns an owned copy, so retaining the
-      // Uint8Array avoids copying every received frame a second time.
-      bytes: pcmFrameBytes(frame),
-      samples: frame.samplesPerChannel,
-      speech: frameIsSpeech(frame, this.threshold),
-    }
-    if (this.active === null) {
-      this.preRoll.push(entry)
-      this.preRollLength += entry.samples
-      while (this.preRoll.length > 1
-          && this.preRollLength - this.preRoll[0].samples > this.preRollSamples) {
-        this.preRollLength -= this.preRoll.shift().samples
+    const bytes = pcmFrameBytes(frame)
+    const speech = frameIsSpeech(frame, this.threshold)
+    let sampleOffset = 0
+    while (sampleOffset < frame.samplesPerChannel) {
+      const remainingSamples = frame.samplesPerChannel - sampleOffset
+      if (this.active === null && !speech) {
+        this.continuingSpeech = false
+        if (this.maximumPreRollBytes > 0) {
+          const remainingBytes = bytes.subarray(sampleOffset * this.bytesPerSample)
+          this.preRoll.retainForAppend(remainingBytes.length, this.maximumPreRollBytes)
+          const skip = Math.max(0, remainingBytes.length - this.maximumPreRollBytes)
+          this.preRoll.append(remainingBytes.subarray(skip))
+        }
+        return
       }
-      if (!entry.speech) return null
-      const frames = this.preRoll
-      this.active = {
-        frames,
-        totalSamples: frames.reduce((total, item) => total + item.samples, 0),
-        speechSamples: frames.reduce(
-          (total, item) => total + (item.speech ? item.samples : 0), 0),
-        silenceSamples: 0,
+
+      let acceptedSamples
+      if (this.active === null) {
+        const retainedSamples = this.preRoll.byteLength / this.bytesPerSample
+        acceptedSamples = Math.min(
+          remainingSamples, this.maximumUtteranceSamples - retainedSamples)
+        const acceptedBytes = acceptedSamples * this.bytesPerSample
+        const pcm = new PcmByteAccumulator(MAX_VOICE_PCM_BYTES)
+        this.preRoll.appendTo(pcm)
+        pcm.append(bytes.subarray(
+          sampleOffset * this.bytesPerSample,
+          (sampleOffset + acceptedSamples) * this.bytesPerSample))
+        this.active = {
+          pcm,
+          totalSamples: pcm.byteLength / this.bytesPerSample,
+          speechSamples: acceptedSamples,
+          silenceSamples: 0,
+          admitted: this.continuingSpeech,
+        }
+        this.continuingSpeech = false
+        this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes)
+      } else {
+        acceptedSamples = Math.min(
+          remainingSamples, this.maximumUtteranceSamples - this.active.totalSamples)
+        if (!speech)
+          acceptedSamples = Math.min(acceptedSamples,
+            Math.max(0, this.trailingSilenceSamples - this.active.silenceSamples))
+        if (acceptedSamples === 0) {
+          const completed = this.finish()
+          if (completed) yield completed
+          continue
+        }
+        const start = sampleOffset * this.bytesPerSample
+        this.active.pcm.append(bytes.subarray(
+          start, start + acceptedSamples * this.bytesPerSample))
+        this.active.totalSamples += acceptedSamples
+        if (speech) {
+          this.active.speechSamples += acceptedSamples
+          this.active.silenceSamples = 0
+        } else this.active.silenceSamples += acceptedSamples
       }
-      this.preRoll = []
-      this.preRollLength = 0
-    } else {
-      this.active.frames.push(entry)
-      this.active.totalSamples += entry.samples
-      if (entry.speech) {
-        this.active.speechSamples += entry.samples
-        this.active.silenceSamples = 0
-      } else this.active.silenceSamples += entry.samples
+      sampleOffset += acceptedSamples
+      const reachedMaximum = this.active.totalSamples >= this.maximumUtteranceSamples
+      if (reachedMaximum
+          || this.active.silenceSamples >= this.trailingSilenceSamples) {
+        const completed = this.finish()
+        if (reachedMaximum && speech) this.continuingSpeech = true
+        if (completed) yield completed
+      }
     }
-    if (this.active.totalSamples >= this.maximumUtteranceSamples
-        || this.active.silenceSamples >= this.trailingSilenceSamples) {
-      return this.finish()
-    }
-    return null
   }
 
   finish() {
     const completed = this.active
     this.discard()
-    if (!completed || completed.speechSamples < this.minimumSpeechSamples) return null
-    return Buffer.concat(completed.frames.map((frame) => frame.bytes))
+    if (!completed || !completed.admitted
+        && completed.speechSamples < this.minimumSpeechSamples) return null
+    if (completed.pcm.byteLength > MAX_VOICE_PCM_BYTES)
+      throw new Error('Cloak PCM utterance exceeds the media limit.')
+    return completed.pcm.toBuffer()
   }
 
   discard() {
     this.active = null
-    this.preRoll = []
-    this.preRollLength = 0
+    this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes)
+    this.continuingSpeech = false
   }
 }
 
@@ -1666,8 +2048,8 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance) {
       segmenter = new PcmUtteranceSegmenter()
       segmenters.set(identity, segmenter)
     }
-    const pcm = segmenter.push(item.frame)
-    if (pcm) await onUtterance(identity, pcm)
+    for (const pcm of segmenter.push(item.frame))
+      await onUtterance(identity, pcm)
   }
   for (const [identity, segmenter] of segmenters) {
     if (speakerAllowed(identity)) {
@@ -1971,7 +2353,8 @@ export async function findThread(
       sort: 'activity', includeArchived: true, limit: 50,
       ...(before === undefined ? {} : { before }),
     })
-    if (!page || !Array.isArray(page.threads) || typeof page.hasMore !== 'boolean')
+    if (!page || !Array.isArray(page.threads) || page.threads.length > 50
+        || typeof page.hasMore !== 'boolean')
       throw new Error('Cloak returned an invalid thread page.')
     const found = page.threads.find((thread) => thread?.threadId === threadId)
     if (found) {
@@ -2056,7 +2439,8 @@ export async function fetchForumRecoveryPosts(
       sort: 'activity', includeArchived: true, limit: 50,
       ...(before === undefined ? {} : { before }),
     })
-    if (!page || !Array.isArray(page.posts) || typeof page.hasMore !== 'boolean')
+    if (!page || !Array.isArray(page.posts) || page.posts.length > 50
+        || typeof page.hasMore !== 'boolean')
       throw new Error('Cloak returned an invalid forum-post page.')
     for (const post of page.posts) {
       if (validString(post?.postId) && !seen.has(post.postId)) {
@@ -2099,7 +2483,8 @@ export async function findForumPost(
       sort: 'activity', includeArchived: true, limit: 50,
       ...(before === undefined ? {} : { before }),
     })
-    if (!page || !Array.isArray(page.posts) || typeof page.hasMore !== 'boolean')
+    if (!page || !Array.isArray(page.posts) || page.posts.length > 50
+        || typeof page.hasMore !== 'boolean')
       throw new Error('Cloak returned an invalid forum-post page.')
     const found = page.posts.find((post) => post?.postId === postId)
     if (found) return found
@@ -2400,6 +2785,8 @@ export async function resolveSubconversationKind(command, activeClient = client)
   let channel = activeClient.getChannel?.(command.scopeId, command.conversationId)
   if (!channel && typeof activeClient.fetchChannels === 'function') {
     const channels = await activeClient.fetchChannels(command.scopeId)
+    if (!Array.isArray(channels))
+      throw new Error('Cloak returned invalid channel metadata.')
     channel = channels.find((candidate) => candidate.id === command.conversationId)
   }
   if (channel?.type === ChannelType.FORUM) return 'post'
@@ -2650,7 +3037,7 @@ async function handleAttachmentDownload(command) {
     emit({ type: 'attachment_result', operationId: command.operationId,
       succeeded: true, retryable: false, byteLength: bytes.length })
   } catch (reason) {
-    emit({ type: 'attachment_result', operationId: command?.operationId ?? null,
+    emit({ type: 'attachment_result', operationId: safeCorrelationId(command?.operationId),
       succeeded: false, retryable: reason?.permanent === true
         ? false : attachmentErrorRetryable(reason), error: safeError(reason) })
   }
@@ -2666,7 +3053,7 @@ async function handleTyping(command) {
       command.isTyping, validString(command.groupId) ? command.groupId : undefined)
     emit({ type: 'typing_result', indicatorId: command.indicatorId, succeeded: true })
   } catch (reason) {
-    emit({ type: 'typing_result', indicatorId: command?.indicatorId ?? null,
+    emit({ type: 'typing_result', indicatorId: safeCorrelationId(command?.indicatorId),
       succeeded: false, error: safeError(reason) })
   }
 }
@@ -2676,6 +3063,8 @@ async function handleChannelResolve(command) {
     if (!client?.user) throw new Error('Cloak client is not ready.')
     validateChannelResolveCommand(command)
     const channels = await client.fetchChannels(command.scopeId)
+    if (!Array.isArray(channels))
+      throw new Error('Cloak returned invalid channel metadata.')
     const channel = channels.find((candidate) => candidate.id === command.conversationId)
     if (!channel) {
       const error = new Error('Cloak channel was not found or is not visible to this bot.')
@@ -2700,7 +3089,7 @@ async function handleChannelResolve(command) {
     emit({ type: 'channel_result', operationId: command.operationId,
       succeeded: true, retryable: false, channel: channelEnvelope(channel) })
   } catch (reason) {
-    emit({ type: 'channel_result', operationId: command?.operationId ?? null,
+    emit({ type: 'channel_result', operationId: safeCorrelationId(command?.operationId),
       succeeded: false, retryable: reason?.retryable !== false,
       error: safeError(reason) })
   }
@@ -2927,7 +3316,7 @@ async function handleActivity(command) {
     emit({ type: 'activity_result', activityId: command.activityId,
       succeeded: true, retryable: false })
   } catch (reason) {
-    emit({ type: 'activity_result', activityId: command?.activityId ?? null,
+    emit({ type: 'activity_result', activityId: safeCorrelationId(command?.activityId),
       succeeded: false, retryable: reason?.retryable !== false,
       error: safeError(reason) })
   }
@@ -3353,7 +3742,7 @@ async function handleVoice(command) {
     emit({ type: 'voice_result', operationId: command.operationId,
       succeeded: true, session: voiceSessionEnvelope(client) })
   } catch (reason) {
-    emit({ type: 'voice_result', operationId: command?.operationId ?? null,
+    emit({ type: 'voice_result', operationId: safeCorrelationId(command?.operationId),
       succeeded: false, error: safeError(reason) })
   }
 }
@@ -3385,6 +3774,8 @@ async function shutdown(exitCode = 0) {
     emit({ type: 'error', error: safeError(reason) }); exitCode = 1
   }
   process.exitCode = exitCode
+  if (outputStream && !outputStream.destroyed && !outputStream.writableEnded)
+    outputStream.end()
   // stdin is intentionally kept open by the supervising Harness process. Close
   // our side after flushing SDK keys so verify/fatal/stop modes can actually exit.
   process.stdin.destroy()
@@ -3807,6 +4198,8 @@ async function start(raw) {
     const messages = await activeClient.fetchMessages(
       thread.serverId, thread.parentChannelId,
       { around: thread.lastActiveAt, limit: 10, threadId: thread.threadId })
+    if (!Array.isArray(messages) || messages.length > 10)
+      throw new Error('Cloak returned invalid thread recovery history.')
     for (const message of selectThreadRecoveryMessages(messages, thread)) {
       if (recentMessages.has(message.messageId)) continue
       ingestMessage({ ...message, threadId: thread.threadId,
@@ -3850,12 +4243,19 @@ async function start(raw) {
     // The starter row can land immediately after the system row. Give that
     // transaction a brief moment; the normal threadUpdate path remains the
     // retry when the post is created in multiple frames.
-    setTimeout(() => void recoverThreadActivity({
-      serverId: event.serverId,
-      parentChannelId: event.channelId,
-      threadId: event.threadId,
-      lastActiveAt: new Date(),
-    }).catch((reason) => emit({ type: 'error', error: safeError(reason) })), 250)
+    const timer = setTimeout(() => {
+      if (stopping || terminalFailure) return
+      void recoverThreadActivity({
+        serverId: event.serverId,
+        parentChannelId: event.channelId,
+        threadId: event.threadId,
+        lastActiveAt: new Date(),
+      }).catch((reason) => {
+        if (!stopping && !terminalFailure)
+          emit({ type: 'error', error: safeError(reason) })
+      })
+    }, 250)
+    timer.unref?.()
   })
   const forumTargets = new Map()
   let forumSignature = null
@@ -3901,6 +4301,8 @@ async function start(raw) {
                   after: new Date(historyCursor), limit: 100, postId: post.postId,
                 })
               if (!isCurrent()) return
+              if (!Array.isArray(messages) || messages.length > 100)
+                throw new Error('Cloak returned invalid forum history.')
               // Advance only through rows actually observed. Post metadata can
               // commit before its history row, and `after` returns the oldest
               // bounded page first; never jump directly to lastActiveAt.
@@ -3976,11 +4378,24 @@ async function start(raw) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-  lines.on('line', (line) => {
-    if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
-      emit({ type: 'fatal', error: 'Cloak bridge input exceeded its size limit.' }); void shutdown(1); return
-    }
+  outputStream = createWriteStream('', {
+    fd: process.stdout.fd,
+    autoClose: false,
+    // Writable returns false at length >= highWaterMark. The largest valid
+    // serialized payload plus its newline is MAX_LINE_BYTES + 1 bytes.
+    highWaterMark: MAX_LINE_BYTES + 2,
+  })
+  outputStream.on('error', () => { void shutdown(1) })
+  const reportDecoderFailure = (reason) => {
+    emit({
+      type: 'fatal',
+      error: reason instanceof CloakInputEncodingError
+        ? reason.message : 'Cloak bridge input exceeded its size limit.',
+    })
+    void shutdown(1)
+  }
+  const acceptLine = (line) => {
+    if (stopping) return
     let value
     try { value = JSON.parse(line) } catch {
       emit({ type: 'fatal', error: 'Cloak bridge received malformed JSON.' }); void shutdown(1); return
@@ -4001,22 +4416,22 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     } else if (value?.type === 'stop') void shutdown(0)
     else if (value?.type === 'send') {
       sendChain = sendChain.then(() => handleSend(value)).catch((reason) => emit({
-        type: 'send_result', deliveryId: value?.deliveryId ?? null,
+        type: 'send_result', deliveryId: safeCorrelationId(value?.deliveryId),
         outcome: 'failed', error: safeError(reason),
       }))
     } else if (value?.type === 'typing') {
       sendChain = sendChain.then(() => handleTyping(value)).catch((reason) => emit({
-        type: 'typing_result', indicatorId: value?.indicatorId ?? null,
+        type: 'typing_result', indicatorId: safeCorrelationId(value?.indicatorId),
         succeeded: false, error: safeError(reason),
       }))
     } else if (value?.type === 'channel_resolve') {
       sendChain = sendChain.then(() => handleChannelResolve(value)).catch((reason) => emit({
-        type: 'channel_result', operationId: value?.operationId ?? null,
+        type: 'channel_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'attachment_download') {
       sendChain = sendChain.then(() => handleAttachmentDownload(value)).catch((reason) => emit({
-        type: 'attachment_result', operationId: value?.operationId ?? null,
+        type: 'attachment_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'forum_targets') {
@@ -4030,7 +4445,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
     } else if (value?.type === 'activity') {
       sendChain = sendChain.then(() => handleActivity(value)).catch((reason) => emit({
-        type: 'activity_result', activityId: value?.activityId ?? null,
+        type: 'activity_result', activityId: safeCorrelationId(value?.activityId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'voice_status') {
@@ -4039,7 +4454,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       // media repair does mutate the session and therefore stays on voiceChain.
       if (voiceMedia) void handleVoice(value)
       else voiceChain = voiceChain.then(() => handleVoice(value)).catch((reason) => emit({
-        type: 'voice_result', operationId: value?.operationId ?? null,
+        type: 'voice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, error: safeError(reason),
       }))
     } else if (['voice_join', 'voice_leave', 'voice_play'].includes(value?.type)) {
@@ -4053,10 +4468,35 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
               || connection.channelId !== value.conversationId))
         interruptVoicePlayback()
       voiceChain = voiceChain.then(() => handleVoice(value)).catch((reason) => emit({
-        type: 'voice_result', operationId: value?.operationId ?? null,
+        type: 'voice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, error: safeError(reason),
       }))
     }
+  }
+  const decoder = new BoundedLineDecoder()
+  const consumeLine = (line) => {
+    try { acceptLine(line) }
+    catch (reason) {
+      emit(fatalEnvelope(reason))
+      void shutdown(1)
+    }
+    return !stopping
+  }
+  process.stdin.on('data', (chunk) => {
+    if (stopping) return
+    try {
+      decoder.push(chunk, consumeLine)
+    } catch (reason) {
+      reportDecoderFailure(reason)
+    }
+  })
+  process.stdin.on('end', () => {
+    if (stopping) return
+    let lines
+    try { lines = decoder.finish() }
+    catch (reason) { reportDecoderFailure(reason); return }
+    for (const line of lines)
+      if (!consumeLine(line)) break
   })
   process.on('SIGTERM', () => void shutdown(0))
   process.on('SIGINT', () => void shutdown(0))

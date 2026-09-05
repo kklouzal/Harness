@@ -41,7 +41,15 @@ export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content' | 'att
   }
 }
 
-const validKey = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= MAX_ID_LENGTH
+const validKey = (value: unknown): value is string => {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_ID_LENGTH) return false
+  try {
+    encodeURIComponent(value)
+    return true
+  } catch {
+    return false
+  }
+}
 
 function hasComposerUnsentWork(
   state: Pick<ComposerSessionState, 'drafts' | 'queues'>,
