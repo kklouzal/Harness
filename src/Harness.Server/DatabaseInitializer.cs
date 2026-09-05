@@ -259,12 +259,16 @@ internal sealed class DatabaseInitializer(
         CREATE TABLE IF NOT EXISTS provider_defaults (
             owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
             default_chat_provider_id uuid NOT NULL,
+            default_goal_ledger_provider_id uuid,
             default_compaction_provider_id uuid,
             default_memory_curator_provider_id uuid,
             default_embedding_provider_id uuid,
             default_speech_to_text_provider_id uuid,
             default_text_to_speech_provider_id uuid,
             FOREIGN KEY (default_chat_provider_id, owner_user_id)
+                REFERENCES providers (id, owner_user_id),
+            CONSTRAINT provider_defaults_goal_ledger_fkey
+                FOREIGN KEY (default_goal_ledger_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id),
             FOREIGN KEY (default_compaction_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id),
@@ -282,12 +286,18 @@ internal sealed class DatabaseInitializer(
                 REFERENCES providers (id, owner_user_id)
         );
 
+        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_goal_ledger_provider_id uuid;
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_memory_curator_provider_id uuid;
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_embedding_provider_id uuid;
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_speech_to_text_provider_id uuid;
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_text_to_speech_provider_id uuid;
         DO $migration$
         BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_goal_ledger_fkey') THEN
+                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_goal_ledger_fkey
+                    FOREIGN KEY (default_goal_ledger_provider_id, owner_user_id)
+                    REFERENCES providers (id, owner_user_id);
+            END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_memory_curator_fkey') THEN
                 ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_memory_curator_fkey
                     FOREIGN KEY (default_memory_curator_provider_id, owner_user_id)
@@ -314,12 +324,14 @@ internal sealed class DatabaseInitializer(
         CREATE TABLE IF NOT EXISTS provider_registry_imports (
             owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
             chat_imported boolean NOT NULL DEFAULT FALSE,
+            goal_ledger_imported boolean NOT NULL DEFAULT FALSE,
             compaction_imported boolean NOT NULL DEFAULT FALSE,
             embedding_imported boolean NOT NULL DEFAULT FALSE,
             imported_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
 
         ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS chat_imported boolean;
+        ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS goal_ledger_imported boolean;
         ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS compaction_imported boolean;
         ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS embedding_imported boolean;
         -- Rows created by the original all-or-nothing importer represent a completed
@@ -327,9 +339,12 @@ internal sealed class DatabaseInitializer(
         UPDATE provider_registry_imports
         SET chat_imported = COALESCE(chat_imported, TRUE),
             compaction_imported = COALESCE(compaction_imported, TRUE),
-            embedding_imported = COALESCE(embedding_imported, TRUE);
+            embedding_imported = COALESCE(embedding_imported, TRUE),
+            goal_ledger_imported = COALESCE(goal_ledger_imported, FALSE);
         ALTER TABLE provider_registry_imports ALTER COLUMN chat_imported SET NOT NULL;
         ALTER TABLE provider_registry_imports ALTER COLUMN chat_imported SET DEFAULT FALSE;
+        ALTER TABLE provider_registry_imports ALTER COLUMN goal_ledger_imported SET NOT NULL;
+        ALTER TABLE provider_registry_imports ALTER COLUMN goal_ledger_imported SET DEFAULT FALSE;
         ALTER TABLE provider_registry_imports ALTER COLUMN compaction_imported SET NOT NULL;
         ALTER TABLE provider_registry_imports ALTER COLUMN compaction_imported SET DEFAULT FALSE;
         ALTER TABLE provider_registry_imports ALTER COLUMN embedding_imported SET NOT NULL;
@@ -2809,6 +2824,73 @@ internal sealed class DatabaseInitializer(
         CREATE UNIQUE INDEX IF NOT EXISTS messages_run_sequence_idx
             ON messages (run_id, run_sequence)
             WHERE run_id IS NOT NULL AND role = 'assistant';
+
+        CREATE TABLE IF NOT EXISTS conversation_goal_ledger_updates (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            conversation_id uuid NOT NULL,
+            run_id uuid NOT NULL UNIQUE,
+            revision bigint NOT NULL CHECK (revision > 0),
+            status text NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed')),
+            isolated boolean NOT NULL,
+            source_message_id uuid NOT NULL,
+            source_message_created_at timestamp with time zone NOT NULL,
+            provider_id uuid,
+            provider_name text,
+            provider_type text,
+            provider_base_url text,
+            provider_model text,
+            provider_request_timeout_seconds integer,
+            provider_configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+            prompt_version integer NOT NULL CHECK (prompt_version > 0),
+            schema_version integer NOT NULL CHECK (schema_version > 0),
+            ledger jsonb,
+            prompt_tokens integer,
+            completion_tokens integer,
+            total_tokens integer,
+            error text,
+            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            started_at timestamp with time zone NOT NULL,
+            completed_at timestamp with time zone,
+            CONSTRAINT conversation_goal_ledger_updates_conversation_fkey
+                FOREIGN KEY (conversation_id, owner_user_id)
+                REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE,
+            CONSTRAINT conversation_goal_ledger_updates_run_fkey
+                FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            CONSTRAINT conversation_goal_ledger_updates_source_fkey
+                FOREIGN KEY (source_message_id, owner_user_id, conversation_id)
+                REFERENCES messages (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            CONSTRAINT conversation_goal_ledger_updates_provider_fkey
+                FOREIGN KEY (provider_id, owner_user_id)
+                REFERENCES providers (id, owner_user_id),
+            CONSTRAINT conversation_goal_ledger_updates_provider_snapshot_check CHECK (
+                (provider_id IS NULL AND provider_name IS NULL AND provider_type IS NULL
+                 AND provider_base_url IS NULL AND provider_model IS NULL
+                 AND provider_request_timeout_seconds IS NULL)
+                OR
+                (provider_id IS NOT NULL AND provider_name IS NOT NULL
+                 AND provider_type IS NOT NULL AND provider_model IS NOT NULL
+                 AND provider_request_timeout_seconds BETWEEN 1 AND 600)),
+            CONSTRAINT conversation_goal_ledger_updates_result_check CHECK (
+                (status='pending' AND ledger IS NULL AND error IS NULL AND completed_at IS NULL)
+                OR
+                (status='succeeded' AND ledger IS NOT NULL AND error IS NULL
+                 AND completed_at IS NOT NULL)
+                OR
+                (status='failed' AND ledger IS NULL AND error IS NOT NULL
+                 AND completed_at IS NOT NULL)),
+            CONSTRAINT conversation_goal_ledger_updates_usage_check CHECK (
+                (prompt_tokens IS NULL AND completion_tokens IS NULL AND total_tokens IS NULL)
+                OR
+                (prompt_tokens >= 0 AND completion_tokens >= 0
+                 AND total_tokens = prompt_tokens + completion_tokens)),
+            UNIQUE (conversation_id, revision)
+        );
+
+        CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_current_idx
+            ON conversation_goal_ledger_updates
+                (owner_user_id, conversation_id, status, isolated, revision DESC);
 
         DROP INDEX IF EXISTS tool_executions_owner_run_order_idx;
 

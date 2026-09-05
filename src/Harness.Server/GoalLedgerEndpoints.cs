@@ -1,0 +1,35 @@
+internal static class GoalLedgerEndpoints
+{
+    internal static void MapGoalLedger(this WebApplication app)
+    {
+        app.MapGet("/api/goal-ledger/status", GetStatusAsync);
+    }
+
+    private static async Task<IResult> GetStatusAsync(
+        GoalLedgerSettings settings,
+        IProviderRegistryReader providerRegistry,
+        ProviderAdapterCatalog providerAdapters,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var provider = await providerRegistry.GetDefaultGoalLedgerAsync(
+            currentIdentity.User.Id, cancellationToken);
+        var eligible = provider is not null
+            && provider.Enabled
+            && providerAdapters.TryGetDescriptor(provider.Type, out var descriptor)
+            && descriptor.Supports(ProviderPurpose.GoalLedger);
+        return Results.Ok(new
+        {
+            mode = settings.WireMode,
+            observes = settings.Observes,
+            activeForAll = settings.Mode == GoalLedgerRolloutMode.Active,
+            canaryOwnerCount = settings.CanaryOwnerIds.Count,
+            canaryConversationCount = settings.CanaryConversationIds.Count,
+            providerConfigured = provider is not null,
+            providerEligible = eligible,
+            providerId = provider?.Id,
+            providerName = provider?.Name,
+            providerModel = provider?.Model
+        });
+    }
+}

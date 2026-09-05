@@ -336,6 +336,48 @@ export type ConversationCompaction = {
   active: boolean
 }
 
+export type GoalLedgerDetail = {
+  kind: 'constraint' | 'acceptance' | 'progress' | 'blocker' | 'question' | 'dependency'
+  text: string
+}
+
+export type GoalLedgerGoal = {
+  outcome: string
+  state: 'active' | 'paused' | 'satisfied' | 'cancelled'
+  details: GoalLedgerDetail[]
+}
+
+export type ConversationGoalLedger = {
+  updateId: string
+  attemptRevision: number
+  status: 'pending' | 'succeeded' | 'failed'
+  isolated: boolean
+  attemptSourceMessageId: string
+  attemptSourceCreatedAt: string
+  error: string | null
+  startedAt: string
+  completedAt: string | null
+  providerName: string | null
+  providerModel: string | null
+  revision: number | null
+  processedThroughMessageId: string | null
+  processedThroughCreatedAt: string | null
+  ledger: { focus: string; goals: GoalLedgerGoal[] } | null
+}
+
+export type GoalLedgerDeploymentStatus = {
+  mode: 'disabled' | 'shadow' | 'activeCanary' | 'active'
+  observes: boolean
+  activeForAll: boolean
+  canaryOwnerCount: number
+  canaryConversationCount: number
+  providerConfigured: boolean
+  providerEligible: boolean
+  providerId: string | null
+  providerName: string | null
+  providerModel: string | null
+}
+
 export type ConversationState = {
   conversationId: string
   agentId: string
@@ -346,4 +388,5 @@ export type ConversationState = {
   execJobs: ExecJob[]
   interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]
+  goalLedger: ConversationGoalLedger | null
 }

@@ -3,6 +3,7 @@ using System.Text.Json;
 internal enum ProviderPurpose
 {
     Chat,
+    GoalLedger,
     Compaction,
     MemoryCurator,
     Embedding,
@@ -32,7 +33,8 @@ internal enum ProviderCapabilities
     PromptCaching = 1 << 15,
     SpeechToText = 1 << 16,
     TextToSpeech = 1 << 17,
-    RunSteering = 1 << 18
+    RunSteering = 1 << 18,
+    StructuredOutput = 1 << 19
 }
 
 internal sealed record ProviderPluginDescriptor(
@@ -60,7 +62,8 @@ internal sealed record ProviderPluginDescriptor(
         ProviderCapabilities.PromptCaching |
         ProviderCapabilities.SpeechToText |
         ProviderCapabilities.TextToSpeech |
-        ProviderCapabilities.RunSteering;
+        ProviderCapabilities.RunSteering |
+        ProviderCapabilities.StructuredOutput;
 
     public IReadOnlyList<string> CapabilityNames => CapabilityNamesFor(Capabilities);
 
@@ -86,6 +89,10 @@ internal sealed record ProviderPluginDescriptor(
                      ProviderCapabilities.ModelCatalog)
             && (Supports(ProviderCapabilities.NativeContinuation)
                 || Supports(ProviderCapabilities.PromptMetrics)),
+        ProviderPurpose.GoalLedger =>
+            Supports(ProviderCapabilities.PromptMetrics |
+                     ProviderCapabilities.TextCompletion |
+                     ProviderCapabilities.StructuredOutput),
         ProviderPurpose.Compaction =>
             Supports(ProviderCapabilities.PromptMetrics |
                      ProviderCapabilities.TextCompletion),
@@ -420,6 +427,10 @@ internal interface IProviderTextCompletionCapability
             provider, messages, maxCompletionTokens, temperature, maxResponseBytes,
             promptCaching, cancellationToken);
 }
+
+// Marker capability: the provider enforces caller-supplied JSON schemas for
+// non-streaming text completion rather than merely accepting advisory text.
+internal interface IProviderStructuredOutputCapability;
 
 internal sealed record HarnessTextCompletionOptions(
     bool DisableThinking,

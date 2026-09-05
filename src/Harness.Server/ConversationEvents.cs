@@ -467,6 +467,29 @@ internal static class ConversationEvents
             INNER JOIN conversations c
                 ON c.id = cc.conversation_id AND c.owner_user_id = @owner_user_id
             ORDER BY cc.created_at, cc.id;
+
+            WITH latest AS (
+                SELECT * FROM conversation_goal_ledger_updates
+                WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
+                ORDER BY revision DESC LIMIT 1
+            )
+            SELECT latest.id, latest.revision, latest.status, latest.isolated,
+                   latest.source_message_id, latest.source_message_created_at,
+                   latest.error, latest.started_at, latest.completed_at,
+                   latest.provider_name, latest.provider_model,
+                   successful.revision, successful.source_message_id,
+                   successful.source_message_created_at, successful.ledger::text
+            FROM latest
+            LEFT JOIN LATERAL (
+                SELECT revision, source_message_id, source_message_created_at, ledger
+                FROM conversation_goal_ledger_updates candidate
+                WHERE candidate.owner_user_id=@owner_user_id
+                  AND candidate.conversation_id=@conversation_id
+                  AND candidate.status='succeeded'
+                  AND ((NOT latest.isolated AND NOT candidate.isolated)
+                       OR (latest.isolated AND candidate.run_id=latest.run_id))
+                ORDER BY candidate.revision DESC LIMIT 1
+            ) successful ON TRUE;
             """;
 
         var messages = new List<MessageState>(MaxMessages);
@@ -475,6 +498,7 @@ internal static class ConversationEvents
         var tools = new List<ToolExecutionState>();
         var execJobs = new List<ExecJobState>();
         var compactions = new List<ConversationCompactionState>();
+        GoalLedgerState? goalLedger = null;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(
@@ -617,6 +641,25 @@ internal static class ConversationEvents
                 reader.GetString(19), reader.GetString(20), reader.GetBoolean(21)));
         }
 
+        await reader.NextResultAsync(cancellationToken);
+        if (await reader.ReadAsync(cancellationToken))
+        {
+            var ledger = reader.IsDBNull(14)
+                ? null
+                : GoalLedgerContract.Parse(reader.GetString(14));
+            goalLedger = new(
+                reader.GetGuid(0), reader.GetInt64(1), reader.GetString(2),
+                reader.GetBoolean(3), reader.GetGuid(4), reader.GetDateTime(5),
+                reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetDateTime(7),
+                reader.IsDBNull(8) ? null : reader.GetDateTime(8),
+                reader.IsDBNull(9) ? null : reader.GetString(9),
+                reader.IsDBNull(10) ? null : reader.GetString(10),
+                reader.IsDBNull(11) ? null : reader.GetInt64(11),
+                reader.IsDBNull(12) ? null : reader.GetGuid(12),
+                reader.IsDBNull(13) ? null : reader.GetDateTime(13),
+                ledger);
+        }
+
         await reader.DisposeAsync();
         await transaction.CommitAsync(cancellationToken);
         var listedInteractiveSessions = await TryListInteractiveSessionsAsync(
@@ -626,7 +669,7 @@ internal static class ConversationEvents
             ?? [];
         return new ConversationStateSnapshot(
             conversationId, agentId, messages, reasoningMessages, runs, tools,
-            execJobs, interactiveSessions, compactions,
+            execJobs, interactiveSessions, compactions, goalLedger,
             InteractiveSessionsAvailable: listedInteractiveSessions is not null);
     }
 
@@ -669,8 +712,26 @@ internal static class ConversationEvents
         IReadOnlyList<ExecJobState> ExecJobs,
         IReadOnlyList<InteractiveSessionSummary> InteractiveSessions,
         IReadOnlyList<ConversationCompactionState> Compactions,
+        GoalLedgerState? GoalLedger,
         [property: System.Text.Json.Serialization.JsonIgnore]
         bool InteractiveSessionsAvailable);
+
+    private sealed record GoalLedgerState(
+        Guid UpdateId,
+        long AttemptRevision,
+        string Status,
+        bool Isolated,
+        Guid AttemptSourceMessageId,
+        DateTime AttemptSourceCreatedAt,
+        string? Error,
+        DateTime StartedAt,
+        DateTime? CompletedAt,
+        string? ProviderName,
+        string? ProviderModel,
+        long? Revision,
+        Guid? ProcessedThroughMessageId,
+        DateTime? ProcessedThroughCreatedAt,
+        GoalLedger? Ledger);
 
     private sealed record MessageState(
         Guid Id,

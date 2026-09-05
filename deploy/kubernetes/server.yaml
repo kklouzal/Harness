@@ -185,6 +185,16 @@ spec:
               value: "4096"
             - name: Compaction__RecentSummaryTargetCharacters
               value: "8192"
+            - name: GoalLedger__Mode
+              value: shadow
+            - name: GoalLedger__ProviderType
+              value: llama.cpp
+            - name: GoalLedger__BaseUrl
+              value: http://192.168.1.250:18080/
+            - name: GoalLedger__Model
+              value: /models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
+            - name: GoalLedger__RequestTimeoutSeconds
+              value: "120"
             - name: Embeddings__BaseUrl
               value: http://192.168.1.250:18081/
             - name: Embeddings__Model

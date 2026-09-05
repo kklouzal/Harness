@@ -44,6 +44,13 @@ services:
       Compaction__ReservedCompletionTokens: ${HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS:-1024}
       Compaction__ArchiveSummaryTargetCharacters: ${HARNESS_COMPACTION_ARCHIVE_SUMMARY_TARGET_CHARACTERS:-4096}
       Compaction__RecentSummaryTargetCharacters: ${HARNESS_COMPACTION_RECENT_SUMMARY_TARGET_CHARACTERS:-8192}
+      GoalLedger__Mode: ${HARNESS_GOAL_LEDGER_MODE:-shadow}
+      GoalLedger__ProviderType: ${HARNESS_GOAL_LEDGER_PROVIDER_TYPE:-llama.cpp}
+      GoalLedger__BaseUrl: ${HARNESS_GOAL_LEDGER_BASE_URL:-http://host.docker.internal:8081/}
+      GoalLedger__Model: ${HARNESS_GOAL_LEDGER_MODEL:-local-model}
+      GoalLedger__RequestTimeoutSeconds: ${HARNESS_GOAL_LEDGER_TIMEOUT_SECONDS:-120}
+      GoalLedger__CanaryOwnerIds: ${HARNESS_GOAL_LEDGER_CANARY_OWNER_IDS:-}
+      GoalLedger__CanaryConversationIds: ${HARNESS_GOAL_LEDGER_CANARY_CONVERSATION_IDS:-}
       Embeddings__BaseUrl: ${HARNESS_EMBEDDINGS_BASE_URL:-http://host.docker.internal:8081/}
       Embeddings__Model: ${HARNESS_EMBEDDINGS_MODEL:-embedding-model}
       Embeddings__Dimensions: ${HARNESS_EMBEDDINGS_DIMENSIONS:-768}

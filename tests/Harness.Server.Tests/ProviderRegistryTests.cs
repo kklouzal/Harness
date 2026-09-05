@@ -759,6 +759,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-chat/{third.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-chat/{second.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-compaction/{second.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-goal-ledger/{second.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-memory-curator/{Guid.NewGuid()}", null));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-memory-curator/{foreign.Id}", null));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-memory-curator/{third.Id}", null));
@@ -767,8 +768,20 @@ public sealed class ProviderRegistryTests
             var defaults = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultChat);
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultCompaction);
+            Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultGoalLedger);
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultMemoryCurator);
             Assert.False(defaults.Single(p => p.Id == original.Id).IsDefaultMemoryCurator);
+            using (var goalStatus = await client.GetAsync("/api/goal-ledger/status"))
+            {
+                Assert.Equal(HttpStatusCode.OK, goalStatus.StatusCode);
+                using var document = JsonDocument.Parse(
+                    await goalStatus.Content.ReadAsStringAsync());
+                Assert.Equal("disabled", document.RootElement.GetProperty("mode").GetString());
+                Assert.False(document.RootElement.GetProperty("observes").GetBoolean());
+                Assert.True(document.RootElement.GetProperty("providerEligible").GetBoolean());
+                Assert.Equal(second.Id,
+                    document.RootElement.GetProperty("providerId").GetGuid());
+            }
 
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/providers/{second.Id}", Mutation(second, enabled: false)));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{second.Id}"));
@@ -776,6 +789,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.NotFound, client.DeleteAsync($"/api/providers/{foreign.Id}"));
 
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-compaction"));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-goal-ledger"));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-memory-curator"));
             defaults = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
             Assert.DoesNotContain(defaults, provider => provider.IsDefaultMemoryCurator);
@@ -820,7 +834,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.NoContent,
                 client.PutAsync($"/api/providers/default-chat/{codex.Id}", null));
 
-            foreach (var purpose in new[] { "compaction", "memory-curator" })
+            foreach (var purpose in new[] { "compaction", "memory-curator", "goal-ledger" })
             {
                 using var response = await client.PutAsync($"/api/providers/default-{purpose}/{codex.Id}", null);
                 Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
@@ -1529,7 +1543,8 @@ public sealed class ProviderRegistryTests
         bool IsDefaultMemoryCurator,
         bool IsDefaultEmbedding,
         bool IsDefaultSpeechToText,
-        bool IsDefaultTextToSpeech);
+        bool IsDefaultTextToSpeech,
+        bool IsDefaultGoalLedger);
 
     private sealed record ProviderConversationResponse(
         Guid Id,

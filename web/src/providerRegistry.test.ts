@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  defaultGoalLedgerProviderPath,
   defaultMemoryCuratorProviderPath,
   defaultSpeechToTextProviderPath,
   defaultTextToSpeechProviderPath,
@@ -32,13 +33,13 @@ const plugins = decodeProviderPlugins([
   {
     type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0,
     capabilityNames: ['health'],
-    supportedPurposes: ['chat', 'compaction', 'memoryCurator', 'embedding'],
+    supportedPurposes: ['chat', 'goalLedger', 'compaction', 'memoryCurator', 'embedding'],
     configurationFields: httpConfigurationFields,
   },
   {
     type: 'vllm', displayName: 'vLLM', capabilities: 0,
     capabilityNames: ['health'],
-    supportedPurposes: ['chat', 'compaction', 'memoryCurator', 'embedding'],
+    supportedPurposes: ['chat', 'goalLedger', 'compaction', 'memoryCurator', 'embedding'],
     configurationFields: httpConfigurationFields,
   },
   {
@@ -229,6 +230,18 @@ test('provider decoding rejects unsupported and malformed records', () => {
 test('provider decoding retains the memory-curator default flag', () => {
   const [provider] = decodeProviders([rawProvider({ isDefaultMemoryCurator: true })])
   assert.equal(provider.isDefaultMemoryCurator, true)
+})
+
+test('goal-ledger role and default actions remain provider driven', () => {
+  const [provider] = decodeProviders([rawProvider({ isDefaultGoalLedger: true })])
+  assert.equal(provider.isDefaultGoalLedger, true)
+  assert.equal(providerSupportsPurpose(plugins[0], 'goalLedger'), true)
+  assert.equal(providerSupportsPurpose(plugins[2], 'goalLedger'), false)
+  assert.equal(defaultGoalLedgerProviderPath('provider-1'),
+    '/api/providers/default-goal-ledger/provider-1')
+  assert.equal(defaultGoalLedgerProviderPath('../provider/1'),
+    '/api/providers/default-goal-ledger/..%2Fprovider%2F1')
+  assert.equal(defaultGoalLedgerProviderPath(), '/api/providers/default-goal-ledger')
 })
 
 test('memory-curator default actions use the provider registry API routes', () => {

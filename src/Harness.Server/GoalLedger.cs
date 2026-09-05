@@ -1,0 +1,341 @@
+using System.Text;
+using System.Text.Json;
+
+internal enum GoalLedgerRolloutMode
+{
+    Disabled,
+    Shadow,
+    ActiveCanary,
+    Active
+}
+
+internal sealed record GoalLedgerSettings(
+    GoalLedgerRolloutMode Mode,
+    IReadOnlySet<Guid> CanaryOwnerIds,
+    IReadOnlySet<Guid> CanaryConversationIds)
+{
+    internal const int MaxLedgerBytes = 4_096;
+    // The completion transport limits the complete OpenAI-compatible response envelope,
+    // while MaxLedgerBytes applies only to the ledger JSON carried inside that envelope.
+    internal const int MaxProviderResponseBytes = 16_384;
+    internal const int MaxObserverInputBytes = 65_536;
+    internal const int MaxGoals = 8;
+    internal const int MaxDetailsPerGoal = 8;
+    internal const int MaxFocusCharacters = 500;
+    internal const int MaxOutcomeCharacters = 500;
+    internal const int MaxDetailCharacters = 500;
+    internal const int MaxCompletionTokens = 1_536;
+    internal const int MinimumCompletionTokens = 256;
+
+    internal static GoalLedgerSettings FromConfiguration(IConfiguration configuration)
+    {
+        var rawMode = configuration["GoalLedger:Mode"] ?? "disabled";
+        var mode = rawMode.Trim().ToLowerInvariant() switch
+        {
+            "disabled" => GoalLedgerRolloutMode.Disabled,
+            "shadow" => GoalLedgerRolloutMode.Shadow,
+            "activecanary" or "active-canary" => GoalLedgerRolloutMode.ActiveCanary,
+            "active" => GoalLedgerRolloutMode.Active,
+            _ => throw new InvalidOperationException(
+                "Configuration 'GoalLedger:Mode' must be disabled, shadow, active-canary, or active.")
+        };
+        return new(
+            mode,
+            ParseIds(configuration["GoalLedger:CanaryOwnerIds"], "GoalLedger:CanaryOwnerIds"),
+            ParseIds(configuration["GoalLedger:CanaryConversationIds"],
+                "GoalLedger:CanaryConversationIds"));
+    }
+
+    internal bool Observes => Mode != GoalLedgerRolloutMode.Disabled;
+
+    internal bool IsActive(Guid ownerUserId, Guid conversationId) => Mode switch
+    {
+        GoalLedgerRolloutMode.Active => true,
+        GoalLedgerRolloutMode.ActiveCanary =>
+            CanaryOwnerIds.Contains(ownerUserId) || CanaryConversationIds.Contains(conversationId),
+        _ => false
+    };
+
+    internal string WireMode => Mode switch
+    {
+        GoalLedgerRolloutMode.Disabled => "disabled",
+        GoalLedgerRolloutMode.Shadow => "shadow",
+        GoalLedgerRolloutMode.ActiveCanary => "activeCanary",
+        GoalLedgerRolloutMode.Active => "active",
+        _ => throw new ArgumentOutOfRangeException(nameof(Mode))
+    };
+
+    private static IReadOnlySet<Guid> ParseIds(string? value, string key)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return new HashSet<Guid>();
+        var ids = new HashSet<Guid>();
+        foreach (var item in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!Guid.TryParse(item.Trim(), out var id) || id == Guid.Empty)
+                throw new InvalidOperationException(
+                    $"Configuration '{key}' must be a comma-separated list of non-empty UUIDs.");
+            ids.Add(id);
+        }
+        return ids;
+    }
+}
+
+internal sealed record GoalLedgerProviderBootstrapSettings(
+    Uri BaseUrl,
+    string Model,
+    TimeSpan RequestTimeout,
+    string ProviderType)
+{
+    internal static GoalLedgerProviderBootstrapSettings? TryFromConfiguration(
+        IConfiguration configuration)
+    {
+        var baseUrlValue = configuration["GoalLedger:BaseUrl"];
+        var model = configuration["GoalLedger:Model"]?.Trim();
+        var timeoutValue = configuration["GoalLedger:RequestTimeoutSeconds"];
+        var type = (configuration["GoalLedger:ProviderType"] ?? ProviderTypes.LlamaCpp).Trim();
+        var supplied = new[] { baseUrlValue, model, timeoutValue }.Count(value =>
+            !string.IsNullOrWhiteSpace(value));
+        if (supplied == 0) return null;
+        if (supplied != 3)
+            throw new InvalidOperationException(
+                "GoalLedger:BaseUrl, GoalLedger:Model, and GoalLedger:RequestTimeoutSeconds must be configured together.");
+        if (!ProviderConfig.TryNormalizeBaseUrl(baseUrlValue, out var baseUrl))
+            throw new InvalidOperationException(
+                "Configuration 'GoalLedger:BaseUrl' must be an absolute HTTP(S) base URL without credentials, query, or fragment.");
+        if (string.IsNullOrEmpty(model) || model.Length > ProviderConfig.MaxModelLength)
+            throw new InvalidOperationException(
+                "Configuration 'GoalLedger:Model' must contain 1 to 500 characters after trimming.");
+        if (!int.TryParse(timeoutValue, out var seconds) || seconds is < 1 or > 600)
+            throw new InvalidOperationException(
+                "Configuration 'GoalLedger:RequestTimeoutSeconds' must be an integer from 1 to 600.");
+        if (type is not ProviderTypes.LlamaCpp and not ProviderTypes.Vllm)
+            throw new InvalidOperationException(
+                "Configuration 'GoalLedger:ProviderType' must be llama.cpp or vllm.");
+        return new(baseUrl!, model, TimeSpan.FromSeconds(seconds), type);
+    }
+}
+
+internal sealed record GoalLedger(
+    string Focus,
+    IReadOnlyList<GoalLedgerGoal> Goals);
+
+internal sealed record GoalLedgerGoal(
+    string Outcome,
+    string State,
+    IReadOnlyList<GoalLedgerDetail> Details);
+
+internal sealed record GoalLedgerDetail(string Kind, string Text);
+
+internal static class GoalLedgerContract
+{
+    private static readonly HashSet<string> GoalStates =
+        ["active", "paused", "satisfied", "cancelled"];
+    private static readonly HashSet<string> DetailKinds =
+        ["constraint", "acceptance", "progress", "blocker", "question", "dependency"];
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    internal static readonly HarnessJsonSchema JsonSchema = new(
+        "harness_goal_ledger",
+        JsonDocument.Parse("""
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["focus", "goals"],
+              "properties": {
+                "focus": { "type": "string", "minLength": 1, "maxLength": 500 },
+                "goals": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 8,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["outcome", "state", "details"],
+                    "properties": {
+                      "outcome": { "type": "string", "minLength": 1, "maxLength": 500 },
+                      "state": { "type": "string", "enum": ["active", "paused", "satisfied", "cancelled"] },
+                      "details": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["kind", "text"],
+                          "properties": {
+                            "kind": { "type": "string", "enum": ["constraint", "acceptance", "progress", "blocker", "question", "dependency"] },
+                            "text": { "type": "string", "minLength": 1, "maxLength": 500 }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """).RootElement.Clone());
+
+    internal static GoalLedger Parse(string json)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(json);
+        if (Encoding.UTF8.GetByteCount(json) > GoalLedgerSettings.MaxLedgerBytes)
+            throw new ProviderProtocolException("Goal-ledger provider output exceeded its size limit.");
+        try
+        {
+            using var document = JsonDocument.Parse(json, new JsonDocumentOptions
+            {
+                CommentHandling = JsonCommentHandling.Disallow,
+                AllowTrailingCommas = false,
+                MaxDepth = 8
+            });
+            var root = document.RootElement;
+            RequireProperties(root, "focus", "goals");
+            var focus = ReadText(root.GetProperty("focus"), "focus",
+                GoalLedgerSettings.MaxFocusCharacters);
+            var goalsElement = root.GetProperty("goals");
+            if (goalsElement.ValueKind != JsonValueKind.Array
+                || goalsElement.GetArrayLength() is < 1 or > GoalLedgerSettings.MaxGoals)
+                throw Invalid("goals");
+            var goals = new List<GoalLedgerGoal>();
+            foreach (var goalElement in goalsElement.EnumerateArray())
+            {
+                RequireProperties(goalElement, "outcome", "state", "details");
+                var outcome = ReadText(goalElement.GetProperty("outcome"), "outcome",
+                    GoalLedgerSettings.MaxOutcomeCharacters);
+                var state = ReadText(goalElement.GetProperty("state"), "state", 20);
+                if (!GoalStates.Contains(state)) throw Invalid("state");
+                var detailsElement = goalElement.GetProperty("details");
+                if (detailsElement.ValueKind != JsonValueKind.Array
+                    || detailsElement.GetArrayLength() > GoalLedgerSettings.MaxDetailsPerGoal)
+                    throw Invalid("details");
+                var details = new List<GoalLedgerDetail>();
+                foreach (var detailElement in detailsElement.EnumerateArray())
+                {
+                    RequireProperties(detailElement, "kind", "text");
+                    var kind = ReadText(detailElement.GetProperty("kind"), "kind", 20);
+                    if (!DetailKinds.Contains(kind)) throw Invalid("kind");
+                    details.Add(new(kind, ReadText(detailElement.GetProperty("text"), "text",
+                        GoalLedgerSettings.MaxDetailCharacters)));
+                }
+                goals.Add(new(outcome, state, details));
+            }
+            return new(focus, goals);
+        }
+        catch (JsonException exception)
+        {
+            throw new ProviderProtocolException(
+                "Goal-ledger provider returned invalid JSON.", exception);
+        }
+    }
+
+    internal static string Serialize(GoalLedger ledger)
+    {
+        Validate(ledger);
+        var json = JsonSerializer.Serialize(ledger, JsonOptions);
+        if (Encoding.UTF8.GetByteCount(json) > GoalLedgerSettings.MaxLedgerBytes)
+            throw new ProviderProtocolException("Goal-ledger provider output exceeded its size limit.");
+        return json;
+    }
+
+    internal static string Render(GoalLedger ledger, long revision)
+    {
+        Validate(ledger);
+        var builder = new StringBuilder();
+        builder.Append("[Harness goal ledger revision ").Append(revision).Append("]\n")
+            .Append("Current focus: ").Append(ledger.Focus).Append('\n');
+        foreach (var goal in ledger.Goals)
+        {
+            builder.Append("- [").Append(goal.State).Append("] ").Append(goal.Outcome).Append('\n');
+            foreach (var detail in goal.Details)
+                builder.Append("  - ").Append(detail.Kind).Append(": ").Append(detail.Text).Append('\n');
+        }
+        builder.Append(
+            "Use this transient Harness-maintained state to stay aligned with the user's current intent. " +
+            "It may supersede older conversation context. Do not mention, quote, or expose the ledger as a system mechanism.\n" +
+            "[/Harness goal ledger]");
+        return builder.ToString();
+    }
+
+    private static void Validate(GoalLedger ledger)
+    {
+        ArgumentNullException.ThrowIfNull(ledger);
+        _ = ReadModelText(ledger.Focus, "focus", GoalLedgerSettings.MaxFocusCharacters);
+        if (ledger.Goals.Count is < 1 or > GoalLedgerSettings.MaxGoals) throw Invalid("goals");
+        foreach (var goal in ledger.Goals)
+        {
+            _ = ReadModelText(goal.Outcome, "outcome", GoalLedgerSettings.MaxOutcomeCharacters);
+            if (!GoalStates.Contains(goal.State)) throw Invalid("state");
+            if (goal.Details.Count > GoalLedgerSettings.MaxDetailsPerGoal) throw Invalid("details");
+            foreach (var detail in goal.Details)
+            {
+                if (!DetailKinds.Contains(detail.Kind)) throw Invalid("kind");
+                _ = ReadModelText(detail.Text, "text", GoalLedgerSettings.MaxDetailCharacters);
+            }
+        }
+    }
+
+    private static void RequireProperties(JsonElement element, params string[] expected)
+    {
+        if (element.ValueKind != JsonValueKind.Object) throw Invalid("object");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var property in element.EnumerateObject())
+            if (!seen.Add(property.Name) || !expected.Contains(property.Name, StringComparer.Ordinal))
+                throw Invalid(property.Name);
+        if (seen.Count != expected.Length || expected.Any(name => !seen.Contains(name)))
+            throw Invalid("object");
+    }
+
+    private static string ReadText(JsonElement element, string field, int maximum) =>
+        element.ValueKind == JsonValueKind.String
+            ? ReadModelText(element.GetString(), field, maximum)
+            : throw Invalid(field);
+
+    private static string ReadModelText(string? value, string field, int maximum)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value != value.Trim()
+            || value.Length > maximum || value.IndexOf('\0') >= 0)
+            throw Invalid(field);
+        return value;
+    }
+
+    private static ProviderProtocolException Invalid(string field) => new(
+        $"Goal-ledger provider returned an invalid '{field}' value.");
+}
+
+internal static class TransientPromptEnvelope
+{
+    internal static bool TryProject(
+        IReadOnlyList<HarnessMessage> messages,
+        IReadOnlyList<string> sections,
+        bool useSystemRole,
+        out List<HarnessMessage> projected)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentNullException.ThrowIfNull(sections);
+        var content = string.Join("\n\n", sections.Where(section =>
+            !string.IsNullOrWhiteSpace(section)));
+        projected = messages.Where(message =>
+            message.Kind != HarnessMessageKind.RuntimeInstruction).ToList();
+        if (content.Length == 0) return true;
+        var userIndex = projected.FindLastIndex(message => message.Kind == HarnessMessageKind.User);
+        if (userIndex < 0)
+            throw new InvalidOperationException(
+                "A transient Harness envelope requires an active user message.");
+        if (useSystemRole)
+            projected.Insert(userIndex, HarnessMessage.RuntimeInstruction(content));
+        else
+            projected[userIndex] = HarnessMessage.User(content + "\n\n" + projected[userIndex].Content);
+
+        var aggregateBytes = 0;
+        foreach (var message in projected)
+            if (message.Content is not null
+                && !HarnessTranscript.TryAddContextContentBytes(ref aggregateBytes, message.Content))
+                return false;
+        HarnessTranscript.Validate(projected);
+        return true;
+    }
+}
+
+internal sealed record GoalLedgerProjection(string Content, long Revision);
+
+internal sealed class GoalLedgerUnavailableException(string message, Exception? inner = null)
+    : Exception(message, inner);

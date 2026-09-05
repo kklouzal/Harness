@@ -64,6 +64,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     IProviderChatCapability,
     IProviderHealthCapability, IProviderPromptMetricsCapability,
     IProviderTextCompletionCapability,
+    IProviderStructuredOutputCapability,
     IOpenAiCompatibleToolChat,
     IProviderModelCatalogCapability, IProviderEmbeddingCapability,
     IProviderStreamingChatCapability, IProviderRequiredToolChoiceCapability,
@@ -77,7 +78,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ProviderCapabilities.RequiredToolChoice |
         ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
         ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
-        ProviderCapabilities.Health | ProviderCapabilities.PromptCaching;
+        ProviderCapabilities.Health | ProviderCapabilities.PromptCaching |
+        ProviderCapabilities.StructuredOutput;
 
     internal static readonly IReadOnlyList<ProviderConfigurationFieldDescriptor> ConfigurationFields =
     [
@@ -391,6 +393,7 @@ internal sealed class ProviderAdapterCatalog
         ValidateCapability<IProviderHealthCapability>(plugin, descriptor, ProviderCapabilities.Health);
         ValidateCapability<IProviderPromptMetricsCapability>(plugin, descriptor, ProviderCapabilities.PromptMetrics);
         ValidateCapability<IProviderTextCompletionCapability>(plugin, descriptor, ProviderCapabilities.TextCompletion);
+        ValidateCapability<IProviderStructuredOutputCapability>(plugin, descriptor, ProviderCapabilities.StructuredOutput);
         ValidateCapability<IProviderEmbeddingCapability>(plugin, descriptor, ProviderCapabilities.Embeddings);
         ValidateCapability<IProviderModelCatalogCapability>(plugin, descriptor, ProviderCapabilities.ModelCatalog);
         ValidateCapability<IProviderStreamingChatCapability>(plugin, descriptor, ProviderCapabilities.Streaming);

@@ -10,10 +10,12 @@ public sealed class ProviderCapabilityTests
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Chat));
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Compaction));
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Embedding));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.GoalLedger));
 
         Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Chat));
         Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Compaction));
         Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Embedding));
+        Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.GoalLedger));
         Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.NativeContinuation));
         Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(
@@ -45,6 +47,7 @@ public sealed class ProviderCapabilityTests
         };
         Assert.False(textOnly.Supports(ProviderPurpose.MemoryCurator));
         Assert.False(textOnly.Supports(ProviderPurpose.Compaction));
+        Assert.False(textOnly.Supports(ProviderPurpose.GoalLedger));
 
         var speech = new ProviderPluginDescriptor(
             "speech", "Speech",

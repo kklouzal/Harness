@@ -147,6 +147,9 @@ internal interface IProviderRegistryReader
 {
     Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken);
+    Task<ProviderConfig?> GetDefaultGoalLedgerAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
     Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
         GetDefaultCompactionAsync(ownerUserId, cancellationToken);
@@ -165,6 +168,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     private const string DefaultChatSelector = "d.default_chat_provider_id";
     private const string DefaultCompactionSelector =
         "COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)";
+    private const string DefaultGoalLedgerSelector = "d.default_goal_ledger_provider_id";
     private const string DefaultEmbeddingSelector = "d.default_embedding_provider_id";
     private const string DefaultMemoryCuratorSelector =
         "COALESCE(d.default_memory_curator_provider_id, "
@@ -198,6 +202,11 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultCompactionSelector, ownerUserId, cancellationToken);
+
+    internal Task<ProviderConfig?> GetDefaultGoalLedgerAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultGoalLedgerSelector, ownerUserId, cancellationToken);
 
     internal Task<ProviderConfig?> GetDefaultEmbeddingAsync(
         Guid ownerUserId,
@@ -255,6 +264,10 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         Guid ownerUserId,
         CancellationToken cancellationToken) => GetDefaultCompactionAsync(ownerUserId, cancellationToken);
 
+    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultGoalLedgerAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => GetDefaultGoalLedgerAsync(ownerUserId, cancellationToken);
+
     Task<ProviderConfig?> IProviderRegistryReader.GetDefaultMemoryCuratorAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => GetDefaultMemoryCuratorAsync(ownerUserId, cancellationToken);
@@ -279,8 +292,9 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     {
         const string initializeImportsSql = """
             INSERT INTO provider_registry_imports (
-                owner_user_id, chat_imported, compaction_imported, embedding_imported)
-            SELECT id, FALSE, FALSE, FALSE FROM users
+                owner_user_id, chat_imported, goal_ledger_imported,
+                compaction_imported, embedding_imported)
+            SELECT id, FALSE, FALSE, FALSE, FALSE FROM users
             ON CONFLICT (owner_user_id) DO NOTHING;
             """;
         await using (var initializeImports = new NpgsqlCommand(
@@ -387,6 +401,66 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             compactionCommand.Parameters.AddWithValue(
                 "timeout", (int)compaction.RequestTimeout.TotalSeconds);
             await compactionCommand.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        var goalLedger = GoalLedgerProviderBootstrapSettings.TryFromConfiguration(configuration);
+        if (goalLedger is not null)
+        {
+            const string goalLedgerSql = """
+                WITH owners AS (
+                    SELECT u.id
+                    FROM users u
+                    INNER JOIN provider_registry_imports i ON i.owner_user_id = u.id
+                    INNER JOIN provider_defaults d ON d.owner_user_id = u.id
+                    WHERE NOT i.goal_ledger_imported
+                ), reusable AS (
+                    SELECT o.id AS owner_user_id, candidate.id
+                    FROM owners o
+                    JOIN LATERAL (
+                        SELECT p.id
+                        FROM providers p
+                        WHERE p.owner_user_id=o.id AND p.enabled AND p.type=@type
+                          AND p.base_url=@base_url AND p.model=@model
+                          AND p.request_timeout_seconds=@timeout
+                        ORDER BY p.display_order, p.id
+                        LIMIT 1
+                    ) candidate ON TRUE
+                ), inserted AS (
+                    INSERT INTO providers (
+                        id, owner_user_id, name, type, base_url, model,
+                        request_timeout_seconds, enabled, display_order,
+                        embedding_dimensions, configuration)
+                    SELECT gen_random_uuid(), o.id, 'Goal ledger observer', @type,
+                           @base_url, @model, @timeout, TRUE,
+                           (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id=o.id),
+                           NULL, jsonb_build_object('baseUrl', @base_url)
+                    FROM owners o
+                    WHERE NOT EXISTS (SELECT 1 FROM reusable r WHERE r.owner_user_id=o.id)
+                    RETURNING id, owner_user_id
+                ), selected AS (
+                    SELECT id, owner_user_id FROM reusable
+                    UNION ALL
+                    SELECT id, owner_user_id FROM inserted
+                ), defaults AS (
+                    UPDATE provider_defaults d
+                    SET default_goal_ledger_provider_id=
+                        COALESCE(d.default_goal_ledger_provider_id, p.id)
+                    FROM selected p
+                    WHERE d.owner_user_id=p.owner_user_id
+                )
+                UPDATE provider_registry_imports i
+                SET goal_ledger_imported=TRUE, imported_at=clock_timestamp()
+                FROM selected p
+                WHERE i.owner_user_id=p.owner_user_id;
+                """;
+            await using var goalLedgerCommand = new NpgsqlCommand(
+                goalLedgerSql, connection, transaction);
+            goalLedgerCommand.Parameters.AddWithValue("type", goalLedger.ProviderType);
+            goalLedgerCommand.Parameters.AddWithValue("base_url", goalLedger.BaseUrl.AbsoluteUri);
+            goalLedgerCommand.Parameters.AddWithValue("model", goalLedger.Model);
+            goalLedgerCommand.Parameters.AddWithValue(
+                "timeout", (int)goalLedger.RequestTimeout.TotalSeconds);
+            await goalLedgerCommand.ExecuteNonQueryAsync(cancellationToken);
         }
 
         if (HasCompleteEmbeddingConfiguration(configuration))

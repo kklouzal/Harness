@@ -115,31 +115,8 @@ internal sealed class RuntimeContextStatusService(
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentException.ThrowIfNullOrWhiteSpace(status);
-        projected = messages
-            .Where(message => message.Kind != HarnessMessageKind.RuntimeInstruction)
-            .ToList();
-        var userIndex = projected.FindLastIndex(message => message.Kind == HarnessMessageKind.User);
-        if (userIndex < 0)
-            throw new InvalidOperationException(
-                "Runtime context status requires an active Harness user message.");
-        if (useSystemRole)
-            projected.Insert(userIndex, HarnessMessage.RuntimeInstruction(status));
-        else
-            projected[userIndex] = HarnessMessage.User(
-                status + "\n\n" + projected[userIndex].Content);
-
-        var aggregateBytes = 0;
-        foreach (var message in projected)
-        {
-            if (message.Content is not null)
-            {
-                if (!HarnessTranscript.TryAddContextContentBytes(
-                        ref aggregateBytes, message.Content))
-                    return false;
-            }
-        }
-        HarnessTranscript.Validate(projected);
-        return true;
+        return TransientPromptEnvelope.TryProject(
+            messages, [status], useSystemRole, out projected);
     }
 
     private readonly record struct ProviderIdentity(

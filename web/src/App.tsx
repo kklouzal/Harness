@@ -136,6 +136,7 @@ import {
 import {
   decodeProviders,
   decodeProviderPlugins,
+  defaultGoalLedgerProviderPath,
   defaultMemoryCuratorProviderPath,
   defaultSpeechToTextProviderPath,
   defaultTextToSpeechProviderPath,
@@ -209,10 +210,12 @@ import type {
   Attachment,
   Conversation,
   ConversationCompaction,
+  ConversationGoalLedger,
   ConversationState,
   CurrentUser,
   Health,
   HttpsAutomationStatus,
+  GoalLedgerDeploymentStatus,
   MemoryMaintenanceStatus,
   MemoryWikiPage,
   MemoryWikiPageSummary,
@@ -403,6 +406,8 @@ export function App() {
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const [compactions, setCompactions] = useState<ConversationCompaction[]>([])
+  const [goalLedger, setGoalLedger] = useState<ConversationGoalLedger | null>(null)
+  const [goalLedgerDeployment, setGoalLedgerDeployment] = useState<GoalLedgerDeploymentStatus | null>(null)
   const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
@@ -673,8 +678,8 @@ export function App() {
   const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const durableContextRevision = useMemo(
-    () => `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}`,
-    [compactions, messages, runs],
+    () => `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}|${goalLedger?.updateId ?? ''}:${goalLedger?.status ?? ''}`,
+    [compactions, goalLedger, messages, runs],
   )
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
   const contextEstimateIsCurrent = contextEstimateSubjectMatches(
@@ -1427,6 +1432,7 @@ export function App() {
     setRuns([])
     setToolExecutions([])
     setCompactions([])
+    setGoalLedger(null)
     setToolCallStarts([])
     setProviderProgress(null)
     setExecJobs([])
@@ -1535,6 +1541,7 @@ export function App() {
       setCompactions((current) => merge
         ? mergeOrdered(current, snapshot.compactions)
         : snapshot.compactions)
+      setGoalLedger(snapshot.goalLedger)
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
       ))
@@ -2661,8 +2668,14 @@ export function App() {
     setSettingsLoading(true)
     setSettingsError(null)
     try {
-      const loaded = await api<RuntimeSettings>('/api/settings')
+      const [settingsResult, ledgerResult] = await Promise.allSettled([
+        api<RuntimeSettings>('/api/settings'),
+        api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'),
+      ])
+      if (settingsResult.status === 'rejected') throw settingsResult.reason
+      const loaded = settingsResult.value
       setRuntimeSettings(loaded)
+      setGoalLedgerDeployment(ledgerResult.status === 'fulfilled' ? ledgerResult.value : null)
       setSettingsTokens(String(loaded.reservedCompletionTokens))
       setSettingsForegroundExecSeconds(String(loaded.foregroundExecTimeoutSeconds))
       setSettingsBackgroundExecSeconds(String(loaded.backgroundExecTimeoutSeconds))
@@ -2911,7 +2924,7 @@ export function App() {
           providerRequest(providerForm, providers.length, providerPlugins),
         ))
       }
-      await loadProviders()
+      await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
       closeProviderForm()
       setProviderNotice(editing ? 'Provider saved.' : 'Provider added.')
     } catch (error) {
@@ -2927,7 +2940,7 @@ export function App() {
     setProviderNotice(null)
     try {
       await api<void>(path, { method })
-      await loadProviders()
+      await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
       if (method === 'PUT' && operation.startsWith('default-chat:')) {
         try {
           setProviderStatus(await api<ProviderStatus>('/api/provider/status'))
@@ -2942,6 +2955,14 @@ export function App() {
       return false
     } finally {
       setProviderMutation(null)
+    }
+  }
+
+  async function refreshGoalLedgerDeployment() {
+    try {
+      setGoalLedgerDeployment(await api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'))
+    } catch {
+      setGoalLedgerDeployment(null)
     }
   }
 
@@ -3507,6 +3528,7 @@ export function App() {
                       {provider.isDefaultCompaction && <span>Compaction default</span>}
                       {provider.isDefaultMemoryCurator && <span>Default memory curator</span>}
                       {provider.isDefaultEmbedding && <span>Embedding default</span>}
+                      {provider.isDefaultGoalLedger && <span>Goal ledger</span>}
                     </div>
                     <div className="provider-row-actions">
                       <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
@@ -3621,6 +3643,7 @@ export function App() {
                 const plugin = providerPlugins.find((item) => item.type === provider.type)
                 const hasHealth = providerSupports(plugin, 'health')
                 const supportsChat = providerSupportsPurpose(plugin, 'chat')
+                const supportsGoalLedger = providerSupportsPurpose(plugin, 'goalLedger')
                 const supportsCompaction = providerSupportsPurpose(plugin, 'compaction')
                 const supportsMemoryCurator = providerSupportsPurpose(plugin, 'memoryCurator')
                 const supportsEmbeddings = providerSupportsPurpose(plugin, 'embedding')
@@ -3640,6 +3663,7 @@ export function App() {
                     {provider.isDefaultEmbedding && <span>Default embedding</span>}
                     {provider.isDefaultSpeechToText && <span>Default speech to text</span>}
                     {provider.isDefaultTextToSpeech && <span>Default text to speech</span>}
+                    {provider.isDefaultGoalLedger && <span>Goal ledger observer</span>}
                   </div>
                   <div className="provider-live-status" aria-live="polite">
                     <strong>Live status</strong>
@@ -3650,6 +3674,9 @@ export function App() {
                   <div className="provider-detail-actions">
                     {hasHealth && <button aria-label={`Refresh status for ${provider.name}`} disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
                     {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${encodeURIComponent(provider.id)}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
+                    {supportsGoalLedger && (provider.isDefaultGoalLedger
+                      ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultGoalLedgerProviderPath(), 'DELETE', 'clear-goal-ledger', 'Goal-ledger observer provider cleared.')} type="button">Clear goal ledger</button>
+                      : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultGoalLedgerProviderPath(provider.id), 'PUT', `default-goal-ledger:${provider.id}`, 'Goal-ledger observer provider saved.')} type="button">Set goal ledger</button>)}
                     {supportsCompaction && (provider.isDefaultCompaction
                       ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Compaction now follows the chat default.')} type="button">Use chat fallback</button>
                       : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${encodeURIComponent(provider.id)}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>)}
@@ -3727,6 +3754,22 @@ export function App() {
               {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && channelSettings.detail}
               {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'runtime' && <form aria-labelledby="completion-headroom-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
                 <WorkspaceSurfaceHeader description="Reserved in the context window for each new assistant response." meta="Generation capacity" title="Context headroom" titleId="completion-headroom-title" />
+              {goalLedgerDeployment && <section className="goal-ledger-deployment" aria-labelledby="goal-ledger-deployment-title">
+                <div>
+                  <strong id="goal-ledger-deployment-title">Goal ledger</strong>
+                  <span className={`status-chip ${goalLedgerDeployment.providerEligible ? 'reachable' : 'unavailable'}`}>{goalLedgerDeployment.mode === 'activeCanary' ? 'active canary' : goalLedgerDeployment.mode}</span>
+                </div>
+                <p>{goalLedgerDeployment.mode === 'disabled'
+                  ? 'Observer calls and prompt projection are disabled.'
+                  : goalLedgerDeployment.mode === 'shadow'
+                    ? 'The observer records live replacement ledgers without changing main-model prompts or blocking runs.'
+                    : goalLedgerDeployment.mode === 'activeCanary'
+                      ? `Shadow for ordinary conversations; active for ${goalLedgerDeployment.canaryConversationCount} selected conversation${goalLedgerDeployment.canaryConversationCount === 1 ? '' : 's'} and ${goalLedgerDeployment.canaryOwnerCount} selected owner${goalLedgerDeployment.canaryOwnerCount === 1 ? '' : 's'}.`
+                      : 'Every run requires a successful observation and receives the current ledger before its first main-provider call.'}</p>
+                <small>{goalLedgerDeployment.providerConfigured
+                  ? `${goalLedgerDeployment.providerName} · ${goalLedgerDeployment.providerModel}${goalLedgerDeployment.providerEligible ? ' · structured output ready' : ' · not eligible for structured observation'}`
+                  : 'No explicit observer provider is configured. Select one from the Providers registry.'}</small>
+              </section>}
               {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
               {settingsError && <p className="error" role="alert">{settingsError}</p>}
               {!settingsLoading && runtimeSettings && <>
@@ -4090,6 +4133,27 @@ export function App() {
           {selectedConversation && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
           {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
           {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note">Conversation selection is locked while queued or running work exists.</p>}
+          {selectedConversation && goalLedger && <details className={`goal-ledger-inspector ${goalLedger.status}`}>
+            <summary>
+              <span><strong>Goal ledger</strong><small>{goalLedger.ledger?.focus ?? 'No successful ledger yet'}</small></span>
+              <span>{goalLedger.status === 'pending' ? 'observing…' : goalLedger.status === 'failed' ? 'last observation failed' : `revision ${goalLedger.revision}`}</span>
+            </summary>
+            <div className="goal-ledger-inspector-body">
+              <div className="goal-ledger-meta">
+                <span>{goalLedger.isolated ? 'Occurrence-local' : 'Conversation ledger'}</span>
+                {goalLedger.processedThroughCreatedAt && <span>Processed through {new Date(goalLedger.processedThroughCreatedAt).toLocaleString()}</span>}
+                {goalLedger.providerName && <span>{goalLedger.providerName} · {goalLedger.providerModel}</span>}
+              </div>
+              {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedger.isolated ? 'This occurrence has no usable ledger.' : 'The last successful ledger remains unchanged.'}</p>}
+              {goalLedger.ledger && <>
+                <p><strong>Current focus</strong>{goalLedger.ledger.focus}</p>
+                <ol>{goalLedger.ledger.goals.map((goal, index) => <li key={`${goal.outcome}-${index}`}>
+                    <div><span className={`goal-state ${goal.state}`}>{goal.state}</span><strong>{goal.outcome}</strong></div>
+                    {goal.details.length > 0 && <ul>{goal.details.map((detail, detailIndex) => <li key={`${detail.kind}-${detailIndex}`}><span>{detail.kind}</span>{detail.text}</li>)}</ul>}
+                  </li>)}</ol>
+              </>}
+            </div>
+          </details>}
           {selectedConversation && conciseLatestRunStatus && (
             <p
               className={`run-status ${latestRun?.status ?? ''}`}

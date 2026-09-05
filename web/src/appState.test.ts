@@ -232,6 +232,7 @@ const representativeConversationState = () => ({
   }],
   interactiveSessions: [],
   compactions: [],
+  goalLedger: null,
 })
 
 const withMessage = (field: string, value: unknown) => {
@@ -253,6 +254,52 @@ const withExecJob = (field: string, value: unknown) => {
 
 test('conversation-state validation accepts a complete representative payload', () => {
   assert.equal(isConversationState(representativeConversationState(), 'conversation-a'), true)
+})
+
+test('conversation-state validation accepts a complete sparse goal ledger', () => {
+  const state = { ...representativeConversationState(), goalLedger: {
+    updateId: 'ledger-update-a',
+    attemptRevision: 4,
+    status: 'succeeded',
+    isolated: false,
+    attemptSourceMessageId: 'message-a',
+    attemptSourceCreatedAt: '2026-01-01T00:00:00Z',
+    error: null,
+    startedAt: '2026-01-01T00:00:01Z',
+    completedAt: '2026-01-01T00:00:02Z',
+    providerName: 'Observer',
+    providerModel: 'gemma',
+    revision: 4,
+    processedThroughMessageId: 'message-a',
+    processedThroughCreatedAt: '2026-01-01T00:00:00Z',
+    ledger: {
+      focus: 'Finish the feature',
+      goals: [{
+        outcome: 'Ship it', state: 'active',
+        details: [{ kind: 'constraint', text: 'Keep it simple' }],
+      }],
+    },
+  } }
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+})
+
+test('conversation-state validation rejects empty or contradictory goal ledgers', () => {
+  const state = representativeConversationState()
+  const goalLedger = {
+    updateId: 'ledger-update-a', attemptRevision: 1, status: 'succeeded', isolated: false,
+    attemptSourceMessageId: 'message-a',
+    attemptSourceCreatedAt: '2026-01-01T00:00:00Z', error: null,
+    startedAt: '2026-01-01T00:00:01Z', completedAt: '2026-01-01T00:00:02Z',
+    providerName: 'Observer', providerModel: 'gemma', revision: 1,
+    processedThroughMessageId: 'message-a',
+    processedThroughCreatedAt: '2026-01-01T00:00:00Z',
+    ledger: { focus: 'Focus', goals: [] },
+  }
+  assert.equal(isConversationState({ ...state, goalLedger }, 'conversation-a'), false)
+  assert.equal(isConversationState({
+    ...state,
+    goalLedger: { ...goalLedger, status: 'failed', error: 'failed' },
+  }, 'conversation-a'), false)
 })
 
 test('conversation-state validation accepts a bounded run-scoped interactive session', () => {

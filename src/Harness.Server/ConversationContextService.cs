@@ -3,7 +3,8 @@ using Npgsql;
 internal sealed class ConversationContextService(
     IConfiguration configuration,
     ProviderAdapterCatalog providerAdapters,
-    ProviderPluginDescriptorCatalog providerPlugins)
+    ProviderPluginDescriptorCatalog providerPlugins,
+    GoalLedgerSettings? goalLedgerSettings = null)
 {
     internal async Task<ConversationContextEstimate?> EstimateAsync(
         Guid conversationId,
@@ -41,6 +42,7 @@ internal sealed class ConversationContextService(
             loaded.Compaction,
             loaded.Messages,
             loaded.Tools);
+        currentMessages = ProjectGoalLedger(currentMessages, loaded.GoalLedger);
         var currentPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await adapter.CountPromptTokensAsync(
                 loaded.Provider, currentMessages, cancellationToken));
@@ -53,6 +55,7 @@ internal sealed class ConversationContextService(
                 loaded.Messages,
                 loaded.Tools,
                 candidateUserMessage);
+            candidateMessages = ProjectGoalLedger(candidateMessages, loaded.GoalLedger);
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await adapter.CountPromptTokensAsync(
                     loaded.Provider, candidateMessages, cancellationToken));
@@ -78,7 +81,8 @@ internal sealed class ConversationContextService(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit
+                   cc.context_usage_unit,
+                   gl.revision, gl.ledger::text
             FROM conversations c
             INNER JOIN agents a
                 ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
@@ -88,6 +92,13 @@ internal sealed class ConversationContextService(
                AND cc.owner_user_id = c.owner_user_id
                AND cc.conversation_id = c.id
                AND cc.status = 'succeeded'
+            LEFT JOIN LATERAL (
+                SELECT revision, ledger
+                FROM conversation_goal_ledger_updates
+                WHERE owner_user_id=c.owner_user_id AND conversation_id=c.id
+                  AND status='succeeded' AND NOT isolated
+                ORDER BY revision DESC LIMIT 1
+            ) gl ON @goal_ledger_active
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
@@ -133,6 +144,9 @@ internal sealed class ConversationContextService(
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue(
+            "goal_ledger_active",
+            goalLedgerSettings?.IsActive(ownerUserId, conversationId) == true);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -142,6 +156,14 @@ internal sealed class ConversationContextService(
         var systemPrompt = reader.GetString(0);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
+        GoalLedgerProjection? goalLedger = null;
+        if (!reader.IsDBNull(22) && !reader.IsDBNull(23))
+        {
+            var revision = reader.GetInt64(22);
+            goalLedger = new(
+                GoalLedgerContract.Render(GoalLedgerContract.Parse(reader.GetString(23)), revision),
+                revision);
+        }
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -178,7 +200,19 @@ internal sealed class ConversationContextService(
 
         var projected = ConversationCompactionProjection.Apply(messages, tools, compaction);
         return new(
-            systemPrompt, provider, compaction, projected.Messages, projected.Tools);
+            systemPrompt, provider, compaction, projected.Messages, projected.Tools, goalLedger);
+    }
+
+    private static List<HarnessMessage> ProjectGoalLedger(
+        List<HarnessMessage> messages,
+        GoalLedgerProjection? goalLedger)
+    {
+        if (goalLedger is null) return messages;
+        if (!TransientPromptEnvelope.TryProject(
+                messages, [goalLedger.Content], useSystemRole: false, out var projected))
+            throw new ProviderContextUnavailableException(
+                "Goal-ledger projection exceeded the provider transcript limit.");
+        return projected;
     }
 
     private sealed record LoadedConversation(
@@ -186,7 +220,8 @@ internal sealed class ConversationContextService(
         ProviderConfig Provider,
         ActiveConversationCompaction? Compaction,
         IReadOnlyList<HarnessDurableMessage> Messages,
-        IReadOnlyList<HarnessDurableToolExecution> Tools);
+        IReadOnlyList<HarnessDurableToolExecution> Tools,
+        GoalLedgerProjection? GoalLedger);
 }
 
 internal sealed record ConversationContextEstimate(

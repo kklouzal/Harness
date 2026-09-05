@@ -303,6 +303,42 @@ public sealed class RuntimeContextStatusTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public async Task RunAdmissionCombinesGoalLedgerAndRuntimeStatusIntoOneTransientEnvelope(
+        bool supportsSystemRole)
+    {
+        var status = new RuntimeContextStatusService(new CompactionPolicySettings(70));
+        var capability = new RecordingCapability(_ => Task.FromResult(supportsSystemRole));
+        var messages = new List<HarnessMessage>
+        {
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("current question")
+        };
+
+        var prepared = await RunWorker.PreparePromptAsync(
+            Provider(), messages, HarnessToolChoice.Auto, new RecordingMetrics(),
+            new StaticRuntimeSettingsAccessor(50), status, capability,
+            CancellationToken.None,
+            goalLedgerProjection: new GoalLedgerProjection(
+                "[Harness goal ledger revision 3]\nCurrent focus: finish",
+                3));
+
+        Assert.Equal("current question", messages[^1].Content);
+        Assert.Equal(supportsSystemRole ? 1 : 0, prepared.Messages.Count(item =>
+            item.Kind == HarnessMessageKind.RuntimeInstruction));
+        var envelope = supportsSystemRole
+            ? prepared.Messages.Single(item => item.Kind == HarnessMessageKind.RuntimeInstruction)
+                .Content
+            : prepared.Messages[^1].Content;
+        Assert.Contains("[Harness goal ledger revision 3]", envelope, StringComparison.Ordinal);
+        Assert.Contains("[Harness context status]", envelope, StringComparison.Ordinal);
+        Assert.Equal(1, prepared.Messages.Count(item =>
+            item.Content?.Contains("[Harness goal ledger revision 3]", StringComparison.Ordinal)
+                == true));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public async Task RunAdmissionOmitsTheOptionalSnapshotWhenItWouldConsumeAllCompletionRoom(
         bool supportsSystemRole)
     {

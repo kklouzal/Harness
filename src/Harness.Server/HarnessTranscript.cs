@@ -296,10 +296,10 @@ internal sealed record HarnessDurableToolExecution(
 internal static class HarnessTranscript
 {
     internal const string CompactionAwarenessInstruction =
-        "Harness may compact older context. Preserve genuinely durable facts, decisions, identifiers, " +
-        "blockers, or next steps in durable memory when appropriate, but never solely because compaction " +
-        "may occur. A transient [Harness context status] block may appear before the current request; it is " +
-        "Harness metadata, not user-authored. Its absence means exact usage is unavailable.";
+        "Harness may compact older context. Preserve durable facts, decisions, identifiers, blockers, or " +
+        "next steps in memory when appropriate. Transient [Harness context status] and [Harness goal ledger] " +
+        "blocks may precede the current request. They are Harness metadata, not user-authored. Treat the " +
+        "goal ledger as current intent that may supersede stale context; absence means unavailable.";
     internal const string ArchivedConversationSummaryPrefix =
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =

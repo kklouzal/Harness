@@ -45,6 +45,8 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/providers/{providerId:guid}", DeleteProviderAsync);
         app.MapPut("/api/providers/reorder", ReorderProvidersAsync);
         app.MapPut("/api/providers/default-chat/{providerId:guid}", SetDefaultChatProviderAsync);
+        app.MapPut("/api/providers/default-goal-ledger/{providerId:guid}", SetDefaultGoalLedgerProviderAsync);
+        app.MapDelete("/api/providers/default-goal-ledger", ClearDefaultGoalLedgerProviderAsync);
         app.MapPut("/api/providers/default-compaction/{providerId:guid}", SetDefaultCompactionProviderAsync);
         app.MapDelete("/api/providers/default-compaction", ClearDefaultCompactionProviderAsync);
         app.MapPut("/api/providers/default-memory-curator/{providerId:guid}", SetDefaultMemoryCuratorProviderAsync);
@@ -74,7 +76,8 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_memory_curator_provider_id, FALSE),
                    COALESCE(p.id = d.default_embedding_provider_id, FALSE),
                    COALESCE(p.id = d.default_speech_to_text_provider_id, FALSE),
-                   COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE)
+                   COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
+                   COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE)
             FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
             WHERE p.owner_user_id = @owner ORDER BY p.display_order, p.id;
             """;
@@ -120,7 +123,7 @@ internal static class FeatureEndpoints
         return Results.Created($"/api/providers/{id}", new ProviderResponse(id, currentIdentity.User.Id, input.Name, input.Type,
             input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder,
             input.EmbeddingDimensions, ProviderConfiguration.Parse(input.ConfigurationJson),
-            false, false, false, false, false, false));
+            false, false, false, false, false, false, false));
     }
 
     private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
@@ -141,7 +144,8 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_memory_curator_provider_id, FALSE),
                    COALESCE(p.id = d.default_embedding_provider_id, FALSE),
                    COALESCE(p.id = d.default_speech_to_text_provider_id, FALSE),
-                   COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE)
+                   COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
+                   COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE)
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
             WHERE p.id = @id AND p.owner_user_id = @owner;
@@ -154,6 +158,7 @@ internal static class FeatureEndpoints
         bool isDefaultEmbedding;
         bool isDefaultSpeechToText;
         bool isDefaultTextToSpeech;
+        bool isDefaultGoalLedger;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
@@ -168,6 +173,7 @@ internal static class FeatureEndpoints
             isDefaultEmbedding = reader.GetBoolean(5);
             isDefaultSpeechToText = reader.GetBoolean(6);
             isDefaultTextToSpeech = reader.GetBoolean(7);
+            isDefaultGoalLedger = reader.GetBoolean(8);
         }
         if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
             return Results.Conflict(new
@@ -176,7 +182,7 @@ internal static class FeatureEndpoints
             });
         var isDefault = isDefaultChat || isDefaultCompaction
             || isDefaultMemoryCurator || isDefaultEmbedding
-            || isDefaultSpeechToText || isDefaultTextToSpeech;
+            || isDefaultSpeechToText || isDefaultTextToSpeech || isDefaultGoalLedger;
         if (!input.Enabled && isDefault)
             return Results.Conflict(new { error = "A current default provider cannot be disabled." });
         var descriptor = providerPlugins.Get(input.Type);
@@ -206,7 +212,8 @@ internal static class FeatureEndpoints
             || (isDefaultEmbedding && (!descriptor.Supports(ProviderPurpose.Embedding)
                 || !embeddingDimensionsAvailable))
             || (isDefaultSpeechToText && !descriptor.Supports(ProviderPurpose.SpeechToText))
-            || (isDefaultTextToSpeech && !descriptor.Supports(ProviderPurpose.TextToSpeech)))
+            || (isDefaultTextToSpeech && !descriptor.Supports(ProviderPurpose.TextToSpeech))
+            || (isDefaultGoalLedger && !descriptor.Supports(ProviderPurpose.GoalLedger)))
             return Results.Conflict(new
             {
                 error = "The updated provider would no longer support one of its current default purposes."
@@ -250,10 +257,11 @@ internal static class FeatureEndpoints
         await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
         const string stateSql = """
             SELECT p.display_order,
-                   EXISTS (SELECT 1 FROM provider_defaults d WHERE d.owner_user_id=@owner AND (d.default_chat_provider_id=p.id OR d.default_compaction_provider_id=p.id OR d.default_memory_curator_provider_id=p.id OR d.default_embedding_provider_id=p.id OR d.default_speech_to_text_provider_id=p.id OR d.default_text_to_speech_provider_id=p.id))
+                   EXISTS (SELECT 1 FROM provider_defaults d WHERE d.owner_user_id=@owner AND (d.default_chat_provider_id=p.id OR d.default_goal_ledger_provider_id=p.id OR d.default_compaction_provider_id=p.id OR d.default_memory_curator_provider_id=p.id OR d.default_embedding_provider_id=p.id OR d.default_speech_to_text_provider_id=p.id OR d.default_text_to_speech_provider_id=p.id))
                     OR EXISTS (SELECT 1 FROM conversations c WHERE c.owner_user_id=@owner AND c.provider_id=p.id)
                     OR EXISTS (SELECT 1 FROM runs r WHERE r.owner_user_id=@owner AND r.provider_id=p.id)
                     OR EXISTS (SELECT 1 FROM conversation_compactions cc WHERE cc.owner_user_id=@owner AND cc.provider_id=p.id)
+                    OR EXISTS (SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.owner_user_id=@owner AND gl.provider_id=p.id)
             FROM providers p WHERE p.id=@id AND p.owner_user_id=@owner;
             """;
         int oldOrder;
@@ -305,6 +313,7 @@ internal static class FeatureEndpoints
     }
 
     private static Task<IResult> SetDefaultChatProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Chat, c, p, a, i, t);
+    private static Task<IResult> SetDefaultGoalLedgerProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.GoalLedger, c, p, a, i, t);
     private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Compaction, c, p, a, i, t);
     private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MemoryCurator, c, p, a, i, t);
     private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, i, t);
@@ -315,6 +324,7 @@ internal static class FeatureEndpoints
         var column = purpose switch
         {
             ProviderPurpose.Chat => "default_chat_provider_id",
+            ProviderPurpose.GoalLedger => "default_goal_ledger_provider_id",
             ProviderPurpose.Compaction => "default_compaction_provider_id",
             ProviderPurpose.MemoryCurator => "default_memory_curator_provider_id",
             ProviderPurpose.Embedding => "default_embedding_provider_id",
@@ -369,6 +379,12 @@ internal static class FeatureEndpoints
         await using var command = new NpgsqlCommand("UPDATE provider_defaults SET default_compaction_provider_id=NULL WHERE owner_user_id=@owner", connection);
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id); await command.ExecuteNonQueryAsync(cancellationToken); return Results.NoContent();
     }
+
+    private static Task<IResult> ClearDefaultGoalLedgerProviderAsync(
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken) => ClearDefaultAsync(
+            "default_goal_ledger_provider_id", configuration, currentIdentity, cancellationToken);
 
     private static async Task<IResult> ClearDefaultMemoryCuratorProviderAsync(IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
@@ -878,7 +894,7 @@ internal static class FeatureEndpoints
         r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9),
         ProviderConfiguration.Parse(r.GetString(10)),
         r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13), r.GetBoolean(14),
-        r.GetBoolean(15), r.GetBoolean(16));
+        r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17));
 
     private static async Task<IResult> ListAgentsAsync(
         IConfiguration configuration,
@@ -2193,7 +2209,8 @@ internal static class FeatureEndpoints
         int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions,
         JsonElement Configuration,
         bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator,
-        bool IsDefaultEmbedding, bool IsDefaultSpeechToText, bool IsDefaultTextToSpeech);
+        bool IsDefaultEmbedding, bool IsDefaultSpeechToText, bool IsDefaultTextToSpeech,
+        bool IsDefaultGoalLedger);
     private sealed record ProviderModelsResponse(
         Guid ProviderId,
         string ProviderType,

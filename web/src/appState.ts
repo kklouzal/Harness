@@ -1,5 +1,6 @@
 import type {
   ConversationCompaction as SnapshotConversationCompaction,
+  ConversationGoalLedger as SnapshotConversationGoalLedger,
   ExecJob as SnapshotExecJob,
   InteractiveSession as SnapshotInteractiveSession,
   Message as SnapshotMessage,
@@ -269,6 +270,7 @@ type ValidConversationState = {
   execJobs: SnapshotExecJob[]
   interactiveSessions: SnapshotInteractiveSession[]
   compactions: SnapshotConversationCompaction[]
+  goalLedger: SnapshotConversationGoalLedger | null
 }
 
 const runStatuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
@@ -283,6 +285,11 @@ const interactiveSessionStatuses = new Set([
   'output_limit_exceeded', 'execution_failed',
 ])
 const compactionStatuses = new Set(['pending', 'succeeded', 'failed'])
+const goalLedgerStatuses = new Set(['pending', 'succeeded', 'failed'])
+const goalStates = new Set(['active', 'paused', 'satisfied', 'cancelled'])
+const goalDetailKinds = new Set([
+  'constraint', 'acceptance', 'progress', 'blocker', 'question', 'dependency',
+])
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0
@@ -294,6 +301,39 @@ const isNullableTimestamp = (value: unknown): value is string | null =>
   value === null || isTimestamp(value)
 const isNullableInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isInteger(value))
+
+const isBoundedTrimmedText = (value: unknown, maximum: number): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= maximum &&
+  value.trim() === value
+
+const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger | null => {
+  if (value === null) return true
+  if (!isRecord(value) || !isId(value.updateId) ||
+      !Number.isSafeInteger(value.attemptRevision) || (value.attemptRevision as number) < 1 ||
+      typeof value.status !== 'string' || !goalLedgerStatuses.has(value.status) ||
+      typeof value.isolated !== 'boolean' || !isId(value.attemptSourceMessageId) ||
+      !isTimestamp(value.attemptSourceCreatedAt) || !isNullableString(value.error) ||
+      !isTimestamp(value.startedAt) || !isNullableTimestamp(value.completedAt) ||
+      !isNullableString(value.providerName) || !isNullableString(value.providerModel) ||
+      !isNullableInteger(value.revision) ||
+      !(value.processedThroughMessageId === null || isId(value.processedThroughMessageId)) ||
+      !isNullableTimestamp(value.processedThroughCreatedAt) ||
+      ((value.processedThroughMessageId === null) !==
+        (value.processedThroughCreatedAt === null)) ||
+      ((value.revision === null) !== (value.ledger === null))) return false
+  if (value.status === 'pending' && (value.error !== null || value.completedAt !== null) ||
+      value.status === 'failed' && (value.error === null || value.completedAt === null) ||
+      value.status === 'succeeded' && (value.error !== null || value.completedAt === null)) return false
+  if (value.ledger === null) return true
+  if (!isRecord(value.ledger) || !isBoundedTrimmedText(value.ledger.focus, 500) ||
+      !Array.isArray(value.ledger.goals) || value.ledger.goals.length < 1 ||
+      value.ledger.goals.length > 8) return false
+  return value.ledger.goals.every((goal) => isRecord(goal) &&
+    isBoundedTrimmedText(goal.outcome, 500) && typeof goal.state === 'string' &&
+    goalStates.has(goal.state) && Array.isArray(goal.details) && goal.details.length <= 8 &&
+    goal.details.every((detail) => isRecord(detail) && typeof detail.kind === 'string' &&
+      goalDetailKinds.has(detail.kind) && isBoundedTrimmedText(detail.text, 500)))
+}
 
 const isUserQuestion = (value: unknown): boolean => {
   if (!isRecord(value) || !isId(value.id) || value.id.trim() !== value.id ||
@@ -368,7 +408,7 @@ export function isConversationState(
       !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
       !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
       !Array.isArray(value.execJobs) || !Array.isArray(value.interactiveSessions) ||
-      !Array.isArray(value.compactions)) return false
+      !Array.isArray(value.compactions) || !isGoalLedger(value.goalLedger)) return false
 
   const messagesValid = value.messages.every((message) => isRecord(message) &&
     isId(message.id) && message.conversationId === conversationId &&

@@ -25,6 +25,8 @@ builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton(sp => GoalLedgerSettings.FromConfiguration(
+    sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName,
     client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddHttpClient(OpenAiChatTransport.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
@@ -48,6 +50,8 @@ builder.Services.AddHostedService<StorageGovernanceWorker>();
 builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
+builder.Services.AddSingleton<GoalLedgerStore>();
+builder.Services.AddSingleton<GoalLedgerObserver>();
 builder.Services.AddSingleton<ICodexProviderReconciler, CodexProviderReconciler>();
 builder.Services.AddSingleton<IProviderAuthenticationReconciler, CodexAuthenticationReconciler>();
 builder.Services.AddSingleton<ProviderAuthenticationReconcilerCatalog>();
@@ -344,6 +348,7 @@ app.MapPut("/api/settings", async (
 });
 
 app.MapHarnessFeatures();
+app.MapGoalLedger();
 app.MapAttachments();
 app.MapCronJobs();
 app.MapMemoryWiki();

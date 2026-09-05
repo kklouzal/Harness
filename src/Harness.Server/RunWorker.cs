@@ -28,6 +28,7 @@ internal sealed class RunWorker(
     IExecRuntime execRuntime,
     IRuntimeSettingsAccessor runtimeSettingsAccessor,
     RuntimeContextStatusService runtimeContextStatusService,
+    GoalLedgerObserver goalLedgerObserver,
     TimeProvider timeProvider,
     RunActivityTracker activityTracker,
     ILogger<RunWorker> logger) : BackgroundService
@@ -160,7 +161,8 @@ internal sealed class RunWorker(
                     activityTracker,
                     steering,
                     conversationWakeStore,
-                    assistantAttachments);
+                    assistantAttachments,
+                    goalLedgerObserver);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -242,6 +244,14 @@ internal sealed class RunWorker(
               AND EXISTS (
                   SELECT 1 FROM runs
                   WHERE runs.id = tool_executions.run_id AND runs.status = 'running');
+
+            UPDATE conversation_goal_ledger_updates ledger
+            SET status='failed', completed_at=clock_timestamp(),
+                error='Server restarted while goal-ledger observation was running.'
+            WHERE ledger.status='pending'
+              AND EXISTS (
+                  SELECT 1 FROM runs
+                  WHERE runs.id=ledger.run_id AND runs.status='running');
 
             WITH interrupted_runs AS (
                 UPDATE runs
@@ -362,7 +372,8 @@ internal sealed class RunWorker(
         RunActivityTracker? activityTracker = null,
         IRunSteeringSource? steering = null,
         ConversationWakeStore? conversationWakeStore = null,
-        AssistantAttachmentService? assistantAttachments = null)
+        AssistantAttachmentService? assistantAttachments = null,
+        GoalLedgerObserver? goalLedgerObserver = null)
     {
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -394,6 +405,11 @@ internal sealed class RunWorker(
                 cancellationToken);
         }
         var context = await LoadContextAsync(connectionString, claim, cancellationToken);
+        var goalLedgerProjection = goalLedgerObserver is null
+            ? null
+            : await goalLedgerObserver.ObserveAsync(
+                claim.OwnerUserId, claim.ConversationId, claim.Id, claim.Isolated,
+                cancellationToken);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
         var messages = context.Messages;
         if ((providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0)
@@ -427,7 +443,8 @@ internal sealed class RunWorker(
                 activityTracker,
                 steering,
                 conversationWakeStore,
-                assistantAttachments);
+                assistantAttachments,
+                goalLedgerProjection);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -452,7 +469,8 @@ internal sealed class RunWorker(
             runtimeContextStatusService,
             providerRuntimeSystemMessage,
             cancellationToken,
-            claim.ProviderReasoningEffort);
+            claim.ProviderReasoningEffort,
+            goalLedgerProjection);
         messages = preparedPrompt.Messages;
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
 
@@ -806,7 +824,8 @@ internal sealed class RunWorker(
         RunActivityTracker? activityTracker,
         IRunSteeringSource? steering,
         ConversationWakeStore? conversationWakeStore,
-        AssistantAttachmentService? assistantAttachments)
+        AssistantAttachmentService? assistantAttachments,
+        GoalLedgerProjection? goalLedgerProjection)
     {
         var continuationId = supportsNativeContinuation
             ? context.ProviderContinuationId
@@ -836,6 +855,14 @@ internal sealed class RunWorker(
             ? SelectNativeTurnMessages(
                 context.Messages, context.CurrentRunMessages, continuationId)
             : context.Messages.ToList();
+        if (supportsNativeContinuation && goalLedgerProjection is not null)
+        {
+            if (!TransientPromptEnvelope.TryProject(
+                    messages, [goalLedgerProjection.Content], useSystemRole: false,
+                    out messages))
+                throw new ProviderContextUnavailableException(
+                    "Goal-ledger projection exceeded the provider transcript limit.");
+        }
         int? preparedMaxCompletionTokens = null;
         if (!supportsNativeContinuation)
         {
@@ -850,7 +877,8 @@ internal sealed class RunWorker(
                 runtimeContextStatusService,
                 providerRuntimeSystemMessage,
                 cancellationToken,
-                claim.ProviderReasoningEffort);
+                claim.ProviderReasoningEffort,
+                goalLedgerProjection);
             messages = preparedPrompt.Messages;
             preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         }
@@ -2330,7 +2358,8 @@ internal sealed class RunWorker(
         RuntimeContextStatusService? runtimeContextStatusService,
         IProviderRuntimeSystemMessageCapability? providerRuntimeSystemMessage,
         CancellationToken cancellationToken,
-        string? reasoningEffort = null)
+        string? reasoningEffort = null,
+        GoalLedgerProjection? goalLedgerProjection = null)
     {
         var metadata = ProviderResultContract.Validate(
             await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
@@ -2345,17 +2374,21 @@ internal sealed class RunWorker(
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
         var maxCompletionTokens = CalculateCompletionAdmission(
             contextMaximum, promptTokenCount, reservedHeadroom);
+        var sections = new List<string>();
+        if (goalLedgerProjection is not null) sections.Add(goalLedgerProjection.Content);
+        var useSystemRole = false;
         if (runtimeContextStatusService is not null
             && providerRuntimeSystemMessage is not null)
         {
-            var useSystemRole = await runtimeContextStatusService.IsSupportedAsync(
+            useSystemRole = await runtimeContextStatusService.IsSupportedAsync(
                 provider, providerRuntimeSystemMessage, cancellationToken);
-            if (RuntimeContextStatusService.TryProject(
-                    messages,
-                    runtimeContextStatusService.Create(
-                        provider, reasoningEffort, promptTokenCount, contextMaximum),
-                    useSystemRole,
-                    out var projected))
+            sections.Add(runtimeContextStatusService.Create(
+                provider, reasoningEffort, promptTokenCount, contextMaximum));
+        }
+        if (sections.Count > 0)
+        {
+            if (TransientPromptEnvelope.TryProject(
+                    messages, sections, useSystemRole, out var projected))
             {
                 var projectedPromptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetrics.CountPromptTokensAsync(
@@ -2365,7 +2398,25 @@ internal sealed class RunWorker(
                     messages = projected;
                     maxCompletionTokens = CalculateCompletionAdmission(
                         contextMaximum, projectedPromptTokenCount, reservedHeadroom);
+                    return new PreparedPrompt(messages, maxCompletionTokens);
                 }
+            }
+            if (goalLedgerProjection is not null)
+            {
+                if (!TransientPromptEnvelope.TryProject(
+                        messages, [goalLedgerProjection.Content], useSystemRole,
+                        out projected))
+                    throw new ProviderContextUnavailableException(
+                        "Goal-ledger projection exceeded the provider transcript limit.");
+                var ledgerPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
+                    await promptMetrics.CountPromptTokensAsync(
+                        provider, projected, toolChoice, cancellationToken));
+                if ((long)contextMaximum - ledgerPromptTokens - reservedHeadroom < 1)
+                    throw new ProviderContextUnavailableException(
+                        "Goal-ledger projection does not leave the configured completion headroom.");
+                messages = projected;
+                maxCompletionTokens = CalculateCompletionAdmission(
+                    contextMaximum, ledgerPromptTokens, reservedHeadroom);
             }
         }
 
