@@ -131,23 +131,127 @@ export function ConversationCompactionBubble({
 export function WorkspaceFrame({
   view,
   labelledBy,
+  className,
   rail,
   children,
 }: {
   view: WorkspaceViewId
   labelledBy: string
+  className?: string
   rail: ReactNode
   children: ReactNode
 }) {
   return (
     <section
       aria-labelledby={labelledBy}
-      className={workspaceClasses.frame}
+      className={className ? `${workspaceClasses.frame} ${className}` : workspaceClasses.frame}
       data-view={view}
     >
       {rail}
       {children}
     </section>
+  )
+}
+
+function workspaceClassName(base: string, className?: string): string {
+  return className ? `${base} ${className}` : base
+}
+
+export function WorkspaceRail({
+  labelledBy,
+  label,
+  className,
+  children,
+}: {
+  labelledBy?: string
+  label?: string
+  className?: string
+  children: ReactNode
+}) {
+  return (
+    <aside
+      aria-label={label}
+      aria-labelledby={labelledBy}
+      className={workspaceClassName(
+        `${workspaceClasses.pane} ${workspaceClasses.rail}`,
+        className,
+      )}
+    >
+      {children}
+    </aside>
+  )
+}
+
+export function WorkspaceContent({
+  labelledBy,
+  label,
+  live,
+  className,
+  children,
+}: {
+  labelledBy?: string
+  label?: string
+  live?: 'off' | 'polite' | 'assertive'
+  className?: string
+  children: ReactNode
+}) {
+  return (
+    <section
+      aria-label={label}
+      aria-labelledby={labelledBy}
+      aria-live={live}
+      className={workspaceClassName(
+        `${workspaceClasses.pane} ${workspaceClasses.content}`,
+        className,
+      )}
+    >
+      {children}
+    </section>
+  )
+}
+
+export function WorkspaceBody({
+  as = 'div',
+  labelledBy,
+  className,
+  children,
+}: {
+  as?: 'article' | 'div'
+  labelledBy?: string
+  className?: string
+  children: ReactNode
+}) {
+  const Element = as
+  return (
+    <Element
+      aria-labelledby={labelledBy}
+      className={workspaceClassName(workspaceClasses.body, className)}
+    >
+      {children}
+    </Element>
+  )
+}
+
+export function WorkspaceEmptyState({
+  title,
+  description,
+  headingLevel = 'h2',
+  announce = false,
+  children,
+}: {
+  title?: ReactNode
+  description?: ReactNode
+  headingLevel?: 'h2' | 'h3'
+  announce?: boolean
+  children?: ReactNode
+}) {
+  const Heading = headingLevel
+  return (
+    <div className={workspaceClasses.empty} role={announce ? 'status' : undefined}>
+      {title && <Heading>{title}</Heading>}
+      {description && <p className="muted">{description}</p>}
+      {children}
+    </div>
   )
 }
 
@@ -171,6 +275,34 @@ export function WorkspaceHeader({
         <h2 id={titleId}>{title}</h2>
         {meta && <p className="workspace-header-meta">{meta}</p>}
       </div>
+      {actions && <div className={workspaceClasses.toolbar}>{actions}</div>}
+    </header>
+  )
+}
+
+export function WorkspaceSurfaceHeader({
+  title,
+  titleId,
+  headingLevel = 'h3',
+  description,
+  meta,
+  actions,
+}: {
+  title: ReactNode
+  titleId?: string
+  headingLevel?: 'h3' | 'h4'
+  description?: ReactNode
+  meta?: ReactNode
+  actions?: ReactNode
+}) {
+  const Heading = headingLevel
+  return (
+    <header className={workspaceClasses.surfaceHeader}>
+      <div>
+        <Heading id={titleId}>{title}</Heading>
+        {description && <small>{description}</small>}
+      </div>
+      {meta && <span>{meta}</span>}
       {actions && <div className={workspaceClasses.toolbar}>{actions}</div>}
     </header>
   )

@@ -194,8 +194,13 @@ import {
   ToolCallStartedGroupBubble,
   ToolGroupBubble,
   UserQuestionCard,
+  WorkspaceBody,
+  WorkspaceContent,
+  WorkspaceEmptyState,
   WorkspaceFrame,
   WorkspaceHeader,
+  WorkspaceRail,
+  WorkspaceSurfaceHeader,
   attachmentKindLabel,
   compactByteCount,
 } from './AppPrimitives.tsx'
@@ -340,6 +345,7 @@ export function App() {
   const [editingProviderId, setEditingProviderId] = useState<string | null>(null)
   const [providerForm, setProviderForm] = useState<ProviderDraft>(() => providerDraft(undefined, []))
   const [providerFormErrors, setProviderFormErrors] = useState<ProviderDraftErrors>({})
+  const providerFormReturnFocusRef = useRef<HTMLElement | null>(null)
   const [selectedStatusProviderId, setSelectedStatusProviderId] = useState<string | null>(null)
   const [registryProviderStatus, setRegistryProviderStatus] = useState<RegistryProviderStatus | null>(null)
   const [registryStatusLoading, setRegistryStatusLoading] = useState(false)
@@ -509,6 +515,45 @@ export function App() {
   const authenticationPlugin = authenticationPlugins.find((plugin) =>
     plugin.type === authenticationPluginType) ?? authenticationPlugins[0]
   const providerFormPlugin = providerPlugins.find((plugin) => plugin.type === providerForm.type)
+  const visibleProviderFormErrors = Object.keys(providerFormErrors).length > 0
+    ? validateProviderDraft(providerForm, providerPlugins)
+    : providerFormErrors
+  const settingsTokenError = validateReservedCompletionTokens(
+    Number(settingsTokens), providerStatus?.contextMaximum ?? null)
+  const settingsForegroundError = validateExecTimeoutSeconds(
+    Number(settingsForegroundExecSeconds), 'foreground')
+  const settingsBackgroundError = validateExecTimeoutSeconds(
+    Number(settingsBackgroundExecSeconds), 'background')
+  const settingsInteractiveError = validateInteractiveSessionLimit(
+    Number(settingsInteractiveSessionLimit))
+  const settingsArchiveError = validateSummaryTargetCharacters(
+    Number(settingsArchiveSummaryCharacters), 'archive')
+  const settingsRecentError = validateSummaryTargetCharacters(
+    Number(settingsRecentSummaryCharacters), 'recent')
+    ?? (Number(settingsRecentSummaryCharacters) < Number(settingsArchiveSummaryCharacters)
+      ? 'The recent summary target must be greater than or equal to the archive target.'
+      : null)
+  const settingsValidation = settingsTokenError
+    ?? settingsForegroundError
+    ?? settingsBackgroundError
+    ?? settingsInteractiveError
+    ?? settingsArchiveError
+    ?? settingsRecentError
+  const settingsValidationTarget = settingsTokenError
+    ? 'settings-reserve-tokens'
+    : settingsForegroundError
+      ? 'settings-foreground-exec-seconds'
+      : settingsBackgroundError
+        ? 'settings-background-exec-seconds'
+        : settingsInteractiveError
+          ? 'settings-interactive-session-limit'
+          : settingsArchiveError
+            ? 'settings-archive-summary-characters'
+            : settingsRecentError
+              ? 'settings-recent-summary-characters'
+              : null
+  const latestToast = toasts.at(-1)
+  const latestToastCopy = latestToast ? notificationText(latestToast) : null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const pendingCompaction = compactions.find((compaction) => compaction.status === 'pending') ?? null
   const successfulCompactions = compactions.filter((compaction) => compaction.status === 'succeeded')
@@ -1813,6 +1858,7 @@ export function App() {
       setSystemPrompt('')
       setCreateAgentOpen(false)
       setSelectedAgentId(created.id)
+      window.requestAnimationFrame(() => document.getElementById('edit-agent-name')?.focus())
     } catch (reason) {
       setChannelError(
         'mutation',
@@ -2719,16 +2765,13 @@ export function App() {
     event.preventDefault()
     if (!runtimeSettings) return
     const tokens = Number(settingsTokens)
-    const validation = validateReservedCompletionTokens(tokens, providerStatus?.contextMaximum ?? null)
-      ?? validateExecTimeoutSeconds(Number(settingsForegroundExecSeconds), 'foreground')
-      ?? validateExecTimeoutSeconds(Number(settingsBackgroundExecSeconds), 'background')
-      ?? validateInteractiveSessionLimit(Number(settingsInteractiveSessionLimit))
-      ?? validateSummaryTargetCharacters(Number(settingsArchiveSummaryCharacters), 'archive')
-      ?? validateSummaryTargetCharacters(Number(settingsRecentSummaryCharacters), 'recent')
-      ?? (Number(settingsRecentSummaryCharacters) < Number(settingsArchiveSummaryCharacters)
-        ? 'The recent summary target must be greater than or equal to the archive target.'
-        : null)
-    if (validation) { setSettingsError(validation); return }
+    if (settingsValidation) {
+      setSettingsError(settingsValidation)
+      window.requestAnimationFrame(() => {
+        if (settingsValidationTarget) document.getElementById(settingsValidationTarget)?.focus()
+      })
+      return
+    }
     setSettingsSaving(true)
     setSettingsError(null)
     setSettingsStatus(null)
@@ -2761,6 +2804,7 @@ export function App() {
 
   function updateSettingsPercentage(value: string) {
     setSettingsPercentage(value)
+    setSettingsError(null)
     setSettingsStatus(null)
     const percentage = Number(value)
     const maximum = providerStatus?.contextMaximum
@@ -2768,25 +2812,49 @@ export function App() {
   }
 
   function openProviderForm(provider?: ProviderRecord) {
+    providerFormReturnFocusRef.current = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
     setEditingProviderId(provider?.id ?? null)
     setProviderForm(providerDraft(provider, providerPlugins))
     setProviderFormErrors({})
     setProviderError(null)
     setProviderNotice(null)
     setProviderFormMode(provider ? 'edit' : 'add')
+    window.requestAnimationFrame(() => document.getElementById('provider-name')?.focus())
   }
 
   function closeProviderForm() {
+    const returnFocus = providerFormReturnFocusRef.current
+    providerFormReturnFocusRef.current = null
     setProviderFormMode('closed')
     setEditingProviderId(null)
     setProviderFormErrors({})
+    window.requestAnimationFrame(() => {
+      if (returnFocus?.isConnected) returnFocus.focus()
+    })
   }
 
   async function saveProvider(event: FormEvent) {
     event.preventDefault()
     const validation = validateProviderDraft(providerForm, providerPlugins)
     setProviderFormErrors(validation)
-    if (Object.keys(validation).length > 0) return
+    if (Object.keys(validation).length > 0) {
+      const configurationKey = Object.keys(validation.configuration ?? {})[0]
+      const targetId = validation.name
+        ? 'provider-name'
+        : configurationKey
+          ? `provider-configuration-${configurationKey}`
+          : validation.model
+            ? 'provider-model'
+            : validation.requestTimeoutSeconds
+              ? 'provider-timeout'
+              : null
+      window.requestAnimationFrame(() => {
+        if (targetId) document.getElementById(targetId)?.focus()
+      })
+      return
+    }
     const editing = providers.find((provider) => provider.id === editingProviderId)
     const operation = editing ? `edit:${editing.id}` : 'add'
     setProviderMutation(operation)
@@ -3152,7 +3220,8 @@ export function App() {
   }
 
   return (
-    <main>
+    <div className="app-shell">
+      <a className="skip-link" href="#workspace">Skip to workspace</a>
       <header className="topbar">
         <div className="brand">
           <h1>Harness</h1>
@@ -3168,7 +3237,7 @@ export function App() {
             >
               {workspaceViews[viewId].label}
               {viewId === 'chat' && pendingQuestions.length > 0 &&
-                <span className="nav-attention-count" aria-label={`${pendingQuestions.length} conversations need input`}>{pendingQuestions.length}</span>}
+                <span className="nav-attention-count" aria-label={`${pendingQuestions.length} ${pendingQuestions.length === 1 ? 'conversation needs' : 'conversations need'} input`}>{pendingQuestions.length}</span>}
             </button>
           ))}
         </nav>
@@ -3196,6 +3265,11 @@ export function App() {
           </dl>
         </details>
       </header>
+      <div aria-atomic="true" aria-live="polite" className="visually-hidden">
+        {latestToastCopy ? `${latestToastCopy.title}. ${latestToastCopy.body}` : ''}
+      </div>
+
+      <main id="workspace" tabIndex={-1}>
 
       {toasts.length > 0 && <aside aria-label="Notifications" className="notification-toasts">
         {toasts.map((notification) => {
@@ -3267,9 +3341,9 @@ export function App() {
             labelledBy="memory-wiki-title"
             view="memory-wiki"
             rail={(
-              <aside className={`${workspaceClasses.pane} ${workspaceClasses.rail}`} aria-labelledby="memory-wiki-title">
+              <WorkspaceRail labelledBy="memory-wiki-title">
                 <WorkspaceHeader
-                  actions={<span className="count-badge">{wikiPages.length}</span>}
+                actions={<span className="count-badge" aria-label={`${wikiPages.length} wiki ${wikiPages.length === 1 ? 'page' : 'pages'}`}>{wikiPages.length}</span>}
                   eyebrow={selectedAgent ? `Agent · ${selectedAgent.name}` : 'No agent selected'}
                   title="Memory Wiki"
                   titleId="memory-wiki-title"
@@ -3310,18 +3384,19 @@ export function App() {
                   {selectedAgent && !wikiLoading && wikiPages.length === 0 && <p className="muted">No matching wiki pages.</p>}
                   {wikiPages.map((page) => <button aria-current={page.id === selectedWikiPageId ? 'true' : undefined} className={workspaceClasses.row} key={page.id} onClick={() => setSelectedWikiPageId(page.id)} type="button"><span><strong>{page.title}</strong><small>{page.path}</small></span></button>)}
                 </div>
-              </aside>
+              </WorkspaceRail>
             )}
           >
-            <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-live="polite">
+            <WorkspaceContent label="Memory wiki page">
               {wikiError && <p className="error wiki-error" role="alert">{wikiError}</p>}
-              {wikiPageLoading && <div className="workspace-empty"><p className="muted" role="status">Loading wiki page…</p></div>}
+              {wikiPageLoading && <WorkspaceEmptyState><p className="muted" role="status">Loading wiki page…</p></WorkspaceEmptyState>}
+              {!wikiPageLoading && wikiLoading && !selectedWikiPage && <WorkspaceEmptyState announce description="Fetching this agent’s durable memory pages." title="Loading wiki pages…" />}
               {!wikiPageLoading && selectedWikiPage && <>
                 <WorkspaceHeader eyebrow={selectedWikiPage.path} meta={`Updated ${new Date(selectedWikiPage.updatedAt).toLocaleString()}`} title={selectedWikiPage.title} titleId="wiki-page-title" />
-                <article className="workspace-body wiki-page" aria-labelledby="wiki-page-title"><MessageBody kind="wiki" content={selectedWikiPage.markdown} /></article>
+                <WorkspaceBody as="article" className="wiki-page" labelledBy="wiki-page-title"><MessageBody kind="wiki" content={selectedWikiPage.markdown} /></WorkspaceBody>
               </>}
-              {!wikiPageLoading && !selectedWikiPage && !wikiError && <div className="workspace-empty"><h2>No wiki page selected</h2><p className="muted">Choose a page from the list.</p></div>}
-            </section>
+              {!wikiPageLoading && !wikiLoading && !selectedWikiPage && !wikiError && <WorkspaceEmptyState description="Choose a page from the list." title="No wiki page selected" />}
+            </WorkspaceContent>
           </WorkspaceFrame>
         ),
         settings: () => (
@@ -3329,9 +3404,9 @@ export function App() {
           labelledBy="settings-title"
           view="settings"
           rail={(
-            <aside className={`${workspaceClasses.pane} ${workspaceClasses.rail}`}>
+            <WorkspaceRail label="Provider registry">
               <WorkspaceHeader
-                actions={<span className="count-badge" aria-label={`${providers.length} providers`}>{providers.length}</span>}
+                actions={<span className="count-badge" aria-label={`${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`}>{providers.length}</span>}
                 eyebrow="Workspace"
                 title="Settings"
                 titleId="settings-title"
@@ -3346,7 +3421,7 @@ export function App() {
                 {!providersLoading && providers.length === 0 && <p className="muted">No providers registered.</p>}
                 {providers.map((provider, index) => (
                   <article className={`provider-rail-card ${selectedStatusProviderId === provider.id ? 'selected' : ''}`} key={provider.id}>
-                    <button className="provider-card-select" onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">
+                    <button aria-current={selectedStatusProviderId === provider.id ? 'true' : undefined} className="provider-card-select" onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">
                       <span><strong>{provider.name}</strong><small>{provider.model}</small></span>
                       <span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>
                     </button>
@@ -3360,30 +3435,39 @@ export function App() {
                     <div className="provider-row-actions">
                       <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
                       <button aria-label={`Move ${provider.name} down`} disabled={index === providers.length - 1 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, 1)} type="button">↓</button>
-                      <button disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
+                      <button aria-label={`Edit ${provider.name}`} disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
                     </div>
                   </article>
                 ))}
               </div>
-            </aside>
+            </WorkspaceRail>
           )}
         >
-          <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-labelledby="provider-management-title">
+          <WorkspaceContent labelledBy="settings-content-title">
             <WorkspaceHeader
-              eyebrow="Provider registry"
-              meta="Manage ordered provider plugins, instances, and defaults."
-              title="Providers"
-              titleId="provider-management-title"
+              eyebrow="Configuration"
+              meta="Providers, browser integrations, runtime limits, and durable storage."
+              title="Workspace settings"
+              titleId="settings-content-title"
             />
-            <div className="workspace-body provider-settings-body">
+            <WorkspaceBody className="settings-body">
+              <section aria-labelledby="settings-providers-title" className="settings-group">
+                <WorkspaceSurfaceHeader
+                  description="Manage ordered provider plugins, instances, authentication, and defaults."
+                  title="Providers"
+                  titleId="settings-providers-title"
+                />
               {authenticationPlugin && <section className={`${workspaceClasses.surface} provider-auth-card`} aria-labelledby="provider-auth-title">
-                <div className="surface-header">
-                  <div><strong id="provider-auth-title">{authenticationPlugin.displayName} account</strong><small>Connect this Harness workspace to the provider.</small></div>
-                  <div className="provider-auth-actions">
+                <WorkspaceSurfaceHeader
+                  actions={<div className="provider-auth-actions">
                     {authenticationPlugins.length > 1 && <label>Authentication provider<select value={authenticationPlugin.type} onChange={(event) => setAuthenticationPluginType(event.target.value)}>{authenticationPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>}
                     <button className="secondary-button" disabled={providerAccountLoading || providerLoginStarting} onClick={() => setProviderAccountRevision((current) => current + 1)} type="button">Refresh</button>
-                  </div>
-                </div>
+                  </div>}
+                  description="Connect this Harness workspace to the provider."
+                  headingLevel="h4"
+                  title={`${authenticationPlugin.displayName} account`}
+                  titleId="provider-auth-title"
+                />
                 <div aria-live="polite">
                   {providerAccountLoading && <p className="muted" role="status">Checking {authenticationPlugin.displayName} account…</p>}
                   {!providerAccountLoading && providerAccountError && <div className="provider-auth-error" role="alert"><p>{providerAccountError}</p><button onClick={() => setProviderAccountRevision((current) => current + 1)} type="button">Retry</button></div>}
@@ -3414,16 +3498,19 @@ export function App() {
                 </div>
               </section>}
               {providerError && <p className="error" role="alert">{providerError}</p>}
-              {providerNotice && <p className="settings-success" role="status">{providerNotice}</p>}
+              {providerNotice && <p className="workspace-success" role="status">{providerNotice}</p>}
               {providerFormMode !== 'closed' && (
-                <form className={`${workspaceClasses.surface} ${workspaceClasses.form} provider-form`} onSubmit={saveProvider}>
-                  <div className="surface-header">
-                    <div><strong>{providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}</strong><small>Configure an installed provider plugin.</small></div>
-                    <button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>
-                  </div>
+                <form aria-labelledby="provider-form-title" className={`${workspaceClasses.surface} ${workspaceClasses.form}`} noValidate onSubmit={saveProvider}>
+                  <WorkspaceSurfaceHeader
+                    actions={<button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>}
+                    description="Configure an installed provider plugin."
+                    headingLevel="h4"
+                    title={providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}
+                    titleId="provider-form-title"
+                  />
                   <div className="provider-form-grid">
-                    <label>Name<input aria-invalid={Boolean(providerFormErrors.name)} maxLength={100} required value={providerForm.name} onChange={(event) => setProviderForm({ ...providerForm, name: event.target.value })} />{providerFormErrors.name && <small className="field-error">{providerFormErrors.name}</small>}</label>
-                    <label>Type<select disabled={providerFormMode === 'edit'} value={providerForm.type} onChange={(event) => {
+                    <label htmlFor="provider-name">Name<input aria-describedby={visibleProviderFormErrors.name ? 'provider-name-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.name)} id="provider-name" maxLength={100} required value={providerForm.name} onChange={(event) => setProviderForm({ ...providerForm, name: event.target.value })} />{visibleProviderFormErrors.name && <small className="field-error" id="provider-name-error">{visibleProviderFormErrors.name}</small>}</label>
+                    <label>Type<select aria-describedby={providerFormMode === 'edit' ? 'provider-type-help' : undefined} aria-label="Type" disabled={providerFormMode === 'edit'} value={providerForm.type} onChange={(event) => {
                       const type = event.target.value
                       const plugin = providerPlugins.find((item) => item.type === type)
                       setProviderForm({
@@ -3433,13 +3520,13 @@ export function App() {
                           .filter((field) => field.kind === 'boolean')
                           .map((field) => [field.key, false])),
                       })
-                    }}>{providerPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select>{providerFormMode === 'edit' && <small>Create a new provider to use a different plugin type.</small>}</label>
+                    }}>{providerPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select>{providerFormMode === 'edit' && <small id="provider-type-help">Create a new provider to use a different plugin type.</small>}</label>
                     {providerFormPlugin?.configurationFields.map((field) => field.kind === 'boolean'
-                      ? <label className="provider-checkbox" key={field.key}><input checked={providerForm.configuration[field.key] === true} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } })} type="checkbox" /> {field.label}{field.helpText && <small>{field.helpText}</small>}</label>
-                      : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input aria-invalid={Boolean(providerFormErrors.configuration?.[field.key])} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } })} />{field.helpText && <small>{field.helpText}</small>}{providerFormErrors.configuration?.[field.key] && <small className="field-error">{providerFormErrors.configuration[field.key]}</small>}</label>)}
+                      ? <label className="provider-checkbox" key={field.key}><input aria-describedby={field.helpText ? `provider-configuration-${field.key}-help` : undefined} aria-label={field.label} checked={providerForm.configuration[field.key] === true} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } })} type="checkbox" /> {field.label}{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}</label>
+                      : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } })} />{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>)}
                     {providerFormPlugin && providerFormPlugin.configurationFields.length === 0 && <div className="provider-wide-field"><strong>Provider-managed configuration</strong><small>This plugin does not require additional configuration.</small></div>}
-                    <label>Model<input aria-invalid={Boolean(providerFormErrors.model)} maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') && <small>Connecting {providerFormPlugin.displayName} creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{providerFormErrors.model && <small className="field-error">{providerFormErrors.model}</small>}</label>
-                    <label>Timeout (seconds)<input aria-invalid={Boolean(providerFormErrors.requestTimeoutSeconds)} min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{providerFormErrors.requestTimeoutSeconds && <small className="field-error">{providerFormErrors.requestTimeoutSeconds}</small>}</label>
+                    <label>Model<input aria-describedby={[providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') ? 'provider-model-help' : null, visibleProviderFormErrors.model ? 'provider-model-error' : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.model)} aria-label="Model" id="provider-model" maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') && <small id="provider-model-help">Connecting {providerFormPlugin.displayName} creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{visibleProviderFormErrors.model && <small className="field-error" id="provider-model-error">{visibleProviderFormErrors.model}</small>}</label>
+                    <label>Timeout (seconds)<input aria-describedby={visibleProviderFormErrors.requestTimeoutSeconds ? 'provider-timeout-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.requestTimeoutSeconds)} id="provider-timeout" min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{visibleProviderFormErrors.requestTimeoutSeconds && <small className="field-error" id="provider-timeout-error">{visibleProviderFormErrors.requestTimeoutSeconds}</small>}</label>
                   </div>
                   <label className="provider-checkbox"><input checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
                   <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
@@ -3456,10 +3543,12 @@ export function App() {
                 const supportsTextToSpeech = providerSupportsPurpose(plugin, 'textToSpeech')
                 return (
                 <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
-                  <div className="surface-header">
-                    <div><strong>{provider.name}</strong><small>{provider.baseUrl ?? 'Provider-managed transport'}</small></div>
-                    <span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>
-                  </div>
+                  <WorkspaceSurfaceHeader
+                    actions={<span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>}
+                    description={provider.baseUrl ?? 'Provider-managed transport'}
+                    headingLevel="h4"
+                    title={provider.name}
+                  />
                   <dl className="provider-detail-grid">
                     <div><dt>Type</dt><dd>{provider.type}</dd></div><div><dt>Model</dt><dd>{provider.model}</dd></div>
                     <div><dt>Timeout</dt><dd>{provider.requestTimeoutSeconds} seconds</dd></div><div><dt>Order</dt><dd>{provider.displayOrder + 1}</dd></div>
@@ -3483,35 +3572,47 @@ export function App() {
                     </div>
                   )}
                   <div className="provider-detail-actions">
-                    {hasHealth && <button disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
-                    <button disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
-                    <button disabled={providerMutation !== null} onClick={() => void toggleProvider(provider)} type="button">{provider.enabled ? 'Disable' : 'Enable'}</button>
+                    {hasHealth && <button aria-label={`Refresh status for ${provider.name}`} disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
+                    <button aria-label={`Edit ${provider.name}`} disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
+                    <button aria-label={`${provider.enabled ? 'Disable' : 'Enable'} ${provider.name}`} disabled={providerMutation !== null} onClick={() => void toggleProvider(provider)} type="button">{provider.enabled ? 'Disable' : 'Enable'}</button>
                     {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${encodeURIComponent(provider.id)}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
                     {supportsCompaction && <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${encodeURIComponent(provider.id)}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>}
                     {supportsMemoryCurator && <button disabled={!provider.enabled || provider.isDefaultMemoryCurator || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>}
                     {supportsEmbeddings && <button disabled={!provider.enabled || (plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions') && provider.embeddingDimensions === null) || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${encodeURIComponent(provider.id)}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
                     {supportsSpeechToText && <button disabled={!provider.enabled || provider.isDefaultSpeechToText || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(provider.id), 'PUT', `default-speech-to-text:${provider.id}`, 'Default speech-to-text provider saved.')} type="button">Set STT default</button>}
                     {supportsTextToSpeech && <button disabled={!provider.enabled || provider.isDefaultTextToSpeech || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(provider.id), 'PUT', `default-text-to-speech:${provider.id}`, 'Default text-to-speech provider saved.')} type="button">Set TTS default</button>}
-                    <button className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
+                    <button aria-label={`Remove ${provider.name}`} className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
                   </div>
                 </article>
                 )
               })}
               <section className={`${workspaceClasses.surface} compaction-defaults`}>
-                <div><strong>Compaction provider</strong><p>When no explicit provider is selected, compaction falls back to the chat default. Eligible plugins provide prompt metrics and text completion.</p></div>
-                <button disabled={!providers.some((provider) => provider.isDefaultCompaction) || providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Explicit compaction default cleared.')} type="button">Clear explicit default</button>
+                <WorkspaceSurfaceHeader
+                  actions={<button disabled={!providers.some((provider) => provider.isDefaultCompaction) || providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Explicit compaction default cleared.')} type="button">Clear explicit default</button>}
+                  description="When no explicit provider is selected, compaction falls back to the chat default. Eligible plugins provide prompt metrics and text completion."
+                  headingLevel="h4"
+                  title="Compaction provider"
+                />
               </section>
               <section className={`${workspaceClasses.surface} compaction-defaults`}>
-                <div><strong>Memory curator provider</strong><p>Memory curation falls back to compaction, then chat. Only plugins with text-completion capability are eligible.</p></div>
-                <button disabled={!providers.some((provider) => provider.isDefaultMemoryCurator) || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(), 'DELETE', 'clear-memory-curator', 'Explicit memory curator default cleared.')} type="button">Clear explicit default</button>
+                <WorkspaceSurfaceHeader
+                  actions={<button disabled={!providers.some((provider) => provider.isDefaultMemoryCurator) || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(), 'DELETE', 'clear-memory-curator', 'Explicit memory curator default cleared.')} type="button">Clear explicit default</button>}
+                  description="Memory curation falls back to compaction, then chat. Only plugins with text-completion capability are eligible."
+                  headingLevel="h4"
+                  title="Memory curator provider"
+                />
               </section>
               <section className={`${workspaceClasses.surface} compaction-defaults`}>
-                <div><strong>Voice providers</strong><p>Speech-to-text and text-to-speech defaults are independent and provider-neutral. Voice channels can consume them without coupling channel adapters to a specific inference server.</p></div>
-                <div className="form-actions"><button disabled={!providers.some((provider) => provider.isDefaultSpeechToText) || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(), 'DELETE', 'clear-speech-to-text', 'Speech-to-text default cleared.')} type="button">Clear STT default</button><button disabled={!providers.some((provider) => provider.isDefaultTextToSpeech) || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(), 'DELETE', 'clear-text-to-speech', 'Text-to-speech default cleared.')} type="button">Clear TTS default</button></div>
+                <WorkspaceSurfaceHeader
+                  actions={<><button disabled={!providers.some((provider) => provider.isDefaultSpeechToText) || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(), 'DELETE', 'clear-speech-to-text', 'Speech-to-text default cleared.')} type="button">Clear STT default</button><button disabled={!providers.some((provider) => provider.isDefaultTextToSpeech) || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(), 'DELETE', 'clear-text-to-speech', 'Text-to-speech default cleared.')} type="button">Clear TTS default</button></>}
+                  description="Speech-to-text and text-to-speech defaults are independent and provider-neutral. Voice channels can consume them without coupling channel adapters to a specific inference server."
+                  headingLevel="h4"
+                  title="Voice providers"
+                />
               </section>
-              <section aria-labelledby="managed-https-title">
-                <WorkspaceHeader eyebrow="Browser trust" meta="Private CA · automatic leaf renewal" title="Managed HTTPS" titleId="managed-https-title" />
-                <form aria-labelledby="managed-https-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} https-settings`} onSubmit={configureHttps}>
+              </section>
+              <form aria-labelledby="managed-https-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} https-settings`} onSubmit={configureHttps}>
+                  <WorkspaceSurfaceHeader description="Private CA · automatic leaf renewal" meta="Browser trust" title="Managed HTTPS" titleId="managed-https-title" />
                   {httpsLoading && <p className="muted" role="status">Loading HTTPS status…</p>}
                   {httpsError && <p className="error" role="alert">{httpsError}</p>}
                   {!httpsLoading && httpsError && !httpsAutomation && <button onClick={() => void loadHttpsAutomation()} type="button">Retry HTTPS status</button>}
@@ -3532,7 +3633,7 @@ export function App() {
                     </dl>}
                     {httpsAutomation.message && httpsAutomation.state !== 'ready' && <p className="muted">{httpsAutomation.message}</p>}
                     <p className="muted">Browsers must trust the Harness CA before this HTTPS origin—and closed-browser Web Push—will be trusted. Install the downloaded CA as a trusted root; bypassing a browser warning is not equivalent.</p>
-                    {httpsNotice && <p className="settings-success" role="status">{httpsNotice}</p>}
+                    {httpsNotice && <p className="workspace-success" role="status">{httpsNotice}</p>}
                     <div className="form-actions">
                       <button disabled={!httpsAutomation.supported || httpsSaving || httpsHostname.trim().length === 0} type="submit">{httpsSaving ? 'Saving…' : httpsAutomation.configured ? 'Update hostname' : 'Enable HTTPS'}</button>
                       <button disabled={httpsLoading || httpsSaving} onClick={() => void loadHttpsAutomation()} type="button">Refresh status</button>
@@ -3540,17 +3641,15 @@ export function App() {
                       {httpsAutomation.configured && <button className="danger-button" disabled={httpsSaving} onClick={() => void disableHttps()} type="button">Disable HTTPS</button>}
                     </div>
                   </>}
-                </form>
-              </section>
-              <section aria-labelledby="desktop-notifications-title">
-                <WorkspaceHeader eyebrow="Attention" meta="No provider call is made by reminders." title="Desktop notifications" titleId="desktop-notifications-title" />
-                <div className={`${workspaceClasses.surface} desktop-notification-settings`}>
+              </form>
+              <section aria-labelledby="desktop-notifications-title" className={`${workspaceClasses.surface} desktop-notification-settings`}>
+                  <WorkspaceSurfaceHeader description="No provider call is made by reminders." meta="Attention" title="Desktop notifications" titleId="desktop-notifications-title" />
                   <div>
                     <strong>{pushState === 'enabled' ? 'Enabled in this browser' : 'Optional browser notifications'}</strong>
                     <p>Harness always shows in-app attention badges and toasts. Web Push can also notify you when this page is closed; unanswered questions receive one reminder after 15 minutes.</p>
                     {pushState === 'unavailable' && <p className="muted">Closed-browser notifications require the configured HTTPS Harness address and a browser with Web Push support.</p>}
                     {pushState === 'denied' && <p className="error">Notifications are blocked in this browser’s site permissions.</p>}
-                    {pushStatus && <p className={pushState === 'error' ? 'error' : 'settings-success'} role="status">{pushStatus}</p>}
+                    {pushStatus && <p className={pushState === 'error' ? 'error' : 'workspace-success'} role="status">{pushStatus}</p>}
                   </div>
                   <fieldset disabled={pushBusy || pushState === 'unavailable' || pushState === 'denied'}>
                     <legend>Notify me when</legend>
@@ -3560,12 +3659,10 @@ export function App() {
                   </fieldset>
                   {pushState === 'enabled'
                     ? <button disabled={pushBusy} onClick={() => void disableDesktopNotifications()} type="button">{pushBusy ? 'Saving…' : 'Disable desktop notifications'}</button>
-                    : <button disabled={pushBusy || pushState === 'checking' || pushState === 'unavailable' || pushState === 'denied'} onClick={() => void enableDesktopNotifications()} type="button">{pushBusy ? 'Enabling…' : 'Enable desktop notifications'}</button>}
-                </div>
+                    : <button className="primary-button" disabled={pushBusy || pushState === 'checking' || pushState === 'unavailable' || pushState === 'denied'} onClick={() => void enableDesktopNotifications()} type="button">{pushBusy ? 'Enabling…' : 'Enable desktop notifications'}</button>}
               </section>
-              <section aria-labelledby="completion-headroom-title">
-                <WorkspaceHeader eyebrow="Generation capacity" meta="Reserved in the context window for each new assistant response." title="Context headroom" titleId="completion-headroom-title" />
-                <form className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} onSubmit={saveRuntimeSettings}>
+              <form aria-labelledby="completion-headroom-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
+                <WorkspaceSurfaceHeader description="Reserved in the context window for each new assistant response." meta="Generation capacity" title="Context headroom" titleId="completion-headroom-title" />
               {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
               {settingsError && <p className="error" role="alert">{settingsError}</p>}
               {!settingsLoading && runtimeSettings && <>
@@ -3573,44 +3670,41 @@ export function App() {
                 <div className="settings-input-suffix"><input disabled={!providerStatus?.contextMaximum} id="settings-reserve-percentage" min="0.01" max="99.99" step="0.01" type="number" value={settingsPercentage} onChange={(event) => updateSettingsPercentage(event.target.value)} /><span>%</span></div>
                 {!providerStatus?.contextMaximum && <small>Percentage editing requires a live context maximum. Exact tokens remain editable.</small>}
                 <label htmlFor="settings-reserve-tokens">Exact token headroom</label>
-                <input id="settings-reserve-tokens" min="1" max="131072" step="1" type="number" value={settingsTokens} onChange={(event) => { setSettingsTokens(event.target.value); setSettingsStatus(null); const percentage = reservePercentage(Number(event.target.value), providerStatus?.contextMaximum ?? null); setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, '')) }} />
+                <input aria-describedby={settingsTokenError ? 'settings-reserve-tokens-error' : undefined} aria-invalid={Boolean(settingsTokenError)} id="settings-reserve-tokens" min="1" max="131072" step="1" type="number" value={settingsTokens} onChange={(event) => { setSettingsTokens(event.target.value); setSettingsError(null); setSettingsStatus(null); const percentage = reservePercentage(Number(event.target.value), providerStatus?.contextMaximum ?? null); setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, '')) }} />
+                {settingsTokenError && <small className="field-error" id="settings-reserve-tokens-error">{settingsTokenError}</small>}
                 <p className="settings-conversion"><strong>{Number(settingsTokens || 0).toLocaleString()} tokens</strong>{providerStatus?.contextMaximum ? ` of ${providerStatus.contextMaximum.toLocaleString()} (${reservePercentage(Number(settingsTokens), providerStatus.contextMaximum)?.toFixed(2)}%)` : ' · live percentage unavailable'}</p>
                 <fieldset className="settings-timeouts">
                   <legend>Conversation summary slots</legend>
                   <label htmlFor="settings-archive-summary-characters">Archive summary target</label>
-                  <div className="settings-input-suffix"><input id="settings-archive-summary-characters" min="512" max="32768" step="1" type="number" value={settingsArchiveSummaryCharacters} onChange={(event) => { setSettingsArchiveSummaryCharacters(event.target.value); setSettingsStatus(null) }} /><span>chars</span></div>
+                  <div className="settings-input-suffix"><input aria-describedby={settingsArchiveError ? 'settings-archive-summary-characters-error' : undefined} aria-invalid={Boolean(settingsArchiveError)} id="settings-archive-summary-characters" min="512" max="32768" step="1" type="number" value={settingsArchiveSummaryCharacters} onChange={(event) => { setSettingsArchiveSummaryCharacters(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>chars</span></div>
+                  {settingsArchiveError && <small className="field-error" id="settings-archive-summary-characters-error">{settingsArchiveError}</small>}
                   <small>Older summaries roll into this bounded slot. Default: 4,096 characters.</small>
                   <label htmlFor="settings-recent-summary-characters">Recent summary target</label>
-                  <div className="settings-input-suffix"><input id="settings-recent-summary-characters" min="512" max="32768" step="1" type="number" value={settingsRecentSummaryCharacters} onChange={(event) => { setSettingsRecentSummaryCharacters(event.target.value); setSettingsStatus(null) }} /><span>chars</span></div>
+                  <div className="settings-input-suffix"><input aria-describedby={settingsRecentError ? 'settings-recent-summary-characters-error' : undefined} aria-invalid={Boolean(settingsRecentError)} id="settings-recent-summary-characters" min="512" max="32768" step="1" type="number" value={settingsRecentSummaryCharacters} onChange={(event) => { setSettingsRecentSummaryCharacters(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>chars</span></div>
+                  {settingsRecentError && <small className="field-error" id="settings-recent-summary-characters-error">{settingsRecentError}</small>}
                   <small>Newly compacted verbatim context enters this slot. Default: 8,192 characters. Each target permits up to 15% model spill before trimming.</small>
                 </fieldset>
                 <fieldset className="settings-timeouts">
                   <legend>Native exec runtime limits</legend>
                   <label htmlFor="settings-foreground-exec-seconds">Foreground command limit</label>
-                  <div className="settings-input-suffix"><input id="settings-foreground-exec-seconds" min="1" max="86400" step="1" type="number" value={settingsForegroundExecSeconds} onChange={(event) => { setSettingsForegroundExecSeconds(event.target.value); setSettingsStatus(null) }} /><span>sec</span></div>
+                  <div className="settings-input-suffix"><input aria-describedby={settingsForegroundError ? 'settings-foreground-exec-seconds-error' : undefined} aria-invalid={Boolean(settingsForegroundError)} id="settings-foreground-exec-seconds" min="1" max="86400" step="1" type="number" value={settingsForegroundExecSeconds} onChange={(event) => { setSettingsForegroundExecSeconds(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>sec</span></div>
+                  {settingsForegroundError && <small className="field-error" id="settings-foreground-exec-seconds-error">{settingsForegroundError}</small>}
                   <small>Applies to an exec call that waits for completion. Default: 900 seconds (15 minutes).</small>
                   <label htmlFor="settings-background-exec-seconds">Background job limit</label>
-                  <div className="settings-input-suffix"><input id="settings-background-exec-seconds" min="1" max="604800" step="1" type="number" value={settingsBackgroundExecSeconds} onChange={(event) => { setSettingsBackgroundExecSeconds(event.target.value); setSettingsStatus(null) }} /><span>sec</span></div>
+                  <div className="settings-input-suffix"><input aria-describedby={settingsBackgroundError ? 'settings-background-exec-seconds-error' : undefined} aria-invalid={Boolean(settingsBackgroundError)} id="settings-background-exec-seconds" min="1" max="604800" step="1" type="number" value={settingsBackgroundExecSeconds} onChange={(event) => { setSettingsBackgroundExecSeconds(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>sec</span></div>
+                  {settingsBackgroundError && <small className="field-error" id="settings-background-exec-seconds-error">{settingsBackgroundError}</small>}
                   <small>Applies when exec queues a durable background job. Default: 3,600 seconds (1 hour).</small>
                   <label htmlFor="settings-interactive-session-limit">Concurrent interactive terminals</label>
-                  <input id="settings-interactive-session-limit" min="1" max="8" step="1" type="number" value={settingsInteractiveSessionLimit} onChange={(event) => { setSettingsInteractiveSessionLimit(event.target.value); setSettingsStatus(null) }} />
+                  <input aria-describedby={settingsInteractiveError ? 'settings-interactive-session-limit-error' : undefined} aria-invalid={Boolean(settingsInteractiveError)} id="settings-interactive-session-limit" min="1" max="8" step="1" type="number" value={settingsInteractiveSessionLimit} onChange={(event) => { setSettingsInteractiveSessionLimit(event.target.value); setSettingsError(null); setSettingsStatus(null) }} />
+                  {settingsInteractiveError && <small className="field-error" id="settings-interactive-session-limit-error">{settingsInteractiveError}</small>}
                   <small>Maximum active interactive terminals in one run. Default: 3. Lower values affect new starts without stopping existing terminals.</small>
                 </fieldset>
-                {settingsStatus && <p className="settings-success" role="status">{settingsStatus}</p>}
-                <button disabled={settingsSaving
-                  || validateReservedCompletionTokens(Number(settingsTokens), providerStatus?.contextMaximum ?? null) !== null
-                  || validateExecTimeoutSeconds(Number(settingsForegroundExecSeconds), 'foreground') !== null
-                  || validateExecTimeoutSeconds(Number(settingsBackgroundExecSeconds), 'background') !== null
-                  || validateInteractiveSessionLimit(Number(settingsInteractiveSessionLimit)) !== null
-                  || validateSummaryTargetCharacters(Number(settingsArchiveSummaryCharacters), 'archive') !== null
-                  || validateSummaryTargetCharacters(Number(settingsRecentSummaryCharacters), 'recent') !== null
-                  || Number(settingsRecentSummaryCharacters) < Number(settingsArchiveSummaryCharacters)} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
+                {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
+                <button disabled={settingsSaving} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
               </>}
-                </form>
-              </section>
-              <section aria-labelledby="storage-governance-title">
-                <WorkspaceHeader eyebrow="Durability" meta="Bounded cleanup without age-only memory loss." title="Storage governance" titleId="storage-governance-title" />
-                <div className={`${workspaceClasses.surface} storage-governance`}>
+              </form>
+              <section aria-labelledby="storage-governance-title" className={`${workspaceClasses.surface} storage-governance`}>
+                  <WorkspaceSurfaceHeader description="Bounded cleanup without age-only memory loss." meta="Durability" title="Storage governance" titleId="storage-governance-title" />
                   {storageLoading && <p className="muted" role="status">Inspecting durable storage…</p>}
                   {storageError && <p className="error" role="alert">{storageError}</p>}
                   {!storageLoading && storageStatus && <>
@@ -3627,10 +3721,9 @@ export function App() {
                     </dl>
                     <p className="storage-policy-note"><strong>Currently eligible:</strong> {storageStatus.eligibleSemanticIndexCount.toLocaleString()} fully dreamed and consolidated semantic indexes; {storageStatus.eligibleStagedFileCount.toLocaleString()} abandoned staged files ({compactByteCount(storageStatus.eligibleStagedFileBytes)}); {storageStatus.eligibleChannelPayloadCount.toLocaleString()} duplicate channel payloads. Eligibility requires both age and lifecycle proof.</p>
                   </>}
-                </div>
               </section>
-            </div>
-          </section>
+            </WorkspaceBody>
+          </WorkspaceContent>
         </WorkspaceFrame>
         ),
         agents: () => (
@@ -3638,9 +3731,9 @@ export function App() {
           labelledBy="agents-title"
           view="agents"
           rail={(
-          <aside className={`${workspaceClasses.pane} ${workspaceClasses.rail}`} aria-label="Agent directory">
+          <WorkspaceRail label="Agent directory">
             <WorkspaceHeader
-              actions={<span className="count-badge" aria-label={`${agents.length} agents`}>{agents.length}</span>}
+              actions={<span className="count-badge" aria-label={`${agents.length} ${agents.length === 1 ? 'agent' : 'agents'}`}>{agents.length}</span>}
               eyebrow="Workspace"
               title="Agents"
               titleId="agents-title"
@@ -3649,7 +3742,12 @@ export function App() {
               aria-controls="agent-create-panel"
               aria-expanded={createAgentOpen}
               className="rail-action"
-              onClick={() => setCreateAgentOpen((open) => !open)}
+              id="agent-create-toggle"
+              onClick={() => {
+                const opening = !createAgentOpen
+                setCreateAgentOpen(opening)
+                window.requestAnimationFrame(() => document.getElementById(opening ? 'new-agent-name' : 'agent-create-toggle')?.focus())
+              }}
               type="button"
             >
               <span className="rail-action-icon" aria-hidden="true">+</span>
@@ -3657,10 +3755,14 @@ export function App() {
               <span className="row-arrow" aria-hidden="true">{createAgentOpen ? '−' : '›'}</span>
             </button>
             <div className="rail-form" hidden={!createAgentOpen} id="agent-create-panel">
-              <div className="surface-header">
-                <div><strong>New agent</strong><small>Start with a name; instructions are optional.</small></div>
-                <button className="icon-button" aria-label="Close new agent form" onClick={() => setCreateAgentOpen(false)} type="button">×</button>
-              </div>
+              <WorkspaceSurfaceHeader
+                actions={<button className="icon-button" aria-label="Close new agent form" onClick={() => {
+                  setCreateAgentOpen(false)
+                  window.requestAnimationFrame(() => document.getElementById('agent-create-toggle')?.focus())
+                }} type="button">×</button>}
+                description="Start with a name; instructions are optional."
+                title="New agent"
+              />
               <form aria-label="Create agent" className={workspaceClasses.form} onSubmit={createAgent}>
                 <label htmlFor="new-agent-name">Name <span className="agent-required">required</span></label>
                 <input autoComplete="off" id="new-agent-name" maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} />
@@ -3691,10 +3793,10 @@ export function App() {
                 </button>
               ))}
             </div>
-          </aside>
+          </WorkspaceRail>
           )}
         >
-          <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`}>
+          <WorkspaceContent label="Agent editor">
             {selectedAgent ? (
               <>
                 <form aria-labelledby="agent-editor-title" className="content-form" onSubmit={updateAgent}>
@@ -3711,27 +3813,18 @@ export function App() {
                       </button>
                     </>}
                   />
-                  <div className="agent-identity-strip">
-                      <span className="agent-avatar" aria-hidden="true">{selectedAgent.name.trim().charAt(0).toUpperCase() || 'A'}</span>
-                      <span>Identity and instructions</span>
-                  </div>
-                  <div className="workspace-body agent-editor-body">
+                  <WorkspaceBody className="agent-editor-body">
                     <section className={`${workspaceClasses.surface} agent-identity-surface`} aria-labelledby="agent-identity-title">
-                      <div className="surface-header">
-                        <div><h3 id="agent-identity-title">Identity</h3><small>The display name used throughout Harness.</small></div>
-                      </div>
+                      <WorkspaceSurfaceHeader description="The display name used throughout Harness." title="Identity" titleId="agent-identity-title" />
                       <label htmlFor="edit-agent-name">Agent name <span className="agent-required">required</span></label>
                       <input autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
                     </section>
                     <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
-                      <div className="surface-header">
-                        <div><h3 id="agent-prompt-title">System prompt</h3><small>Core instructions applied to every conversation with this agent.</small></div>
-                        <span>{editSystemPrompt.length.toLocaleString()} / 10,000</span>
-                      </div>
+                      <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent." meta={`${editSystemPrompt.length.toLocaleString()} / 10,000`} title="System prompt" titleId="agent-prompt-title" />
                       <label className="agent-visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
                       <textarea id="edit-agent-prompt" maxLength={10000} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
                     </section>
-                  </div>
+                  </WorkspaceBody>
                 </form>
                 <details className="agent-danger-zone">
                   <summary><span><strong>Danger zone</strong><small>Permanent agent removal</small></span><span aria-hidden="true">›</span></summary>
@@ -3744,12 +3837,12 @@ export function App() {
                 </details>
               </>
             ) : (
-              <div className="workspace-empty">
-                <h2>{loadingAgents ? 'Loading agents…' : 'No agent selected'}</h2>
-                <p className="muted">{loadingAgents ? 'The editor will be ready shortly.' : 'Select an agent or create a new one.'}</p>
-              </div>
+              <WorkspaceEmptyState
+                description={loadingAgents ? 'The editor will be ready shortly.' : 'Select an agent or create a new one.'}
+                title={loadingAgents ? 'Loading agents…' : 'No agent selected'}
+              />
             )}
-          </section>
+          </WorkspaceContent>
         </WorkspaceFrame>
         ),
         chat: () => (
@@ -3757,9 +3850,9 @@ export function App() {
         labelledBy="conversations-title"
         view="chat"
         rail={(
-        <aside className={`${workspaceClasses.pane} ${workspaceClasses.rail}`} aria-labelledby="conversations-title">
+        <WorkspaceRail labelledBy="conversations-title">
           <WorkspaceHeader
-            actions={<span className="count-badge">{conversations.length}</span>}
+            actions={<span className="count-badge" aria-label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`}>{conversations.length}</span>}
             title="Conversations"
             titleId="conversations-title"
           />
@@ -3786,16 +3879,15 @@ export function App() {
             </div>
           </>}
           {!selectedAgent && (
-            <div className="empty-state padded">
-              <p className="muted">No agent is available for chat.</p>
+            <WorkspaceEmptyState description="Create an agent before starting a conversation." headingLevel="h3" title="No agent available">
               <button onClick={() => selectView('agents')} type="button">Go to Agents</button>
-            </div>
+            </WorkspaceEmptyState>
           )}
           {selectedAgent && (
             <>
               <p className="context-label">For {selectedAgent.name}</p>
               <div className={workspaceClasses.list}>
-                {loadingConversations && <p className="muted">Loading conversations…</p>}
+                {loadingConversations && <p className="muted" role="status">Loading conversations…</p>}
                 {!loadingConversations && conversations.length === 0 && <p className="muted">No conversations yet.</p>}
                 {conversations.map((conversation) => (
                   <button
@@ -3837,7 +3929,7 @@ export function App() {
                   </form>
                 </details>
               )}
-              <details className="conversation-controls create-controls">
+              <details className="conversation-controls">
                 <summary>New conversation</summary>
                 <form className="create-form" onSubmit={createConversation}>
                   <label>
@@ -3854,10 +3946,10 @@ export function App() {
               </details>
             </>
           )}
-        </aside>
+        </WorkspaceRail>
         )}
       >
-        <section className={`${workspaceClasses.pane} ${workspaceClasses.content}`} aria-labelledby="messages-title">
+        <WorkspaceContent labelledBy="messages-title">
           <WorkspaceHeader
             eyebrow="Messages"
             title={selectedConversation?.title ?? 'No conversation selected'}
@@ -3943,7 +4035,6 @@ export function App() {
           )}
           <div
             className="messages"
-            aria-live="polite"
             onScroll={(event) => {
               userScrollPendingRef.current = false
               chatScrollStateRef.current = updateChatScrollFromUser(
@@ -3961,7 +4052,7 @@ export function App() {
           >
             <div ref={messagesContentRef}>
               {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
-              {selectedConversation && loadingMessages && <p className="muted">Loading messages…</p>}
+              {selectedConversation && loadingMessages && <p className="muted" role="status">Loading messages…</p>}
               {selectedConversation && !loadingMessages && messages.length === 0
                 && reasoningMessages.length === 0 && toolExecutions.length === 0
                 && visibleToolCallStarts.length === 0
@@ -4076,7 +4167,7 @@ export function App() {
                 <ConversationCompactionBubble compaction={latestFailedCompaction} />
               )}
               {providerActivityVisible && activeRun && (
-                <article className="provider-activity" aria-label="Assistant working">
+                <article className="provider-activity" aria-label="Assistant working" role="status">
                   <div className="message-header"><strong>Assistant working…</strong></div>
                   <p>{activeRun.status === 'queued'
                     ? 'Waiting to start…'
@@ -4122,9 +4213,8 @@ export function App() {
               />
               <div className="attachment-controls">
                 <input
-                  aria-label="Choose files"
-                  className="attachment-input"
                   disabled={Boolean(editedQueuedTurn)}
+                  hidden
                   multiple
                   onChange={(event) => void uploadAttachments(event.target.files)}
                   ref={attachmentInputRef}
@@ -4170,7 +4260,7 @@ export function App() {
                   </span>
                 )}
                 {latestRun?.cacheWritePromptTokens !== null && latestRun?.cacheWritePromptTokens !== undefined && (
-                  <span className="status-detail">
+                  <span className="cache-status">
                     Prompt cache · {latestRun.cacheWritePromptTokens.toLocaleString()} written token{latestRun.cacheWritePromptTokens === 1 ? '' : 's'}
                   </span>
                 )}
@@ -4246,7 +4336,7 @@ export function App() {
               </button>
             </form>
           )}
-        </section>
+        </WorkspaceContent>
         <RuntimeInspector
           cancellingJobId={cancellingExecJobId}
           conversationId={selectedConversationId}
@@ -4264,6 +4354,7 @@ export function App() {
       </WorkspaceFrame>
         ),
       })}
-    </main>
+      </main>
+    </div>
   )
 }
