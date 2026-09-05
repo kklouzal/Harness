@@ -11,6 +11,122 @@ namespace Harness.Server.Tests;
 public sealed class ChannelTransportPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task NativeReplacementsPreserveAcknowledgedTailsAndPendingReceiptCapacity()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-replacement-budget-{Guid.NewGuid():N}", "Channel replacement budget"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            foreach (var operation in new[] { "edit", "delete", "edit_fits", "supersede", "supersede_fits", "edit_ack_race" })
+            {
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var accountId = Guid.NewGuid();
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                    JsonSerializer.SerializeToElement(new { }));
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                await inbox.ReceiveAsync(account, Envelope(operation, "allowed", "a"), CancellationToken.None);
+                var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                await CreateInboxWorker(factory, inbox).ProcessAsync(receipt, CancellationToken.None);
+                var runId = await ScalarAsync<Guid>(connectionString,
+                    "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+                var pendingContent = new string('p', 19_000);
+                var reservation = System.Text.Encoding.UTF8.GetByteCount("\n\n[User steering follow-up]\n" + pendingContent);
+                var slack = operation == "supersede_fits" ? 100 : 1;
+                const string tailPrefix = "\n\n[User steering follow-up]\nacknowledged ";
+                var tail = tailPrefix + new string('x',
+                    ConversationWakeStore.MaximumMessageBytes - reservation - slack - 1 - tailPrefix.Length);
+                var original = "a" + tail;
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var seed = new NpgsqlCommand("""
+                        UPDATE messages SET content=@content WHERE run_id=@run AND role='user';
+                        INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status)
+                        VALUES(gen_random_uuid(),@owner,@conversation,@run,'pending',@pending,'steer','pending');
+                        UPDATE runs SET status='running',started_at=clock_timestamp(),provider_type='llama.cpp'
+                        WHERE id=@run AND @running;
+                        """, connection);
+                    seed.Parameters.AddWithValue("content", original);
+                    seed.Parameters.AddWithValue("run", runId);
+                    seed.Parameters.AddWithValue("owner", owner.Id);
+                    seed.Parameters.AddWithValue("conversation", conversation.Id);
+                    seed.Parameters.AddWithValue("pending", pendingContent);
+                    seed.Parameters.AddWithValue("running", operation.StartsWith("supersede", StringComparison.Ordinal));
+                    await seed.ExecuteNonQueryAsync();
+                }
+                var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+                var mutation = new ChannelMessageMutationEnvelope("mutation:" + operation,
+                    operation == "delete" ? "delete" : "edit", operation, "server", "channel",
+                    operation == "delete" ? null : operation == "edit" ? "larger replacement" : "b");
+                if (operation == "edit_ack_race")
+                {
+                    await using var acknowledgement = new NpgsqlConnection(connectionString);
+                    await acknowledgement.OpenAsync();
+                    await using var acknowledgementTransaction = await acknowledgement.BeginTransactionAsync();
+                    await using (var hold = new NpgsqlCommand("SELECT id FROM messages WHERE run_id=@run AND role='user' FOR UPDATE", acknowledgement, acknowledgementTransaction))
+                    {
+                        hold.Parameters.AddWithValue("run", runId);
+                        await hold.ExecuteScalarAsync();
+                    }
+                    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    var pendingMutation = mutations.ReceiveAsync(account, mutation, deadline.Token);
+                    try
+                    {
+                        while (true)
+                        {
+                            await using var blocked = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", acknowledgement, acknowledgementTransaction);
+                            if (await blocked.ExecuteScalarAsync(deadline.Token) is true) break;
+                            await Task.Delay(10, deadline.Token);
+                        }
+                        var delivered = "\n\n[User steering follow-up]\n" + pendingContent;
+                        await using (var append = new NpgsqlCommand("""
+                            UPDATE messages SET content=content||@receipt WHERE run_id=@run AND role='user';
+                            UPDATE run_steering_requests SET delivery_status='delivered',delivered_at=clock_timestamp() WHERE run_id=@run;
+                            """, acknowledgement, acknowledgementTransaction))
+                        {
+                            append.Parameters.AddWithValue("receipt", delivered);
+                            append.Parameters.AddWithValue("run", runId);
+                            await append.ExecuteNonQueryAsync(deadline.Token);
+                        }
+                        await acknowledgementTransaction.CommitAsync(deadline.Token);
+                        tail += delivered;
+                        reservation = 0;
+                    }
+                    catch
+                    {
+                        await deadline.CancelAsync();
+                        await acknowledgementTransaction.RollbackAsync();
+                        try { await pendingMutation; } catch (OperationCanceledException) { }
+                        throw;
+                    }
+                    await pendingMutation;
+                }
+                else await mutations.ReceiveAsync(account, mutation, CancellationToken.None);
+                var actual = await ScalarAsync<string>(connectionString,
+                    "SELECT content FROM messages WHERE run_id=@id AND role='user'", runId);
+                var fits = operation.EndsWith("_fits", StringComparison.Ordinal) || operation == "edit_ack_race";
+                Assert.Equal(fits ? (operation.StartsWith("edit", StringComparison.Ordinal) ? "b" : "[Superseded by edited channel message.]") + tail : original, actual);
+                Assert.Equal(fits ? "applied" : "failed", await ScalarAsync<string>(connectionString,
+                    "SELECT status FROM channel_message_mutations WHERE source_event_id=@id", receipt.Id));
+                Assert.True(System.Text.Encoding.UTF8.GetByteCount(actual) + reservation <= ConversationWakeStore.MaximumMessageBytes);
+                Assert.Equal(operation == "edit_ack_race" ? "delivered" : "pending", await ScalarAsync<string>(connectionString,
+                    "SELECT delivery_status FROM run_steering_requests WHERE run_id=@id", runId));
+                if (operation == "delete")
+                    Assert.Equal("cancelled", await ScalarAsync<string>(connectionString, "SELECT status FROM runs WHERE id=@id", runId));
+                // Keep this fixture's subsequent inbox admissions independent.
+                await ExecuteAsync(connectionString, "UPDATE runs SET status='cancelled',completed_at=clock_timestamp() WHERE id=@id AND status IN ('queued','running')", runId);
+                if (operation == "supersede_fits")
+                    await ExecuteAsync(connectionString, "UPDATE channel_inbound_events SET status='ignored' WHERE id=@id", receipt.Id);
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task EditedSourceRejectsStaleCompletionAndRetryResults()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

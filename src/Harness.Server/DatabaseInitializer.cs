@@ -1319,6 +1319,11 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversation_wakes
             ADD COLUMN IF NOT EXISTS channel_origin_event_id uuid;
         ALTER TABLE conversation_wakes
+            ADD COLUMN IF NOT EXISTS steering_run_id uuid REFERENCES runs(id) ON DELETE SET NULL;
+        ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_kind_check;
+        ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_kind_check
+            CHECK (kind IN ('exec_job','timer','runtime'));
+        ALTER TABLE conversation_wakes
             DROP CONSTRAINT IF EXISTS conversation_wakes_delivery_kind_check;
         ALTER TABLE conversation_wakes
             ADD CONSTRAINT conversation_wakes_delivery_kind_check CHECK (
@@ -5146,6 +5151,80 @@ internal sealed class DatabaseInitializer(
                 name=btrim(name) AND char_length(name) BETWEEN 1 AND 200),
             applied_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
+
+        -- Version 3 tightens malformed attachment-prefix decoding. Existing frozen
+        -- page membership prevents ordinary dreaming admission from revisiting old
+        -- evidence, so invalidate that derived state once, through the same page
+        -- deletion trigger used for source edits. No canonical content is deleted.
+        DO $migration$
+        BEGIN
+            INSERT INTO harness_schema_migrations(name)
+            VALUES ('2026-09-05-attachment-projection-v3')
+            ON CONFLICT (name) DO NOTHING;
+            IF FOUND THEN
+                -- No-attachment projection returns the identical message content.
+                -- Promote those unchanged indexes and whole-page/legacy receipts
+                -- without spending provider calls to rediscover the same evidence.
+                UPDATE agent_memories memory SET index_version=3
+                WHERE memory.index_version=2 AND NOT EXISTS (
+                    SELECT 1 FROM message_attachments attachment
+                    WHERE attachment.message_id=memory.source_message_id);
+                UPDATE memory_dream_receipts receipt SET projection_version=3
+                WHERE receipt.projection_version=2
+                  AND NOT EXISTS (SELECT 1 FROM message_attachments attachment
+                      WHERE attachment.message_id=receipt.source_message_id)
+                  AND (receipt.page_id IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM memory_dream_page_messages item
+                      JOIN message_attachments attachment ON attachment.message_id=item.source_message_id
+                      WHERE item.page_id=receipt.page_id));
+                CREATE TEMP TABLE harness_projection_v3_sources ON COMMIT DROP AS
+                SELECT DISTINCT source_message_id FROM (
+                    SELECT item.source_message_id
+                    FROM memory_dream_page_messages item
+                    WHERE EXISTS (
+                        SELECT 1 FROM memory_dream_receipts receipt
+                        WHERE receipt.page_id=item.page_id AND receipt.projection_version < 3)
+                       OR (NOT EXISTS (
+                            SELECT 1 FROM memory_dream_receipts receipt
+                            WHERE receipt.page_id=item.page_id AND receipt.projection_version >= 3)
+                           AND EXISTS (
+                            SELECT 1 FROM memory_dream_page_messages sibling
+                            JOIN message_attachments attachment ON attachment.message_id=sibling.source_message_id
+                            WHERE sibling.page_id=item.page_id))
+                    UNION
+                    SELECT source_message_id FROM memory_dream_receipts WHERE projection_version < 3
+                    UNION
+                    SELECT retirement.source_message_id FROM memory_index_retirements retirement
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM memory_dream_receipts receipt
+                        WHERE receipt.source_message_id=retirement.source_message_id
+                          AND receipt.stage=3 AND receipt.projection_version >= 3)
+                ) stale;
+                PERFORM harness_note_dream_projection_change(source_message_id)
+                FROM harness_projection_v3_sources;
+                -- Also recover legacy retirements lacking page membership. The
+                -- existing page trigger performs the same recovery for page siblings.
+                INSERT INTO memory_index_jobs(source_message_id, memory_id)
+                SELECT retirement.source_message_id, retirement.memory_id
+                FROM memory_index_retirements retirement
+                JOIN harness_projection_v3_sources stale USING(source_message_id)
+                ON CONFLICT (source_message_id) DO UPDATE
+                SET memory_id=COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
+                    available_at=clock_timestamp(), locked_at=NULL, lease_id=NULL,
+                    last_error=NULL, updated_at=clock_timestamp();
+                DELETE FROM memory_index_retirements retirement
+                USING harness_projection_v3_sources stale
+                WHERE retirement.source_message_id=stale.source_message_id;
+                DELETE FROM memory_dream_pages page
+                WHERE EXISTS (
+                    SELECT 1 FROM memory_dream_page_messages item
+                    JOIN harness_projection_v3_sources stale USING(source_message_id)
+                    WHERE item.page_id=page.id);
+                DELETE FROM memory_dream_receipts WHERE projection_version < 3;
+            END IF;
+        END
+        $migration$;
+        ALTER TABLE memory_dream_receipts ALTER COLUMN projection_version SET DEFAULT 3;
 
         -- Conservatively recover the latest unanswered historical question. Internal
         -- wake and cron turns do not count as human answers. The migration marker is

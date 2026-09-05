@@ -67,6 +67,21 @@ export const toolBubblePresentation = (tool: {
 export const isTerminalToolStatus = (status: string): boolean =>
   status !== 'pending' && status !== 'running'
 
+export function reconcileToolExecutions<T extends Pick<SnapshotToolExecution, 'id' | 'requestedAt' | 'status'>>(
+  current: T[], updates: T[],
+): T[] {
+  const merged = new Map(current.map((tool) => [tool.id, tool]))
+  const phase = (tool: T) => tool.status === 'pending' ? 0 : tool.status === 'running' ? 1 : 2
+  for (const update of updates) {
+    const existing = merged.get(update.id)
+    // Buffered snapshots can predate REST completion. A tool execution never
+    // moves backwards; equal phases still accept refreshed output/metadata.
+    if (!existing || phase(update) >= phase(existing)) merged.set(update.id, update)
+  }
+  return [...merged.values()].sort((left, right) =>
+    left.requestedAt.localeCompare(right.requestedAt) || left.id.localeCompare(right.id))
+}
+
 export const toolGroupPresentation = (tools: readonly { status: string }[]) => {
   const count = tools.length
   const requests = `${count} tool request${count === 1 ? '' : 's'}`

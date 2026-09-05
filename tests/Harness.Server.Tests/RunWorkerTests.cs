@@ -761,9 +761,10 @@ public sealed class RunWorkerPostgreSqlTests
                     new[]
                     {
                         "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                        "context_status", "context_compact",
                         "file_list", "file_search", "file_read", "file_edit", "file_create",
                         "attach_file", "tts",
-                        "memory_search", "memory_get", "memory_edit",
+                        "memory_search", "memory_get", "memory_list", "memory_edit",
                         "cron_list", "cron_edit", "yield_until", "ask_user"
                     },
                     request.Tools!.Select(tool => tool.Name));
@@ -1518,9 +1519,10 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(new[]
             {
                 "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "attach_file", "tts",
-                "memory_search", "memory_get", "memory_edit", "cron_list", "cron_edit",
+                "memory_search", "memory_get", "memory_list", "memory_edit", "cron_list", "cron_edit",
                 "yield_until", "ask_user"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
@@ -3568,6 +3570,8 @@ public sealed class RunWorkerPostgreSqlTests
                 2 => Sse(HttpStatusCode.OK,
                     ToolStream("memory_get_neutral", MemoryTools.GetName,
                         JsonSerializer.Serialize(new { id = MemoryTools.StableId(page.Id) }))),
+                3 => Sse(HttpStatusCode.OK,
+                    ToolStream("memory_list_neutral", MemoryTools.ListName, "{\"limit\":3}")),
                 _ => Sse(HttpStatusCode.OK, TextStream("done"))
             })));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
@@ -3602,6 +3606,11 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal("The alpha editor preference is modal editing.",
                 memory.GetProperty("content").GetString());
             Assert.Equal(2, memory.EnumerateObject().Count());
+            using var list = JsonDocument.Parse(executions[2].ProviderResultContent!);
+            var recent = list.RootElement.GetProperty("memories").EnumerateArray().ToArray();
+            Assert.Equal(2, recent.Length);
+            Assert.Contains(recent, item => item.GetProperty("curation_status").GetString() == "pending");
+            Assert.Contains(recent, item => item.GetProperty("curation_status").GetString() == "curated");
             Assert.DoesNotContain("wiki", executions[0].ProviderResultContent!,
                 StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("candidate", executions[0].ProviderResultContent!,
@@ -3807,9 +3816,12 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.False(string.IsNullOrWhiteSpace(execution.ProviderResultContent));
             using var providerResult = JsonDocument.Parse(execution.ProviderResultContent);
             Assert.True(providerResult.RootElement.GetProperty("queued").GetBoolean());
+            Assert.True(providerResult.RootElement.GetProperty("saved").GetBoolean());
+            Assert.True(providerResult.RootElement.GetProperty("searchable_now").GetBoolean());
+            Assert.Equal("pending", providerResult.RootElement.GetProperty("curation_status").GetString());
             var candidateReference = providerResult.RootElement.GetProperty("id").GetString()!;
             var candidateId = Guid.Parse(candidateReference["memory:".Length..]);
-            Assert.Equal(2, providerResult.RootElement.EnumerateObject().Count());
+            Assert.Equal(5, providerResult.RootElement.EnumerateObject().Count());
             using var receiptResult = JsonDocument.Parse(executions[1].ProviderResultContent!);
             Assert.True(receiptResult.RootElement.GetProperty("found").GetBoolean());
             var remembered = receiptResult.RootElement.GetProperty("memory");

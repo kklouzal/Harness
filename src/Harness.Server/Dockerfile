@@ -40,11 +40,32 @@ RUN apt-get update \
     && test "$(/usr/local/bin/codex --version)" = "codex-cli ${CODEX_VERSION}" \
     && rm -rf /tmp/codex.tar.gz "$CODEX_BINARY" /var/lib/apt/lists/*
 
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS language-tools
+ARG RUST_VERSION=1.98.1
+ARG RUST_SHA256=5326b36c53de11d148c8f8dab6553a3d1006c2cfd32123683073fad3c302605b
+ARG GO_VERSION=1.27.1
+ARG GO_SHA256=63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+    && mkdir /tmp/rust \
+    && curl --fail --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 300 --output /tmp/rust.tar.xz \
+        "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-x86_64-unknown-linux-gnu.tar.xz" \
+    && echo "${RUST_SHA256}  /tmp/rust.tar.xz" | sha256sum --check --strict \
+    && tar -xJf /tmp/rust.tar.xz --strip-components=1 -C /tmp/rust \
+    && /tmp/rust/install.sh --prefix=/opt/harness-rust --disable-ldconfig \
+        --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu,rustfmt-preview,clippy-preview \
+    && curl --fail --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 300 --output /tmp/go.tar.gz \
+        "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+    && echo "${GO_SHA256}  /tmp/go.tar.gz" | sha256sum --check --strict \
+    && tar -xzf /tmp/go.tar.gz -C /opt \
+    && /opt/harness-rust/bin/rustc --version && /opt/go/bin/go version
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS exec-runtime
 WORKDIR /app
 USER root
 COPY --from=browser-tools /usr/local /usr/local
 COPY --from=browser-tools /opt/harness-browser /opt/harness-browser
+COPY --from=language-tools /opt/harness-rust /opt/harness-rust
+COPY --from=language-tools /opt/go /opt/go
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         bash \
@@ -54,6 +75,7 @@ RUN apt-get update \
         cmake \
         curl \
         dnsutils \
+        default-jdk-headless \
         ffmpeg \
         fd-find \
         file \
@@ -98,7 +120,11 @@ COPY src/Harness.ExecLauncher/launcher.c /tmp/harness-exec-launcher.c
 RUN gcc -O2 -Wall -Wextra -Werror -static -s \
         -o /app/harness-exec-launcher /tmp/harness-exec-launcher.c \
     && rm /tmp/harness-exec-launcher.c
-RUN mkdir -p /workspaces /run/harness-exec
+RUN mkdir -p /workspaces /run/harness-exec \
+    && for tool in cargo rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy; do \
+        ln -s "/opt/harness-rust/bin/$tool" "/usr/local/bin/$tool"; done \
+    && ln -s /opt/go/bin/go /usr/local/bin/go \
+    && ln -s /opt/go/bin/gofmt /usr/local/bin/gofmt
 COPY --from=build /app .
 ENV HARNESS_EXEC_WORKSPACE_ROOT=/workspaces
 ENV HARNESS_EXEC_RUNTIME_SOCKET=/run/harness-exec/runtime.sock

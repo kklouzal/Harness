@@ -22,6 +22,13 @@ internal sealed record PlaywrightDaemonSession(
     string RuntimeSession,
     DateTimeOffset StartedAt);
 
+internal sealed record PlaywrightSessionClosed(
+    Guid AgentId,
+    Guid ConversationId,
+    string Session,
+    string Reason,
+    DateTimeOffset OccurredAt);
+
 internal static class PlaywrightPageRunner
 {
     private const string NodeExecutable = "/usr/local/bin/node";
@@ -243,7 +250,7 @@ internal static class PlaywrightPageRunner
     }
 
     private static string Bound(string value) =>
-        value.Length <= ExecTool.MaxErrorLength ? value : value[..ExecTool.MaxErrorLength];
+        TextBounds.Truncate(value, ExecTool.MaxErrorLength);
 
     internal static async Task<bool> TerminateSessionBestEffortAsync(
         string workspace,
@@ -407,11 +414,11 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
 {
     internal const int MaximumSessionsPerConversation = 2;
     internal const int MaximumSessions = 8;
-    internal static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(PlaywrightPageTool.DefaultIdleMinutes);
     internal static readonly TimeSpan UnmanagedSessionLifetime = TimeSpan.FromHours(24);
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
     private const string MissingSessionError =
-        "Browser session is not open. It may have expired after 10 idle minutes or an execution-runtime restart; call playwright_page with action 'open', then state_load if state was saved.";
+        "Browser session is not open. It may have expired while idle or across an execution-runtime restart; call 'open', or 'state_load' with saved state to reopen it.";
 
     private readonly WorkspaceSettings _workspaces;
     private readonly TimeProvider _timeProvider;
@@ -421,6 +428,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     private readonly Func<IReadOnlyList<PlaywrightDaemonSession>> _listDaemonSessions;
     private readonly Func<PlaywrightDaemonSession, Task<bool>> _terminateDaemon;
     private readonly ILogger? _logger;
+    private readonly Action<PlaywrightSessionClosed>? _sessionClosed;
     private readonly object _sync = new();
     private readonly Dictionary<SessionKey, SessionEntry> _sessions = [];
     private readonly CancellationTokenSource _shutdown = new();
@@ -435,7 +443,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         Func<string, string, Task<bool>>? terminateSession = null,
         Func<IReadOnlyList<PlaywrightDaemonSession>>? listDaemonSessions = null,
         Func<PlaywrightDaemonSession, Task<bool>>? terminateDaemon = null,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        Action<PlaywrightSessionClosed>? sessionClosed = null)
     {
         _workspaces = workspaces;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -449,6 +458,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                            ?? (session => PlaywrightPageRunner.TerminateDaemonBestEffortAsync(
                                session, _workspaces.RootPath));
         _logger = logger;
+        _sessionClosed = sessionClosed;
         _sweeper = startSweeper ? SweepLoopAsync() : Task.CompletedTask;
     }
 
@@ -470,7 +480,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                     entry = new SessionEntry(_timeProvider.GetUtcNow());
                     ephemeralClose = true;
                 }
-                else if (arguments.Action != "open")
+                else if (arguments.Action is not ("open" or "state_load"))
                     return ResourceResult(arguments, "failed", MissingSessionError);
                 else if (_sessions.Count >= MaximumSessions)
                     return ResourceResult(arguments, "resource_limit", $"The execution runtime already has {MaximumSessions} native browser sessions open. Close an idle session before retrying.");
@@ -486,13 +496,14 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                 }
             }
             if (entry.IdleClosing)
-                return ResourceResult(arguments, "failed", "Browser session is closing after being idle. Open it again.");
+                return ResourceResult(arguments, "failed", "Browser session is closing after being idle. Retry open or state_load after cleanup finishes.");
             entry.Users++;
             entry.LastUsed = _timeProvider.GetUtcNow();
         }
 
         var gateHeld = false;
         var runnerStarted = false;
+        var restoringClosedSession = false;
         string? workspace = null;
         try
         {
@@ -500,16 +511,27 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             gateHeld = true;
             lock (_sync)
             {
-                if (arguments.Action is not ("open" or "close") && !entry.Open)
+                if (arguments.Action is not ("open" or "close" or "state_load") && !entry.Open)
                     return ResourceResult(arguments, "failed", MissingSessionError);
+                restoringClosedSession = arguments.Action == "state_load" && !entry.Open;
             }
             workspace = _workspaces.EnsureAgentWorkspace(agentId);
             runnerStarted = true;
-            var result = await _runner(
-                workspace, conversationId, arguments, cancellationToken);
+            PlaywrightPageResult result;
+            if (restoringClosedSession)
+            {
+                result = await _runner(workspace, conversationId,
+                    new PlaywrightPageTool.Arguments("open", Session: arguments.Session),
+                    cancellationToken);
+                result = result.Status == "succeeded"
+                    ? await _runner(workspace, conversationId, arguments, cancellationToken)
+                    : result with { Action = "state_load" };
+            }
+            else
+                result = await _runner(workspace, conversationId, arguments, cancellationToken);
             var oversizedOpen = arguments.Action == "open"
                                 && result.Status == "output_limit_exceeded";
-            var cleanupRequired = arguments.Action == "open"
+            var cleanupRequired = (arguments.Action == "open" || restoringClosedSession)
                                       && result.Status != "succeeded"
                                       && !oversizedOpen
                                   || arguments.Action == "close"
@@ -519,19 +541,22 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             lock (_sync)
             {
                 entry.LastUsed = _timeProvider.GetUtcNow();
-                if (arguments.Action == "open")
+                if (arguments.Action == "open" || restoringClosedSession)
                     entry.Open = result.Status == "succeeded" || oversizedOpen || !cleanupClosed;
                 else if (arguments.Action == "close")
                     entry.Open = result.Status != "succeeded" && !cleanupClosed;
+                if (result.Status == "succeeded" && arguments.IdleMinutes is { } idleMinutes)
+                    entry.IdleLifetime = TimeSpan.FromMinutes(idleMinutes);
             }
             return result.Status == "timed_out"
+                   && entry.Open
                    && arguments.Action is not ("open" or "close")
                 ? WithRetainedSessionGuidance(result)
                 : result;
         }
         catch
         {
-            if (runnerStarted && arguments.Action is "open" or "close")
+            if (runnerStarted && (arguments.Action is "open" or "close" || restoringClosedSession))
             {
                 var interruptedClosed = await CloseSessionBestEffortAsync(
                     workspace!, conversationId, arguments.Session);
@@ -607,7 +632,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         {
             candidates = _sessions
                 .Where(pair => pair.Value.Open
-                               && now - pair.Value.LastUsed >= IdleTimeout)
+                               && now - pair.Value.LastUsed >= pair.Value.IdleLifetime)
                 .Select(pair => pair.Key)
                 .ToArray();
         }
@@ -618,7 +643,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             {
                 if (!_sessions.TryGetValue(key, out entry)
                     || !entry.Open
-                    || now - entry.LastUsed < IdleTimeout
+                    || now - entry.LastUsed < entry.IdleLifetime
                     || entry.IdleClosing)
                     continue;
                 entry.IdleClosing = true;
@@ -626,13 +651,14 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             }
             var gateHeld = false;
             var removed = false;
+            var closureConfirmed = false;
             try
             {
                 await entry.Gate.WaitAsync(cancellationToken);
                 gateHeld = true;
                 lock (_sync)
                 {
-                    if (!entry.Open || now - entry.LastUsed < IdleTimeout)
+                    if (!entry.Open || now - entry.LastUsed < entry.IdleLifetime)
                     {
                         entry.IdleClosing = false;
                         continue;
@@ -645,6 +671,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                     string.IsNullOrEmpty(key.Session) ? null : key.Session,
                     cancellationToken);
                 lock (_sync) entry.Open = !closed;
+                closureConfirmed = closed;
             }
             catch (Exception exception) when (IsOperationalFailure(exception))
             {
@@ -666,6 +693,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                 if (gateHeld) entry.Gate.Release();
                 if (removed) entry.Gate.Dispose();
             }
+            if (closureConfirmed)
+                ReportClosed(key, "idle");
         }
         await SweepUnmanagedSessionsAsync(now, cancellationToken);
     }
@@ -776,8 +805,10 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             try
             {
                 var workspace = _workspaces.EnsureAgentWorkspace(key.AgentId);
-                _ = await _runner(
+                var result = await _runner(
                     workspace, key.ConversationId, close, timeout.Token);
+                if (result.Status == "succeeded")
+                    ReportClosed(key, "runtime_shutdown");
             }
             catch (OperationCanceledException)
             {
@@ -798,6 +829,12 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         _shutdown.Dispose();
     }
 
+    private void ReportClosed(SessionKey key, string reason) =>
+        _sessionClosed?.Invoke(new PlaywrightSessionClosed(
+            key.AgentId, key.ConversationId,
+            string.IsNullOrEmpty(key.Session) ? "default" : key.Session,
+            reason, _timeProvider.GetUtcNow()));
+
     private static PlaywrightPageResult ResourceResult(
         PlaywrightPageTool.Arguments arguments,
         string status,
@@ -817,9 +854,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             return result with { Error = guidance };
 
         var prefixLength = Math.Max(0, ExecTool.MaxErrorLength - guidance.Length - 1);
-        var prefix = result.Error.Length <= prefixLength
-            ? result.Error
-            : result.Error[..prefixLength];
+        var prefix = TextBounds.Truncate(result.Error, prefixLength);
         return result with { Error = $"{prefix} {guidance}" };
     }
 
@@ -835,6 +870,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     {
         internal SemaphoreSlim Gate { get; } = new(1, 1);
         internal DateTimeOffset LastUsed { get; set; } = lastUsed;
+        internal TimeSpan IdleLifetime { get; set; } = IdleTimeout;
         internal int Users { get; set; }
         internal bool Open { get; set; }
         internal bool IdleClosing { get; set; }

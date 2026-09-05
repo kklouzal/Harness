@@ -26,6 +26,9 @@ public sealed class RuntimeContextStatusTests
         Assert.Contains("thinking=provider-default", reached, StringComparison.Ordinal);
         Assert.Contains("threshold reached", reached, StringComparison.Ordinal);
         Assert.DoesNotContain("tokens remain", reached, StringComparison.Ordinal);
+        Assert.Contains("not the model context limit or a deadline", below, StringComparison.Ordinal);
+        Assert.Contains("does not include ongoing generation", below, StringComparison.Ordinal);
+        Assert.Contains("context_status", reached, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -263,6 +266,7 @@ public sealed class RuntimeContextStatusTests
         var runtime = Assert.Single(first.Messages, message =>
             message.Kind == HarnessMessageKind.RuntimeInstruction);
         Assert.Contains("100 / 1,000 tokens (10.0%)", runtime.Content, StringComparison.Ordinal);
+        Assert.Contains("Exec cgroup: unknown / unknown / unknown", runtime.Content, StringComparison.Ordinal);
     }
 
     [Fact]

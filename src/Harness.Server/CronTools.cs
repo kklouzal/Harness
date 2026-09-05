@@ -277,18 +277,31 @@ internal static class CronTools
         out string? error)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var property in root.EnumerateObject())
+        try
         {
-            if (!allowed.Contains(property.Name))
+            foreach (var property in root.EnumerateObject())
             {
-                error = $"{toolName} arguments contain unsupported property '{property.Name}'.";
-                return false;
+                var name = property.Name;
+                if (!allowed.Contains(name))
+                {
+                    error = $"{toolName} arguments contain unsupported property '{name}'.";
+                    return false;
+                }
+                if (!seen.Add(name))
+                {
+                    error = $"{toolName} arguments contain duplicate property '{name}'.";
+                    return false;
+                }
+                // JsonDocument defers escaped-surrogate validation until decoding.
+                // Decode flat string fields here so later getters cannot escape TryParse.
+                if (property.Value.ValueKind == JsonValueKind.String)
+                    _ = property.Value.GetString();
             }
-            if (!seen.Add(property.Name))
-            {
-                error = $"{toolName} arguments contain duplicate property '{property.Name}'.";
-                return false;
-            }
+        }
+        catch (InvalidOperationException)
+        {
+            error = $"{toolName} arguments must contain valid Unicode.";
+            return false;
         }
         error = null;
         return true;

@@ -124,6 +124,11 @@ internal static class YieldUntilTool
             error = "yield_until arguments were not valid JSON.";
             return false;
         }
+        catch (InvalidOperationException)
+        {
+            error = "yield_until arguments must contain valid Unicode.";
+            return false;
+        }
     }
 
     internal static bool TryResolveWakeAt(

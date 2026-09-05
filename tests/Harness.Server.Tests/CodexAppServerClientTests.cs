@@ -636,6 +636,33 @@ public sealed class CodexAppServerClientTests
         Assert.False(thread.AcceptsRequest(other));
     }
 
+    [Fact]
+    public async Task CollectorRetainsRequestAccountingUntilExplicitAcknowledgementAfterLaterTerminal()
+    {
+        var process = new FakeProcess(candidate => candidate.ServerLifetime);
+        await using var connection = new CodexAppServerConnection(process);
+        using var collector = connection.CollectProtocolNotifications("thread-1");
+        using var waits = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var requestRead = collector.ReadServerRequestAsync(waits.Token).AsTask();
+        var terminalRead = collector.ReadAsync(waits.Token).AsTask();
+        var parameters = JsonSerializer.SerializeToElement(new { threadId = "thread-1" });
+        Assert.True(collector.TryWrite(new SequencedServerRequest(1,
+            new(JsonSerializer.SerializeToElement("queued"), "item/tool/call", parameters))));
+        Assert.True(collector.TryWrite(new SequencedNotification(2,
+            new("turn/completed", parameters))));
+
+        var terminal = await terminalRead;
+        Assert.False(collector.HasReceivedAfter(terminal.Sequence));
+        // Reading the later terminal cannot prove the earlier request was handled,
+        // regardless of when the separate request-read continuation gets scheduled.
+        Assert.True(collector.HasUnprocessedRequests);
+        var request = await requestRead;
+        Assert.True(collector.HasUnprocessedRequests);
+        collector.AcknowledgeRequest(request.Sequence);
+        Assert.False(collector.HasUnprocessedRequests);
+        collector.AcknowledgeNotification(terminal.Sequence);
+    }
+
     [Theory]
     [InlineData("http://auth.example.test/device", "ABCD-EFGH")]
     [InlineData("https://auth.example.test/device", "oversized")]
@@ -1563,6 +1590,172 @@ public sealed class CodexAppServerClientTests
 
         await toolObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Contains(result.Events, value => value.CallId == "call-1");
+    }
+
+    [Theory]
+    [InlineData("interrupted", false, false)]
+    [InlineData("interrupted", true, false)]
+    [InlineData("completed", false, false)]
+    [InlineData("completed", true, false)]
+    [InlineData("completed", false, true)]
+    [InlineData("completed", true, true)]
+    public async Task RuntimeSettlesContextCheckpointAndRejectsQueuedSideEffects(
+        string terminalStatus, bool queueAfterTerminal, bool rejectInterrupt)
+    {
+        var rejected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-checkpoint" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-checkpoint", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { method = "item/completed", @params = new { threadId = "thread-checkpoint", turnId = "turn-checkpoint", item = new { id = "before", type = "agentMessage", text = "checkpoint explanation" } } });
+            await process.WriteServerMessageAsync(new { id = "compact", method = "item/tool/call", @params = new { threadId = "thread-checkpoint", turnId = "turn-checkpoint", callId = "compact-call", tool = "context_compact", arguments = new { } } });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.Equal("compact", response.RootElement.GetProperty("id").GetString());
+            var toolResult = response.RootElement.GetProperty("result");
+            Assert.True(toolResult.GetProperty("success").GetBoolean());
+            Assert.Equal(2, toolResult.EnumerateObject().Count()); // Internal checkpoint flag is not wire protocol.
+            using var interrupt = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/interrupt", interrupt.RootElement.GetProperty("method").GetString());
+            Assert.Equal("turn-checkpoint", interrupt.RootElement.GetProperty("params").GetProperty("turnId").GetString());
+            await process.WriteServerMessageAsync(new { method = "item/agentMessage/delta", @params = new { threadId = "thread-checkpoint", turnId = "turn-checkpoint", itemId = "obsolete", delta = "obsolete prose" } });
+            await process.WriteServerMessageAsync(new { method = "item/completed", @params = new { threadId = "thread-checkpoint", turnId = "turn-checkpoint", item = new { id = "obsolete", type = "agentMessage", text = "obsolete prose" } } });
+            var queued = new { id = "queued", method = "item/tool/call", @params = new { threadId = "thread-checkpoint", turnId = "turn-checkpoint", callId = "side-effect", tool = "exec", arguments = new { } } };
+            if (!queueAfterTerminal) await process.WriteServerMessageAsync(queued);
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-checkpoint", turn = new { id = "turn-checkpoint", status = terminalStatus, items = Array.Empty<object>() } } });
+            if (queueAfterTerminal) await process.WriteServerMessageAsync(queued);
+            // Release the interrupt only once the race is deterministically queued.
+            if (rejectInterrupt)
+                await process.WriteServerMessageAsync(new { id = interrupt.RootElement.GetProperty("id").GetInt64(), error = new { code = -32000, message = "The turn is no longer active." } });
+            else await ReplyAsync(process, interrupt, new { });
+            using var denied = await process.ReadClientMessageAsync();
+            Assert.Equal("queued", denied.RootElement.GetProperty("id").GetString());
+            Assert.True(denied.RootElement.TryGetProperty("error", out _));
+            rejected.SetResult();
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var invocations = 0;
+        var streamed = new List<string>();
+        var result = await runtime.ExecuteOrderedAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"),
+            (call, preceding, _) =>
+            {
+                invocations++;
+                Assert.Equal("context_compact", call.Tool);
+                Assert.Equal("checkpoint explanation", Assert.Single(preceding).Text);
+                return Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
+                    [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("pending")], true,
+                    ContextCheckpointRequested: true));
+            },
+            TimeSpan.FromSeconds(5),
+            onContentDelta: delta => { streamed.Add(delta); return ValueTask.CompletedTask; });
+        await rejected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(result.ContextCheckpoint);
+        Assert.Equal("completed", result.Status);
+        Assert.Equal(1, invocations);
+        Assert.Empty(streamed);
+        Assert.Empty(result.AssistantText);
+        Assert.Empty(result.ReasoningText);
+        Assert.Empty(result.OrderedOutput!);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedOrCancelledCheckpointNeverReturnsSuccessAndRetiresConnection(bool cancel)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-checkpoint" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-checkpoint", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { id = "compact", method = "item/tool/call", @params = new { threadId = "thread-checkpoint", turnId = "turn-checkpoint", callId = "compact-call", tool = "context_compact", arguments = new { } } });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.True(response.RootElement.GetProperty("result").GetProperty("success").GetBoolean());
+            using var interrupt = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/interrupt", interrupt.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, interrupt, new { });
+            if (cancel) cancellation.Cancel();
+            else await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-checkpoint", turn = new { id = "turn-checkpoint", status = "failed", error = new { message = "checkpoint failure" }, items = Array.Empty<object>() } } });
+            using var cleanupInterrupt = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/interrupt", cleanupInterrupt.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, cleanupInterrupt, new { });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var pending = runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"),
+            (_, _) => Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
+                [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("pending")], true,
+                ContextCheckpointRequested: true)),
+            TimeSpan.FromSeconds(5), cancellationToken: cancellation.Token);
+
+        if (cancel) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        else Assert.Equal("checkpoint failure",
+            (await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => pending)).Message);
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ContextCheckpointDeadlineIsNotExtendedByObsoleteOutput(bool rejectInterrupt)
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-checkpoint" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-checkpoint", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { id = "compact", method = "item/tool/call", @params = new { threadId = "thread-checkpoint", turnId = "turn-checkpoint", callId = "compact-call", tool = "context_compact", arguments = new { } } });
+            using var response = await process.ReadClientMessageAsync();
+            using var interrupt = await process.ReadClientMessageAsync();
+            if (rejectInterrupt)
+                await process.WriteServerMessageAsync(new { id = interrupt.RootElement.GetProperty("id").GetInt64(), error = new { code = -32000, message = "Interrupt rejected." } });
+            else await ReplyAsync(process, interrupt, new { });
+            using var stopOutput = new CancellationTokenSource();
+            async Task EmitObsoleteOutputAsync()
+            {
+                while (true)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(50), stopOutput.Token);
+                    await process.WriteServerMessageAsync(new { method = "item/agentMessage/delta", @params = new { threadId = "thread-checkpoint", turnId = "turn-checkpoint", itemId = "obsolete", delta = "still generating" } });
+                }
+            }
+            var output = EmitObsoleteOutputAsync();
+            try
+            {
+                using var cleanup = await process.ReadClientMessageAsync();
+                Assert.Equal("turn/interrupt", cleanup.RootElement.GetProperty("method").GetString());
+                await ReplyAsync(process, cleanup, new { });
+            }
+            finally
+            {
+                await stopOutput.CancelAsync();
+                try { await output; }
+                catch (OperationCanceledException) when (stopOutput.IsCancellationRequested) { }
+            }
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var pending = runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello"),
+            (_, _) => Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
+                [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("pending")], true,
+                ContextCheckpointRequested: true)),
+            TimeSpan.FromSeconds(1));
+
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Contains("context checkpoint", failure.Message);
+        if (rejectInterrupt) Assert.IsType<CodexAppServerRemoteException>(failure.InnerException);
+        Assert.True(factory.Process!.Disposed);
     }
 
     [Fact]

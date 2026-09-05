@@ -1,0 +1,93 @@
+# Execution lifecycle and coding-tool contracts
+
+## Restarts and notices
+
+Durable background job rows and workspace logs are not durable processes. Harness
+does not replay commands automatically: an interrupted command may already have
+performed side effects. Server recovery marks supervised running jobs interrupted
+and atomically queues their terminal notices. Loss of the execution-runtime HTTP
+connection is also reported as interrupted, with completion explicitly unknown.
+Inspect the process/logs before explicitly restarting it.
+
+Interrupted-job notices may steer an active run even when `steer_on_complete` was
+false. Other completion notices retain that preference. Non-steerable providers
+receive due notices at a provider-call boundary or a later admitted run.
+`exec_history` is conversation-scoped, newest-first, defaults to 20 records, and
+honors its explicit filters; an absent listing is not proof that a row was deleted.
+
+`GET /api/runtime` reports server and execution instance IDs/start timestamps,
+configured run/background worker counts, and execution event-buffer occupancy and
+oldest-first drops. Unavailable execution metadata is explicitly unavailable.
+The existing context-status block also reports the execution start timestamp.
+These timestamps identify runtime starts, not the exact instant a prior process
+died. They do not establish that a particular historical rollout caused a failure.
+
+Browser idle closures enter a 256-entry execution-runtime journal. The existing
+background worker polls it on a nominal five-second cadence (subject to its loop
+and active work), copies a bounded batch into the PostgreSQL conversation-wake
+queue in one transaction, then acknowledges it. Retried acknowledgements do not
+duplicate durable notices. Overflow drops oldest unacknowledged entries and
+increments the public counter; a changed counter also notifies recently used
+browser conversations. Graceful shutdown emits closure events, but a process can
+exit before those events are transferred. Hard termination cannot emit a final
+event. A new execution instance therefore also invalidates prior live handles in
+conversations with browser activity in the preceding maximum idle lifetime (two
+hours). This is not an assertion that every such conversation had an open browser.
+
+The durable wake queue does not silently drop oldest events. Event batch headers
+name the due-event trigger, maximum 16-event batch, five-second wake-scheduler
+polling cadence, readiness/assembly times, and worker-pool sizes. Excess events
+remain queued. Provider steering, an active tool call, disabled providers, database
+availability, and occupied run slots can delay delivery; there is no honest fixed
+wall-clock delivery guarantee. No separate event summarizer or model call is added.
+
+An event offered to an active provider reserves its exact transcript bytes in the
+existing wake row. User steering shares that budget. Reservations survive an
+ambiguous handoff timeout, and offered content is frozen until delivery: a late
+provider acknowledgement cannot overfill the canonical message or change a retry's
+content. Pending bytes and saved bytes are counted in one database snapshot.
+
+## Toolchains and workspaces
+
+The execution image bakes Rust/Cargo 1.98.1 (including formatting/lint tools), Go
+1.27.1, and the distro's headless JDK 21. Rust and Go archives are version-pinned
+and SHA-256 verified from their official distribution sites; see the
+[Rust release](https://blog.rust-lang.org/2026/09/03/Rust-1.98.1/) and
+[Go downloads](https://go.dev/dl/). They are exposed on the existing trusted exec
+PATH. Projects may need newer or additional dependencies; no universal project
+compatibility is promised. Runtime apt is not supported: the execution container
+remains non-root with a read-only system filesystem. System-package changes belong
+in a reviewed image build, not an attempted `apt-get update` during an agent run.
+
+New workspace `.gitignore` files exclude `/.harness/`, `/.tools/`, `/.home/`,
+`/.tmp/`, and `/.playwright*/`. Existing files, directories, and symlinks at that
+path remain user-owned and untouched; existing repositories may need those rules
+merged manually. No STATE.md file is automatically created or injected. That
+optional second task anchor would overlap the existing goal ledger and consume
+recurring context; explicit memory or an ordinary project-owned state file remain
+available without an additional automatic instruction source.
+
+## Browser, terminal, memory, and file operations
+
+- Browser idle lifetime defaults to 30 minutes; `open`/`state_load` accept
+  `idle_minutes` 1–120. `state_load` can recreate a missing/reaped live session,
+  then restore saved cookies/storage. It cannot restore tabs or in-flight work.
+  See [browser automation](browser-automation.md).
+- `exec_interactive` remains **run-scoped**. `start` takes a command, not a session
+  ID; its result supplies the ID used by `interact`/`close`. Repeated calls in the
+  same run retain the PTY; a different Harness run cannot adopt it, and run cleanup
+  closes it. Cross-turn PTY persistence would require a deliberate ownership and
+  lifecycle contract change; it is not currently advertised as implemented.
+- `memory_edit` acknowledges a durable save and actual curation state. Explicit
+  `remember` entries are immediately available to lexical recall and `memory_get`,
+  including after curator failure. Revision/forgetting still require asynchronous
+  curation; an acknowledgement does not falsely claim those mutations completed.
+  `memory_list` returns bounded recent snippets and curation status without a model
+  call. Suppressed or successfully curated raw requests remain excluded from fallback.
+- `file_edit` already supports strict revision matching with
+  `require_sha256_match: true`: a stale hash fails without editing. The existing
+  default permits safe unique relocation and is unchanged.
+- `file_read` accepts `encoding: "utf8" | "hex" | "base64"`. Binary modes use raw
+  byte offsets, reject line selectors, return independently decodable bounded
+  chunks, and retain a whole-file SHA-256. Continue at `next_byte`; encoded content
+  never contains a prose truncation marker.

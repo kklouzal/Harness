@@ -20,9 +20,8 @@ internal static class ExecInteractiveTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Run-scoped PTY for terminal programs or ongoing stdin; prefer exec otherwise. Actions: start(command), " +
-        "interact(input or input_hex, optional raw/wait/size), close. Text submits a line; raw omits " +
-        "the added LF; input_hex sends exact bytes. Omit session_id only when one session exists.",
+        "Run-scoped PTY; prefer exec otherwise. start takes command, not session_id; " +
+        "use the returned session_id for interact/close, or omit it only when one session exists.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -31,8 +30,7 @@ internal static class ExecInteractiveTool
                 action = new
                 {
                     type = "string",
-                    @enum = new[] { "start", "interact", "close" },
-                    description = "Start, interact with, or close a terminal."
+                    @enum = new[] { "start", "interact", "close" }
                 },
                 command = new
                 {
@@ -45,7 +43,7 @@ internal static class ExecInteractiveTool
                 {
                     type = "string",
                     format = "uuid",
-                    description = "ID returned by start; omit only when one session is available."
+                    description = "ID returned by start; only for interact/close."
                 },
                 input = new
                 {
@@ -249,7 +247,7 @@ internal static class ExecInteractiveTool
                 columns);
             return true;
         }
-        catch (JsonException)
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
             return Invalid("Interactive exec arguments were not valid JSON.");
         }
@@ -286,7 +284,7 @@ internal static class ExecInteractiveTool
         value is >= '0' and <= '9' or >= 'A' and <= 'F' or >= 'a' and <= 'f';
 
     private static string Bound(string value) =>
-        value.Length <= 100 ? value : value[..100];
+        TextBounds.Truncate(value, 100);
 
     internal sealed record Arguments(
         string Action,

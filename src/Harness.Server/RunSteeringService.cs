@@ -44,8 +44,6 @@ internal sealed class RunSteeringService(
 
         const string stateSql = """
             SELECT r.conversation_id, r.status, COALESCE(r.provider_type, p.type),
-                   (SELECT octet_length(m.content)
-                    FROM messages m WHERE m.run_id=r.id AND m.role='user'),
                    (SELECT question.tool_execution_id
                     FROM pending_user_questions question
                     WHERE question.owner_user_id=r.owner_user_id
@@ -61,7 +59,6 @@ internal sealed class RunSteeringService(
         Guid conversationId;
         string runStatus;
         string providerType;
-        int transcriptBytes;
         Guid? pendingQuestionExecutionId;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
@@ -73,8 +70,7 @@ internal sealed class RunSteeringService(
             conversationId = reader.GetGuid(0);
             runStatus = reader.GetString(1);
             providerType = reader.GetString(2);
-            transcriptBytes = reader.GetInt32(3);
-            pendingQuestionExecutionId = reader.IsDBNull(4) ? null : reader.GetGuid(4);
+            pendingQuestionExecutionId = reader.IsDBNull(3) ? null : reader.GetGuid(3);
         }
 
         const string replaySql = """
@@ -149,28 +145,11 @@ internal sealed class RunSteeringService(
 
         if (replayDisposition is null)
         {
-            // The run row lock serializes admissions, but this separate command
-            // is also important under READ COMMITTED: after waiting for that
-            // lock it receives a fresh snapshot containing earlier pending
-            // reservations. Count them before accepting another addition.
-            const string pendingBytesSql = """
-                SELECT COALESCE(sum(octet_length(
-                    E'\n\n[User steering follow-up]\n' || content)), 0)::bigint
-                FROM run_steering_requests
-                WHERE run_id=@run AND disposition='steer'
-                  AND delivery_status='pending';
-                """;
-            long pendingBytes;
-            await using (var pending = new NpgsqlCommand(
-                             pendingBytesSql, connection, transaction))
-            {
-                pending.Parameters.AddWithValue("run", runId);
-                pendingBytes = (long)(await pending.ExecuteScalarAsync(
-                    cancellationToken))!;
-            }
+            var budget = await ConversationWakeStore.ReadSteeringBudgetAsync(
+                connection, transaction, runId, null, cancellationToken);
             var additionBytes = System.Text.Encoding.UTF8.GetByteCount(
                 "\n\n[User steering follow-up]\n" + content);
-            if (transcriptBytes + pendingBytes > MaxTranscriptBytes - additionBytes)
+            if (budget.OccupiedBytes > MaxTranscriptBytes - additionBytes)
                 return new(RunSteeringRequestStatus.TranscriptLimit, conversationId);
             await InsertRequestAsync(
                 connection, transaction, ownerUserId, conversationId, runId,

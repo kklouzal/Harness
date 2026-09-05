@@ -17,6 +17,10 @@ internal sealed class ExecJobWorker(
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
+    private Guid? observedRuntime;
+    private long observedDropped = -1;
+    private DateTime nextLifecyclePoll;
+    private bool lifecycleUnavailable;
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var active = new HashSet<Task>();
@@ -26,6 +30,7 @@ internal sealed class ExecJobWorker(
             await InterruptRunningAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
+                await ObserveRuntimeAsync(stoppingToken);
                 active.RemoveWhere(task => task.IsCompleted);
                 while (active.Count < MaxConcurrency)
                 {
@@ -41,6 +46,47 @@ internal sealed class ExecJobWorker(
         finally
         {
             await Task.WhenAll(active);
+        }
+    }
+
+    internal async Task ObserveRuntimeAsync(CancellationToken token)
+    {
+        if (conversationWakeStore is null || DateTime.UtcNow < nextLifecyclePoll) return;
+        nextLifecyclePoll = DateTime.UtcNow.AddSeconds(5);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(1));
+        RuntimeLifecycleSnapshot? snapshot;
+        try { snapshot = await execRuntime.GetLifecycleAsync(deadline.Token); }
+        catch (Exception exception) when (!token.IsCancellationRequested &&
+            (exception is HttpRequestException or IOException or System.Text.Json.JsonException
+                or UnauthorizedAccessException or OperationCanceledException))
+        {
+            if (!lifecycleUnavailable)
+                logger.LogWarning("Execution runtime lifecycle metadata is unavailable; notices will retry when it recovers.");
+            lifecycleUnavailable = true;
+            return;
+        }
+        if (snapshot is null) return;
+        lifecycleUnavailable = false;
+        if (observedRuntime != snapshot.Runtime.InstanceId || observedDropped != snapshot.DroppedOldest)
+        {
+            await conversationWakeStore.EnqueueRuntimeBootAsync(snapshot.Runtime, snapshot.DroppedOldest, token);
+            observedRuntime = snapshot.Runtime.InstanceId;
+            observedDropped = snapshot.DroppedOldest;
+        }
+        await conversationWakeStore.EnqueueRuntimeEventsAsync(snapshot.Events, token);
+        if (snapshot.Events.Length > 0)
+        {
+            // Each event is committed before ack. A failed ack is safe to repeat:
+            // the existing wake unique key prevents duplicate conversation delivery.
+            using var ackDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            ackDeadline.CancelAfter(TimeSpan.FromSeconds(1));
+            try { await execRuntime.AcknowledgeLifecycleAsync(snapshot.Runtime.InstanceId, snapshot.Events[^1].Sequence, ackDeadline.Token); }
+            catch (Exception exception) when (!token.IsCancellationRequested &&
+                exception is HttpRequestException or IOException or OperationCanceledException)
+            {
+                logger.LogDebug("Runtime event acknowledgement failed after durable persistence; the next poll will retry safely.");
+            }
         }
     }
 
@@ -166,6 +212,12 @@ internal sealed class ExecJobWorker(
         {
             status = "cancelled"; error = "Background command was cancelled.";
         }
+        catch (HttpRequestException)
+        {
+            status = "interrupted";
+            error = $"Execution runtime connection lost at {DateTimeOffset.UtcNow:O}; command completion is unknown. " +
+                "No automatic replay. Inspect the process and logs before explicitly restarting it.";
+        }
         catch (Exception exception)
         {
             logger.LogWarning(exception, "Background exec job {JobId} failed", claim.Id);
@@ -272,7 +324,7 @@ internal sealed class ExecJobWorker(
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
     }
 
-    private static string Bound(string value, int length) => value.Length <= length ? value : value[..length];
+    private static string Bound(string value, int length) => TextBounds.Truncate(value, length);
     internal sealed record JobClaim(
         Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command,
         string TimeoutPolicy, int TimeoutSeconds);

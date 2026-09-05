@@ -35,6 +35,35 @@ public sealed class CodexProviderAdapterTests
     }
 
     [Fact]
+    public void CheckpointRestartUsesEntireSettledHistoryWithoutReplayingTheLastUserInput()
+    {
+        HarnessMessage[] history =
+        [
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("implement the change"),
+            HarnessMessage.Assistant(null, [new HarnessToolCall("write", "exec", "{}")]),
+            HarnessMessage.ToolResult("write", "already written"),
+            HarnessMessage.Assistant(null, [new HarnessToolCall("compact", "context_compact", "{}")]),
+            HarnessMessage.ToolResult("compact", "{\"outcome\":\"compacted\"}")
+        ];
+
+        var projection = CodexMessageTranslator.Translate(
+            history, resumedThread: false, contextCheckpointResume: true);
+
+        Assert.Equal("policy", projection.DeveloperInstructions);
+        Assert.Equal(CodexMessageTranslator.ContextCheckpointResumeInput, projection.UserText);
+        Assert.Equal(5, projection.HistoryItems.Count);
+        Assert.Equal("function_call_output", projection.HistoryItems[^1].GetProperty("type").GetString());
+        Assert.Equal("compact", projection.HistoryItems[^1].GetProperty("call_id").GetString());
+        Assert.Equal("{\"outcome\":\"compacted\"}", projection.HistoryItems[^1].GetProperty("output").GetString());
+        Assert.Equal("already written", projection.HistoryItems[2].GetProperty("output").GetString());
+        Assert.Throws<InvalidOperationException>(() => CodexMessageTranslator.Translate(
+            history, resumedThread: true, contextCheckpointResume: true));
+        Assert.Throws<InvalidOperationException>(() => CodexMessageTranslator.Translate(
+            history, resumedThread: false));
+    }
+
+    [Fact]
     public void NewNativeThreadReceivesFullDurableTranscript()
     {
         var durableTranscript = new[]
@@ -101,9 +130,10 @@ public sealed class CodexProviderAdapterTests
 
         Assert.Equal(
             [ExecTool.Name, PlaywrightPageTool.Name, ExecInteractiveTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
+             ContextTools.StatusName, ContextTools.CompactName,
              FileTools.ListName, FileTools.SearchName, FileTools.ReadName, FileTools.EditName, FileTools.CreateName,
              AttachFileTool.Name, TextToSpeechTool.Name,
-             MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.EditName,
+             MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.ListName, MemoryTools.EditName,
              CronTools.ListName, CronTools.EditName, YieldUntilTool.Name, AskUserTool.Name],
             tools.Select(tool => tool.Name));
         Assert.All(tools, tool =>
@@ -352,6 +382,36 @@ public sealed class CodexProviderAdapterTests
             adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AdapterPropagatesContextCheckpointForBothToolCallbackContracts(bool ordered)
+    {
+        var runtime = new RecordingRuntime();
+        var adapter = new CodexProviderAdapter(
+            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
+            null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
+        using var schema = JsonDocument.Parse("{\"type\":\"object\"}");
+        var request = new HarnessTurnRequest(
+            [HarnessMessage.User("compact")], "gpt-codex",
+            Tools: [new HarnessToolDefinition("lookup", "lookup", schema.RootElement.Clone())],
+            ToolCallback: ordered ? null : (_, _) => Task.FromResult(
+                new HarnessToolResult("pending", true, ContextCheckpointRequested: true)),
+            OrderedToolCallback: ordered ? (_, _) => Task.FromResult(
+                new HarnessToolResult("pending", true, ContextCheckpointRequested: true)) : null,
+            ContextCheckpointResume: true);
+
+        var result = await adapter.ExecuteTurnAsync(provider, request, CancellationToken.None);
+
+        Assert.True(runtime.ToolResponse!.ContextCheckpointRequested);
+        Assert.Equal(CodexMessageTranslator.ContextCheckpointResumeInput, runtime.Execution!.UserText);
+        Assert.Single(runtime.Execution.HistoryItems!);
+        Assert.True(result.ContextCheckpoint);
+        Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
+    }
+
     private sealed class RecordingRuntime(
         JsonElement? arguments = null,
         HarnessTurnUsage? usage = null) : ICodexAppServerRuntime
@@ -387,7 +447,8 @@ public sealed class CodexProviderAdapterTests
             if (onContentDelta is not null) await onContentDelta("answer");
             return new(
                 "thread-existing", "turn-native-1", "completed", "answer", "consider", [],
-                Usage: usage);
+                Usage: usage,
+                ContextCheckpoint: ToolResponse?.ContextCheckpointRequested == true);
         }
     }
 

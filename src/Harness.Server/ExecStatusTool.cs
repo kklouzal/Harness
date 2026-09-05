@@ -132,6 +132,14 @@ internal static class ExecStatusTool
             error = $"Exec {operation} arguments were not valid JSON.";
             return false;
         }
+        catch (InvalidOperationException)
+        {
+            jobId = default;
+            waitSeconds = 0;
+            tailBytes = ExecJobStore.TailBytes;
+            error = $"Exec {operation} arguments must contain valid Unicode.";
+            return false;
+        }
     }
 
     internal sealed record Arguments(Guid JobId, int WaitSeconds, int TailBytes);

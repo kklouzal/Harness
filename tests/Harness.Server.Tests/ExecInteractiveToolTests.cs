@@ -7,6 +7,27 @@ namespace Harness.Server.Tests;
 
 public sealed class ExecInteractiveToolTests
 {
+    [Theory]
+    [InlineData("{\"action\":\"start\",\"command\":\"\\uD800\"}")]
+    [InlineData("{\"action\":\"start\",\"\\uDC00\":true}")]
+    [InlineData("{\"action\":\"\\uD800\"}")]
+    public void InvalidUnicodeEscapesReturnArgumentError(string json)
+    {
+        Assert.False(ExecInteractiveTool.TryParseArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.NotNull(error);
+    }
+
+    [Fact]
+    public void ValidUnicodeSurrogatePairIsPreserved()
+    {
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            "{\"action\":\"start\",\"command\":\"echo \\uD83D\\uDE00\"}",
+            out var arguments, out var error));
+        Assert.Null(error);
+        Assert.Equal("echo 😀", arguments!.Command);
+    }
+
     [Fact]
     public async Task RetiredSessionJoinsModelReadAndAllowsAlreadyResolvedReadersToFinish()
     {
@@ -90,9 +111,49 @@ public sealed class ExecInteractiveToolTests
     }
 
     [Fact]
+    public async Task RepeatedCallsKeepSessionAliveButAnotherRunCannotAdoptIt()
+    {
+        await using var manager = new InteractiveSessionManager((_, _, _, _) =>
+        {
+            var info = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            info.ArgumentList.Add("-u");
+            info.ArgumentList.Add("-c");
+            info.ArgumentList.Add("import sys; sys.stdin.buffer.read()");
+            return info;
+        });
+        var agent = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var started = await manager.ExecuteAsync(agent, run, Path.GetTempPath(),
+            new ExecInteractiveTool.Arguments("start", "helper", null, null, null, false, 0, null, null),
+            1, TestContext.Current.CancellationToken);
+        Assert.Equal("running", started.Status);
+        Assert.NotNull(started.SessionId);
+        var poll = new ExecInteractiveTool.Arguments("interact", null, started.SessionId,
+            null, null, false, 0, null, null);
+        Assert.Equal("running", (await manager.ExecuteAsync(agent, run, Path.GetTempPath(),
+            poll, null, TestContext.Current.CancellationToken)).Status);
+        Assert.Equal("execution_failed", (await manager.ExecuteAsync(agent, Guid.NewGuid(),
+            Path.GetTempPath(), poll, null, TestContext.Current.CancellationToken)).Status);
+        Assert.Equal("running", (await manager.ExecuteAsync(agent, run, Path.GetTempPath(),
+            poll, null, TestContext.Current.CancellationToken)).Status);
+        Assert.Equal(1, await manager.CloseRunAsync(agent, run));
+        Assert.Empty(manager.List(agent, run));
+    }
+
+    [Fact]
     public void DefinitionAdvertisesOneStrictActionBasedToolWithBoundedResources()
     {
         var schema = ExecInteractiveTool.ToolDefinition.InputSchema;
+        Assert.Contains("start takes command, not session_id", ExecInteractiveTool.ToolDefinition.Description,
+            StringComparison.Ordinal);
+        Assert.Contains("only for interact/close", schema.GetProperty("properties")
+            .GetProperty("session_id").GetProperty("description").GetString(), StringComparison.Ordinal);
         Assert.Equal("object", schema.GetProperty("type").GetString());
         Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
         Assert.Equal(["action"], schema.GetProperty("required")
@@ -667,6 +728,7 @@ public sealed class ExecInteractiveToolTests
     [InlineData("{\"action\":\"start\"}")]
     [InlineData("{\"action\":\"start\",\"command\":\"  \"}")]
     [InlineData("{\"action\":\"start\",\"command\":\"python3\",\"offset\":0}")]
+    [InlineData("{\"action\":\"start\",\"command\":\"python3\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\"}")]
     [InlineData("{\"action\":\"interact\",\"session_id\":\"00000000-0000-0000-0000-000000000000\"}")]
     [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"offset\":0}")]
     [InlineData("{\"action\":\"interact\",\"session_id\":\"90de9d46-3dc5-4505-a941-8be970152b27\",\"wait_seconds\":31}")]

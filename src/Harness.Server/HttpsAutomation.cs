@@ -728,7 +728,7 @@ internal sealed class KubernetesHttpsAutomation(
 
     private static string? Bound(string? value, int maximumLength) => value is null
         ? null
-        : value.Length <= maximumLength ? value : value[..maximumLength];
+        : TextBounds.Truncate(value, maximumLength);
 
     private static string? EmptyToNull(string value) => value.Length == 0 ? null : value;
 

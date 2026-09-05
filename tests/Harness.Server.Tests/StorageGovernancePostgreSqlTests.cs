@@ -369,7 +369,7 @@ public sealed class StorageGovernancePostgreSqlTests
                         embedding_model, embedding_dimensions, index_version, created_at)
                     SELECT gen_random_uuid(), @owner, @agent, @conversation, message.id,
                            message.role, message.content, sha256(convert_to(message.content, 'UTF8')),
-                           '[1,0,0]'::public.vector, 'test', 'test', 3, 2, message.created_at
+                           '[1,0,0]'::public.vector, 'test', 'test', 3, @projection_version, message.created_at
                     FROM messages message
                     WHERE message.id IN (
                         @eligible, @eligible_sibling, @recent, @blocked, @blocked_sibling);
@@ -402,12 +402,12 @@ public sealed class StorageGovernancePostgreSqlTests
                            (@blocked_dream_page, 1, @blocked_sibling);
                     INSERT INTO memory_dream_receipts (
                         source_message_id, owner_user_id, agent_id, maintenance_run_id,
-                        outcome, content_hash, created_at, stage, page_id)
+                        outcome, content_hash, created_at, stage, page_id, projection_version)
                     SELECT message.id, @owner, @agent, @dream, 'processed',
                            sha256(convert_to(message.content, 'UTF8')),
                            @dream_at, stage,
                            CASE WHEN message.id IN (@blocked, @blocked_sibling)
-                                THEN @blocked_dream_page ELSE @dream_page END
+                                THEN @blocked_dream_page ELSE @dream_page END, @projection_version
                     FROM messages message
                     CROSS JOIN generate_series(1, 3) stage
                     WHERE message.id IN (
@@ -430,6 +430,7 @@ public sealed class StorageGovernancePostgreSqlTests
                 command.Parameters.AddWithValue("recent", recent);
                 command.Parameters.AddWithValue("blocked", blocked);
                 command.Parameters.AddWithValue("blocked_sibling", blockedSibling);
+                command.Parameters.AddWithValue("projection_version", AttachmentIndexProjection.Version);
                 command.Parameters.AddWithValue("dream", dream);
                 command.Parameters.AddWithValue("dream_page", dreamPage);
                 command.Parameters.AddWithValue("blocked_dream_page", blockedDreamPage);

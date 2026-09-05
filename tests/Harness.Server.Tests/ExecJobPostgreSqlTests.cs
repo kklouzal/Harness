@@ -164,6 +164,7 @@ public sealed class ExecJobPostgreSqlTests
             Assert.Equal(7, historyJob.GetProperty("exit_code").GetInt32());
             Assert.Equal(job.StdoutPath, historyJob.GetProperty("stdout_path").GetString());
             Assert.True(historyJob.GetProperty("steer_on_complete").GetBoolean());
+            Assert.True(historyJob.TryGetProperty("error", out _));
             Assert.False(historyJob.TryGetProperty("command", out _));
         }
         finally

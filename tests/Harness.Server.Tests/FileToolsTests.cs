@@ -30,6 +30,58 @@ public sealed class FileToolsTests : IDisposable
     }
 
     [Theory]
+    [InlineData("{\"path\":\"x\",\"encoding\":\"binary\"}")]
+    [InlineData("{\"path\":\"x\",\"encoding\":null}")]
+    [InlineData("{\"path\":\"x\",\"encoding\":\"hex\",\"start_line\":1}")]
+    [InlineData("{\"path\":\"x\",\"encoding\":\"base64\",\"end_line\":1}")]
+    public void BinaryReadArgumentsRejectInvalidModesAndLineSelectors(string json)
+    {
+        Assert.False(FileTools.TryParseReadArguments(json, out _, out _));
+    }
+
+    [Theory]
+    [InlineData("hex")]
+    [InlineData("base64")]
+    public async Task BinaryReadReturnsExactBytesWithWholeFileHashAndByteContinuation(string encoding)
+    {
+        var rawLimit = encoding == "hex" ? FileTools.MaxReadContentBytes / 2 : FileTools.MaxReadContentBytes / 4 * 3;
+        var bytes = Enumerable.Range(0, rawLimit + 7).Select(index => (byte)index).ToArray();
+        await File.WriteAllBytesAsync(Path("binary.bin"), bytes);
+        Assert.True(FileTools.TryParseReadArguments(
+            JsonSerializer.Serialize(new { path = "binary.bin", encoding }), out var arguments, out var error), error);
+        var first = await FileTools.ReadAsync(arguments!, _workspace);
+        Assert.Equal("truncated", first.Code);
+        Assert.Equal(Sha(bytes), first.Metadata!.Sha256);
+        Assert.Equal(encoding, first.Encoding);
+        Assert.Equal(FileTools.MaxReadContentBytes, first.Content.Length);
+        var second = await FileTools.ReadAsync(arguments! with { StartByte = first.NextByte }, _workspace);
+        Assert.Equal("ok", second.Code);
+        Assert.Null(second.NextByte);
+        byte[] Decode(string value) => encoding == "hex" ? Convert.FromHexString(value) : Convert.FromBase64String(value);
+        Assert.Equal(bytes, Decode(first.Content).Concat(Decode(second.Content)).ToArray());
+        using var provider = JsonDocument.Parse(FileTools.ProviderContent(first));
+        Assert.Equal(first.Content, provider.RootElement.GetProperty("content").GetString());
+        Assert.Equal(JsonValueKind.Null, provider.RootElement.GetProperty("metadata").GetProperty("total_lines").ValueKind);
+        Assert.Equal(encoding, provider.RootElement.GetProperty("encoding").GetString());
+        Assert.Equal("invalid_utf8", (await Read("binary.bin")).Code);
+    }
+
+    [Theory]
+    [InlineData("hex")]
+    [InlineData("base64")]
+    public async Task BinaryReadsPermitArbitraryOffsetsAndEmptyFilesButRejectOffsetsPastEnd(string encoding)
+    {
+        await File.WriteAllBytesAsync(Path("binary.bin"), [0xff, 0x80, 0]);
+        var result = await FileTools.ReadAsync(new("binary.bin", 1, null, 1, encoding), _workspace);
+        Assert.Equal(encoding == "hex" ? "8000" : "gAA=", result.Content);
+        Assert.Equal("invalid_byte_offset", (await FileTools.ReadAsync(new("binary.bin", 1, null, 4, encoding), _workspace)).Code);
+        Assert.Equal("", (await FileTools.ReadAsync(new("binary.bin", 1, null, 3, encoding), _workspace)).Content);
+        await File.WriteAllBytesAsync(Path("empty.bin"), []);
+        result = await FileTools.ReadAsync(new("empty.bin", 1, null, Encoding: encoding), _workspace);
+        Assert.Equal(("ok", "", false), (result.Code, result.Content, result.HasMore));
+    }
+
+    [Theory]
     [InlineData("{}")]
     [InlineData("{\"path\":\"x\",\"old_text\":\"\",\"new_text\":\"y\",\"expected_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}")]
     [InlineData("{\"path\":\"x\",\"old_text\":\"x\",\"new_text\":\"y\",\"expected_sha256\":\"ABCDEF\"}")]

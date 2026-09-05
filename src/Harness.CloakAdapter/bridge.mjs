@@ -44,6 +44,11 @@ const MAX_VOICE_TARGETS = 100
 const MAX_DISCONNECT_RECOVERY_MS = 60 * 60_000
 const MAX_DISCONNECT_RECOVERY_CALLS = 10
 const DISCONNECT_RECOVERY_PAGE_SIZE = 100
+// SDK 0.4.0 pageHistory uses strictly-newer timestamp cursors, including for
+// Message cursors, and internally advances after 25-row wire batches. Neither
+// a full SDK page nor a shorter internally-paged result proves tied rows were
+// exhausted. Keep this aligned with the pinned SDK when upgrading it.
+const DISCONNECT_RECOVERY_WIRE_PAGE_SIZE = 25
 const VOICE_FOLLOW_RECONCILE_WINDOW_MS = 10_000
 const VOICE_FOLLOW_MIN_POLL_INTERVAL_MS = 1_000
 const MAX_THREAD_DISCOVERY_PAGES = 100
@@ -942,6 +947,7 @@ export async function recoverDisconnectWindow(
   let failedTargets = 0
   let firstFailure = null
   let stalledTargets = 0
+  const timestampBoundaryTargets = new Set()
   const pending = eligible.map((target) => ({
     target, cursor: windowStart - 1,
   }))
@@ -970,7 +976,10 @@ export async function recoverDisconnectWindow(
       }
       const timestamps = messages.map((message) =>
         message?.createdAt instanceof Date ? message.createdAt.getTime() : NaN)
-        .filter(Number.isFinite)
+        .filter(Number.isFinite).sort((left, right) => left - right)
+      const firstBoundary = timestamps[DISCONNECT_RECOVERY_WIRE_PAGE_SIZE - 1]
+      if (firstBoundary >= windowStart && firstBoundary <= reconnectedAt)
+        timestampBoundaryTargets.add(target)
       const newest = timestamps.length === 0
         ? state.cursor : Math.max(...timestamps)
       if (messages.length === DISCONNECT_RECOVERY_PAGE_SIZE
@@ -989,6 +998,9 @@ export async function recoverDisconnectWindow(
       + `messages may have been missed. First failure: ${firstFailure}`)
   if (stalledTargets > 0) warnings.push(
     `Cloak disconnect recovery could not advance ${stalledTargets} configured target cursor(s); messages may have been missed.`)
+  if (timestampBoundaryTargets.size > 0) warnings.push(
+    `Cloak disconnect recovery crossed timestamp-only history page boundaries for ${timestampBoundaryTargets.size} configured target(s); `
+      + 'additional messages sharing a boundary timestamp may have been missed.')
   if (pending.length > 0) warnings.push(
     'Cloak disconnect recovery reached the account-wide limit of 10 history reads/1,000 rows; messages may remain.')
   const complete = warnings.length === 0

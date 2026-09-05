@@ -36,6 +36,33 @@ public sealed class ChannelActivityTests
     }
 
     [Fact]
+    public void ContextCheckpointClearsOnlyTheContinuingRunsNativeSubagentMembership()
+    {
+        using var wake = new ChannelActivityWakeSignal();
+        var time = new ManualTimeProvider(
+            new DateTimeOffset(2026, 8, 31, 12, 0, 0, TimeSpan.Zero));
+        var tracker = new RunActivityTracker(wake, time);
+        var run = Guid.NewGuid();
+        var unrelated = Guid.NewGuid();
+        tracker.BeginProviderTurn(run);
+        tracker.ProviderProgress(run, responding: true);
+        tracker.ApplySubagent(run, new("old-thread-agent", HarnessSubagentActivityKind.Started));
+        tracker.ApplySubagent(unrelated, new("other-agent", HarnessSubagentActivityKind.Started));
+        tracker.EndProviderTurn(run);
+        var before = tracker.Read(run);
+
+        tracker.ContextCheckpointCompleted(run);
+        tracker.ContextCheckpointCompleted(Guid.NewGuid()); // Does not create phantom activity.
+
+        Assert.Equal(before with { ActiveSubagentCount = 0 }, tracker.Read(run));
+        Assert.Equal(1, tracker.Read(unrelated).ActiveSubagentCount);
+        tracker.BeginProviderTurn(run);
+        tracker.ApplySubagent(run, new("fresh-thread-agent", HarnessSubagentActivityKind.Started));
+        tracker.ApplySubagent(run, new("old-thread-agent", HarnessSubagentActivityKind.Stopped));
+        Assert.Equal(1, tracker.Read(run).ActiveSubagentCount);
+    }
+
+    [Fact]
     public void DesiredActivityHasStablePrecedenceAndLatencyTracksProviderSilence()
     {
         using var wake = new ChannelActivityWakeSignal();

@@ -207,7 +207,8 @@ internal static class ConversationCompactionPlanner
         int currentRenderedTokens,
         int contextMaximumTokens,
         int triggerPercentage,
-        int protectedSuffixTokens)
+        int protectedSuffixTokens,
+        bool bypassTrigger = false)
     {
         ArgumentNullException.ThrowIfNull(units);
         ArgumentOutOfRangeException.ThrowIfNegative(currentRenderedTokens);
@@ -217,7 +218,7 @@ internal static class ConversationCompactionPlanner
         if (units.Any(unit => unit.RenderedTokens < 0)) throw new ArgumentOutOfRangeException(nameof(units));
 
         var triggerTokens = TriggerTokens(contextMaximumTokens, triggerPercentage);
-        if (currentRenderedTokens < triggerTokens || units.Count == 0) return null;
+        if ((!bypassTrigger && currentRenderedTokens < triggerTokens) || units.Count == 0) return null;
 
         var suffixTokens = 0;
         var suffixStart = units.Count;

@@ -236,7 +236,8 @@ internal static class CodexAppServerProtocol
 
     internal sealed record DynamicToolCallResponse(
         [property: JsonPropertyName("contentItems")] IReadOnlyList<DynamicToolCallOutputContentItem> ContentItems,
-        [property: JsonPropertyName("success")] bool Success);
+        [property: JsonPropertyName("success")] bool Success,
+        [property: JsonIgnore] bool ContextCheckpointRequested = false);
     internal sealed record DynamicToolCallOutputContentItem(
         [property: JsonPropertyName("type")] string Type,
         [property: JsonPropertyName("text")] string Text)

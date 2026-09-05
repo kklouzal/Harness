@@ -241,7 +241,7 @@ internal sealed class ExecJobStore(
         await using var command = new NpgsqlCommand("""
             SELECT id, status, created_at, started_at, completed_at, exit_code,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path,
-                   steer_on_complete
+                   steer_on_complete, error
             FROM exec_jobs
             WHERE owner_user_id = @owner AND conversation_id = @conversation
               AND (@since IS NULL OR created_at >= @since)
@@ -280,7 +280,8 @@ internal sealed class ExecJobStore(
                     conversationId, id, reader.IsDBNull(8) ? null : reader.GetString(8), "stdout.log"),
                 stderr_path = VisibleOutputPath(
                     conversationId, id, reader.IsDBNull(9) ? null : reader.GetString(9), "stderr.log"),
-                steer_on_complete = reader.GetBoolean(10)
+                steer_on_complete = reader.GetBoolean(10),
+                error = reader.IsDBNull(11) ? null : reader.GetString(11)
             });
         }
         return new { jobs };

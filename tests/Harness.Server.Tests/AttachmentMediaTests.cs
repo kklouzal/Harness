@@ -87,6 +87,35 @@ public sealed class AttachmentMediaTests
     }
 
     [Theory]
+    [InlineData(new byte[] { 0xFF })]
+    [InlineData(new byte[] { 0xC0 })]
+    [InlineData(new byte[] { 0x80 })]
+    [InlineData(new byte[] { 0xE0, 0x80 })]
+    [InlineData(new byte[] { 0xED, 0xA0 })]
+    public void TruncatedPrefixDoesNotTreatInvalidBytesAsAnIncompleteRune(byte[] invalidTail)
+    {
+        var prefix = System.Text.Encoding.UTF8.GetBytes("valid-prefix").Concat(invalidTail).ToArray();
+        var projection = AttachmentIndexProjection.Build("See attachment.",
+            [new("invalid.txt", "file", "text/plain", prefix.Length + 1, new string('c', 64), prefix, true)]);
+        Assert.Contains("name: invalid.txt", projection, StringComparison.Ordinal);
+        Assert.DoesNotContain("text:\n", projection, StringComparison.Ordinal);
+        Assert.DoesNotContain("valid-prefix", projection, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(new byte[] { 0xC3 })]
+    [InlineData(new byte[] { 0xE2, 0x82 })]
+    [InlineData(new byte[] { 0xF0, 0x9F, 0x98 })]
+    public void TruncatedPrefixPreservesTextBeforeAGenuinelyIncompleteRune(byte[] incompleteTail)
+    {
+        var prefix = System.Text.Encoding.UTF8.GetBytes("valid-prefix").Concat(incompleteTail).ToArray();
+        var projection = AttachmentIndexProjection.Build("See attachment.",
+            [new("partial.txt", "file", "text/plain", prefix.Length + 1, new string('c', 64), prefix, true)]);
+        Assert.Contains("text:\nvalid-prefix" + AttachmentIndexProjection.TruncationMarker,
+            projection, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(2)]
     [InlineData(3)]

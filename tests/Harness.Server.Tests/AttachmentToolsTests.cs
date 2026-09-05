@@ -5,6 +5,27 @@ namespace Harness.Server.Tests;
 
 public sealed class AttachmentToolsTests
 {
+    [Theory]
+    [InlineData("{\"path\":\"\\uD800\"}")]
+    [InlineData("{\"path\":\"image.png\",\"media_type\":\"\\uDFFF\"}")]
+    [InlineData("{\"\\uD800\":\"image.png\"}")]
+    public void AttachFileRejectsInvalidUnicodeWithoutThrowing(string json)
+    {
+        Assert.False(AttachFileTool.TryParseArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.Contains("Unicode", error!, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("{\"text\":\"\\uD800\"}")]
+    [InlineData("{\"\\uDFFF\":\"hello\"}")]
+    public void SpeechRejectsInvalidUnicodeWithoutThrowing(string json)
+    {
+        Assert.False(TextToSpeechTool.TryParseArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.Contains("Unicode", error!, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AttachFileDefinitionIsSmallStrictAndWorkspaceOriented()
     {

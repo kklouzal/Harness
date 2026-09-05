@@ -9,6 +9,27 @@ public sealed class PlaywrightPageToolTests : IDisposable
     private readonly string _workspaceRoot = Path.Combine(
         Path.GetTempPath(), "harness-playwright-tests", Guid.NewGuid().ToString("N"));
 
+    [Theory]
+    [InlineData("{\"action\":\"open\",\"url\":\"\\uD800\"}")]
+    [InlineData("{\"action\":\"open\",\"\\uDC00\":true}")]
+    [InlineData("{\"action\":\"\\uD800\"}")]
+    public void InvalidUnicodeEscapesReturnArgumentError(string json)
+    {
+        Assert.False(PlaywrightPageTool.TryParseArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.NotNull(error);
+    }
+
+    [Fact]
+    public void ValidUnicodeSurrogatePairIsPreserved()
+    {
+        Assert.True(PlaywrightPageTool.TryParseArguments(
+            "{\"action\":\"fill\",\"target\":\"#field\",\"text\":\"\\uD83D\\uDE00\"}",
+            out var arguments, out var error));
+        Assert.Null(error);
+        Assert.Equal("😀", arguments!.Text);
+    }
+
     [Fact]
     public void DefinitionAdvertisesOneCompactBoundedActionTool()
     {
@@ -36,7 +57,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
         }).Length, 1, 5_000);
         Assert.Contains("untrusted", PlaywrightPageTool.ToolDefinition.Description,
             StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("10 minutes", PlaywrightPageTool.ToolDefinition.Description,
+        Assert.Contains("30 minutes", PlaywrightPageTool.ToolDefinition.Description,
             StringComparison.OrdinalIgnoreCase);
     }
 
@@ -394,6 +415,172 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Equal("execution_failed", result.Status);
         Assert.Contains("safely open workspace path", result.Error,
             StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("{\"action\":\"open\",\"idle_minutes\":0}")]
+    [InlineData("{\"action\":\"open\",\"idle_minutes\":121}")]
+    [InlineData("{\"action\":\"open\",\"idle_minutes\":1.5}")]
+    [InlineData("{\"action\":\"open\",\"idle_minutes\":\"30\"}")]
+    [InlineData("{\"action\":\"open\",\"idle_minutes\":null}")]
+    [InlineData("{\"action\":\"status\",\"idle_minutes\":30}")]
+    public void RejectsInvalidOrInapplicableIdleLifetime(string json)
+    {
+        Assert.False(PlaywrightPageTool.TryParseArguments(json, out _, out var error));
+        Assert.NotNull(error);
+    }
+
+    [Fact]
+    public void IdleLifetimeSurvivesRuntimeValidationWithoutLeakingIntoCliArguments()
+    {
+        var arguments = Parse("{\"action\":\"open\",\"idle_minutes\":120}");
+        Assert.Equal(120, arguments.IdleMinutes);
+        Assert.True(PlaywrightPageTool.Equivalent(arguments,
+            Parse(JsonSerializer.Serialize(PlaywrightPageTool.ToValidationPayload(arguments)))));
+        Assert.DoesNotContain(PlaywrightPageTool.CliArguments(arguments, Guid.NewGuid(), _workspaceRoot),
+            argument => argument.Contains("idle", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task StateLoadReopensReapedSessionAndHonorsItsIdleLifetime()
+    {
+        var actions = new List<string>();
+        var closed = new List<PlaywrightSessionClosed>();
+        Task<PlaywrightPageResult> Run(string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___)
+        {
+            actions.Add(arguments.Action);
+            return Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments), null, null));
+        }
+        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+            startSweeper: false, runner: Run, sessionClosed: closed.Add);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"open\",\"idle_minutes\":120}"), default);
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow + TimeSpan.FromMinutes(31), default);
+        Assert.Equal(["open"], actions);
+        Assert.Empty(closed);
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow + TimeSpan.FromMinutes(121), default);
+        Assert.Equal(["open", "close"], actions);
+        var idle = Assert.Single(closed);
+        Assert.Equal(agent, idle.AgentId);
+        Assert.Equal(conversation, idle.ConversationId);
+        Assert.Equal("default", idle.Session);
+        Assert.Equal("idle", idle.Reason);
+        var restored = await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"state_load\",\"path\":\"auth.json\"}"), default);
+        Assert.Equal("succeeded", restored.Status);
+        Assert.Equal("state_load", restored.Action);
+        Assert.Equal(["open", "close", "open", "state_load"], actions);
+        await manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"status\"}"), default);
+        Assert.Equal("status", actions[^1]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StateLoadOnExistingSessionDoesNotReopenOrLoseItsIdleSetting(bool loadSucceeds)
+    {
+        var actions = new List<string>();
+        Task<PlaywrightPageResult> Run(string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___)
+        {
+            actions.Add(arguments.Action);
+            return Task.FromResult(new PlaywrightPageResult(
+                arguments.Action == "state_load" && !loadSucceeds ? "failed" : "succeeded",
+                arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
+        }
+        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+            startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"open\",\"idle_minutes\":120}"), default);
+        var result = await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"state_load\",\"path\":\"auth.json\"}"), default);
+        Assert.Equal(loadSucceeds ? "succeeded" : "failed", result.Status);
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow + TimeSpan.FromMinutes(31), default);
+        Assert.Equal(["open", "state_load"], actions);
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task IdleClosureEventIsPublishedAfterSessionCanBeRestored()
+    {
+        static Task<PlaywrightPageResult> Run(string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___) => Task.FromResult(new PlaywrightPageResult(
+                "succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
+        PlaywrightSessionManager? manager = null;
+        PlaywrightPageResult? restored = null;
+        await using var owned = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+            startSweeper: false, runner: Run, sessionClosed: closed =>
+            {
+                if (closed.Reason == "idle")
+                    restored = manager!.ExecuteAsync(closed.AgentId, closed.ConversationId,
+                        Parse("{\"action\":\"state_load\",\"path\":\"state.json\"}"), default)
+                        .GetAwaiter().GetResult();
+            });
+        manager = owned;
+        await manager.ExecuteAsync(Guid.NewGuid(), Guid.NewGuid(), Parse("{\"action\":\"open\"}"), default);
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow + TimeSpan.FromMinutes(31), default);
+        Assert.NotNull(restored);
+        Assert.Equal("succeeded", restored.Status);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ShutdownReportsOnlyConfirmedClosedSessions(bool closeSucceeds)
+    {
+        var closed = new List<PlaywrightSessionClosed>();
+        Task<PlaywrightPageResult> Run(string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___) => Task.FromResult(new PlaywrightPageResult(
+                arguments.Action == "close" && !closeSucceeds ? "failed" : "succeeded",
+                arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
+        var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+            startSweeper: false, runner: Run, sessionClosed: closed.Add);
+        await manager.ExecuteAsync(Guid.NewGuid(), Guid.NewGuid(),
+            Parse("{\"action\":\"open\",\"session\":\"work\"}"), default);
+        await manager.DisposeAsync();
+        if (closeSucceeds)
+        {
+            Assert.Equal("runtime_shutdown", Assert.Single(closed).Reason);
+            Assert.Equal("work", closed[0].Session);
+        }
+        else
+            Assert.Empty(closed);
+    }
+
+    [Theory]
+    [InlineData("open")]
+    [InlineData("state_load")]
+    public async Task FailedRestoreCleansNewSessionAndKeepsFailureVisible(string failedAction)
+    {
+        var actions = new List<string>();
+        Task<PlaywrightPageResult> Run(string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___)
+        {
+            actions.Add(arguments.Action);
+            return Task.FromResult(new PlaywrightPageResult(
+                arguments.Action == failedAction ? "failed" : "succeeded", arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments), null,
+                arguments.Action == failedAction ? "restore fixture failed" : null));
+        }
+        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+            startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var restored = await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"state_load\",\"path\":\"auth.json\"}"), default);
+        Assert.Equal("failed", restored.Status);
+        Assert.Equal("state_load", restored.Action);
+        Assert.Equal("restore fixture failed", restored.Error);
+        Assert.Equal("close", actions[^1]);
+        Assert.Equal("failed", (await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"status\"}"), default)).Status);
     }
 
     [Fact]
@@ -821,7 +1008,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
         var expired = await manager.ExecuteAsync(
             agent, conversation, Parse("{\"action\":\"status\"}"), default);
         Assert.Equal("failed", expired.Status);
-        Assert.Contains("10 idle minutes", expired.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("expired while idle", expired.Error, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

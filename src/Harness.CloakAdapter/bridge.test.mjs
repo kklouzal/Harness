@@ -1200,6 +1200,54 @@ test('disconnect recovery reports a target read failure as incomplete', async ()
   assert.match(result.warning, /history unavailable/)
 })
 
+test('disconnect recovery reports timestamp cursor ambiguity without claiming known loss', async () => {
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  for (const boundaryAt of [1_500, 2_000]) {
+    const all = Array.from({ length: 101 }, (_, index) => ({
+      messageId: `tied-${index}`, createdAt: new Date(boundaryAt),
+    }))
+    let reads = 0
+    const result = await recoverDisconnectWindow({
+      fetchMessages: async (_scope, _channel, { after, limit }) => {
+        reads++
+        return all.filter((row) => row.createdAt > after).slice(0, limit)
+      },
+    }, [target], 1_000, 2_000, () => true)
+    assert.equal(result.recovered, 100)
+    assert.equal(result.complete, false)
+    assert.match(result.warning, /timestamp-only.*may have been missed/)
+    assert.equal(reads, boundaryAt === 2_000 ? 1 : 2)
+  }
+})
+
+test('disconnect recovery accounts for timestamp pagination inside the pinned SDK', async () => {
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  // SDK 0.4.0 pages strictly after timestamps in 25-row wire batches. This
+  // response can hide a 26th tied row even though the requested limit is 100.
+  const rows = Array.from({ length: 25 }, (_, index) => ({
+    messageId: `boundary-${index}`, createdAt: new Date(1_500),
+  }))
+  rows.push({ messageId: 'later', createdAt: new Date(1_800) })
+  const result = await recoverDisconnectWindow({ fetchMessages: async () => rows },
+    [target], 1_000, 2_000, () => true)
+  assert.equal(result.recovered, 26)
+  assert.equal(result.complete, false)
+  assert.match(result.warning, /timestamp-only/)
+})
+
+test('disconnect recovery does not warn for full pages wholly after its observed window', async () => {
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const result = await recoverDisconnectWindow({
+    fetchMessages: async () => Array.from({ length: 100 }, (_, index) => ({
+      messageId: `later-${index}`, createdAt: new Date(2_001 + index),
+    })),
+  }, [target], 1_000, 2_000, () => true)
+  assert.deepEqual(result, { complete: true, recovered: 0, warning: null })
+})
+
 test('disconnect recovery ignores forum parents and voice targets without false warnings', async () => {
   let reads = 0
   const base = { scopeId: 'server', threadId: null, conversationKind: 'group' }

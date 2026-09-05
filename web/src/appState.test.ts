@@ -14,6 +14,7 @@ import {
   isConversationState,
   isToolCallStart,
   reconcileToolCallStarts,
+  reconcileToolExecutions,
   retainToolCallStartsForRun,
   reconcileConversationResource,
   releaseRequest,
@@ -66,6 +67,42 @@ test('an editor retains its loaded revision when background lists refresh', () =
   loaded.revision = 3
   assert.equal(editing.revision, 1)
   assert.deepEqual(captureEditRevision(refreshed), { id: 'resource', revision: 2 })
+})
+
+test('late tool snapshots cannot resurrect finished work or erase its output', () => {
+  const completed = { id: 'tool-a', requestedAt: '2026-09-05T12:00:00Z', status: 'succeeded' as const, stdout: 'done' }
+  for (const status of ['pending', 'running'] as const) {
+    assert.deepEqual(reconcileToolExecutions([completed], [{ ...completed, status, stdout: '' }]), [completed])
+  }
+  const running = { ...completed, status: 'running' as const, stdout: '' }
+  assert.deepEqual(reconcileToolExecutions([running], [{ ...running, status: 'pending' }]), [running])
+  const refreshed = { ...completed, stdout: 'full result' }
+  assert.deepEqual(reconcileToolExecutions([completed], [refreshed]), [refreshed])
+  assert.deepEqual(reconcileToolExecutions([running], [completed]), [completed])
+  const later = { ...completed, id: 'tool-b', requestedAt: '2026-09-05T12:01:00Z' }
+  assert.deepEqual(reconcileToolExecutions([later], [completed]), [completed, later])
+})
+
+test('live attention invalidates a delayed initial snapshot without suppressing an initial-only load', async () => {
+  for (const liveArrivesFirst of [false, true]) {
+    const generation = { current: 0 }
+    const controller = new AbortController()
+    const initialIsCurrent = latestRequestGuard(generation, controller.signal)
+    let displayed = 'loading'
+    let finishInitial!: () => void
+    const initial = new Promise<void>((resolve) => { finishInitial = resolve }).then(() => {
+      if (initialIsCurrent()) displayed = 'old pending question'
+    })
+    if (liveArrivesFirst) {
+      generation.current += 1
+      displayed = 'question already answered'
+    }
+    finishInitial()
+    await initial
+    assert.equal(displayed, liveArrivesFirst ? 'question already answered' : 'old pending question')
+    controller.abort()
+    assert.equal(initialIsCurrent(), false)
+  }
 })
 
 test('conversation creation completion is accepted only for the still-selected agent', () => {

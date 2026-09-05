@@ -240,6 +240,14 @@ internal static class ExecTool
             error = "Exec arguments were not valid JSON.";
             return false;
         }
+        catch (InvalidOperationException)
+        {
+            command = null;
+            background = parallel = steerOnComplete = false;
+            timeoutSeconds = null;
+            error = "Exec arguments must contain valid Unicode.";
+            return false;
+        }
     }
 
     internal static bool TryParseArguments(
@@ -711,7 +719,7 @@ internal static class ExecTool
     [DllImport("libc", SetLastError = true)]
     private static extern int kill(int pid, int sig);
 
-    private static string Bound(string value, int length) => value.Length <= length ? value : value[..length];
+    private static string Bound(string value, int length) => TextBounds.Truncate(value, length);
 
     internal sealed record ExecResult(
         string Status,

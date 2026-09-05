@@ -1471,7 +1471,7 @@ internal sealed class MemoryMaintenanceStore
         await using var command = new NpgsqlCommand(sql, connection);
         AddScopeParameters(command, run);
         command.Parameters.AddWithValue("error",
-            error.Length <= 1_000 ? error : error[..1_000]);
+            TextBounds.Truncate(error, 1_000));
         command.Parameters.AddWithValue("maximum_attempts", MaxAttempts);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }

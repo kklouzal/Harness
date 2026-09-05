@@ -3,6 +3,18 @@ using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 
+internal sealed record ConversationCompactionOutcome(
+    string Status,
+    string Reason,
+    Guid? CompactionId = null,
+    int? UsageBefore = null,
+    int? UsageAfter = null,
+    string? UsageUnit = null,
+    string? CutoffKind = null,
+    Guid? CutoffSourceId = null,
+    int? ProtectedSuffixUsage = null,
+    int? RemainingOlderCandidateGroups = null);
+
 internal sealed class ConversationCompactionMaintenance(
     IConfiguration configuration,
     CompactionPolicySettings settings,
@@ -25,8 +37,31 @@ internal sealed class ConversationCompactionMaintenance(
         Guid triggerRunId,
         ProviderConfig contextProvider,
         CancellationToken cancellationToken)
+        => await MaintainAsync(ownerUserId, conversationId, triggerRunId,
+            contextProvider, null, false, cancellationToken);
+
+    internal Task<ConversationCompactionOutcome> CompactAsync(
+        Guid ownerUserId,
+        Guid conversationId,
+        Guid triggerRunId,
+        ProviderConfig contextProvider,
+        string? hint,
+        CancellationToken cancellationToken)
+        => MaintainAsync(ownerUserId, conversationId, triggerRunId,
+            contextProvider, hint, true, cancellationToken);
+
+    private async Task<ConversationCompactionOutcome> MaintainAsync(
+        Guid ownerUserId,
+        Guid conversationId,
+        Guid triggerRunId,
+        ProviderConfig contextProvider,
+        string? hint,
+        bool manual,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(contextProvider);
+        ProviderCompactionService.ValidateCompactionHint(hint);
+        cancellationToken.ThrowIfCancellationRequested();
         if (contextProvider.OwnerUserId != ownerUserId)
             throw new ArgumentException(
                 "The context provider snapshot must belong to the conversation owner.",
@@ -37,19 +72,19 @@ internal sealed class ConversationCompactionMaintenance(
         {
             var loaded = await LoadAsync(
                 ownerUserId, conversationId, triggerRunId, cancellationToken);
-            if (loaded is null) return;
+            if (loaded is null) return new("deferred", "The conversation no longer has this active run.");
             var projected = ConversationCompactionProjection.Apply(
                 loaded.Messages, loaded.Tools, loaded.ActiveCompaction);
             var groups = ConversationCompactionProjection.BuildGroups(
                 projected.Messages, projected.Tools);
-            if (groups.Count < 2) return;
+            if (groups.Count < 2) return new("no_eligible_history", "No historical prefix can be removed while retaining the active run and recent history.");
 
             var hasExactMetrics = providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 contextProvider.Type, out var promptMetrics);
             var usesNativeStoragePressure = !hasExactMetrics
                 && providerAdapters.GetDescriptor(contextProvider.Type)
                     .Supports(ProviderCapabilities.NativeContinuation);
-            if (!hasExactMetrics && !usesNativeStoragePressure) return;
+            if (!hasExactMetrics && !usesNativeStoragePressure) return new("not_needed", "This provider does not expose a supported context measurement.");
 
             var usageUnit = hasExactMetrics ? "tokens" : "utf8_bytes";
             int contextMaximum;
@@ -59,7 +94,7 @@ internal sealed class ConversationCompactionMaintenance(
             {
                 var metadata = ProviderResultContract.Validate(
                     await promptMetrics!.GetMetadataAsync(contextProvider, cancellationToken));
-                if (metadata.Capability.ContextMaximum is not int maximum) return;
+                if (metadata.Capability.ContextMaximum is not int maximum) return new("not_needed", "The provider context capacity is unavailable.");
                 contextMaximum = maximum;
                 currentUsage = ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetrics.CountPromptTokensAsync(
@@ -83,9 +118,9 @@ internal sealed class ConversationCompactionMaintenance(
                         projected.Messages, projected.Tools, loaded.GoalLedger));
                 baseline = HarnessTranscript.MeasureUtf8(HarnessTranscript.Create("", []));
             }
-            if (currentUsage < ConversationCompactionPlanner.TriggerTokens(
+            if (!manual && currentUsage < ConversationCompactionPlanner.TriggerTokens(
                     contextMaximum, settings.TriggerPercentage))
-                return;
+                return new("not_needed", "Usage is below the automatic maintenance threshold.", UsageBefore: currentUsage, UsageUnit: usageUnit);
 
             var units = new List<ContextUnit>(groups.Count);
             foreach (var group in groups)
@@ -117,8 +152,8 @@ internal sealed class ConversationCompactionMaintenance(
                 contextMaximum,
                 settings.TriggerPercentage,
                 ConversationCompactionPlanner.EffectiveProtectedSuffix(
-                    configuredProtectedSuffix, contextMaximum));
-            if (cut is null) return;
+                    configuredProtectedSuffix, contextMaximum), bypassTrigger: manual);
+            if (cut is null) return new("no_eligible_history", "The active run and protected recent history leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit);
             var compactableGroups = groups.Take(cut.Prefix.Count).ToArray();
             if (!compactableGroups.Select(group => (group.Kind, group.SourceId))
                     .SequenceEqual(cut.Prefix.Select(unit => (unit.Kind, unit.Id))))
@@ -136,8 +171,8 @@ internal sealed class ConversationCompactionMaintenance(
                 compactionProvider,
                 compactionAdmission,
                 currentRuntimeSettings.RecentSummaryTargetCharacters,
-                cancellationToken);
-            if (preparedPrefix is null) return;
+                cancellationToken, hint);
+            if (preparedPrefix is null) return new("no_eligible_history", "No complete historical group fits the summarizer input budget.", UsageBefore: currentUsage, UsageUnit: usageUnit);
             PreparedConversationSummary? preparedArchive = null;
             var preservedArchive = loaded.ActiveCompaction?.ArchiveContent ?? "";
             if (loaded.ActiveCompaction is { } active
@@ -150,8 +185,8 @@ internal sealed class ConversationCompactionMaintenance(
                         active.ArchiveContent, active.RecentContent),
                     compactionAdmission,
                     currentRuntimeSettings.ArchiveSummaryTargetCharacters,
-                    cancellationToken);
-                if (preparedArchive is null) return;
+                    cancellationToken, hint);
+                if (preparedArchive is null) return new("no_eligible_history", "Existing summaries do not fit the summarizer input budget.", UsageBefore: currentUsage, UsageUnit: usageUnit);
             }
             var compactedGroups = compactableGroups
                 .Take(preparedPrefix.GroupCount)
@@ -204,8 +239,34 @@ internal sealed class ConversationCompactionMaintenance(
                         contextProvider, compactedTranscript, cancellationToken))
                 : HarnessTranscript.MeasureUtf8(compactedTranscript);
             if (contextUsageAfter >= currentUsage)
-                throw new InvalidOperationException(
+            {
+                await TryFailAsync(pendingId.Value, ownerUserId, conversationId,
                     "Conversation compaction did not reduce projected context usage.");
+                return new("not_needed", "The proposed summary did not reduce context usage; the prior projection was retained.", pendingId,
+                    currentUsage, contextUsageAfter, usageUnit);
+            }
+
+            // The persisted receipt describes the summary projection without its own text.
+            // Admission of the actual projection must also include that deterministic receipt.
+            var withReceipt = CreateProjectedTranscript(
+                loaded.SystemPrompt,
+                new ActiveConversationCompaction(pendingId.Value, cutoffGroup.Kind,
+                    cutoffGroup.SourceId, archiveResult.Content, recentResult.Content,
+                    new ConversationCompactionReceipt(currentUsage, contextUsageAfter,
+                        contextMaximum, cut.ProtectedSuffixRenderedTokens, usageUnit)),
+                retainedGroups.SelectMany(group => group.Messages).ToArray(),
+                retainedGroups.SelectMany(group => group.Tools).ToArray(), loaded.GoalLedger);
+            var actualUsageAfter = hasExactMetrics
+                ? ProviderResultContract.ValidatePromptTokenCount(
+                    await promptMetrics!.CountPromptTokensAsync(contextProvider, withReceipt, cancellationToken))
+                : HarnessTranscript.MeasureUtf8(withReceipt);
+            if (actualUsageAfter >= currentUsage)
+            {
+                await TryFailAsync(pendingId.Value, ownerUserId, conversationId,
+                    "Conversation compaction did not reduce context usage including its receipt.");
+                return new("not_needed", "Receipt overhead eliminated the proposed savings; the prior projection was retained.", pendingId,
+                    currentUsage, actualUsageAfter, usageUnit);
+            }
 
             await CompleteAsync(
                 pendingId.Value,
@@ -216,8 +277,15 @@ internal sealed class ConversationCompactionMaintenance(
                 recentResult.Content,
                 checked(archiveResult.CompletionTokens + recentResult.CompletionTokens),
                 contextUsageAfter,
+                triggerRunId,
+                compactedGroups.Length,
+                sourceDigest,
                 cancellationToken);
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+            return new("compacted", "Compaction committed; rebuild the provider context before resuming generation. Usage after includes the receipt.",
+                pendingId, currentUsage, actualUsageAfter, usageUnit, cutoffGroup.Kind,
+                cutoffGroup.SourceId, cut.ProtectedSuffixRenderedTokens,
+                compactableGroups.Length - preparedPrefix.GroupCount);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -238,6 +306,7 @@ internal sealed class ConversationCompactionMaintenance(
                     pendingId.Value, ownerUserId, conversationId,
                     "Conversation compaction failed; verbatim context was retained.");
             }
+            return new("failed", "Compaction could not complete; the prior context projection remains authoritative.", pendingId);
         }
     }
 
@@ -245,7 +314,9 @@ internal sealed class ConversationCompactionMaintenance(
         Guid ownerUserId,
         Guid conversationId,
         Guid triggerRunId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        NpgsqlConnection? existingConnection = null,
+        NpgsqlTransaction? transaction = null)
     {
         const string sql = """
             SELECT a.system_prompt,
@@ -308,9 +379,10 @@ internal sealed class ConversationCompactionMaintenance(
               AND provider_turn_id IS NOT NULL
             ORDER BY requested_at, id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownedConnection = existingConnection is null ? new NpgsqlConnection(_connectionString) : null;
+        var connection = existingConnection ?? ownedConnection!;
+        if (existingConnection is null) await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("run_id", triggerRunId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -473,6 +545,9 @@ internal sealed class ConversationCompactionMaintenance(
         string recentSummary,
         int outputUsage,
         int contextUsageAfter,
+        Guid triggerRunId,
+        int sourceGroupCount,
+        string expectedSourceDigest,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -495,6 +570,25 @@ internal sealed class ConversationCompactionMaintenance(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var lockConversation = new NpgsqlCommand(
+            "SELECT id FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE", connection, transaction))
+        {
+            lockConversation.Parameters.AddWithValue("conversation", conversationId);
+            lockConversation.Parameters.AddWithValue("owner", ownerUserId);
+            if (await lockConversation.ExecuteScalarAsync(cancellationToken) is null)
+                throw new InvalidOperationException("The conversation disappeared before compaction completed.");
+        }
+        var current = await LoadAsync(ownerUserId, conversationId, triggerRunId,
+            cancellationToken, connection, transaction);
+        if (current is null || current.ActiveCompaction?.Id != expectedParentId)
+            throw new InvalidOperationException("The active run or compaction changed before completion.");
+        var projected = ConversationCompactionProjection.Apply(current.Messages, current.Tools, current.ActiveCompaction);
+        var sourceGroups = ConversationCompactionProjection.BuildGroups(projected.Messages, projected.Tools)
+            .Take(sourceGroupCount).ToArray();
+        if (sourceGroups.Length != sourceGroupCount || DigestSource(current.ActiveCompaction,
+                sourceGroups.SelectMany(group => group.Messages).ToArray(),
+                sourceGroups.SelectMany(group => group.Tools).ToArray()) != expectedSourceDigest)
+            throw new InvalidOperationException("Conversation compaction source changed before completion.");
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", ownerUserId);
@@ -564,7 +658,8 @@ internal sealed class ConversationCompactionMaintenance(
         ProviderConfig provider,
         ConversationSummaryAdmission admission,
         int targetCharacters,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? hint)
     {
         if (groups.Count == 0) return null;
 
@@ -581,7 +676,7 @@ internal sealed class ConversationCompactionMaintenance(
                     active?.ArchiveContent, active?.RecentContent, transcript),
                 admission,
                 targetCharacters,
-                cancellationToken);
+                cancellationToken, hint);
         }
 
         var full = await TryPrepareAsync(groups.Count);

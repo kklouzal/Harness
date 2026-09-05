@@ -1,5 +1,7 @@
 using Npgsql;
 
+_ = RuntimeIdentity.Current;
+
 if (args.Length > 0 && args[0] == ExecSandbox.InvocationArgument)
 {
     Environment.ExitCode = ExecSandbox.Run(args);
@@ -123,6 +125,7 @@ builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<ToolPairCompactionMaintenance>();
 builder.Services.AddSingleton<ConversationCompactionMaintenance>();
 builder.Services.AddSingleton<RuntimeContextStatusService>();
+builder.Services.AddSingleton<ContextStatusService>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<AssistantDeltaBroadcaster>();
 builder.Services.AddSingleton<UserNotificationBroadcaster>();
@@ -159,7 +162,33 @@ var app = builder.Build();
 _ = app.Services.GetRequiredService<ChannelPluginDescriptorCatalog>().All;
 app.UseApiErrors();
 
-app.MapGet("/api/health/live", () => Results.Ok(new { status = "live" }));
+app.MapGet("/api/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current }));
+app.MapGet("/api/runtime", async (IExecRuntime execution, CancellationToken cancellationToken) =>
+{
+    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+    deadline.CancelAfter(TimeSpan.FromSeconds(1));
+    RuntimeLifecycleSnapshot? snapshot = null;
+    try { snapshot = await execution.GetLifecycleAsync(deadline.Token); }
+    catch (Exception exception) when (!cancellationToken.IsCancellationRequested &&
+        exception is HttpRequestException or IOException or UnauthorizedAccessException
+            or System.Text.Json.JsonException or OperationCanceledException)
+    {
+        // Public diagnostics explicitly report unavailable; no invented runtime identity.
+    }
+    return Results.Ok(new
+    {
+        server = RuntimeIdentity.Current,
+        execution = snapshot?.Runtime,
+        execution_status = snapshot is null ? "unavailable" : "available",
+        event_journal = snapshot is null ? null : (object)new
+        {
+            capacity = RuntimeLifecycleJournal.Capacity,
+            buffered = snapshot.Events.Length,
+            dropped_oldest = snapshot.DroppedOldest
+        },
+        workers = new { runs = RunWorker.ReadMaxConcurrency(app.Configuration), background_exec = ExecJobWorker.MaxConcurrency }
+    });
+});
 
 app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Program> logger, CancellationToken cancellationToken) =>
 {

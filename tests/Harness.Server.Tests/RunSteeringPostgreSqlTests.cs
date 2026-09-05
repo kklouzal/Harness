@@ -10,6 +10,144 @@ namespace Harness.Server.Tests;
 public sealed class RunSteeringPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task SteeringRecountsCanonicalBytesAfterWaitingForRunLock()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var applicationName = $"steer-lock-{Guid.NewGuid():N}";
+        var scopedCs = new NpgsqlConnectionStringBuilder(cs) { ApplicationName = applicationName }.ConnectionString;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(scopedCs, applicationName, "Steering Lock"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(scopedCs, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var turn = await CreateTurnAsync(client, conversation.Id, "Initially small");
+            await SetRunningProviderAsync(cs, owner.Id, conversation.Id, turn.Run.Id, "codex");
+            await using var blocker = new NpgsqlConnection(cs);
+            await blocker.OpenAsync();
+            await using var transaction = await blocker.BeginTransactionAsync();
+            await using (var command = new NpgsqlCommand("SELECT id FROM runs WHERE id=@id FOR UPDATE", blocker, transaction))
+            {
+                command.Parameters.AddWithValue("id", turn.Run.Id);
+                Assert.Equal(turn.Run.Id, await command.ExecuteScalarAsync());
+            }
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var admission = factory.Services.GetRequiredService<RunSteeringService>()
+                .ApplyAsync(owner.Id, turn.Run.Id, "late-follow-up", "one more", timeout.Token);
+            try
+            {
+                await using var monitor = new NpgsqlConnection(cs);
+                await monitor.OpenAsync(timeout.Token);
+                await using var waiting = new NpgsqlCommand("""
+                    SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                        WHERE application_name=@application AND wait_event_type='Lock'
+                          AND query LIKE '%FOR UPDATE OF r%');
+                    """, monitor);
+                waiting.Parameters.AddWithValue("application", applicationName);
+                while (await waiting.ExecuteScalarAsync(timeout.Token) is not true)
+                    await Task.Delay(10, timeout.Token);
+                await using var fill = new NpgsqlCommand(
+                    "UPDATE messages SET content=repeat('x',1048576) WHERE run_id=@id AND role='user'", blocker, transaction);
+                fill.Parameters.AddWithValue("id", turn.Run.Id);
+                Assert.Equal(1, await fill.ExecuteNonQueryAsync(timeout.Token));
+                await transaction.CommitAsync(timeout.Token);
+                Assert.Equal(RunSteeringRequestStatus.TranscriptLimit, (await admission).Status);
+            }
+            finally
+            {
+                await timeout.CancelAsync();
+                try { await admission; }
+                catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task WakeReservationsAndUserFollowUpsShareExactCapacityAcrossReceipts()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"steering-budget-{Guid.NewGuid():N}", "Steering Budget");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(cs, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var turn = await CreateTurnAsync(client, conversation.Id, "Original work");
+            await SetRunningProviderAsync(cs, owner.Id, conversation.Id, turn.Run.Id, "codex");
+            var store = factory.Services.GetRequiredService<ConversationWakeStore>();
+            var service = factory.Services.GetRequiredService<RunSteeringService>();
+            var wake = Guid.NewGuid();
+            var otherWake = Guid.NewGuid();
+            const string content = "Runtime notice 😀";
+            var additionBytes = System.Text.Encoding.UTF8.GetByteCount(
+                "\n\n[Harness event delivered during this turn]\n" + content);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync();
+            await using (var setup = new NpgsqlCommand("""
+                UPDATE messages SET content=repeat('x',1048576-@bytes) WHERE run_id=@run AND role='user';
+                INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
+                VALUES(@wake,@owner,@conversation,'runtime',@wake,@content,clock_timestamp()),
+                      (@other,@owner,@conversation,'runtime',@other,@content,clock_timestamp());
+                """, connection))
+            {
+                setup.Parameters.AddWithValue("bytes", additionBytes);
+                setup.Parameters.AddWithValue("run", turn.Run.Id);
+                setup.Parameters.AddWithValue("owner", owner.Id);
+                setup.Parameters.AddWithValue("conversation", conversation.Id);
+                setup.Parameters.AddWithValue("wake", wake);
+                setup.Parameters.AddWithValue("other", otherWake);
+                setup.Parameters.AddWithValue("content", content);
+                await setup.ExecuteNonQueryAsync();
+            }
+            var token = TestContext.Current.CancellationToken;
+            Assert.Equal(content, await store.ReserveSteeringAsync(wake, turn.Run.Id, token));
+            // A detached/timed-out waiter can retry without double-reserving its offer.
+            Assert.Equal(content, await store.ReserveSteeringAsync(wake, turn.Run.Id, token));
+            Assert.Null(await store.ReserveSteeringAsync(otherWake, turn.Run.Id, token));
+            Assert.Equal(RunSteeringRequestStatus.TranscriptLimit,
+                (await service.ApplyAsync(owner.Id, turn.Run.Id, "cannot-fit", "follow up", token)).Status);
+            await store.MarkSteeredAsync(wake, turn.Run.Id, token);
+            await store.MarkSteeredAsync(wake, turn.Run.Id, token);
+            Assert.Equal(1_048_576, await ScalarAsync<int>(cs,
+                "SELECT octet_length(content) FROM messages WHERE run_id=@id AND role='user'", turn.Run.Id));
+            Assert.Null(await store.ReserveSteeringAsync(otherWake, turn.Run.Id, token));
+
+            // Pending user delivery reserves the same bytes before and after its
+            // atomic receipt; a later wake cannot spend either representation twice.
+            const string userAddition = "\n\n[User steering follow-up]\nfollow up";
+            await using (var pending = new NpgsqlCommand("""
+                UPDATE messages SET content=repeat('x',1048576-@bytes) WHERE run_id=@run AND role='user';
+                INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status)
+                VALUES(gen_random_uuid(),@owner,@conversation,@run,'pending-budget','follow up','steer','pending');
+                """, connection))
+            {
+                pending.Parameters.AddWithValue("bytes", userAddition.Length);
+                pending.Parameters.AddWithValue("run", turn.Run.Id);
+                pending.Parameters.AddWithValue("owner", owner.Id);
+                pending.Parameters.AddWithValue("conversation", conversation.Id);
+                await pending.ExecuteNonQueryAsync();
+            }
+            Assert.Null(await store.ReserveSteeringAsync(otherWake, turn.Run.Id, token));
+            await using (var receipt = new NpgsqlCommand("""
+                WITH delivered AS (
+                    UPDATE run_steering_requests SET delivery_status='delivered',delivered_at=clock_timestamp()
+                    WHERE run_id=@run AND request_id='pending-budget' RETURNING run_id)
+                UPDATE messages SET content=content || @addition FROM delivered
+                WHERE messages.run_id=delivered.run_id AND role='user';
+                """, connection))
+            {
+                receipt.Parameters.AddWithValue("run", turn.Run.Id);
+                receipt.Parameters.AddWithValue("addition", userAddition);
+                Assert.Equal(1, await receipt.ExecuteNonQueryAsync());
+            }
+            Assert.Null(await store.ReserveSteeringAsync(otherWake, turn.Run.Id, token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task WebSteeringIsIdempotentAndUnsupportedProvidersCancelForRestart()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

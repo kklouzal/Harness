@@ -391,7 +391,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     }
 
     private static string Bound(string value, int maximum) =>
-        value.Length <= maximum ? value : value[..maximum];
+        TextBounds.Truncate(value, maximum);
 }
 
 internal sealed record GoalLedgerObservationSource(

@@ -133,7 +133,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition ReadToolDefinition = new(
         ReadName,
-        "Read exact UTF-8 workspace text. Lines are 1-based. Results include SHA-256; continue truncation by passing next_byte as start_byte.",
+        "Read workspace text (UTF-8 default) or binary (encoding: hex/base64). Lines are 1-based; binary permits only byte offsets. Results include whole-file SHA-256; continue with next_byte as start_byte.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -144,6 +144,12 @@ internal static class FileTools
                     type = "string",
                     minLength = 1,
                     maxLength = MaxPathLength
+                },
+                encoding = new
+                {
+                    type = "string",
+                    @enum = new[] { "utf8", "hex", "base64" },
+                    @default = "utf8"
                 },
                 start_line = new
                 {
@@ -250,10 +256,23 @@ internal static class FileTools
         using (document)
         {
             var allowed = new HashSet<string>(StringComparer.Ordinal)
-                { "path", "start_line", "end_line", "start_byte" };
+                { "path", "start_line", "end_line", "start_byte", "encoding" };
             if (!ValidateProperties(document.RootElement, ReadName, allowed, out error)) return false;
             if (!TryRequiredString(document.RootElement, ReadName, "path", MaxPathLength, allowEmpty: false,
                     out var path, out error)) return false;
+            if (!TryOptionalString(document.RootElement, ReadName, "encoding", 6, "utf8", out var encoding, out error))
+                return false;
+            if (encoding is not ("utf8" or "hex" or "base64"))
+            {
+                error = "file_read argument 'encoding' must be utf8, hex, or base64.";
+                return false;
+            }
+            if (encoding != "utf8" && (document.RootElement.TryGetProperty("start_line", out _)
+                                        || document.RootElement.TryGetProperty("end_line", out _)))
+            {
+                error = "file_read binary encodings cannot be combined with line selectors; use start_byte.";
+                return false;
+            }
 
             int? startByte = null;
             if (document.RootElement.TryGetProperty("start_byte", out var startByteValue))
@@ -295,7 +314,7 @@ internal static class FileTools
                 return false;
             }
 
-            arguments = new ReadFileArguments(path!, startLine, endLine, startByte);
+            arguments = new ReadFileArguments(path!, startLine, endLine, startByte, encoding);
             return true;
         }
     }
@@ -647,6 +666,26 @@ internal static class FileTools
                 arguments, fullPath!, workspace, cancellationToken);
             var bytes = snapshot.ContentWindow;
             var metadata = snapshot.Metadata;
+            if (arguments.Encoding != "utf8")
+            {
+                var start = arguments.StartByte ?? 0;
+                if (start > metadata.SizeBytes)
+                    return ReadError(arguments, "invalid_byte_offset",
+                        $"file_read argument 'start_byte' exceeds the {metadata.SizeBytes}-byte file size.", metadata);
+                var length = Math.Min(bytes.Length, BinaryReadLimit(arguments.Encoding));
+                var end = start + length;
+                var more = end < metadata.SizeBytes;
+                var encoded = arguments.Encoding == "hex"
+                    ? Convert.ToHexString(bytes.AsSpan(0, length)).ToLowerInvariant()
+                    : Convert.ToBase64String(bytes, 0, length);
+                return new ReadFileResult(
+                    "success", more ? "truncated" : "ok", arguments.Path, encoded,
+                    null, null, null, null, more, null, metadata, null,
+                    ContentTruncated: more,
+                    Warning: more ? $"Encoded content was truncated; continue at raw byte {end}." : null,
+                    RequestedStartByte: arguments.StartByte, ReturnedStartByte: start,
+                    ReturnedEndByte: end, NextByte: more ? end : null, Encoding: arguments.Encoding);
+            }
             if (arguments.StartByte is int requestedStartByte)
             {
                 if (requestedStartByte > metadata.SizeBytes)
@@ -754,7 +793,7 @@ internal static class FileTools
         }
         catch (DecoderFallbackException)
         {
-            return ReadError(arguments, "invalid_utf8", "File is not valid UTF-8 text.");
+            return ReadError(arguments, "invalid_utf8", "File is not valid UTF-8 text; use encoding hex or base64 to read binary data.");
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -1172,7 +1211,7 @@ internal static class FileTools
 
     internal static string ProviderContent(ReadFileResult result)
     {
-        var content = result.ContentTruncated && result.NextByte is int nextByte
+        var content = result.Encoding == "utf8" && result.ContentTruncated && result.NextByte is int nextByte
             ? result.Content + TruncationSentinel(result, nextByte)
             : result.Content;
         return JsonSerializer.Serialize(new
@@ -1180,6 +1219,7 @@ internal static class FileTools
             outcome = result.Outcome,
             code = result.Code,
             path = result.Path,
+            encoding = result.Encoding,
             content,
             requested_start_line = result.RequestedStartLine,
             requested_end_line = result.RequestedEndLine,
@@ -1201,9 +1241,9 @@ internal static class FileTools
                 size_bytes = result.Metadata.SizeBytes,
                 modified_utc = result.Metadata.ModifiedUtc,
                 sha256 = result.Metadata.Sha256,
-                total_lines = result.Metadata.TotalLines,
-                final_newline = result.Metadata.FinalNewline,
-                bom = result.Metadata.Bom
+                total_lines = result.Encoding == "utf8" ? result.Metadata.TotalLines : (int?)null,
+                final_newline = result.Encoding == "utf8" ? result.Metadata.FinalNewline : (bool?)null,
+                bom = result.Encoding == "utf8" ? result.Metadata.Bom : (bool?)null
             },
             error = result.Error
         });
@@ -1289,10 +1329,10 @@ internal static class FileTools
         string error,
         FileMetadata? metadata = null) =>
         new("error", code, arguments.Path, "",
-            arguments.StartByte is null ? arguments.StartLine : null,
-            arguments.StartByte is null ? arguments.EndLine : null,
+            arguments.Encoding == "utf8" && arguments.StartByte is null ? arguments.StartLine : null,
+            arguments.Encoding == "utf8" && arguments.StartByte is null ? arguments.EndLine : null,
             null, null, false, null, metadata, error,
-            RequestedStartByte: arguments.StartByte);
+            RequestedStartByte: arguments.StartByte, Encoding: arguments.Encoding);
 
     private static EditFileResult EditError(
         EditFileArguments arguments,
@@ -1757,17 +1797,19 @@ internal static class FileTools
                 $"File exceeds the {int.MaxValue}-byte addressable read limit.");
 
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var decoder = StrictUtf8.GetDecoder();
+        var binary = arguments.Encoding != "utf8";
+        var maximumContent = binary ? BinaryReadLimit(arguments.Encoding) : MaxReadContentBytes;
+        var decoder = binary ? null : StrictUtf8.GetDecoder();
         var buffer = new byte[81_920];
-        var characters = new char[buffer.Length];
-        await using var content = new MemoryStream(MaxReadContentBytes + 1);
+        var characters = binary ? [] : new char[buffer.Length];
+        await using var content = new MemoryStream(maximumContent + 1);
         long totalBytes = 0;
         var newlineCount = 0;
         byte lastByte = 0;
         var prefix = new byte[3];
         var prefixLength = 0;
         long? contentStart = arguments.StartByte
-            ?? (arguments.StartLine == 1 ? 0 : null);
+            ?? (binary || arguments.StartLine == 1 ? 0 : null);
 
         while (totalBytes < expectedLength)
         {
@@ -1777,8 +1819,9 @@ internal static class FileTools
                 throw new IOException("File changed while it was being read.");
 
             hash.AppendData(buffer, 0, read);
-            _ = decoder.GetChars(buffer.AsSpan(0, read), characters, flush: false);
-            for (var index = 0; index < read; index++)
+            if (decoder is not null)
+                _ = decoder.GetChars(buffer.AsSpan(0, read), characters, flush: false);
+            for (var index = 0; !binary && index < read; index++)
             {
                 var value = buffer[index];
                 if (prefixLength < prefix.Length) prefix[prefixLength++] = value;
@@ -1790,7 +1833,7 @@ internal static class FileTools
             }
             lastByte = buffer[read - 1];
 
-            if (contentStart is long start && content.Length < MaxReadContentBytes + 1)
+            if (contentStart is long start && content.Length < maximumContent + 1)
             {
                 var nextCaptureByte = start + content.Length;
                 var chunkEnd = totalBytes + read;
@@ -1798,7 +1841,7 @@ internal static class FileTools
                 {
                     var chunkOffset = checked((int)Math.Max(0, nextCaptureByte - totalBytes));
                     var available = read - chunkOffset;
-                    var remaining = MaxReadContentBytes + 1 - checked((int)content.Length);
+                    var remaining = maximumContent + 1 - checked((int)content.Length);
                     var copy = Math.Min(available, remaining);
                     await content.WriteAsync(
                         buffer.AsMemory(chunkOffset, copy), cancellationToken);
@@ -1808,7 +1851,8 @@ internal static class FileTools
         }
         if (stream.Length != expectedLength)
             throw new IOException("File changed while it was being read.");
-        _ = decoder.GetChars(ReadOnlySpan<byte>.Empty, characters, flush: true);
+        if (decoder is not null)
+            _ = decoder.GetChars(ReadOnlySpan<byte>.Empty, characters, flush: true);
 
         var totalLines = expectedLength == 0
             ? 0
@@ -1823,6 +1867,9 @@ internal static class FileTools
                 && prefix.SequenceEqual(new byte[] { 0xef, 0xbb, 0xbf }));
         return new(metadata, contentStart ?? expectedLength, content.ToArray());
     }
+
+    private static int BinaryReadLimit(string encoding) => encoding == "hex"
+        ? MaxReadContentBytes / 2 : MaxReadContentBytes / 4 * 3;
 
     private static int CountOccurrences(string content, string value)
     {
@@ -1867,7 +1914,28 @@ internal static class FileTools
             error = $"{toolName} arguments must be valid JSON.";
             return false;
         }
-        if (document.RootElement.ValueKind == JsonValueKind.Object) return true;
+        if (document.RootElement.ValueKind == JsonValueKind.Object)
+        {
+            // Names and flat string values decode lazily; reject unpaired escaped
+            // surrogates as argument failures before any file operation is selected.
+            try
+            {
+                foreach (var property in document.RootElement.EnumerateObject())
+                {
+                    _ = property.Name;
+                    if (property.Value.ValueKind == JsonValueKind.String)
+                        _ = property.Value.GetString();
+                }
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                document.Dispose();
+                document = null!;
+                error = $"{toolName} arguments must contain valid Unicode.";
+                return false;
+            }
+        }
         document.Dispose();
         document = null!;
         error = $"{toolName} arguments must be a JSON object.";
@@ -2034,7 +2102,7 @@ internal static class FileTools
     }
 
     private static string Bound(string value, int length = 1_000) =>
-        value.Length <= length ? value : value[..length];
+        TextBounds.Truncate(value, length);
 
     private static int Utf8PrefixLength(byte[] bytes, int start, int maximum)
     {
@@ -2050,7 +2118,8 @@ internal static class FileTools
         string Path,
         int StartLine,
         int? EndLine,
-        int? StartByte = null);
+        int? StartByte = null,
+        string Encoding = "utf8");
     internal sealed record EditFileArguments(
         string Path,
         string OldText,
@@ -2097,7 +2166,8 @@ internal static class FileTools
         int? RequestedStartByte = null,
         int? ReturnedStartByte = null,
         int? ReturnedEndByte = null,
-        int? NextByte = null);
+        int? NextByte = null,
+        string Encoding = "utf8");
     internal sealed record EditFileResult(
         string Outcome,
         string Code,

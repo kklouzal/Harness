@@ -401,24 +401,39 @@ internal static class AttachmentToolJson
             return false;
         }
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var property in document.RootElement.EnumerateObject())
+        try
         {
-            if (!allowed.Contains(property.Name))
+            foreach (var property in document.RootElement.EnumerateObject())
             {
-                var name = Bound(property.Name, 100);
-                document.Dispose();
-                document = null!;
-                error = $"{toolName} arguments contain unsupported property '{name}'.";
-                return false;
+                var propertyName = property.Name;
+                if (!allowed.Contains(propertyName))
+                {
+                    var name = Bound(propertyName, 100);
+                    document.Dispose();
+                    document = null!;
+                    error = $"{toolName} arguments contain unsupported property '{name}'.";
+                    return false;
+                }
+                if (!seen.Add(propertyName))
+                {
+                    var name = Bound(propertyName, 100);
+                    document.Dispose();
+                    document = null!;
+                    error = $"{toolName} arguments contain duplicate property '{name}'.";
+                    return false;
+                }
+                // JSON parsing defers escaped-surrogate validation until decoding.
+                // Reject invalid flat string arguments before tool-specific getters.
+                if (property.Value.ValueKind == JsonValueKind.String)
+                    _ = property.Value.GetString();
             }
-            if (!seen.Add(property.Name))
-            {
-                var name = Bound(property.Name, 100);
-                document.Dispose();
-                document = null!;
-                error = $"{toolName} arguments contain duplicate property '{name}'.";
-                return false;
-            }
+        }
+        catch (InvalidOperationException)
+        {
+            document.Dispose();
+            document = null!;
+            error = $"{toolName} arguments must contain valid Unicode.";
+            return false;
         }
         error = null;
         return true;
@@ -453,5 +468,5 @@ internal static class AttachmentToolJson
     }
 
     private static string Bound(string value, int maximum) =>
-        value.Length <= maximum ? value : value[..maximum];
+        TextBounds.Truncate(value, maximum);
 }

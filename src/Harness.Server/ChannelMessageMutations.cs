@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -18,6 +19,10 @@ internal sealed class ChannelMessageMutationService(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private const string SupersededMarker = "[Superseded by edited channel message.]";
+    private const string DeletedMarker = "[Deleted channel message.]";
+    private const string CapacityError = "Channel replacement cannot fit alongside accepted follow-ups and pending event receipts. " +
+        "Existing transcript content was preserved; send the revision as a new message.";
 
     internal async Task ReceiveAsync(
         ChannelAccountContext account,
@@ -125,7 +130,23 @@ internal sealed class ChannelMessageMutationService(
             else if (source.Status == "admitted" && source.RunId is { } editRunId
                      && source.RunStatus is "queued" or "running")
             {
-                var projected = ProjectContent(input.Content!, source);
+                var prefix = ProjectContent(input.Content!, source);
+                var oldPrefix = ProjectContent(source.Content!, source);
+                var projected = await ProjectWithinBudgetAsync(connection, transaction,
+                    editRunId, oldPrefix, prefix, cancellationToken);
+                var canSteer = source.ProviderType is { } type
+                    && providerPlugins.TryGet(type, out var plugin)
+                    && plugin.Supports(ProviderCapabilities.RunSteering);
+                var requiresRequeue = attachmentsChanged || source.RunStatus == "running" && !canSteer;
+                if (projected is null || requiresRequeue &&
+                    await ProjectWithinBudgetAsync(connection, transaction, editRunId,
+                        oldPrefix, SupersededMarker, cancellationToken) is null)
+                {
+                    await FinishAsync(connection, transaction, mutationId, "failed", "replacement_capacity_exceeded",
+                        CapacityError, source.Id, source.RunId, cancellationToken);
+                    await transaction.CommitAsync(cancellationToken);
+                    return;
+                }
                 await UpdateAdmittedContentAsync(
                     connection, transaction, source.Id, editRunId,
                     input.Content!, projected, replacementAttachments,
@@ -139,9 +160,9 @@ internal sealed class ChannelMessageMutationService(
                         cancellationToken);
                     if (cancelled is not null)
                     {
-                        if (!await RequeueEditedSourceAsync(
+                        if (await RequeueEditedSourceAsync(
                             connection, transaction, source.Id, editRunId,
-                            input.Content!, cancellationToken))
+                            input.Content!, prefix, cancellationToken) != RequeueResult.Requeued)
                             throw new InvalidOperationException(
                                 "Edited channel source could not be returned to its admission queue.");
                         disposition = source.RunStatus == "queued"
@@ -154,9 +175,7 @@ internal sealed class ChannelMessageMutationService(
                 }
                 else if (source.RunStatus == "queued")
                     disposition = "queued_run_edited";
-                else if (source.ProviderType is { } providerType
-                         && providerPlugins.TryGet(providerType, out var descriptor)
-                         && descriptor.Supports(ProviderCapabilities.RunSteering))
+                else if (canSteer)
                 {
                     disposition = "running_run_steered";
                     steeredRunId = editRunId;
@@ -173,9 +192,9 @@ internal sealed class ChannelMessageMutationService(
                         cancellationToken);
                     if (cancelled is not null)
                     {
-                        if (!await RequeueEditedSourceAsync(
+                        if (await RequeueEditedSourceAsync(
                             connection, transaction, source.Id, editRunId,
-                            input.Content!, cancellationToken))
+                            input.Content!, prefix, cancellationToken) != RequeueResult.Requeued)
                             throw new InvalidOperationException(
                                 "Edited channel source could not be returned to its admission queue.");
                         disposition = "running_edit_requeued_unsteerable";
@@ -210,6 +229,18 @@ internal sealed class ChannelMessageMutationService(
                 cancellationToken);
             if (cancelled is not null)
             {
+                var deletedContent = await ProjectWithinBudgetAsync(connection, transaction,
+                    deleteRunId, ProjectContent(source.Content!, source), DeletedMarker, cancellationToken);
+                if (deletedContent is null)
+                {
+                    await FinishAsync(connection, transaction, mutationId, "failed", "deletion_capacity_exceeded",
+                        "The run was cancelled, but its deletion marker cannot fit alongside accepted follow-ups and pending receipts. Existing transcript content and attachments were preserved.",
+                        source.Id, source.RunId, cancellationToken);
+                    await transaction.CommitAsync(cancellationToken);
+                    if (cancelled.StartedAt is not null) cancellationCoordinator.Cancel(deleteRunId);
+                    broadcaster.NotifyDurableStateChanged(account.OwnerUserId, source.ConversationId!.Value);
+                    return;
+                }
                 const string markSql = """
                     UPDATE message_attachments attachment
                     SET message_id=NULL, ordinal=NULL, attached_at=NULL
@@ -223,12 +254,13 @@ internal sealed class ChannelMessageMutationService(
                     WHERE id=@id;
 
                     UPDATE messages
-                    SET content='[Deleted channel message.]'
+                    SET content=@deleted_content
                     WHERE run_id=@run_id AND role='user';
                     """;
                 await using var mark = new NpgsqlCommand(markSql, connection, transaction);
                 mark.Parameters.AddWithValue("id", source.Id);
                 mark.Parameters.AddWithValue("run_id", deleteRunId);
+                mark.Parameters.AddWithValue("deleted_content", deletedContent);
                 await mark.ExecuteNonQueryAsync(cancellationToken);
                 cancelledRunId = cancelled.StartedAt is null ? null : deleteRunId;
                 stateChanged = true;
@@ -270,7 +302,7 @@ internal sealed class ChannelMessageMutationService(
                     new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 await RequeueAfterMissedSteerAsync(
                     account.OwnerUserId, source.Id, steeredId, mutationId,
-                    input.Content!, recoveryCommit.Token);
+                    input.Content!, ProjectContent(input.Content!, source), recoveryCommit.Token);
             }
         }
         using var cleanupCommit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -421,14 +453,34 @@ internal sealed class ChannelMessageMutationService(
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private static async Task<bool> RequeueEditedSourceAsync(
+    private enum RequeueResult { Requeued, Superseded, CapacityExceeded }
+
+    private static async Task<RequeueResult> RequeueEditedSourceAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid sourceId,
         Guid cancelledRunId,
         string replacementContent,
+        string projectedPrefix,
         CancellationToken cancellationToken)
     {
+        // Recovery can race receipt acknowledgements after the provider handoff.
+        // Fence the canonical content and every pending reservation with the run lock.
+        await using (var runLock = new NpgsqlCommand("SELECT id FROM runs WHERE id=@run FOR UPDATE", connection, transaction))
+        {
+            runLock.Parameters.AddWithValue("run", cancelledRunId);
+            await runLock.ExecuteScalarAsync(cancellationToken);
+        }
+        await using (var current = new NpgsqlCommand("SELECT 1 FROM channel_inbound_events WHERE id=@source AND status='admitted' AND run_id=@run AND content=@content", connection, transaction))
+        {
+            current.Parameters.AddWithValue("source", sourceId);
+            current.Parameters.AddWithValue("run", cancelledRunId);
+            current.Parameters.AddWithValue("content", replacementContent);
+            if (await current.ExecuteScalarAsync(cancellationToken) is null) return RequeueResult.Superseded;
+        }
+        var supersededContent = await ProjectWithinBudgetAsync(connection, transaction,
+            cancelledRunId, projectedPrefix, SupersededMarker, cancellationToken);
+        if (supersededContent is null) return RequeueResult.CapacityExceeded;
         const string sql = """
             WITH source AS (
                 SELECT id
@@ -444,7 +496,7 @@ internal sealed class ChannelMessageMutationService(
                   AND attachment.message_id=message.id
             ), superseded AS (
                 UPDATE messages
-                SET content='[Superseded by edited channel message.]'
+                SET content=@superseded_content
                 FROM source
                 WHERE run_id=@run_id AND role='user'
             )
@@ -460,7 +512,9 @@ internal sealed class ChannelMessageMutationService(
         command.Parameters.AddWithValue("source_id", sourceId);
         command.Parameters.AddWithValue("run_id", cancelledRunId);
         command.Parameters.AddWithValue("content", replacementContent);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+        command.Parameters.AddWithValue("superseded_content", supersededContent);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1
+            ? RequeueResult.Requeued : RequeueResult.Superseded;
     }
 
     private async Task RequeueAfterMissedSteerAsync(
@@ -469,6 +523,7 @@ internal sealed class ChannelMessageMutationService(
         Guid completedRunId,
         Guid mutationId,
         string replacementContent,
+        string projectedPrefix,
         CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -482,18 +537,19 @@ internal sealed class ChannelMessageMutationService(
         }
         var requeued = await RequeueEditedSourceAsync(
             connection, transaction, sourceId, completedRunId,
-            replacementContent, cancellationToken);
-        // A newer edit may have reached this source while provider delivery was
-        // being acknowledged. Only cancel the run when this exact replacement
-        // still owns the source and was actually returned to the admission queue.
-        var cancellation = requeued
+            replacementContent, projectedPrefix, cancellationToken);
+        // A newer edit may have reached this source during provider handoff.
+        // Cancel only while this exact replacement still owns the source, including
+        // a capacity failure that prevented its re-admission after missed steering.
+        var cancellation = requeued != RequeueResult.Superseded
             ? await RunCancellationPersistence.CancelInTransactionAsync(
                 connection, transaction, ownerUserId, completedRunId,
                 cancellationToken)
             : null;
         const string auditSql = """
             UPDATE channel_message_mutations
-            SET disposition=@disposition,
+            SET disposition=@disposition, status=CASE WHEN @capacity_failed THEN 'failed' ELSE status END,
+                error=CASE WHEN @capacity_failed THEN @error ELSE error END,
                 updated_at=clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner;
             """;
@@ -501,7 +557,9 @@ internal sealed class ChannelMessageMutationService(
         {
             audit.Parameters.AddWithValue("id", mutationId);
             audit.Parameters.AddWithValue("owner", ownerUserId);
-            audit.Parameters.AddWithValue("disposition", requeued
+            audit.Parameters.AddWithValue("capacity_failed", requeued == RequeueResult.CapacityExceeded);
+            audit.Parameters.AddWithValue("error", CapacityError);
+            audit.Parameters.AddWithValue("disposition", requeued == RequeueResult.CapacityExceeded ? "supersession_capacity_exceeded" : requeued == RequeueResult.Requeued
                 ? "running_edit_requeued_after_steer_race"
                 : "running_edit_superseded_before_steer");
             await audit.ExecuteNonQueryAsync(cancellationToken);
@@ -509,6 +567,26 @@ internal sealed class ChannelMessageMutationService(
         await transaction.CommitAsync(cancellationToken);
         if (cancellation?.StartedAt is not null)
             cancellationCoordinator.Cancel(completedRunId);
+    }
+
+    private static async Task<string?> ProjectWithinBudgetAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid runId,
+        string oldPrefix, string newPrefix, CancellationToken token)
+    {
+        // Receipt acknowledgements append under this row lock without taking the
+        // run lock. Lock first, then read a fresh snapshot of content and reservations.
+        await using (var messageLock = new NpgsqlCommand("SELECT id FROM messages WHERE run_id=@run AND role='user' FOR UPDATE", connection, transaction))
+        {
+            messageLock.Parameters.AddWithValue("run", runId);
+            await messageLock.ExecuteScalarAsync(token);
+        }
+        var budget = await ConversationWakeStore.ReadSteeringBudgetAsync(connection, transaction, runId, null, token);
+        if (!budget.Content.StartsWith(oldPrefix, StringComparison.Ordinal))
+            throw new InvalidOperationException("Channel source no longer matches its canonical user-message prefix.");
+        var occupied = budget.OccupiedBytes - Encoding.UTF8.GetByteCount(oldPrefix)
+            + Encoding.UTF8.GetByteCount(newPrefix);
+        return occupied <= ConversationWakeStore.MaximumMessageBytes
+            ? newPrefix + budget.Content[oldPrefix.Length..] : null;
     }
 
     private static string ProjectContent(string content, SourceMessage source)

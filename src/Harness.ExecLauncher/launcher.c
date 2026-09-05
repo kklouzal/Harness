@@ -480,11 +480,13 @@ static int relay_interactive(pid_t child, int master)
     int cleanup_started = 0;
 
     while (!master_closed || !child_exited) {
-        pid_t waited = waitpid(child, &child_status, WNOHANG);
-        if (waited == child)
-            child_exited = 1;
-        else if (waited < 0 && errno != EINTR)
-            fail("could not inspect interactive command");
+        if (!child_exited) {
+            pid_t waited = waitpid(child, &child_status, WNOHANG);
+            if (waited == child)
+                child_exited = 1;
+            else if (waited < 0 && errno != EINTR)
+                fail("could not inspect interactive command");
+        }
 
         if ((stop_requested || child_exited) && !cleanup_started) {
             cleanup_started = 1;

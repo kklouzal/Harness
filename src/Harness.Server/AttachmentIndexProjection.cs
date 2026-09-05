@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 
 internal sealed record AttachmentIndexSource(
@@ -18,7 +19,7 @@ internal static class AttachmentIndexProjection
 {
     // Bump whenever the durable message-to-index representation changes in a
     // way that requires existing dream receipts to observe the new evidence.
-    internal const int Version = 2;
+    internal const int Version = 3;
     internal const int MaxTextBytesPerAttachment = 128 * 1024;
     internal const int MaxExtractedTextBytes = 256 * 1024;
     internal const int MaxProjectionBytes = 1024 * 1024;
@@ -82,16 +83,20 @@ internal static class AttachmentIndexProjection
         // A byte-bounded database prefix may end in the middle of one UTF-8 rune.
         // Only that incomplete tail is recoverable; any earlier invalid sequence
         // means the declared textual media type was untrustworthy.
-        var attempts = truncated ? Math.Min(3, prefix.Length) : 0;
-        for (var trim = 0; trim <= attempts; trim++)
+        try
         {
-            try
-            {
-                decoded = StrictUtf8.GetString(prefix, 0, prefix.Length - trim);
-                return true;
-            }
-            catch (DecoderFallbackException) { }
+            decoded = StrictUtf8.GetString(prefix);
+            return true;
         }
+        catch (DecoderFallbackException exception) when (truncated
+            && exception.Index >= 0 && exception.Index < prefix.Length
+            && Rune.DecodeFromUtf8(prefix.AsSpan(exception.Index), out _, out _)
+                == OperationStatus.NeedMoreData)
+        {
+            decoded = StrictUtf8.GetString(prefix, 0, exception.Index);
+            return true;
+        }
+        catch (DecoderFallbackException) { }
         decoded = string.Empty;
         return false;
     }

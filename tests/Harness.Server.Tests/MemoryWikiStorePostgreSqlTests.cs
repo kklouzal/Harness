@@ -10,6 +10,62 @@ namespace Harness.Server.Tests;
 public sealed class MemoryWikiStorePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task RememberIsImmediatelyRecallableAndCuratorFailureDoesNotSilentlyLoseIt()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-immediate-{Guid.NewGuid():N}", "Immediate Memory"));
+        var agent = Guid.NewGuid();
+        var otherAgent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "memory-agent");
+            await InsertAgent(connectionString, owner.Id, otherAgent, "other-agent");
+            var queue = new MemoryEditQueue(connectionString);
+            var wiki = new MemoryWikiStore(connectionString);
+            var saved = await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "deterministic-marker");
+            Assert.Equal("pending", saved.CurationStatus);
+            // Independent store instance represents a later/isolated run of the same agent.
+            var laterRun = new MemoryEditQueue(connectionString);
+            Assert.Equal(saved.Id, Assert.Single(await laterRun.SearchAsync(owner.Id, agent, "deterministic-marker", 4)).Id);
+            Assert.Equal("deterministic-marker", (await laterRun.GetAsync(owner.Id, agent, saved.Id))!.Content);
+            Assert.Empty(await laterRun.ListRecentAsync(owner.Id, otherAgent, 4));
+            Assert.Null(await laterRun.GetAsync(owner.Id, otherAgent, saved.Id));
+            Assert.Empty(await laterRun.ListRecentAsync(Guid.NewGuid(), agent, 4));
+            var requests = await queue.ClaimBatchAsync(10);
+            Assert.Single(requests);
+            Assert.Equal("processing", Assert.Single(await queue.ListRecentAsync(owner.Id, agent, 4)).CurationStatus);
+            Assert.True(await queue.RetryOrFailBatchAsync(requests, "provider_unavailable", 1));
+            Assert.Equal(saved.Id, Assert.Single(await laterRun.SearchAsync(owner.Id, agent, "deterministic-marker", 4)).Id);
+            Assert.NotNull(await laterRun.GetAsync(owner.Id, agent, saved.Id));
+            Assert.Equal("failed", Assert.Single(await laterRun.ListRecentAsync(owner.Id, agent, 4)).CurationStatus);
+            var page = await wiki.UpsertAsync(owner.Id, agent, "newer", "Newer", "curated fact");
+            Assert.Equal(page.Id, Assert.Single(await laterRun.ListRecentAsync(owner.Id, agent, 1)).Id);
+            Assert.Equal("curated", Assert.Single(await laterRun.ListRecentAsync(owner.Id, agent, 1)).CurationStatus);
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => laterRun.ListRecentAsync(owner.Id, agent, 13));
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO agent_memory_recall_suppressions (owner_user_id, agent_id, memory_id, request_id)
+                    VALUES (@owner, @agent, @id, @id);
+                    """, connection);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("agent", agent);
+                command.Parameters.AddWithValue("id", saved.Id);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync());
+            }
+            Assert.Empty(await laterRun.SearchAsync(owner.Id, agent, "deterministic-marker", 4));
+            Assert.Null(await laterRun.GetAsync(owner.Id, agent, saved.Id));
+            Assert.Equal(page.Id, Assert.Single(await laterRun.ListRecentAsync(owner.Id, agent, 4)).Id);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task CuratorWorkerApplyConflictTransitionsWholeCurrentLeaseToRetryOrFailure()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

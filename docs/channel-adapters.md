@@ -126,6 +126,8 @@ Process startup and exit use bounded exponential backoff with jitter rather than
 
 Cloak login codes `-2` (revoked token) and `-12` (SDK below the backend minimum) are terminal, including when they arrive from the SDK's reconnect loop. The bridge remains as a non-ready sentinel instead of exiting into Harness's ordinary restart backoff. A revoked token atomically invalidates/disables the matching account revision and removes only the unusable token; identity metadata and E2EE keys remain for safe same-bot reauthentication. An outdated-SDK sentinel remains in error until a deployment replaces the SDK. Transient disconnects continue through the SDK's own reconnect loop.
 
+Cloak disconnect recovery reports an incomplete result when timestamp-only pagination cannot prove that every message sharing a page-boundary timestamp was recovered. SDK 0.4.0 converts both date and message cursors to timestamps and internally advances after 25-row wire batches, even below Harness's requested 100-row page limit. The warning describes possible omission, not confirmed message loss; Harness preserves the recovery counts and existing call budget rather than issuing speculative repeated requests.
+
 The current deployment intentionally has one Harness server replica. Before enabling multiple replicas, add a database-backed exclusive runtime lease per account; SDK reconnect alone is not a cross-instance ownership mechanism.
 
 ### Native topology maintenance

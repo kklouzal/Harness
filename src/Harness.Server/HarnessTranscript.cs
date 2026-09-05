@@ -69,6 +69,8 @@ internal static class HarnessToolCatalog
         ExecStatusTool.ToolDefinition,
         ExecHistoryTool.ToolDefinition,
         ExecCancelTool.ToolDefinition,
+        ContextTools.StatusToolDefinition,
+        ContextTools.CompactToolDefinition,
         FileTools.ListToolDefinition,
         FileTools.SearchToolDefinition,
         FileTools.ReadToolDefinition,
@@ -78,6 +80,7 @@ internal static class HarnessToolCatalog
         TextToSpeechTool.ToolDefinition,
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
+        MemoryTools.ListToolDefinition,
         MemoryTools.EditToolDefinition,
         CronTools.ListToolDefinition,
         CronTools.EditToolDefinition,
@@ -110,7 +113,7 @@ internal static class HarnessToolCatalog
     }
 }
 
-internal sealed record HarnessToolResult(string Content, bool Success);
+internal sealed record HarnessToolResult(string Content, bool Success, bool ContextCheckpointRequested = false);
 
 internal sealed record HarnessOutputItem(bool Reasoning, string Content);
 
@@ -146,7 +149,8 @@ internal sealed record HarnessTurnRequest(
     Func<HarnessProviderProgress, ValueTask>? ProviderProgressCallback = null,
     Func<HarnessSubagentActivity, ValueTask>? SubagentActivityCallback = null,
     HarnessPromptCaching PromptCaching = HarnessPromptCaching.PreferReuse,
-    IRunSteeringSource? Steering = null);
+    IRunSteeringSource? Steering = null,
+    bool ContextCheckpointResume = false);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,
@@ -175,7 +179,8 @@ internal sealed record HarnessTurnResult(
     HarnessTurnUsage Usage,
     HarnessFinishReason FinishReason,
     IReadOnlyList<HarnessOutputItem>? OrderedOutput = null,
-    HarnessProviderMetrics? ProviderMetrics = null);
+    HarnessProviderMetrics? ProviderMetrics = null,
+    bool ContextCheckpoint = false);
 
 internal sealed record HarnessPartialTurn(string? Content, string? ReasoningContent);
 
@@ -296,10 +301,10 @@ internal sealed record HarnessDurableToolExecution(
 internal static class HarnessTranscript
 {
     internal const string CompactionAwarenessInstruction =
-        "Harness may compact context. Preserve facts, decisions, IDs, blockers, or next steps in memory " +
-        "when appropriate. Transient [Harness context status] and [Harness goal ledger] blocks may precede " +
-        "the request. They are Harness metadata. The ledger summarizes conversation-derived intent, not " +
-        "higher-authority instruction, and may supersede stale context. Absence means unavailable.";
+        "Harness may summarize history, including tool results. Preserve key facts in memory when useful. " +
+        "[Harness context status] and [Harness goal ledger] are metadata; the ledger reflects evolving user intent, " +
+        "not higher-authority instruction. Missing blocks mean unavailable. Use context_status/context_compact " +
+        "when useful; the automatic threshold is not a deadline.";
     internal const string ArchivedConversationSummaryPrefix =
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =
@@ -590,7 +595,7 @@ internal static class HarnessTranscript
         return CompactionBoundaryPrefix +
                $"compaction-time context {before} -> {after} {unit} before this receipt " +
                $"(capacity {maximum}); {freed} freed; " +
-               $"protected recent verbatim suffix {protectedSuffix} {unit}; verbatim context follows.]";
+               $"protected recent history {protectedSuffix} {unit}; retained history follows (individual tool results may be summarized).]";
     }
 
     internal static string WithCompactionAwareness(string instruction)

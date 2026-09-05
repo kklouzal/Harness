@@ -39,7 +39,15 @@ explicit session troubleshooting.
   does not add browsers or relax the headless runtime/security contract.
 - Browser profiles are in memory by default. Use native `state_save` and
   `state_load` when cookies or local storage must survive a session timeout or
-  runtime restart.
+  runtime restart. `state_load` reopens a missing session before restoring the
+  saved storage; it does not restore tabs, navigation history, or in-flight work.
+  Failed restoration of a newly opened session triggers exact-session cleanup.
+- Native sessions default to 30 idle minutes. `open` and `state_load` accept
+  `idle_minutes` from 1 to 120; omission keeps an existing session's setting,
+  while a recreated session uses the default. The one-minute sweeper closes
+  idle sessions after their current operation finishes. Confirmed idle and
+  graceful runtime-shutdown closures emit lifecycle events; abrupt restarts
+  are attributed by the runtime restart notice, not an invented close event.
 - `playwright-cli close` closes the conversation's default session. Use
   `playwright-cli -s=<name> close` for an explicit session. `close-all` affects
   every browser session in the agent workspace and is not normal cleanup.
@@ -87,8 +95,8 @@ paths, and wrong JSON types fail before the browser is invoked.
 The default session belongs to the current conversation. Optional `session` is
 a short conversation-local alias, not a global name. Native operations for the
 same session are serialized. A conversation may hold two native sessions and
-the runtime may hold eight. A one-minute sweep closes sessions after ten idle
-minutes and retries failed cleanup, so sessions cannot accumulate without
+the runtime may hold eight. A one-minute sweep closes sessions after their idle
+lifetime (30 minutes by default) and retries failed cleanup, so sessions cannot accumulate without
 bound. The same sweep recognizes CLI daemons started outside the native tool,
 gives those unmanaged diagnostics a 24-hour hard lifetime, and prunes their
 oldest processes whenever the combined daemon count exceeds eight. It never

@@ -162,6 +162,11 @@ internal static class ExecHistoryTool
             error = "exec_history arguments were not valid JSON.";
             return false;
         }
+        catch (InvalidOperationException)
+        {
+            error = "exec_history arguments must contain valid Unicode.";
+            return false;
+        }
     }
 
     internal sealed record Arguments(

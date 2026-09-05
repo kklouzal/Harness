@@ -3,13 +3,55 @@ using System.Text.Json;
 
 internal sealed class RuntimeContextStatusService(
     CompactionPolicySettings compactionSettings,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    IExecRuntime? execRuntime = null)
 {
     internal const int MaxSupportProbeCacheEntries = 256;
     private readonly object supportGate = new();
     private readonly Dictionary<ProviderIdentity, Lazy<Task<bool>>> support = [];
     private readonly LinkedList<ProviderIdentity> supportOrder = [];
     private readonly TimeProvider timeProvider = timeProvider ?? TimeProvider.System;
+    private readonly object budgetGate = new();
+    private Task<ExecutionResourceBudget>? budgetSnapshot;
+    private DateTimeOffset budgetExpiresAt;
+
+    internal async Task<string> CreateAsync(
+        ProviderConfig provider, string? reasoningEffort, int promptTokens, int contextMaximum,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Task<ExecutionResourceBudget> snapshot;
+        lock (budgetGate)
+        {
+            if (budgetSnapshot is null || timeProvider.GetUtcNow() >= budgetExpiresAt)
+            {
+                budgetSnapshot = ReadBudgetAsync();
+                budgetExpiresAt = timeProvider.GetUtcNow().AddSeconds(30);
+            }
+            snapshot = budgetSnapshot;
+        }
+        // Cancellation of one run does not cancel a shared, independently bounded read.
+        var budget = await snapshot.WaitAsync(cancellationToken);
+        return Create(provider, reasoningEffort, promptTokens, contextMaximum, budget);
+    }
+
+    private async Task<ExecutionResourceBudget> ReadBudgetAsync()
+    {
+        if (execRuntime is null) return ExecutionResourceBudget.Unknown;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(1), timeProvider);
+        try
+        {
+            return await execRuntime.GetResourceBudgetAsync(deadline.Token);
+        }
+        catch (Exception exception) when (exception is HttpRequestException or IOException
+            or UnauthorizedAccessException or JsonException or InvalidOperationException
+            || exception is OperationCanceledException && deadline.IsCancellationRequested)
+        {
+            // Optional diagnostic failure is explicitly unknown, never a fabricated budget.
+            // Cache failures too so an unavailable sidecar does not delay every conversation.
+            return ExecutionResourceBudget.Unknown;
+        }
+    }
 
     internal async Task<bool> IsSupportedAsync(
         ProviderConfig provider,
@@ -76,7 +118,8 @@ internal sealed class RuntimeContextStatusService(
         ProviderConfig provider,
         string? reasoningEffort,
         int promptTokens,
-        int contextMaximum)
+        int contextMaximum,
+        ExecutionResourceBudget? executionBudget = null)
     {
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentOutOfRangeException.ThrowIfNegative(promptTokens);
@@ -84,6 +127,7 @@ internal sealed class RuntimeContextStatusService(
         var threshold = ConversationCompactionPlanner.TriggerTokens(
             contextMaximum, compactionSettings.TriggerPercentage);
         var percentage = 100d * promptTokens / contextMaximum;
+        var budget = executionBudget ?? ExecutionResourceBudget.Unknown;
         var thinking = reasoningEffort is null
             ? "provider-default"
             : JsonSerializer.Serialize(reasoningEffort);
@@ -94,6 +138,9 @@ internal sealed class RuntimeContextStatusService(
             $"model={JsonSerializer.Serialize(provider.Model)}; thinking={thinking}.\n" +
             $"Turn started: {timeProvider.GetUtcNow().ToString(
                 "yyyy-MM-dd'T'HH:mm'Z'", CultureInfo.InvariantCulture)}.\n" +
+            $"Exec cgroup: {budget.Cpu} / {budget.Memory} / {budget.Pids} " +
+            "(visible shared limits, not free).\n" +
+            (budget.Runtime is null ? "" : $"Exec runtime started: {budget.Runtime.StartedAt:O}; earlier live jobs/sessions do not survive restart.\n") +
             $"Turn-start prompt (excluding this message): {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
             $"{contextMaximum.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
             $"({percentage.ToString("0.0", CultureInfo.InvariantCulture)}%).\n";
@@ -104,7 +151,12 @@ internal sealed class RuntimeContextStatusService(
               $"{(threshold - promptTokens).ToString("N0", CultureInfo.InvariantCulture)} remain.\n"
             : "Compaction threshold reached. Harness may compact an " +
               "eligible older prefix at a run boundary.\n";
-        return status + "[/Harness context status]";
+        return status +
+            "The maintenance threshold is not the model context limit or a deadline. " +
+            "Continue normal work; this snapshot does not include ongoing generation. " +
+            "Use context_status for measurement scope and summary boundaries, and context_compact " +
+            "only when a controlled compaction would be useful.\n" +
+            "[/Harness context status]";
     }
 
     internal static bool TryProject(

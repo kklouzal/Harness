@@ -37,6 +37,38 @@ public sealed class WorkspaceSettingsTests : IDisposable
     }
 
     [Fact]
+    public void WorkspaceShipsRuntimeIgnoresWithoutChangingUserRules()
+    {
+        var settings = Settings(_root);
+        var agent = Guid.NewGuid();
+        var workspace = settings.EnsureAgentWorkspace(agent);
+        var ignore = Path.Combine(workspace, ".gitignore");
+        var template = File.ReadAllText(ignore);
+        foreach (var pattern in new[] { "/.harness/", "/.tools/", "/.home/", "/.tmp/", "/.playwright*/" })
+            Assert.Contains(pattern + "\n", template, StringComparison.Ordinal);
+        File.WriteAllText(ignore, "# user rules\nkeep-me\n");
+        settings.EnsureAgentWorkspace(agent);
+        Assert.Equal("# user rules\nkeep-me\n", File.ReadAllText(ignore));
+        Assert.Empty(Directory.GetFiles(workspace, ".harness-*.tmp"));
+    }
+
+    [Fact]
+    public void WorkspacePreservesDanglingIgnoreSymlinkWithoutCreatingItsTarget()
+    {
+        var settings = Settings(_root);
+        var agent = Guid.NewGuid();
+        var workspace = settings.EnsureAgentWorkspace(agent);
+        var ignore = Path.Combine(workspace, ".gitignore");
+        File.Delete(ignore);
+        var target = Path.Combine(_root, "absent-user-ignore");
+        File.CreateSymbolicLink(ignore, target);
+        settings.EnsureAgentWorkspace(agent);
+        Assert.Equal(target, new FileInfo(ignore).LinkTarget);
+        Assert.False(File.Exists(target));
+        Assert.Empty(Directory.GetFiles(workspace, ".harness-*.tmp"));
+    }
+
+    [Fact]
     public void SymlinkedWorkspaceRootIsAcceptedButAgentDirectoryIsRejected()
     {
         var testRoot = Path.Combine(Path.GetTempPath(), "harness-workspace-links", Guid.NewGuid().ToString("N"));

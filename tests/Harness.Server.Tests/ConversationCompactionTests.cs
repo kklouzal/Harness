@@ -119,6 +119,22 @@ public sealed class CompactionSettingsTests
 public sealed class ConversationCompactionPlannerTests
 {
     [Fact]
+    public void ManualPlanBypassesOnlyThresholdAndProtectsActiveRun()
+    {
+        var older = Unit(At(1), 100);
+        var active = Unit(At(2), 100) with { IsCurrentActiveRun = true };
+        var newer = Unit(At(3), 100);
+        ContextUnit[] units = [older, active, newer];
+        Assert.Null(ConversationCompactionPlanner.Plan(units, 300, 10_000, 70, 50));
+        var manual = ConversationCompactionPlanner.Plan(units, 300, 10_000, 70, 50, bypassTrigger: true);
+        Assert.NotNull(manual);
+        Assert.Equal([older], manual.Prefix);
+        Assert.Equal(200, manual.ProtectedSuffixRenderedTokens);
+        Assert.Null(ConversationCompactionPlanner.Plan(units, 300, 10_000, 70, 301, bypassTrigger: true));
+        Assert.Null(ConversationCompactionPlanner.Plan([active, newer], 200, 10_000, 70, 50, bypassTrigger: true));
+    }
+
+    [Fact]
     public void BuildUnits_GroupsLeadingLegacyAssistantsWithoutDataLoss()
     {
         var first = Message(null, null, "assistant", At(1), 10);

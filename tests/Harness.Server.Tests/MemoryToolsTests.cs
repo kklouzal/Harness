@@ -6,6 +6,47 @@ namespace Harness.Server.Tests;
 
 public sealed class MemoryToolsTests
 {
+    [Theory]
+    [InlineData("{\"query\":\"\\uD800\"}")]
+    [InlineData("{\"id\":\"\\uDFFF\"}")]
+    [InlineData("{\"action\":\"remember\",\"content\":\"\\uD800\"}")]
+    [InlineData("{\"action\":\"\\uD800\",\"content\":\"fact\"}")]
+    [InlineData("{\"\\uD800\":1}")]
+    public void InvalidUnicodeIsAnArgumentFailureNotAnException(string json)
+    {
+        Assert.False(MemoryTools.TryParseSearchArguments(json, out _, out var searchError));
+        Assert.False(MemoryTools.TryParseGetArguments(json, out _, out var getError));
+        Assert.False(MemoryTools.TryParseEditArguments(json, out _, out var editError));
+        Assert.False(MemoryTools.TryParseListArguments(json, out _, out var listError));
+        Assert.All(new[] { searchError, getError, editError, listError },
+            error => Assert.Contains("Unicode", error!, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("{}", true, 4)]
+    [InlineData("{\"limit\":12}", true, 12)]
+    [InlineData("{\"limit\":0}", false, 0)]
+    [InlineData("{\"limit\":13}", false, 0)]
+    [InlineData("{\"limit\":1.5}", false, 0)]
+    [InlineData("{\"limit\":null}", false, 0)]
+    [InlineData("{\"limit\":1,\"limit\":2}", false, 0)]
+    [InlineData("{\"query\":\"marker\"}", false, 0)]
+    [InlineData("[]", false, 0)]
+    public void ListArgumentsAreStrictAndBounded(string json, bool valid, int limit)
+    {
+        Assert.Equal(valid, MemoryTools.TryParseListArguments(json, out var arguments, out var error));
+        if (valid)
+        {
+            Assert.Null(error);
+            Assert.Equal(limit, arguments!.Limit);
+        }
+        else
+        {
+            Assert.Null(arguments);
+            Assert.NotNull(error);
+        }
+    }
+
     [Fact]
     public void Settings_NormalizeAndValidateRequiredValues()
     {
@@ -144,10 +185,11 @@ public sealed class MemoryToolsTests
         {
             MemoryTools.SearchToolDefinition,
             MemoryTools.GetToolDefinition,
-            MemoryTools.EditToolDefinition
+            MemoryTools.EditToolDefinition,
+            MemoryTools.ListToolDefinition
         };
 
-        Assert.Equal(new[] { "memory_search", "memory_get", "memory_edit" },
+        Assert.Equal(new[] { "memory_search", "memory_get", "memory_edit", "memory_list" },
             definitions.Select(definition => definition.Name));
         Assert.All(definitions, definition =>
         {
@@ -160,9 +202,11 @@ public sealed class MemoryToolsTests
             Assert.DoesNotContain("vector", agentContract, StringComparison.Ordinal);
             Assert.DoesNotContain("embedding", agentContract, StringComparison.Ordinal);
             Assert.DoesNotContain("candidate", agentContract, StringComparison.Ordinal);
-            Assert.DoesNotContain("curat", agentContract, StringComparison.Ordinal);
             Assert.DoesNotContain("queue", agentContract, StringComparison.Ordinal);
         });
+        Assert.Contains("searchable immediately", MemoryTools.EditToolDefinition.Description, StringComparison.Ordinal);
+        Assert.Contains("asynchronous curation", MemoryTools.EditToolDefinition.Description, StringComparison.Ordinal);
+        Assert.Contains("curation state", MemoryTools.ListToolDefinition.Description, StringComparison.Ordinal);
     }
 
     [Fact]

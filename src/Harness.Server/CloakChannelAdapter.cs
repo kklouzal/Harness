@@ -790,7 +790,7 @@ internal sealed class CloakBridgeLauncher(
             : null;
 
     internal static string Bound(string value, int maximum) =>
-        value.Length <= maximum ? value : value[..maximum];
+        TextBounds.Truncate(value, maximum);
 }
 
 internal sealed class CloakBridgeProcess(

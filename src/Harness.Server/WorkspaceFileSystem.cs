@@ -115,6 +115,35 @@ internal static class WorkspaceFileSystem
         }
     }
 
+    internal static void EnsureNewWorkspaceFile(string relativePath, string workspace, ReadOnlySpan<byte> content)
+    {
+        // Existing files/directories remain entirely user-owned. Publication is create-only
+        // as well, covering concurrent creation and dangling symlinks without following them.
+        var normalized = NormalizeRelativePath(relativePath, workspace, allowWorkspaceRoot: false);
+        var path = Path.Combine(workspace, normalized);
+        if (File.Exists(path) || Directory.Exists(path))
+            return;
+        using var parent = OpenParent(workspace, normalized, createParents: false);
+        var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var stream = parent.CreateNewFile(temporaryName))
+            {
+                stream.Write(content);
+                stream.Flush();
+            }
+            try { parent.Publish(temporaryName, overwrite: false); }
+            catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorAlreadyExists) { }
+        }
+        catch
+        {
+            try { parent.TryDeleteFile(temporaryName); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
+        parent.TryDeleteFile(temporaryName);
+    }
+
     internal static bool TryDeleteFileAndEmptyParent(string relativePath, string workspace)
     {
         try

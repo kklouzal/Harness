@@ -423,11 +423,26 @@ public sealed class ConversationWakePostgreSqlTests
                     TestContext.Current.CancellationToken);
                 await store.EnqueueExecCompletionAsync(
                     connection, transaction, jobId, owner.Id, conversationId,
-                    "printf steered", "succeeded", completedAt, 0, null, 7, 0,
+                    new string('x', 298) + "😀 command", "succeeded", completedAt, 0,
+                    new string('e', 298) + "😀 error", 7, 0,
                     TestContext.Current.CancellationToken);
                 await transaction.CommitAsync(TestContext.Current.CancellationToken);
             }
 
+            var candidate = await store.PeekDueAsync(DateTime.UtcNow, TestContext.Current.CancellationToken);
+            var offered = Assert.Single(Assert.IsType<ConversationWakeCandidate>(candidate).Wakes);
+            Assert.Contains("Command: " + new string('x', 298) + "…", offered.Content, StringComparison.Ordinal);
+            Assert.Contains("Error: " + new string('e', 298) + "…", offered.Content, StringComparison.Ordinal);
+            Assert.Equal(offered.Content, await store.ReserveSteeringAsync(offered.Id, runId, TestContext.Current.CancellationToken));
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var transaction = await connection.BeginTransactionAsync(TestContext.Current.CancellationToken);
+                await store.EnqueueExecCompletionAsync(connection, transaction, jobId, owner.Id, conversationId,
+                    "updated diagnostic", "succeeded", completedAt, 0, null, 99, 0, TestContext.Current.CancellationToken);
+                await transaction.CommitAsync(TestContext.Current.CancellationToken);
+            }
+            Assert.Equal(offered.Content, await store.ReserveSteeringAsync(offered.Id, runId, TestContext.Current.CancellationToken));
             using var lane = steering.Register(runId);
             var worker = new ConversationWakeWorker(
                 store,

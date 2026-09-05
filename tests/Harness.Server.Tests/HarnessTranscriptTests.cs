@@ -18,9 +18,10 @@ public sealed class HarnessTranscriptTests
         Assert.Equal(
             [
                 "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "attach_file", "tts",
-                "memory_search", "memory_get", "memory_edit",
+                "memory_search", "memory_get", "memory_list", "memory_edit",
                 "cron_list", "cron_edit", "yield_until", "ask_user"
             ],
             names);
@@ -352,8 +353,8 @@ public sealed class HarnessTranscriptTests
         Assert.Contains(
             "compaction-time context 141,516 -> 52,384 tokens before this receipt " +
             "(capacity 262,144); " +
-            "89,132 freed; protected recent verbatim suffix 32,768 tokens; " +
-            "verbatim context follows.]",
+            "89,132 freed; protected recent history 32,768 tokens; " +
+            "retained history follows (individual tool results may be summarized).]",
             transcript[2].Content,
             StringComparison.Ordinal);
         Assert.Equal("retained question", transcript[3].Content);

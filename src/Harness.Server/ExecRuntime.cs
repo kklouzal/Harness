@@ -10,6 +10,16 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 
 internal interface IExecRuntime
 {
+    // Optional metadata; older/test runtimes must not substitute host resources.
+    Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(ExecutionResourceBudget.Unknown);
+
+    Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken) =>
+        Task.FromResult<RuntimeLifecycleSnapshot?>(null);
+
+    Task AcknowledgeLifecycleAsync(Guid instanceId, long through, CancellationToken cancellationToken) =>
+        Task.CompletedTask;
+
     Task<ExecTool.ExecResult> ExecuteAsync(
         Guid agentId,
         string command,
@@ -101,6 +111,60 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             Timeout = System.Threading.Timeout.InfiniteTimeSpan,
             MaxResponseContentBufferSize = 1_048_576
         };
+    }
+
+    internal ExecRuntimeClient(HttpClient client, string tokenPath)
+    {
+        _client = client;
+        _tokenPath = tokenPath;
+    }
+
+    public async Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken)
+    {
+        // No readiness polling: this optional snapshot has its own short caller deadline.
+        await EnsureTokenAsync(cancellationToken);
+        using var response = await _client.GetAsync("v1/resources",
+            HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        await response.Content.LoadIntoBufferAsync(4_096, cancellationToken);
+        var budget = await response.Content.ReadFromJsonAsync<ExecutionResourceBudget>(cancellationToken)
+            ?? throw new JsonException("Execution runtime returned no resource budget.");
+        if (!budget.IsValid)
+            throw new JsonException("Execution runtime returned an invalid resource budget.");
+        return budget;
+    }
+
+    public async Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken)
+    {
+        await EnsureTokenAsync(cancellationToken);
+        using var response = await _client.GetAsync("v1/lifecycle",
+            HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null; // Rolling upgrade.
+        response.EnsureSuccessStatusCode();
+        await response.Content.LoadIntoBufferAsync(262_144, cancellationToken);
+        var snapshot = await response.Content.ReadFromJsonAsync<RuntimeLifecycleSnapshot>(cancellationToken);
+        if (snapshot?.Runtime is null || snapshot.Runtime.InstanceId == Guid.Empty
+            || snapshot.Events is null || snapshot.Events.Length > RuntimeLifecycleJournal.Capacity
+            || snapshot.DroppedOldest < 0)
+            throw new JsonException("Invalid runtime lifecycle snapshot.");
+        long previous = 0;
+        foreach (var item in snapshot.Events)
+        {
+            if (item is null || item.Id == Guid.Empty || item.AgentId == Guid.Empty || item.ConversationId == Guid.Empty
+                || item.Sequence <= previous || item.Reason is not ("idle" or "runtime_shutdown")
+                || string.IsNullOrEmpty(item.Session) || item.Session.Length > 100)
+                throw new JsonException("Invalid runtime lifecycle event.");
+            previous = item.Sequence;
+        }
+        return snapshot;
+    }
+
+    public async Task AcknowledgeLifecycleAsync(Guid instanceId, long through, CancellationToken cancellationToken)
+    {
+        await EnsureTokenAsync(cancellationToken);
+        using var response = await _client.PostAsJsonAsync("v1/lifecycle/ack",
+            new RuntimeLifecycleAcknowledgement(instanceId, through), cancellationToken);
+        response.EnsureSuccessStatusCode();
     }
 
     public Task<ExecTool.ExecResult> ExecuteAsync(
@@ -323,9 +387,10 @@ internal static class ExecRuntimeHost
         builder.WebHost.ConfigureKestrel(options =>
             options.ListenUnixSocket(socketPath, listen => listen.Protocols = HttpProtocols.Http1));
         var app = builder.Build();
+        var lifecycle = new RuntimeLifecycleJournal();
         await using var interactiveSessions = new InteractiveSessionManager();
         await using var playwrightSessions = new PlaywrightSessionManager(
-            workspaces, logger: app.Logger);
+            workspaces, logger: app.Logger, sessionClosed: lifecycle.Add);
         app.Use(async (context, next) =>
         {
             if (!context.Request.Headers.TryGetValue("Authorization", out var authorization))
@@ -343,7 +408,14 @@ internal static class ExecRuntimeHost
             }
             await next(context);
         });
-        app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
+        app.MapGet("/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current }));
+        app.MapGet("/v1/resources", () => Results.Ok(ExecutionResourceBudget.Read() with { Runtime = RuntimeIdentity.Current }));
+        app.MapGet("/v1/lifecycle", () => Results.Ok(lifecycle.Read()));
+        app.MapPost("/v1/lifecycle/ack", (RuntimeLifecycleAcknowledgement acknowledgement) =>
+        {
+            try { lifecycle.Acknowledge(acknowledgement.InstanceId, acknowledgement.Through); return Results.NoContent(); }
+            catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+        });
         app.MapPost("/v1/execute", async (
             ExecRuntimeRequest request,
             HttpContext context) =>

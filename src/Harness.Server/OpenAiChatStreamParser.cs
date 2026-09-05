@@ -668,7 +668,7 @@ internal static class OpenAiChatStreamParser
 
     private static ProviderProtocolViolationException Protocol(string providerLabel, string detail, Exception? inner = null) =>
         new($"{providerLabel} {detail}", inner);
-    private static string Bound(string value) => value.Length <= 200 ? value : value[..200];
+    private static string Bound(string value) => TextBounds.Truncate(value, 200);
 
     private sealed class ParserState
     {

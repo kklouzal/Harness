@@ -275,7 +275,7 @@ internal sealed class ChannelInboxStore(
         command.Parameters.Add(name, NpgsqlDbType.Text).Value = (object?)value ?? DBNull.Value;
 
     internal static string Bound(string value, int maximum) =>
-        value.Length <= maximum ? value : value[..maximum];
+        TextBounds.Truncate(value, maximum);
 
     private static IReadOnlyList<T> DeserializeList<T>(string json) =>
         JsonSerializer.Deserialize<List<T>>(json)

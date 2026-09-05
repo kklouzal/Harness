@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Requires the same Linux C headers/compiler as the execution-image build.
+set -euo pipefail
+launcher_repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+launcher_test_dir=$(mktemp -d)
+trap 'rm -f -- "$launcher_test_dir/relay-lifecycle"; rmdir -- "$launcher_test_dir"' EXIT
+gcc -O2 -Wall -Wextra -Werror \
+  -o "$launcher_test_dir/relay-lifecycle" \
+  "$launcher_repository/tests/Harness.ExecLauncher.Tests/relay-lifecycle.c"
+"$launcher_test_dir/relay-lifecycle"
+echo 'Launcher relay lifecycle passed.'

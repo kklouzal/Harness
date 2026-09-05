@@ -242,6 +242,7 @@ import {
   isToolCallStart,
   latestRequestGuard,
   reconcileToolCallStarts,
+  reconcileToolExecutions,
   retainToolCallStartsForRun,
   reconcileConversationResource,
   releaseRequest,
@@ -1207,15 +1208,23 @@ export function App() {
 
   useEffect(() => {
     const controller = new AbortController()
+    const attentionGeneration = { current: 0 }
+    const initialStateIsCurrent = latestRequestGuard(attentionGeneration, controller.signal)
     api<unknown>('/api/notifications/state', { signal: controller.signal })
       .then((state) => {
-        if (isNotificationState(state)) setPendingQuestions(state.pendingQuestions)
+        if (initialStateIsCurrent() && isNotificationState(state))
+          setPendingQuestions(state.pendingQuestions)
       })
       .catch(() => undefined)
     const consumeAttention = (event: Event) => {
       try {
         const parsed: unknown = JSON.parse((event as MessageEvent).data)
-        if (isNotificationState(parsed)) setPendingQuestions(parsed.pendingQuestions)
+        if (!controller.signal.aborted && isNotificationState(parsed)) {
+          // A later live snapshot supersedes the initial REST request, even if
+          // that slower request has not returned yet.
+          attentionGeneration.current += 1
+          setPendingQuestions(parsed.pendingQuestions)
+        }
       } catch { /* A reconnect will replace malformed state. */ }
     }
     const consumeNotification = (event: Event) => {
@@ -1541,10 +1550,7 @@ export function App() {
         : snapshot.reasoningMessages)
       setRuns((current) => merge ? reconcileRuns(current, snapshot.runs) : snapshot.runs)
       setToolExecutions((current) => merge
-        ? mergeOrdered(
-            current.map((tool) => ({ ...tool, createdAt: tool.requestedAt })),
-            snapshot.toolExecutions.map((tool) => ({ ...tool, createdAt: tool.requestedAt })),
-          ).map(({ createdAt: _createdAt, ...tool }) => tool)
+        ? reconcileToolExecutions(current, snapshot.toolExecutions)
         : snapshot.toolExecutions)
       setCompactions((current) => merge
         ? mergeOrdered(current, snapshot.compactions)

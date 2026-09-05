@@ -48,6 +48,8 @@ internal sealed record WorkspaceSettings(string RootPath)
         var toolsBin = Path.Combine(path, ".tools", "bin");
         EnsureDirectory(toolsBin, "tools bin");
         MakeWorkspaceToolLinksPortable(path, toolsBin);
+        WorkspaceFileSystem.EnsureNewWorkspaceFile(".gitignore", path,
+            "# Harness-managed workspace runtime directories\n/.harness/\n/.tools/\n/.home/\n/.tmp/\n/.playwright*/\n"u8);
         return path;
     }
 

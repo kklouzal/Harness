@@ -226,7 +226,7 @@ internal sealed class MemoryEditQueue
                 content_hash)
                 WHERE status IN ('pending', 'processing') AND origin='explicit'
             DO UPDATE SET id = memory_write_candidates.id
-            RETURNING id, action, content;
+            RETURNING id, action, content, status;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -244,7 +244,7 @@ internal sealed class MemoryEditQueue
         if (!string.Equals(reader.GetString(1), action.ToContractValue(), StringComparison.Ordinal)
             || !string.Equals(reader.GetString(2), content, StringComparison.Ordinal))
             throw new InvalidOperationException("Memory edit identity conflicted.");
-        return new QueuedMemoryEdit(reader.GetGuid(0));
+        return new QueuedMemoryEdit(reader.GetGuid(0), reader.GetString(3));
     }
 
     internal async Task<IReadOnlyList<MemoryEditRequest>> ClaimBatchAsync(
@@ -331,7 +331,7 @@ internal sealed class MemoryEditQueue
             WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
               AND action = 'remember'
               AND origin = 'explicit'
-              AND status IN ('pending', 'processing')
+              AND status IN ('pending', 'processing', 'failed')
               AND NOT EXISTS (
                   SELECT 1
                   FROM agent_memory_recall_suppressions suppression
@@ -374,7 +374,7 @@ internal sealed class MemoryEditQueue
                   AND stored.agent_id = @agent_id
                   AND stored.action = 'remember'
                   AND stored.origin = 'explicit'
-                  AND stored.status IN ('pending', 'processing')
+                  AND stored.status IN ('pending', 'processing', 'failed')
                   AND NOT EXISTS (
                       SELECT 1
                       FROM agent_memory_recall_suppressions suppression
@@ -401,6 +401,52 @@ internal sealed class MemoryEditQueue
             results.Add(new StoredMemorySearchResult(reader.GetGuid(0), reader.GetString(1)));
         return results;
     }
+
+    // Explicit remembering commits before acknowledgement; curator failure must not
+    // remove that durable fallback. Curated and suppressed requests are excluded so
+    // discarded or obsolete source material cannot resurface after reconciliation.
+    internal async Task<IReadOnlyList<RecentMemory>> ListRecentAsync(
+        Guid ownerUserId, Guid agentId, int limit,
+        CancellationToken cancellationToken = default)
+    {
+        if (limit is < 1 or > MemoryTools.MaxLimit)
+            throw new ArgumentOutOfRangeException(nameof(limit));
+        const string sql = """
+            SELECT id, left(content, @snippet_length), updated_at, curation_status FROM (
+                SELECT id, markdown AS content, updated_at, 'curated' AS curation_status
+                FROM agent_memory_wiki_pages
+                WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
+                UNION ALL
+                SELECT stored.id, stored.content, stored.updated_at, stored.status
+                FROM memory_write_candidates stored
+                WHERE stored.owner_user_id = @owner_user_id AND stored.agent_id = @agent_id
+                  AND stored.origin = 'explicit' AND stored.action = 'remember'
+                  AND stored.status IN ('pending', 'processing', 'failed')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM agent_memory_recall_suppressions suppression
+                      WHERE suppression.owner_user_id = stored.owner_user_id
+                        AND suppression.agent_id = stored.agent_id
+                        AND suppression.memory_id = stored.id)
+            ) memories
+            ORDER BY updated_at DESC, id
+            LIMIT @limit;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("limit", limit);
+        var results = new List<RecentMemory>(limit);
+        command.Parameters.AddWithValue("snippet_length", MemoryTools.MaxSnippetLength);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            results.Add(new RecentMemory(reader.GetGuid(0), reader.GetString(1),
+                reader.GetDateTime(2), reader.GetString(3)));
+        return results;
+    }
+
+    internal sealed record RecentMemory(Guid Id, string Content, DateTime UpdatedAt, string CurationStatus);
 
     internal async Task<bool> ApplyAndCompleteAsync(
         IReadOnlyList<MemoryEditRequest> requests,
@@ -654,7 +700,7 @@ internal sealed class MemoryEditQueue
         if (maximumAttempts is not null)
             command.Parameters.AddWithValue("maximum_attempts", maximumAttempts.Value);
         if (error is not null)
-            command.Parameters.AddWithValue("error", error.Length <= 1_000 ? error : error[..1_000]);
+            command.Parameters.AddWithValue("error", TextBounds.Truncate(error, 1_000));
         var transitioned = await command.ExecuteNonQueryAsync(cancellationToken);
         if (transitioned != requests.Count)
         {
@@ -701,7 +747,7 @@ internal sealed class MemoryEditQueue
         _ => throw new InvalidOperationException("Stored memory edit origin was invalid.")
     };
 
-    internal sealed record QueuedMemoryEdit(Guid Id);
+    internal sealed record QueuedMemoryEdit(Guid Id, string CurationStatus = "pending");
     internal sealed record MemoryEditRequest(
         Guid Id, Guid OwnerUserId, Guid AgentId, MemoryEditAction Action, string Content, int Attempts,
         DateTime AvailableAt, DateTime CreatedAt, Guid LeaseId,

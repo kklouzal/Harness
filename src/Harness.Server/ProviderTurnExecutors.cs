@@ -300,7 +300,8 @@ internal sealed class CodexProviderAdapter(
         ValidateRequest(provider, request);
         var input = CodexMessageTranslator.Translate(
             request.Messages,
-            resumedThread: request.ContinuationId is not null);
+            resumedThread: request.ContinuationId is not null,
+            contextCheckpointResume: request.ContextCheckpointResume);
         var tools = request.Tools?.Select(tool => new CodexAppServerProtocol.DynamicToolSpec(
             "function", tool.Name, tool.Description, tool.InputSchema)).ToArray();
         var execution = new CodexAppServerExecution(
@@ -329,7 +330,8 @@ internal sealed class CodexProviderAdapter(
                 throw new InvalidOperationException("Provider tool callback returned no result.");
             return new(
                 [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText(toolResult.Content)],
-                toolResult.Success);
+                toolResult.Success,
+                toolResult.ContextCheckpointRequested);
         }
 
         async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleOrderedAsync(
@@ -350,7 +352,8 @@ internal sealed class CodexProviderAdapter(
                 throw new InvalidOperationException("Provider ordered-tool callback returned no result.");
             return new(
                 [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText(toolResult.Content)],
-                toolResult.Success);
+                toolResult.Success,
+                toolResult.ContextCheckpointRequested);
         }
 
         CodexAppServerResult result;
@@ -385,7 +388,8 @@ internal sealed class CodexProviderAdapter(
                 : throw new CodexAppServerProtocolException(
                     $"Codex returned unsupported terminal status '{result.Status}'."),
             result.OrderedOutput?.Select(item =>
-                new HarnessOutputItem(item.Reasoning, item.Text)).ToArray());
+                new HarnessOutputItem(item.Reasoning, item.Text)).ToArray(),
+            ContextCheckpoint: result.ContextCheckpoint);
     }
 
     private static void ValidateRequest(ProviderConfig provider, HarnessTurnRequest request)
@@ -411,13 +415,22 @@ internal sealed record CodexMessageProjection(
 
 internal static class CodexMessageTranslator
 {
+    internal const string ContextCheckpointResumeInput =
+        "Harness context maintenance has finished. Continue the current task from the recorded "
+        + "context-maintenance tool result and conversation history; do not repeat completed tools.";
+
     internal static CodexMessageProjection Translate(
         IReadOnlyList<HarnessMessage> messages,
-        bool resumedThread)
+        bool resumedThread,
+        bool contextCheckpointResume = false)
     {
         ArgumentNullException.ThrowIfNull(messages);
         HarnessTranscript.Validate(messages);
-        if (messages.Count == 0 || messages[^1].Kind != HarnessMessageKind.User)
+        if (contextCheckpointResume && resumedThread)
+            throw new InvalidOperationException(
+                "A context checkpoint must rebuild a new Codex thread from canonical history.");
+        if (messages.Count == 0
+            || (!contextCheckpointResume && messages[^1].Kind != HarnessMessageKind.User))
             throw new InvalidOperationException(
                 "A Codex turn must end with exactly one live Harness user message.");
 
@@ -438,7 +451,8 @@ internal static class CodexMessageTranslator
         }
 
         var historyItems = new List<JsonElement>();
-        for (var index = historyStart; index < messages.Count - 1; index++)
+        var historyEnd = contextCheckpointResume ? messages.Count : messages.Count - 1;
+        for (var index = historyStart; index < historyEnd; index++)
         {
             var message = messages[index];
             switch (message.Kind)
@@ -468,7 +482,8 @@ internal static class CodexMessageTranslator
             }
         }
 
-        return new(messages[^1].Content!, developerInstructions, historyItems);
+        return new(contextCheckpointResume ? ContextCheckpointResumeInput : messages[^1].Content!,
+            developerInstructions, historyItems);
     }
 
     private static JsonElement TextMessage(string role, string contentType, string text) =>

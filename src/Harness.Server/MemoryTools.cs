@@ -10,6 +10,7 @@ internal static class MemoryTools
     internal const string SearchName = "memory_search";
     internal const string GetName = "memory_get";
     internal const string EditName = "memory_edit";
+    internal const string ListName = "memory_list";
     internal const int DefaultLimit = 4;
     internal const int MaxLimit = 12;
     internal const int MaxQueryLength = 2_000;
@@ -36,8 +37,7 @@ internal static class MemoryTools
                 {
                     type = "integer",
                     minimum = 1,
-                    maximum = MaxLimit,
-                    description = "Maximum results to return."
+                    maximum = MaxLimit
                 }
             },
             required = new[] { "query" },
@@ -64,7 +64,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Remember information, revise old to new, or forget it.",
+        "Save an edit durably. Remember is searchable immediately; revise/forget require asynchronous curation.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -79,15 +79,53 @@ internal static class MemoryTools
                 {
                     type = "string",
                     minLength = 1,
-                    maxLength = MaxContentLength,
-                    description = "Relevant details."
+                    maxLength = MaxContentLength
                 }
             },
             required = new[] { "action", "content" },
             additionalProperties = false
         }));
 
-    internal static bool IsKnown(string name) => name is SearchName or GetName or EditName;
+    internal static readonly HarnessToolDefinition ListToolDefinition = new(
+        ListName,
+        "List recent agent memories and curation state, without model calls. memory_get reads full content.",
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            properties = new
+            {
+                limit = new { type = "integer", minimum = 1, maximum = MaxLimit }
+            },
+            additionalProperties = false
+        }));
+
+    internal static bool IsKnown(string name) => name is SearchName or GetName or EditName or ListName;
+
+    internal static bool TryParseListArguments(
+        string json, out MemoryListArguments? arguments, out string? error)
+    {
+        arguments = null;
+        if (!TryParseObject(json, out var document, out error)) return false;
+        using (document)
+        {
+            var limit = DefaultLimit;
+            var seenLimit = false;
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (property.Name != "limit" || seenLimit
+                    || property.Value.ValueKind != JsonValueKind.Number
+                    || !property.Value.TryGetInt32(out limit)
+                    || limit is < 1 or > MaxLimit)
+                {
+                    error = $"memory_list accepts only one optional integer 'limit' from 1 to {MaxLimit}.";
+                    return false;
+                }
+                seenLimit = true;
+            }
+            arguments = new MemoryListArguments(limit);
+            return true;
+        }
+    }
 
     internal static bool TryParseSearchArguments(
         string json,
@@ -295,11 +333,31 @@ internal static class MemoryTools
             return false;
         }
 
+        // JsonDocument admits escaped unpaired surrogates until a name or string is
+        // decoded. Validate the flat tool envelope here so malformed provider input
+        // becomes a normal argument error, not an exception aborting the run.
+        try
+        {
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                _ = property.Name;
+                if (property.Value.ValueKind == JsonValueKind.String)
+                    _ = property.Value.GetString();
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            document.Dispose();
+            document = null!;
+            error = "Memory tool arguments must contain valid Unicode.";
+            return false;
+        }
+
         return true;
     }
 
     private static string Bound(string value, int length) =>
-        value.Length <= length ? value : value[..length];
+        TextBounds.Truncate(value, length);
 
     internal static string StableId(Guid id) => $"memory:{id:D}";
 
@@ -336,6 +394,7 @@ internal static class MemoryTools
     }
 
     internal sealed record MemorySearchArguments(string Query, int Limit);
+    internal sealed record MemoryListArguments(int Limit);
     internal sealed record MemoryGetArguments(string Source, Guid Id);
     internal sealed record MemoryEditArguments(MemoryEditAction Action, string Content);
 }
@@ -1043,7 +1102,7 @@ internal sealed class MemoryStore
             .ToLowerInvariant();
 
     private static string Bound(string value, int length) =>
-        value.Length <= length ? value : value[..length];
+        TextBounds.Truncate(value, length);
 
     internal sealed record MemorySearchResult(
         Guid Id,

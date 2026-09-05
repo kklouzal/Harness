@@ -58,6 +58,18 @@ internal sealed class RunActivityTracker(
         wakeSignal.Signal();
     }
 
+    internal void ContextCheckpointCompleted(Guid runId)
+    {
+        lock (_gate)
+        {
+            // The next invocation starts a fresh native thread. Membership from
+            // the retired thread must not survive in this continuing Harness run.
+            if (_entries.TryGetValue(runId, out var entry))
+                entry.ActiveSubagents.Clear();
+        }
+        wakeSignal.Signal();
+    }
+
     internal void ApplySubagent(Guid runId, HarnessSubagentActivity activity)
     {
         ArgumentNullException.ThrowIfNull(activity);

@@ -71,7 +71,8 @@ internal sealed record CodexAppServerResult(
     string ReasoningText,
     IReadOnlyList<CodexAppServerEvent> Events,
     IReadOnlyList<CodexAppServerOutputItem>? OrderedOutput = null,
-    HarnessTurnUsage? Usage = null);
+    HarnessTurnUsage? Usage = null,
+    bool ContextCheckpoint = false);
 
 internal interface ICodexAppServerRuntime
 {
@@ -181,6 +182,8 @@ internal sealed class CodexAppServerRuntime(
         CodexAppServerConnection? connection = null;
         string? threadId = null;
         string? turnId = null;
+        var checkpointRequested = false;
+        var checkpointCompleted = false;
         try
         {
             lease = await connectionHost.AcquireAsync(
@@ -259,7 +262,8 @@ internal sealed class CodexAppServerRuntime(
                     connection, notifications, threadId, turnId, null,
                     orderedDynamicToolHandler, onContentDelta, onReasoningDelta,
                     execution.SubagentActivityCallback,
-                    executionTimeout, steeringLifetime.Token);
+                    executionTimeout, steeringLifetime.Token,
+                    onContextCheckpoint: () => checkpointRequested = true);
             }
             catch (OperationCanceledException) when (steeringFailure is not null)
             {
@@ -280,6 +284,7 @@ internal sealed class CodexAppServerRuntime(
                     "Codex app-server could not apply an in-flight steering update.",
                     steeringFailure);
             }
+            checkpointCompleted = result.ContextCheckpoint;
             return result;
         }
         catch (TimeoutException)
@@ -292,10 +297,21 @@ internal sealed class CodexAppServerRuntime(
             await TryInterruptAsync(connection, threadId, turnId);
             throw;
         }
+        catch (Exception) when (checkpointRequested)
+        {
+            await TryInterruptAsync(connection, threadId, turnId);
+            throw;
+        }
         finally
         {
             if (lease is not null)
+            {
+                // A failed checkpoint did not establish that the turn stopped. Retire
+                // this connection after its other active leases finish, without killing
+                // unrelated conversations that currently share the app-server process.
+                if (checkpointRequested && !checkpointCompleted) lease.Invalidate();
                 await lease.DisposeAsync();
+            }
         }
     }
 
@@ -355,7 +371,8 @@ internal sealed class CodexAppServerRuntime(
         Func<string, ValueTask>? onReasoningDelta,
         Func<HarnessSubagentActivity, ValueTask>? onSubagentActivity,
         TimeSpan inactivityTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action onContextCheckpoint)
     {
         var assistant = new StringBuilder();
         var reasoning = new StringBuilder();
@@ -372,6 +389,12 @@ internal sealed class CodexAppServerRuntime(
         var terminal = false;
         long terminalSequence = 0;
         HarnessTurnUsage? usage = null;
+        var contextCheckpoint = false;
+        CodexAppServerRemoteException? checkpointInterruptRejection = null;
+
+        TimeoutException CheckpointTimeout() => new(
+            "Codex app-server did not settle the context checkpoint within its configured timeout.",
+            checkpointInterruptRejection);
 
         using var pendingWaits = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Task<SequencedNotification> notificationWait =
@@ -385,10 +408,12 @@ internal sealed class CodexAppServerRuntime(
                 try
                 {
                     await Task.WhenAny(notificationWait, requestWait)
-                        .WaitAsync(inactivityTimeout, cancellationToken);
+                        .WaitAsync(inactivityTimeout, pendingWaits.Token);
                 }
                 catch (TimeoutException)
                 {
+                    if (contextCheckpoint)
+                        throw CheckpointTimeout();
                     var partial = PartialTurn(pendingOutput);
                     if (partial.Content is not null || partial.ReasoningContent is not null)
                         throw new CodexAppServerPartialTimeoutException(partial);
@@ -405,6 +430,7 @@ internal sealed class CodexAppServerRuntime(
                     do
                     {
                         var notification = sequencedNotification.Value;
+                        pendingWaits.Token.ThrowIfCancellationRequested();
                         if (terminal)
                             throw new CodexAppServerProtocolException("Codex app-server sent a duplicate or out-of-order terminal notification.");
                         switch (notification.Method)
@@ -415,6 +441,9 @@ internal sealed class CodexAppServerRuntime(
                                 {
                                     var delta = Deserialize<CodexAppServerProtocol.ScopedDeltaNotification>(notification.Params, notification.Method);
                                     ValidateScope(delta.ThreadId, delta.TurnId, threadId, turnId);
+                                    // Output generated after the settled checkpoint exchange is
+                                    // obsolete. The next invocation uses reconstructed history.
+                                    if (contextCheckpoint) break;
                                     var itemId = RequireId(delta.ItemId, "item");
                                     if (notification.Method == CodexAppServerProtocol.AgentMessageDeltaMethod)
                                     {
@@ -477,6 +506,7 @@ internal sealed class CodexAppServerRuntime(
                                     ValidateScope(item.ThreadId, item.TurnId, threadId, turnId);
                                     await PublishSubagentActivityAsync(
                                         item.Item, onSubagentActivity);
+                                    if (contextCheckpoint) break;
                                     if (!item.Item.TryGetProperty("id", out var idElement) || idElement.ValueKind != JsonValueKind.String)
                                         throw new CodexAppServerProtocolException("Codex app-server item/completed omitted a valid item ID.");
                                     var itemId = RequireId(idElement.GetString(), "item");
@@ -538,7 +568,7 @@ internal sealed class CodexAppServerRuntime(
                                         throw new CodexAppServerProtocolException("Codex app-server turn/completed returned a non-terminal status.");
                                     if (status == "failed")
                                         throw new CodexAppServerProtocolException(completedTurn.Turn.Error?.Message ?? "Codex app-server turn failed.");
-                                    if (status == "interrupted")
+                                    if (status == "interrupted" && !contextCheckpoint)
                                         throw new OperationCanceledException("Codex app-server turn was interrupted.");
                                     RetainEvent(events, new(notification.Method, threadId, turnId));
                                     break;
@@ -548,17 +578,24 @@ internal sealed class CodexAppServerRuntime(
                             sequencedNotification.Sequence);
                     } while (notifications.TryRead(out sequencedNotification));
                     notificationWait = notifications.ReadAsync(pendingWaits.Token).AsTask();
+                }
 
-                    if (terminal && requestWait.IsCompleted)
+                if (terminal && requestWait.IsCompleted)
+                {
+                    var outOfOrderRequest = await requestWait;
+                    var errorMessage = outOfOrderRequest.Sequence >= terminalSequence
+                        ? "Actionable request arrived at or after turn completion."
+                        : "Actionable request was queued before turn completion but could not be safely executed.";
+                    if (!contextCheckpoint)
                     {
-                        var outOfOrderRequest = await requestWait;
-                        var errorMessage = outOfOrderRequest.Sequence >= terminalSequence
-                            ? "Actionable request arrived at or after turn completion."
-                            : "Actionable request was queued before turn completion but could not be safely executed.";
                         await TryRespondErrorAsync(connection, outOfOrderRequest.Value, -32600, errorMessage);
-                        throw new CodexAppServerProtocolException(
-                            errorMessage);
+                        throw new CodexAppServerProtocolException(errorMessage);
                     }
+                    await connection.RespondErrorAsync(outOfOrderRequest.Value, -32600, errorMessage,
+                        cancellationToken: pendingWaits.Token);
+                    notifications.AcknowledgeRequest(outOfOrderRequest.Sequence);
+                    terminalSequence = Math.Max(terminalSequence, outOfOrderRequest.Sequence);
+                    requestWait = notifications.ReadServerRequestAsync(pendingWaits.Token).AsTask();
                 }
 
                 if (terminal)
@@ -566,20 +603,26 @@ internal sealed class CodexAppServerRuntime(
                     // A read already in progress provides a deterministic observation boundary:
                     // accept success only if no duplicate terminal or actionable request was already
                     // parsed by the connection when the first terminal was drained.
-                    if (notifications.HasReceivedAfter(terminalSequence))
+                    // Channel continuations may still be scheduled for an earlier
+                    // request even though a later terminal was already read. Track
+                    // explicit acknowledgements, not read-task completion timing.
+                    if (notifications.HasUnprocessedRequests
+                        || notifications.HasReceivedAfter(terminalSequence))
                     {
                         await Task.WhenAny(notificationWait, requestWait);
                         continue;
                     }
+                    pendingWaits.Token.ThrowIfCancellationRequested();
                     return new(
                         threadId,
                         turnId,
                         "completed",
-                        assistant.ToString(),
-                        reasoning.ToString(),
+                        contextCheckpoint ? "" : assistant.ToString(),
+                        contextCheckpoint ? "" : reasoning.ToString(),
                         events,
                         pendingOutput.ToArray(),
-                        usage);
+                        usage,
+                        ContextCheckpoint: contextCheckpoint);
                 }
                 if (requestWait.IsCompleted)
                 {
@@ -591,7 +634,17 @@ internal sealed class CodexAppServerRuntime(
                         continue;
                     }
                     var request = sequencedRequest.Value;
+                    notifications.AcknowledgeRequest(sequencedRequest.Sequence);
                     requestWait = notifications.ReadServerRequestAsync(pendingWaits.Token).AsTask();
+                    if (contextCheckpoint)
+                    {
+                        // The callback that admitted maintenance already persisted its exchange.
+                        // Never execute queued side effects against the superseded invocation.
+                        await connection.RespondErrorAsync(request, -32600,
+                            "Context checkpoint in progress; this tool was not executed.",
+                            cancellationToken: pendingWaits.Token);
+                        continue;
+                    }
                     if (!string.Equals(request.Method, CodexAppServerProtocol.DynamicToolCallMethod, StringComparison.Ordinal))
                     {
                         await connection.RespondErrorAsync(request, -32601, "Unsupported Codex app-server request.", cancellationToken: cancellationToken);
@@ -636,12 +689,42 @@ internal sealed class CodexAppServerRuntime(
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
                     var response = await handlerTask.WaitAsync(cancellationToken)
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
+                    if (response.ContextCheckpointRequested)
+                    {
+                        onContextCheckpoint();
+                        contextCheckpoint = true;
+                        // Bound the whole checkpoint, including pipe writes and draining
+                        // obsolete output. Cancel the actual I/O, not just its awaiter.
+                        pendingWaits.CancelAfter(inactivityTimeout);
+                    }
                     await connection.RespondAsync(
-                            request, response, cancellationToken: cancellationToken)
-                        .WaitAsync(inactivityTimeout, cancellationToken);
+                        request, response, timeout: inactivityTimeout,
+                        cancellationToken: pendingWaits.Token);
                     RetainEvent(events, new("toolCall", threadId, turnId, CallId: toolCall.CallId));
+                    if (response.ContextCheckpointRequested)
+                    {
+                        try
+                        {
+                            await connection.RequestAsync<CodexAppServerProtocol.TurnInterruptResponse>(
+                                CodexAppServerProtocol.TurnInterruptMethod,
+                                new CodexAppServerProtocol.TurnInterruptParams(threadId, turnId),
+                                inactivityTimeout, pendingWaits.Token);
+                        }
+                        catch (CodexAppServerRemoteException exception)
+                        {
+                            // Natural completion can win the race after our tool response.
+                            // A rejected interrupt is not proof of failure or success: require
+                            // the matching terminal under the original checkpoint deadline.
+                            checkpointInterruptRejection = exception;
+                        }
+                    }
                 }
             }
+        }
+        catch (OperationCanceledException) when (contextCheckpoint
+            && pendingWaits.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw CheckpointTimeout();
         }
         catch (OperationCanceledException exception)
         {

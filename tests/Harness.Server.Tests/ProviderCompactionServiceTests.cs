@@ -8,6 +8,30 @@ namespace Harness.Server.Tests;
 
 public sealed class ProviderCompactionServiceTests
 {
+    [Fact]
+    public void ConversationHintsAreBoundedAdvisoryInputInBothSummaryRequests()
+    {
+        const string hint = "Preserve migration identifier and failing test.";
+        var recent = ProviderCompactionService.BuildRecentConversationMessages(
+            new RecentConversationSummarySource(null, null, [HarnessMessage.User("source evidence")]), 4096, hint);
+        var archive = ProviderCompactionService.BuildArchiveConversationMessages(
+            new ArchiveConversationSummarySource("existing evidence", "recent evidence"), 4096, hint);
+        foreach (var messages in new[] { recent, archive })
+        {
+            Assert.Contains(hint, messages[1].Content!, StringComparison.Ordinal);
+            Assert.Contains("source-supported", messages[1].Content!, StringComparison.Ordinal);
+            Assert.Contains("never add facts", messages[1].Content!, StringComparison.Ordinal);
+        }
+        Assert.Throws<ArgumentException>(() => ProviderCompactionService.BuildRecentConversationMessages(
+            new RecentConversationSummarySource(null, null, [HarnessMessage.User("source")]), 4096, new string('x', 1025)));
+        Assert.Throws<ArgumentException>(() => ProviderCompactionService.BuildArchiveConversationMessages(
+            new ArchiveConversationSummarySource("source", ""), 4096, new string('x', 1025)));
+        ProviderCompactionService.ValidateCompactionHint(new string('x', 1024));
+        var noHint = ProviderCompactionService.BuildArchiveConversationMessages(
+            new ArchiveConversationSummarySource("source", ""), 4096, " ");
+        Assert.DoesNotContain("Optional preservation hint", noHint[1].Content!, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -240,6 +264,27 @@ public sealed class ProviderCompactionServiceTests
         var truncated = ProviderCompactionService.TruncateAtSpillCeiling(nearBoundary, 4_096);
         Assert.Equal(4_710, truncated.Length);
         Assert.False(char.IsHighSurrogate(truncated[^1]));
+    }
+
+    [Fact]
+    public async Task HintBearingRequestsUseTheSameExactAdmissionAndDoNotGenerateWhenOverBudget()
+    {
+        var factory = SummaryFactory("summary", 4, 1);
+        var service = CreateService(factory);
+        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var recentSource = new RecentConversationSummarySource(null, null, [HarnessMessage.User("source")]);
+        const string hint = "Preserve source identifiers.";
+        var admitted = await service.TryPrepareRecentConversationAsync(provider, recentSource,
+            new ConversationSummaryAdmission(20, 16), 512, CancellationToken.None, hint);
+        Assert.NotNull(admitted);
+        Assert.Contains(hint, admitted.Messages[1].Content!, StringComparison.Ordinal);
+        Assert.Equal(4, admitted.PromptTokens);
+        Assert.Null(await service.TryPrepareRecentConversationAsync(provider, recentSource,
+            new ConversationSummaryAdmission(19, 16), 512, CancellationToken.None, hint));
+        Assert.Null(await service.TryPrepareArchiveConversationAsync(provider,
+            new ArchiveConversationSummarySource("existing source", ""),
+            new ConversationSummaryAdmission(19, 16), 512, CancellationToken.None, hint));
+        Assert.DoesNotContain(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
     [Fact]

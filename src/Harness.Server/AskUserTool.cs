@@ -133,6 +133,11 @@ internal static class AskUserTool
             error = "ask_user arguments were not valid JSON.";
             return false;
         }
+        catch (InvalidOperationException)
+        {
+            error = "ask_user arguments must contain valid Unicode.";
+            return false;
+        }
     }
 
     internal static UserQuestion ToQuestion(Guid executionId, Arguments arguments) =>

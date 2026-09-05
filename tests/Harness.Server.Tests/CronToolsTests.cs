@@ -4,6 +4,37 @@ namespace Harness.Server.Tests;
 
 public sealed class CronToolsTests
 {
+    [Theory]
+    [InlineData("{\"\\ud800\":1}")]
+    [InlineData("{\"job_id\":\"\\ud800\"}")]
+    [InlineData("{\"job_id\":\"\\udc00\"}")]
+    public void ListRejectsUnpairedSurrogatesAsArgumentErrors(string json)
+    {
+        Assert.False(CronTools.TryParseListArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.Contains("valid Unicode", error, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("{\"\\ud800\":1}")]
+    [InlineData("{\"action\":\"\\ud800\"}")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"\\udc00\",\"interval_seconds\":60}")]
+    public void EditRejectsUnpairedSurrogatesAsArgumentErrors(string json)
+    {
+        Assert.False(CronTools.TryParseEditArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.Contains("valid Unicode", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EditPreservesValidEscapedSupplementaryCharacters()
+    {
+        Assert.True(CronTools.TryParseEditArguments(
+            "{\"action\":\"create\",\"prompt\":\"Review \\ud83d\\ude80\",\"interval_seconds\":60}",
+            out var arguments, out var error), error);
+        Assert.Equal("Review 🚀", arguments!.Prompt);
+    }
+
     [Fact]
     public void EditDefinitionStatesFirstRunAndExactCadence()
     {

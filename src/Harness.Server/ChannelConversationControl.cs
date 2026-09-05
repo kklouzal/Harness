@@ -471,10 +471,8 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
     internal static string ConversationTitle(string displayName, Guid conversationId)
     {
         const int suffixLength = 11;
-        var prefix = displayName.Length <=
-            ChannelManagementValidation.MaxBindingDisplayNameLength - suffixLength
-            ? displayName
-            : displayName[..(ChannelManagementValidation.MaxBindingDisplayNameLength - suffixLength)];
+        var prefix = TextBounds.Truncate(displayName,
+            ChannelManagementValidation.MaxBindingDisplayNameLength - suffixLength);
         return $"{prefix} · {conversationId:N}"[..(prefix.Length + suffixLength)];
     }
 
@@ -483,13 +481,12 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         string nativeSubconversationId,
         Guid conversationId)
     {
-        var native = nativeSubconversationId.Length <= 8
-            ? nativeSubconversationId : nativeSubconversationId[..8];
+        var native = TextBounds.Truncate(nativeSubconversationId, 8);
         var conversation = conversationId.ToString("N")[..8];
         var suffix = $" · child {native} · {conversation}";
         var prefixLength = Math.Min(displayName.Length,
             ChannelManagementValidation.MaxBindingDisplayNameLength - suffix.Length);
-        return displayName[..prefixLength] + suffix;
+        return TextBounds.Truncate(displayName, prefixLength) + suffix;
     }
 
     private static string ValidateRequestKey(string? requestKey) =>

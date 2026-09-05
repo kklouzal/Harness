@@ -291,7 +291,7 @@ internal sealed class InteractiveSessionManager(
         Bound(error));
 
     private static string Bound(string value) =>
-        value.Length <= ExecTool.MaxErrorLength ? value : value[..ExecTool.MaxErrorLength];
+        TextBounds.Truncate(value, ExecTool.MaxErrorLength);
 }
 
 internal sealed class InteractiveSession : IAsyncDisposable
@@ -1064,7 +1064,7 @@ internal sealed class InteractiveSession : IAsyncDisposable
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private static string Bound(string value) =>
-        value.Length <= ExecTool.MaxErrorLength ? value : value[..ExecTool.MaxErrorLength];
+        TextBounds.Truncate(value, ExecTool.MaxErrorLength);
 
     private sealed record DecodedOutput(string Content, int ConsumedBytes);
 }

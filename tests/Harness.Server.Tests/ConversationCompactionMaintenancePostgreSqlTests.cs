@@ -9,6 +9,97 @@ namespace Harness.Server.Tests;
 public sealed class ConversationCompactionMaintenancePostgreSqlTests
 {
     [PostgreSqlFact]
+    public Task ManualCompactionBypassesThresholdAndPassesHintToAdmittedSummary()
+        => VerifyManualCompactionAsync(changeSource: false);
+
+    [PostgreSqlFact]
+    public Task ManualCompactionRetainsProjectionWhenSourceChangesDuringSummary()
+        => VerifyManualCompactionAsync(changeSource: true);
+
+    [PostgreSqlFact]
+    public Task ManualCompactionCancellationFailsPendingAttemptAndRetainsProjection()
+        => VerifyManualCompactionAsync(changeSource: false, cancelDuringSummary: true);
+
+    private static async Task VerifyManualCompactionAsync(bool changeSource, bool cancelDuringSummary = false)
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"manual-compaction-{Guid.NewGuid():N}", "Manual owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var registry = new ProviderRegistryStore(configuration);
+            var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000);
+            var adapters = new ProviderAdapterCatalog([plugin]);
+            var policy = new CompactionPolicySettings(70, 10, 16);
+            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var maintenance = new ConversationCompactionMaintenance(configuration, policy,
+                new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
+                NullLogger<ConversationCompactionMaintenance>.Instance);
+            var (conversationId, runId) = await InsertConversationHistoryAsync(connectionString, owner.Id);
+            await maintenance.TryMaintainConversationAsync(owner.Id, conversationId, runId, provider, CancellationToken.None);
+            Assert.Empty(plugin.CompletionSources);
+            await Assert.ThrowsAsync<ArgumentException>(() => maintenance.CompactAsync(
+                owner.Id, conversationId, runId, provider, new string('x', 1025), CancellationToken.None));
+            if (changeSource)
+            {
+                plugin.BeforeCompletion = async () =>
+                {
+                    await using var connection = new NpgsqlConnection(connectionString);
+                    await connection.OpenAsync();
+                    await using var command = new NpgsqlCommand("UPDATE messages SET content='Changed requirement' WHERE conversation_id=@conversation AND run_id IS NULL", connection);
+                    command.Parameters.AddWithValue("conversation", conversationId);
+                    Assert.True(await command.ExecuteNonQueryAsync() > 0);
+                };
+            }
+            using var cancellation = new CancellationTokenSource();
+            if (cancelDuringSummary)
+                plugin.BeforeCompletion = () =>
+                {
+                    cancellation.Cancel();
+                    return Task.FromCanceled(cancellation.Token);
+                };
+            var operation = maintenance.CompactAsync(owner.Id, conversationId, runId, provider,
+                "Preserve the older requirement.", cancellation.Token);
+            ConversationCompactionOutcome? result = null;
+            if (cancelDuringSummary) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation);
+            else
+            {
+                result = await operation;
+                Assert.Equal(changeSource ? "failed" : "compacted", result.Status);
+                Assert.NotNull(result.CompactionId);
+            }
+            Assert.Contains("Preserve the older requirement.", Assert.Single(plugin.CompletionSources), StringComparison.Ordinal);
+            if (!changeSource && !cancelDuringSummary)
+            {
+                Assert.NotNull(result);
+                Assert.Equal("tokens", result.UsageUnit);
+                Assert.True(result.UsageAfter < result.UsageBefore);
+                Assert.Equal("ordinary_turn", result.CutoffKind);
+                Assert.NotNull(result.CutoffSourceId);
+                Assert.True(result.ProtectedSuffixUsage > 0);
+                Assert.Equal(0, result.RemainingOlderCandidateGroups);
+            }
+            await using var verifyConnection = new NpgsqlConnection(connectionString);
+            await verifyConnection.OpenAsync();
+            await using var verify = new NpgsqlCommand("SELECT active_compaction_id FROM conversations WHERE id=@conversation", verifyConnection);
+            verify.Parameters.AddWithValue("conversation", conversationId);
+            var active = await verify.ExecuteScalarAsync();
+            if (changeSource || cancelDuringSummary)
+            {
+                Assert.Equal(DBNull.Value, active);
+                await using var failed = new NpgsqlCommand("SELECT status FROM conversation_compactions WHERE conversation_id=@conversation", verifyConnection);
+                failed.Parameters.AddWithValue("conversation", conversationId);
+                Assert.Equal("failed", await failed.ExecuteScalarAsync());
+            }
+            else Assert.Equal(result!.CompactionId, active);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task StartupRecoveryFailsPendingCompactionAndRetainsVerbatimContext()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -169,7 +260,14 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task MaintenanceSelectsTheLargestWholePrefixTheCompactionProviderCanAdmit()
+    public Task MaintenanceSelectsTheLargestWholePrefixTheCompactionProviderCanAdmit()
+        => VerifyAdmissiblePrefixAsync(insufficientSavings: false);
+
+    [PostgreSqlFact]
+    public Task MaintenanceRetainsProjectionWhenReceiptOverheadEliminatesSavings()
+        => VerifyAdmissiblePrefixAsync(insufficientSavings: true);
+
+    private static async Task VerifyAdmissiblePrefixAsync(bool insufficientSavings)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -209,7 +307,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             var plugin = new ExactCompactionPlugin(
                 contextProvider.Type,
                 compactionProviderId,
-                limitedContextMaximum: 150,
+                limitedContextMaximum: insufficientSavings ? 150 : 210,
                 contextMaximum: 400);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(30, 10, 16);
@@ -221,7 +319,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                 adapters, compactionService, broadcaster,
                 NullLogger<ConversationCompactionMaintenance>.Instance);
             var (conversationId, runId) = await InsertConversationHistoryAsync(
-                connectionString, owner.Id, new string('s', 1_600));
+                connectionString, owner.Id, new string('s', 1_600), historyRepetitions: insufficientSavings ? 1 : 3);
 
             await maintenance.TryMaintainConversationAsync(
                 owner.Id, conversationId, runId, contextProvider, CancellationToken.None);
@@ -231,7 +329,8 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             await using var verify = new NpgsqlCommand("""
                 SELECT status, source_unit_count, provider_id,
                        source_rendered_tokens, output_rendered_tokens,
-                       context_tokens_before, context_tokens_after
+                       context_tokens_before, context_tokens_after, error,
+                       (SELECT active_compaction_id FROM conversations WHERE id=@conversation)
                 FROM conversation_compactions
                 WHERE owner_user_id = @owner AND conversation_id = @conversation;
                 """, verifyConnection);
@@ -239,6 +338,14 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             verify.Parameters.AddWithValue("conversation", conversationId);
             await using var reader = await verify.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
+            if (insufficientSavings)
+            {
+                Assert.Equal("failed", reader.GetString(0));
+                Assert.Contains("including its receipt", reader.GetString(7), StringComparison.Ordinal);
+                Assert.True(reader.IsDBNull(8));
+                Assert.False(await reader.ReadAsync());
+                return;
+            }
             Assert.Equal("succeeded", reader.GetString(0));
             Assert.Equal(1, reader.GetInt64(1));
             Assert.Equal(compactionProviderId, reader.GetGuid(2));
@@ -416,7 +523,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                     SELECT @compaction, @owner, @conversation, 'succeeded',
                            'ordinary_turn', cutoff.id, cutoff.created_at,
                            1, 20, repeat('b', 64), 10, 'legacy-summary-model',
-                           'Legacy single-slot summary.', '', clock_timestamp()
+                           repeat('Legacy single-slot summary.', 20), '', clock_timestamp()
                     FROM cutoff;
                     UPDATE conversations
                     SET active_compaction_id = @compaction
@@ -519,7 +626,8 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
     private static async Task<(Guid ConversationId, Guid RunId)> InsertConversationHistoryAsync(
         string connectionString,
         Guid ownerId,
-        string systemPrompt = "Follow the durable requirements.")
+        string systemPrompt = "Follow the durable requirements.",
+        int historyRepetitions = 1)
     {
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
@@ -555,7 +663,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         command.Parameters.AddWithValue("owner", ownerId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("run", runId);
-        command.Parameters.AddWithValue("old", oldContent);
+        command.Parameters.AddWithValue("old", string.Concat(Enumerable.Repeat(oldContent, historyRepetitions)));
         command.Parameters.AddWithValue("system_prompt", systemPrompt);
         await command.ExecuteNonQueryAsync();
         return (conversationId, runId);
@@ -669,6 +777,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         internal string? LastCompletionSource { get; private set; }
         internal IReadOnlyList<HarnessMessage>? LastCountedMessages { get; private set; }
         internal List<string> CompletionSources { get; } = [];
+        internal Func<Task>? BeforeCompletion { get; set; }
 
         public ProviderPluginDescriptor Descriptor { get; } = new(
             providerType,
@@ -710,7 +819,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             return Task.FromResult(Count(messages));
         }
 
-        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(
+        public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
             ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages,
             int maxCompletionTokens,
@@ -722,11 +831,12 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             var prompt = Count(messages);
             LastCompletionSource = messages.Last().Content;
             CompletionSources.Add(LastCompletionSource!);
+            if (BeforeCompletion is not null) await BeforeCompletion();
             const int completion = 6;
-            return Task.FromResult(new HarnessTextCompletion(
+            return new HarnessTextCompletion(
                 Summary,
                 HarnessFinishReason.Completed,
-                new HarnessTextUsage(prompt, completion, prompt + completion)));
+                new HarnessTextUsage(prompt, completion, prompt + completion));
         }
 
         private static int Count(IReadOnlyList<HarnessMessage> messages)
