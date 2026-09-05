@@ -451,7 +451,7 @@ internal static class ConversationEvents
                    cc.context_tokens_after, cc.context_maximum_tokens, cc.context_usage_unit,
                    cc.content, cc.recent_content, cc.error, cc.created_at, cc.completed_at,
                    cc.provider_name, cc.provider_model,
-                   cc.id = c.active_compaction_id
+                   COALESCE(cc.id = c.active_compaction_id, false)
             FROM (
                 SELECT candidate.*
                 FROM conversation_compactions candidate

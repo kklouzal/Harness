@@ -314,6 +314,30 @@ public sealed class ConversationEventsTests
                 item.GetProperty("id").GetGuid() == activeCompactionId
                 && item.GetProperty("active").GetBoolean());
             stream.Dispose();
+            // A failed first attempt or an invalidated summary can leave history
+            // without an active compaction. Both transports must still load it.
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var clearActive = new NpgsqlCommand(
+                    "UPDATE conversations SET active_compaction_id = NULL WHERE id = @conversation", connection);
+                clearActive.Parameters.AddWithValue("conversation", conversation.Id);
+                Assert.Equal(1, await clearActive.ExecuteNonQueryAsync());
+            }
+
+            var inactiveRest = await client.GetFromJsonAsync<JsonElement[]>(
+                $"/api/conversations/{conversation.Id}/compactions");
+            Assert.Equal(50, inactiveRest!.Length);
+            Assert.All(inactiveRest, item => Assert.False(item.GetProperty("active").GetBoolean()));
+
+            using var inactiveStream = await OpenStream(client, conversation.Id, null);
+            using var inactiveReader = new StreamReader(inactiveStream.Stream);
+            var inactiveSnapshot = await ReadNamedFrame(
+                inactiveReader, "conversation-state", inactiveStream.Cancellation.Token);
+            var inactiveCompactions = inactiveSnapshot.Data.GetProperty("compactions")
+                .EnumerateArray().ToArray();
+            Assert.Equal(50, inactiveCompactions.Length);
+            Assert.All(inactiveCompactions, item => Assert.False(item.GetProperty("active").GetBoolean()));
         }
         finally
         {
